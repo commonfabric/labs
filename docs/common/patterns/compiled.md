@@ -183,7 +183,8 @@ export default pattern((s: PatternState<State>) => ({
 The result holds the whole visible page, with its menus and footers. Choose the
 part you need afterwards, for example from the first heading on. Convert the
 text in the handler that receives it and store the result, so that a view does
-not convert it again. LANG-144 lists what is kept.
+not convert it again. One handler run can store about 450,000 bytes of Markdown,
+which is far more than an ordinary page has. LANG-144 lists what is kept.
 
 ## Choose the lifetime and the readers
 

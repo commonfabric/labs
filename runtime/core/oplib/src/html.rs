@@ -1,4 +1,6 @@
 //! Splits HTML into tags and text as the tokenizer of the HTML standard does.
+//! The caller says which elements stand in a drawing or a formula, because
+//! that depends on the elements around them.
 //!
 //! A tokenizer from a crate is three times as large in the browser build. The
 //! tests compare this one with such a crate.
@@ -32,12 +34,15 @@ pub struct Tag<'a> {
     pub name: String,
     /// What follows the name, up to the end of the tag.
     rest: &'a str,
+    /// Whether the tag ends in `/>`. HTML gives that a meaning only in a
+    /// drawing or a formula.
+    pub closed: bool,
 }
 
 impl Tag<'_> {
     /// The value of the first attribute with this name.
     pub fn attribute(&self, name: &str) -> Option<String> {
-        Attributes(self.rest)
+        Attributes::new(self.rest)
             .find(|(found, _)| found.eq_ignore_ascii_case(name))
             .map(|(_, value)| decode(value, true).replace('\0', "\u{fffd}"))
     }
@@ -47,6 +52,9 @@ pub struct Tokens<'a> {
     rest: &'a str,
     /// The start tag whose content is read as raw text.
     raw: Option<&'static str>,
+    /// Whether the next token is inside a drawing or a formula, where
+    /// `<![CDATA[` starts a text.
+    pub foreign: bool,
 }
 
 impl<'a> Tokens<'a> {
@@ -54,19 +62,27 @@ impl<'a> Tokens<'a> {
         Self {
             rest: html,
             raw: None,
+            foreign: false,
         }
+    }
+
+    /// Reads the content of the last start tag as markup. In a drawing, an
+    /// element such as `title` has no raw text.
+    pub fn no_raw_text(&mut self) {
+        self.raw = None;
     }
 
     /// Reads a tag after its `<` or `</`. A tag without an end is dropped with
     /// everything after it.
     fn tag(&mut self, from: &'a str) -> Option<Tag<'a>> {
         let (name, after) = from.split_at(name_end(from));
-        let mut attributes = Attributes(after);
+        let mut attributes = Attributes::new(after);
         attributes.by_ref().for_each(drop);
-        self.rest = attributes.0.strip_prefix('>').unwrap_or("");
-        let rest = &after[..after.len() - attributes.0.len()];
+        let Attributes { left, closed } = attributes;
+        self.rest = left.strip_prefix('>').unwrap_or("");
+        let rest = &after[..after.len() - left.len()];
         let name = name.to_ascii_lowercase().replace('\0', "\u{fffd}");
-        attributes.0.starts_with('>').then_some(Tag { name, rest })
+        left.starts_with('>').then_some(Tag { name, rest, closed })
     }
 
     fn raw_text(&mut self, name: &str) -> &'a str {
@@ -130,7 +146,7 @@ impl<'a> Iterator for Tokens<'a> {
                         return Some(Token::Start(tag));
                     }
                 }
-                _ => self.rest = &after[comment(after)..],
+                _ => self.rest = &after[comment(after, self.foreign)..],
             }
         }
     }
@@ -161,7 +177,10 @@ fn name_end(from: &str) -> usize {
 }
 
 /// The length of a comment or a declaration after its `<`.
-fn comment(from: &str) -> usize {
+fn comment(from: &str, foreign: bool) -> usize {
+    if foreign && from.starts_with("![CDATA[") {
+        return from.find("]]>").map_or(from.len(), |at| at + 3);
+    }
     let Some(text) = from.strip_prefix("!--") else {
         return from.find('>').map_or(from.len(), |at| at + 1);
     };
@@ -224,9 +243,22 @@ fn script_end(text: &str) -> Option<usize> {
     }
 }
 
-/// Reads the names and the raw values of a tag's attributes. What is left
-/// afterwards starts with the `>` of the tag, or is empty.
-struct Attributes<'a>(&'a str);
+/// Reads the names and the raw values of a tag's attributes.
+struct Attributes<'a> {
+    /// At the end this starts with the `>` of the tag, or is empty.
+    left: &'a str,
+    /// Whether the last thing read is a `/` that belongs to no value.
+    closed: bool,
+}
+
+impl<'a> Attributes<'a> {
+    fn new(left: &'a str) -> Self {
+        Self {
+            left,
+            closed: false,
+        }
+    }
+}
 
 impl<'a> Iterator for Attributes<'a> {
     type Item = (&'a str, &'a str);
@@ -234,20 +266,22 @@ impl<'a> Iterator for Attributes<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         const SPACE: [char; 5] = ['\t', '\n', '\x0c', '\r', ' '];
         let skip = |text: &'a str| text.trim_start_matches(SPACE);
-        self.0 = self
-            .0
+        let from = self
+            .left
             .trim_start_matches(|c| c == '/' || SPACE.contains(&c));
-        if self.0.is_empty() || self.0.starts_with('>') {
+        self.closed = self.left[..self.left.len() - from.len()].ends_with('/');
+        self.left = from;
+        if from.is_empty() || from.starts_with('>') {
             return None;
         }
         // A name can start with `=`.
         let end = |byte: u8| space(byte) || matches!(byte, b'/' | b'>' | b'=');
-        let bytes = self.0.as_bytes();
+        let bytes = from.as_bytes();
         let length = bytes[1..].iter().position(|&byte| end(byte));
         // The first character can take more than one byte, none of them an end.
-        let (name, rest) = self.0.split_at(length.map_or(bytes.len(), |at| at + 1));
+        let (name, rest) = from.split_at(length.map_or(bytes.len(), |at| at + 1));
         let Some(value) = skip(rest).strip_prefix('=').map(skip) else {
-            self.0 = rest;
+            self.left = rest;
             return Some((name, ""));
         };
         let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
@@ -259,7 +293,7 @@ impl<'a> Iterator for Attributes<'a> {
                 value.split_at(end.unwrap_or(value.len()))
             }
         };
-        self.0 = rest;
+        self.left = rest;
         Some((name, value))
     }
 }

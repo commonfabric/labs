@@ -2,7 +2,7 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{search, vector};
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
@@ -522,7 +522,10 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
+                if let [text] = arguments.as_slice()
+                    && (*op == LibraryOpId::JSON_PARSE
+                        || op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32)
+                {
                     self.parses(text);
                 }
                 for argument in &arguments {

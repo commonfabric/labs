@@ -1,10 +1,11 @@
 //! Converts the visible content of HTML to Markdown.
 //!
 //! One pass over the tokens keeps a short list of open elements in place of a
-//! document tree. Every token costs a bounded number of steps, and every part
-//! of the input is written at most once.
+//! document tree. Every token costs a bounded number of steps. Every part of
+//! the input is written at most once, after at most `INDENTS` quote marks and
+//! list markers for each of its lines.
 
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write, ops::Range};
 
 use super::{
     Fault, Fuel,
@@ -12,37 +13,48 @@ use super::{
     text::{MAX_STRING_UNITS, Text},
 };
 
-/// Elements that are followed. A deeper element keeps its text and has no
-/// formatting of its own.
+/// Elements that are followed. A deeper element keeps its text and its lines,
+/// and has no formatting of its own.
 const DEPTH: usize = 256;
 /// Quotes and list items that indent a line.
 const INDENTS: usize = 16;
 
 /// Converts a document or a fragment. An unpaired surrogate becomes U+FFFD.
+/// One unit of fuel pays for each unit of the text, for each byte of the
+/// result before it is written, and for 16 open elements that a tag compares.
 pub fn from_html(html: &Text, fuel: &mut Fuel) -> Result<Text, Fault> {
-    fuel.charge(html.index_key().len() as u64 * 2)?;
-    let source = String::from_utf16_lossy(&html.to_utf16());
-    let markdown = convert(&source, MAX_STRING_UNITS).ok_or(Fault::Range)?;
-    fuel.charge(markdown.len() as u64)?;
+    let units = html.to_utf16();
+    fuel.charge(units.len() as u64)?;
+    let source = String::from_utf16_lossy(&units);
+    drop(units);
+    let markdown = convert(&source, MAX_STRING_UNITS, fuel)?;
     Ok(Text::from(markdown.as_str()))
 }
 
-/// Returns `None` when the result is longer than `limit` UTF-16 units.
-fn convert(html: &str, limit: usize) -> Option<String> {
-    let mut writer = Writer::new(limit);
-    for token in Tokens::new(html) {
+/// The result has at most `limit` UTF-16 units.
+fn convert(html: &str, limit: usize, fuel: &mut Fuel) -> Result<String, Fault> {
+    let mut writer = Writer::new(limit, fuel);
+    let mut tokens = Tokens::new(html);
+    while let Some(token) = tokens.next() {
         match token {
-            Token::Start(tag) => writer.start(&tag),
+            Token::Start(tag) => {
+                if writer.start(&tag) {
+                    tokens.no_raw_text();
+                }
+            }
             Token::End(tag) => writer.end(tag.name.as_bytes()),
             Token::Text(text) => writer.text(&text),
         }
-        if writer.full() {
-            return None;
+        tokens.foreign = writer.marks.foreign > 0;
+        writer.fuel.charge(writer.steps / 16)?;
+        writer.steps %= 16;
+        if let Some(fault) = writer.fault {
+            return Err(fault);
         }
     }
     writer.close(0);
     writer.flush();
-    (!writer.full()).then_some(writer.out)
+    writer.fault.map_or(Ok(writer.out), Err)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +148,51 @@ fn void(name: &[u8]) -> bool {
     )
 }
 
+/// The elements of HTML that end an open drawing or formula.
+fn ends_drawing(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"b" | b"big"
+            | b"blockquote"
+            | b"body"
+            | b"br"
+            | b"center"
+            | b"code"
+            | b"dd"
+            | b"div"
+            | b"dl"
+            | b"dt"
+            | b"em"
+            | b"embed"
+            | [b'h', b'1'..=b'6']
+            | b"head"
+            | b"hr"
+            | b"i"
+            | b"img"
+            | b"li"
+            | b"listing"
+            | b"menu"
+            | b"meta"
+            | b"nobr"
+            | b"ol"
+            | b"p"
+            | b"pre"
+            | b"ruby"
+            | b"s"
+            | b"small"
+            | b"span"
+            | b"strong"
+            | b"strike"
+            | b"sub"
+            | b"sup"
+            | b"table"
+            | b"tt"
+            | b"u"
+            | b"ul"
+            | b"var"
+    )
+}
+
 struct Open {
     name: Vec<u8>,
     kind: Kind,
@@ -182,6 +239,17 @@ struct Marks {
     code: usize,
     pre: usize,
     hidden: usize,
+    /// Drawings and formulas.
+    foreign: usize,
+}
+
+/// The markers `*` and `1)` in place of `-` and `1.` tell a list from one
+/// that ends just before it.
+#[derive(Clone, Copy, PartialEq)]
+struct List {
+    /// The next number, or none for bullets.
+    next: Option<u32>,
+    other: bool,
 }
 
 struct Table {
@@ -195,19 +263,21 @@ struct Table {
     /// The finished cells of the row, and their number.
     row: String,
     cells: usize,
+    /// Whether a cell has content.
+    filled: bool,
 }
 
-struct Writer {
+struct Writer<'a> {
     out: String,
     units: usize,
     limit: usize,
+    fuel: &'a mut Fuel,
+    fault: Option<Fault>,
 
     open: Vec<Open>,
     paragraphs: usize,
-    /// Elements inside the deepest one that is followed.
-    deeper: usize,
-    /// The number of them at which hidden content began.
-    deeper_hidden: Option<usize>,
+    /// Open elements that were compared with a name and are not paid for.
+    steps: u64,
 
     marks: Marks,
     indents: Vec<Indent>,
@@ -217,8 +287,10 @@ struct Writer {
     last: usize,
     /// Whether the last written block belongs to a list item.
     listed: bool,
-    /// The next number of each open list, or none for a list of bullets.
-    lists: Vec<Option<u32>>,
+    lists: Vec<List>,
+    /// The list that has ended since the last written block, and the number of
+    /// lists around it.
+    ended: Option<(usize, List)>,
     tables: Vec<Table>,
     /// Each open link, with its destination until the first text uses it.
     links: Vec<(usize, Option<String>)>,
@@ -227,6 +299,9 @@ struct Writer {
     /// The current paragraph, with the marks that are open in it.
     line: String,
     opened: Vec<Mark>,
+    /// Whether the line ends in an address that is not between `<` and `>`.
+    /// Some readers take everything up to the next space as a part of it.
+    bare: bool,
     /// The link that is open in the line.
     linked: usize,
     destination: String,
@@ -234,49 +309,71 @@ struct Writer {
     /// Whether the element of `code` has ended.
     code_ended: bool,
     pre: String,
+    /// Whether a preformatted text begins here. Its first line break does not
+    /// count.
+    pre_begins: bool,
     language: String,
     space: bool,
     breaks: usize,
 }
 
-impl Writer {
-    fn new(limit: usize) -> Self {
+impl<'a> Writer<'a> {
+    fn new(limit: usize, fuel: &'a mut Fuel) -> Self {
         Self {
             out: String::new(),
             units: 0,
             limit,
+            fuel,
+            fault: None,
             open: Vec::new(),
             paragraphs: 0,
-            deeper: 0,
-            deeper_hidden: None,
+            steps: 0,
             marks: Marks::default(),
             indents: Vec::new(),
             shared: 0,
             last: 0,
             listed: false,
             lists: Vec::new(),
+            ended: None,
             tables: Vec::new(),
             links: Vec::new(),
             link_count: 0,
             line: String::new(),
             opened: Vec::new(),
+            bare: false,
             linked: 0,
             destination: String::new(),
             code: String::new(),
             code_ended: false,
             pre: String::new(),
+            pre_begins: false,
             language: String::new(),
             space: false,
             breaks: 0,
         }
     }
 
-    fn full(&self) -> bool {
-        self.units > self.limit
+    fn hidden(&self) -> bool {
+        self.marks.hidden > 0
     }
 
-    fn hidden(&self) -> bool {
-        self.marks.hidden > 0 || self.deeper_hidden.is_some()
+    /// The innermost drawing or formula, unless an element that holds HTML is
+    /// open inside it.
+    fn drawing(&self) -> Option<usize> {
+        if self.marks.foreign == 0 {
+            return None;
+        }
+        self.open
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, open)| match open.name.as_slice() {
+                b"svg" | b"math" => Some(Some(at)),
+                b"foreignobject" | b"desc" | b"title" | b"annotation-xml" | b"mi" | b"mo"
+                | b"mn" | b"ms" | b"mtext" => Some(None),
+                _ => None,
+            })
+            .flatten()
     }
 
     fn grid(&self) -> bool {
@@ -292,44 +389,57 @@ impl Writer {
 
     // Elements
 
-    fn start(&mut self, tag: &Tag) {
+    /// Returns whether the element belongs to a drawing or a formula.
+    fn start(&mut self, tag: &Tag) -> bool {
         let name = tag.name.as_bytes();
         let attribute = |name: &str| tag.attribute(name);
+        self.pre_begins = false;
+        if ends_drawing(name) {
+            while let Some(at) = self.drawing() {
+                self.close(at);
+            }
+        }
+        let foreign = self.drawing().is_some();
+        if tag.closed && (foreign || matches!(name, b"svg" | b"math")) {
+            return foreign;
+        }
         if void(name) {
             if !self.hidden() {
                 self.void(name, attribute);
             }
-            return;
+            return foreign;
         }
         let mut kind = kind(name);
         if attribute("hidden").is_some() || attribute("style").is_some_and(|s| concealed(&s)) {
             kind = Kind::Hidden;
         }
         self.implied_ends(name);
-        if self.open.len() == DEPTH {
-            self.deeper += 1;
-            if kind == Kind::Hidden {
-                self.deeper_hidden.get_or_insert(self.deeper);
+        if kind != Kind::Hidden {
+            if self.hidden() {
+                kind = Kind::Inline;
+            } else if self.marks.pre > 0 {
+                // Only the text and its lines matter inside preformatted text.
+                if self.language.is_empty() {
+                    self.language = attribute("class").map(language).unwrap_or_default();
+                }
+                kind = if kind.inline() {
+                    Kind::Inline
+                } else {
+                    Kind::Block
+                };
             }
-            return;
+        }
+        if self.open.len() >= DEPTH && (kind != Kind::Hidden || self.hidden()) {
+            if !kind.inline() {
+                self.boundary();
+            }
+            return foreign;
         }
         let mut open = Open {
             name: name.to_vec(),
             kind,
             indents: false,
         };
-        if self.marks.pre > 0 && !matches!(kind, Kind::Hidden | Kind::Pre) {
-            // Only the text and its lines matter inside preformatted text.
-            if !kind.inline() {
-                self.pre_line();
-            }
-            if self.language.is_empty() {
-                self.language = attribute("class").map(language).unwrap_or_default();
-            }
-            open.kind = Kind::Inline;
-            self.push(open);
-            return;
-        }
         match kind {
             Kind::Inline | Kind::Bold | Kind::Italic | Kind::Strike | Kind::Code | Kind::Hidden => {
             }
@@ -340,9 +450,8 @@ impl Writer {
             }
             Kind::Pre => {
                 self.boundary();
-                if self.marks.pre == 0 {
-                    self.language = attribute("class").map(language).unwrap_or_default();
-                }
+                self.language = attribute("class").map(language).unwrap_or_default();
+                self.pre_begins = true;
             }
             Kind::Table => {
                 self.boundary();
@@ -352,6 +461,7 @@ impl Writer {
                     columns: None,
                     row: String::new(),
                     cells: 0,
+                    filled: false,
                 });
             }
             Kind::Cell => {
@@ -364,7 +474,7 @@ impl Writer {
             _ => self.boundary(),
         }
         self.count(kind, 1);
-        if !self.grid() && !self.hidden() {
+        if !self.grid() {
             let indent = match kind {
                 Kind::Quote => Some(Indent::Quote),
                 Kind::Item => Some(Indent::Item {
@@ -380,23 +490,28 @@ impl Writer {
         }
         if kind == Kind::List {
             let start = attribute("start").and_then(number).unwrap_or(1);
-            self.lists.push((name == b"ol").then_some(start));
+            let next = (name == b"ol").then_some(start);
+            let other = self.ended.is_some_and(|(around, list)| {
+                around == self.lists.len() && list.next.is_some() == next.is_some() && !list.other
+            });
+            self.lists.push(List { next, other });
         }
-        self.push(open);
-    }
-
-    fn push(&mut self, open: Open) {
-        self.paragraphs += usize::from(open.name == b"p");
+        self.paragraphs += usize::from(name == b"p");
+        self.marks.foreign += usize::from(matches!(name, b"svg" | b"math"));
         self.open.push(open);
+        foreign
     }
 
     fn marker(&mut self, value: Option<String>) -> String {
-        let Some(Some(next)) = self.lists.last_mut() else {
+        let Some(list) = self.lists.last_mut() else {
             return "- ".into();
+        };
+        let Some(next) = &mut list.next else {
+            return if list.other { "* " } else { "- " }.into();
         };
         let current = value.and_then(number).unwrap_or(*next);
         *next = (current + 1).min(999_999_999);
-        format!("{current}. ")
+        format!("{current}{} ", if list.other { ')' } else { '.' })
     }
 
     fn count(&mut self, kind: Kind, by: isize) {
@@ -424,7 +539,10 @@ impl Writer {
                 &[b"thead", b"tbody", b"tfoot", b"tr", b"caption"],
                 &[b"table"],
             ),
-            b"a" => (&[b"a"], &[]),
+            b"a" if !self.links.is_empty() => (&[b"a"], &[]),
+            b"option" => (&[b"option"], &[b"select", b"datalist"]),
+            b"optgroup" => (&[b"optgroup", b"option"], &[b"select", b"datalist"]),
+            b"rp" | b"rt" => (&[b"rp", b"rt"], &[b"ruby"]),
             _ => (&[], &[]),
         };
         if let Some(at) = self.find(closes, until) {
@@ -444,11 +562,15 @@ impl Writer {
 
     /// The nearest open element with one of the names. The search ends at a
     /// name of `until`, and at a table unless it looks for a part of one.
-    fn find(&self, names: &[&[u8]], until: &[&[u8]]) -> Option<usize> {
+    fn find(&mut self, names: &[&[u8]], until: &[&[u8]]) -> Option<usize> {
         let first = *names.first()?;
         let part = matches!(kind(first), Kind::Table | Kind::Row | Kind::Cell)
-            || matches!(first, b"thead" | b"tbody" | b"tfoot" | b"caption");
+            || matches!(
+                first,
+                b"thead" | b"tbody" | b"tfoot" | b"caption" | b"optgroup"
+            );
         for (at, open) in self.open.iter().enumerate().rev() {
+            self.steps += 1;
             let name = open.name.as_slice();
             if names.contains(&name) {
                 // Of nested parts of one table, the outermost one ends.
@@ -475,19 +597,17 @@ impl Writer {
     }
 
     fn end(&mut self, name: &[u8]) {
-        if name == b"br" {
+        self.pre_begins = false;
+        if name == b"br" && !self.hidden() {
             self.void(name, |_| None);
-            return;
         }
         if void(name) {
             return;
         }
-        if self.deeper > 0 {
-            if self.deeper_hidden == Some(self.deeper) {
-                self.deeper_hidden = None;
-            }
-            self.deeper -= 1;
-            return;
+        if name == b"ruby"
+            && let Some(at) = self.find(&[b"rp", b"rt"], &[b"ruby"])
+        {
+            self.close(at);
         }
         let Some(at) = self.find(&[name], &[]) else {
             if name == b"p" && !self.hidden() {
@@ -496,7 +616,7 @@ impl Writer {
             return;
         };
         // The end of formatting leaves the blocks inside it open.
-        if kind(name).inline() {
+        if self.open[at].kind != Kind::Hidden && kind(name).inline() {
             self.remove(at);
         } else {
             self.close(at);
@@ -508,8 +628,6 @@ impl Writer {
         while self.open.len() > at {
             self.remove(self.open.len() - 1);
         }
-        self.deeper = 0;
-        self.deeper_hidden = None;
     }
 
     fn remove(&mut self, at: usize) {
@@ -520,11 +638,7 @@ impl Writer {
             Kind::Link => {
                 self.links.pop();
             }
-            Kind::Pre => {
-                if self.marks.pre == 1 {
-                    self.end_pre();
-                }
-            }
+            Kind::Pre => self.end_pre(),
             Kind::Cell => self.end_cell(),
             Kind::Row => {
                 self.boundary();
@@ -533,7 +647,7 @@ impl Writer {
             Kind::Table => {
                 self.boundary();
                 self.end_row();
-                if let Some(table) = self.tables.pop() {
+                if let Some(table) = self.tables.pop().filter(|table| table.filled) {
                     self.block(&table.lines);
                 }
             }
@@ -541,10 +655,11 @@ impl Writer {
         }
         self.count(kind, -1);
         if kind == Kind::List {
-            self.lists.pop();
+            self.ended = self.lists.pop().map(|list| (self.lists.len(), list));
         }
         let open = self.open.remove(at);
         self.paragraphs -= usize::from(open.name == b"p");
+        self.marks.foreign -= usize::from(matches!(open.name.as_slice(), b"svg" | b"math"));
         if open.indents {
             self.indents.pop();
             self.shared = self.shared.min(self.indents.len());
@@ -565,8 +680,11 @@ impl Writer {
                     self.block("***");
                 }
             }
-            b"img" if self.marks.pre == 0 => {
-                let size = |name| attribute(name).is_some_and(|s| matches!(s.trim(), "0" | "1"));
+            b"img" => {
+                let size = |name| {
+                    attribute(name)
+                        .is_some_and(|s| matches!(s.trim().trim_end_matches("px"), "0" | "1"))
+                };
                 if attribute("hidden").is_some()
                     || attribute("style").is_some_and(|s| concealed(&s))
                     || size("width")
@@ -575,17 +693,18 @@ impl Writer {
                     return;
                 }
                 let alt = attribute("alt").unwrap_or_default();
-                let Some(url) = attribute("src").and_then(|url| destination(&url)) else {
+                let url = attribute("src").filter(|_| self.marks.pre == 0);
+                let Some(url) = url.and_then(|url| destination(&url)) else {
                     self.text(&alt);
                     return;
                 };
-                self.sync('!');
+                self.sync('[');
                 let mut text = String::new();
-                for word in alt.split_ascii_whitespace() {
+                for word in printable(&alt).split_whitespace() {
                     if !text.is_empty() {
                         text.push(' ');
                     }
-                    escape(&mut text, word, false, true);
+                    escape(&mut text, word, false, true, true);
                 }
                 write!(self.line, "![{text}]({url})").unwrap();
             }
@@ -596,21 +715,23 @@ impl Writer {
     // Text
 
     fn text(&mut self, text: &str) {
+        let begins = std::mem::take(&mut self.pre_begins);
         if self.hidden() {
             return;
         }
+        let text = printable(text);
         if self.marks.pre > 0 {
-            let start = self.pre.len();
+            let text = match text.strip_prefix('\n') {
+                Some(after) if begins => after,
+                _ => &text,
+            };
             self.pre.extend(
                 text.chars()
                     .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
             );
-            if start == 0 && self.pre.starts_with('\n') {
-                self.pre.remove(0);
-            }
             return;
         }
-        let mut rest = text;
+        let mut rest = &*text;
         while !rest.is_empty() {
             let word = rest.trim_start_matches(char::is_whitespace);
             if word.len() < rest.len() {
@@ -619,13 +740,41 @@ impl Writer {
             let end = word.find(char::is_whitespace).unwrap_or(word.len());
             let (word, after) = word.split_at(end);
             rest = after;
-            let Some(next) = word.chars().find(|c| !c.is_control()) else {
+            let Some(next) = word.chars().next() else {
                 continue;
             };
             if self.marks.code == 0 {
-                self.sync(next);
+                // A link cannot hold another one.
+                let address = match self.links.is_empty() {
+                    true => address(word),
+                    false => None,
+                };
+                self.sync(match &address {
+                    Some(address) if address.start == 0 => '<',
+                    _ => next,
+                });
                 let first = self.line.is_empty() || self.line.ends_with('\n');
-                escape(&mut self.line, word, first, rest.is_empty());
+                let linked = !self.links.is_empty();
+                // An address can begin in the word before.
+                let mut known = self.line.char_indices().nth_back(2).map_or(0, |(at, _)| at);
+                let mut from = 0;
+                if let Some(address) = address {
+                    escape(&mut self.line, &word[..address.start], first, true, false);
+                    from = address.end;
+                    write!(self.line, "<{}>", &word[address]).unwrap();
+                    known = self.line.len();
+                    self.bare = false;
+                }
+                let first = first && from == 0;
+                escape(
+                    &mut self.line,
+                    &word[from..],
+                    first,
+                    rest.is_empty(),
+                    linked,
+                );
+                let end = self.line[known..].to_ascii_lowercase();
+                self.bare |= end.contains("www.") || end.contains("://");
                 continue;
             }
             let same = !self.code.is_empty()
@@ -640,7 +789,7 @@ impl Writer {
             }
             self.space = false;
             self.code_ended = false;
-            self.code.extend(word.chars().filter(|c| !c.is_control()));
+            self.code.push_str(word);
         }
     }
 
@@ -683,13 +832,17 @@ impl Writer {
         let new: Vec<_> = self.new_marks().collect();
         let open: String = new.iter().map(|mark| mark.text()).collect();
         if let Some(before) = before {
+            let marks = self.line.len() > start || !open.is_empty() || matches!(next, '`' | '[');
             if self.breaks > 0 && !self.grid() && self.heading().is_none() {
                 self.line.push_str("\\\n");
+                self.bare = false;
             } else if self.space
                 || self.breaks > 0
+                || (self.bare && marks)
                 || !read_as_marks(before, &self.line[start..], &open, next)
             {
                 self.line.push(' ');
+                self.bare = false;
             }
         }
         self.space = false;
@@ -734,7 +887,9 @@ impl Writer {
 
     /// The end of a paragraph, or a space where only one line is possible.
     fn boundary(&mut self) {
-        if self.grid() {
+        if self.marks.pre > 0 {
+            self.pre_line();
+        } else if self.grid() {
             self.end_code();
             self.space = true;
         } else {
@@ -747,6 +902,7 @@ impl Writer {
         self.end_marks(0);
         self.space = false;
         self.breaks = 0;
+        self.bare = false;
         let mut line = std::mem::take(&mut self.line);
         if line.is_empty() {
             return;
@@ -799,10 +955,12 @@ impl Writer {
         self.end_marks(0);
         self.space = false;
         self.breaks = 0;
+        self.bare = false;
         let line = std::mem::take(&mut self.line);
         let Some(table) = self.tables.last_mut() else {
             return;
         };
+        table.filled |= !line.is_empty();
         table.cells += 1;
         // A reader ignores the cells beyond the header, so the last one holds
         // the rest.
@@ -845,11 +1003,10 @@ impl Writer {
 
     /// Writes one block with its quote marks and list markers.
     fn block(&mut self, text: &str) {
-        if text.is_empty() || self.full() {
+        if text.is_empty() || self.fault.is_some() {
             return;
         }
-        let start = self.out.len();
-        if start > 0 {
+        if !self.out.is_empty() {
             let marker = self
                 .indents
                 .iter()
@@ -865,7 +1022,12 @@ impl Writer {
             // it only as a bullet or as number one.
             let tight = self.listed
                 && marker.is_some_and(|(at, marker)| {
-                    at < self.last || marker == "- " || marker == "1. "
+                    if at < self.last {
+                        self.ended
+                            .is_none_or(|(around, _)| around >= self.lists.len())
+                    } else {
+                        matches!(marker.as_str(), "- " | "* " | "1. " | "1) ")
+                    }
                 });
             self.out.push('\n');
             if !tight {
@@ -899,18 +1061,29 @@ impl Writer {
             }
         }
         for (at, line) in text.split('\n').enumerate() {
+            let prefix = if at == 0 { &first } else { &later };
+            let prefix = if line.is_empty() {
+                prefix.trim_end()
+            } else {
+                prefix
+            };
+            if let Err(fault) = self.fuel.charge((prefix.len() + line.len() + 1) as u64) {
+                self.fault = Some(fault);
+                return;
+            }
+            let start = self.out.len();
             if at > 0 {
                 self.out.push('\n');
             }
-            let prefix = if at == 0 { &first } else { &later };
-            if line.is_empty() {
-                self.out.push_str(prefix.trim_end());
-            } else {
-                self.out.push_str(prefix);
-                self.out.push_str(line);
+            self.out.push_str(prefix);
+            self.out.push_str(line);
+            self.units += self.out[start..].encode_utf16().count();
+            if self.units > self.limit {
+                self.fault = Some(Fault::Range);
+                return;
             }
         }
-        self.units += self.out[start..].encode_utf16().count();
+        self.ended = None;
         self.shared = self.indents.len();
         self.last = self.indents.len();
         self.listed = self
@@ -924,16 +1097,59 @@ fn number(text: String) -> Option<u32> {
     text.trim().parse().ok().filter(|n| *n <= 999_999_999)
 }
 
+/// Whether an element's own style hides it. The last rule for a property
+/// counts.
 fn concealed(style: &str) -> bool {
-    style.split(';').any(|rule| {
-        rule.split_once(':').is_some_and(|(name, value)| {
-            let is = |text: &str, wanted: &str| text.trim().eq_ignore_ascii_case(wanted);
-            let value = value.trim().split_ascii_whitespace().next().unwrap_or("");
-            let value = value.split('!').next().unwrap_or("");
-            (is(name, "display") && is(value, "none"))
-                || (is(name, "visibility") && is(value, "hidden"))
-        })
-    })
+    let (mut display, mut visibility) = (false, false);
+    for (name, value) in style.split(';').filter_map(|rule| rule.split_once(':')) {
+        let is = |text: &str, wanted: &str| text.trim().eq_ignore_ascii_case(wanted);
+        let value = value.trim().split_ascii_whitespace().next().unwrap_or("");
+        let value = value.split('!').next().unwrap_or("");
+        if is(name, "display") {
+            display = is(value, "none");
+        } else if is(name, "visibility") {
+            visibility = is(value, "hidden");
+        }
+    }
+    display || visibility
+}
+
+/// Drops the control characters that are not white space.
+fn printable(text: &str) -> Cow<'_, str> {
+    let dropped = |c: char| c.is_control() && !c.is_whitespace();
+    if text.contains(dropped) {
+        Cow::Owned(text.replace(dropped, ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// The place of a web address in a word, if escaping would change it. Some
+/// readers of Markdown make a link of an address, and then read an escape as
+/// part of it. Between `<` and `>` every reader takes the address as it is.
+fn address(word: &str) -> Option<Range<usize>> {
+    let start = ["https://", "http://"]
+        .iter()
+        .filter_map(|scheme| word.find(scheme))
+        .min()?;
+    if word[..start].ends_with(char::is_alphanumeric) {
+        return None;
+    }
+    let found = &word[start..];
+    let mut found = &found[..found.find(['<', '>']).unwrap_or(found.len())];
+    let count = |c: char| found.matches(c).count();
+    let mut unopened = count(')').saturating_sub(count('('));
+    while let Some(last) = found.chars().next_back() {
+        let closes = last == ')' && unopened > 0;
+        if !closes && !matches!(last, '?' | '!' | '.' | ',' | ':' | ';' | '*' | '\'' | '"') {
+            break;
+        }
+        unopened -= usize::from(closes);
+        found = &found[..found.len() - 1];
+    }
+    let mut escaped = String::new();
+    escape(&mut escaped, found, false, false, false);
+    (escaped != found).then(|| start..start + found.len())
 }
 
 /// The name of a programming language that a class states.
@@ -1029,19 +1245,30 @@ fn entity(rest: &str, joined: bool) -> bool {
 }
 
 /// Appends a word of text so that Markdown reads it as the same text.
-/// `first` is true at the start of a line, and `joined` where other text can
-/// follow without a space.
-fn escape(out: &mut String, word: &str, first: bool, joined: bool) {
+/// `first` is true at the start of a line, `joined` where other text can
+/// follow without a space, and `linked` in the text of a link or an image.
+fn escape(out: &mut String, word: &str, first: bool, joined: bool, linked: bool) {
     let start = out.len();
     let mut chars = word.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        if c.is_control() {
-            continue;
-        }
         let next = chars.peek().map(|(_, c)| *c);
         let alone = first && out.len() == start;
         let special = match c {
-            '\\' | '`' | '*' | '[' | ']' | '<' | '~' => true,
+            // A reader that makes a link of an address without marks can take
+            // `\` as a part of it, and the `<` after it as the start of a tag.
+            '<' if next.map_or(joined, |c| {
+                c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')
+            }) =>
+            {
+                out.push_str("&lt;");
+                continue;
+            }
+            '\\' | '`' | '*' | '[' | ']' | '~' => true,
+            // Some readers drop the `\` before a bracket in the text of a link
+            // and then look for links in it.
+            '(' => linked && out.ends_with(']'),
+            // A row of `:-` below another line makes a table of both.
+            ':' => alone && next.is_none_or(|c| c == '-'),
             // A link can follow.
             '!' => joined && next.is_none(),
             '_' => {
@@ -1075,6 +1302,10 @@ mod tests {
 
     use super::*;
 
+    fn converted(html: &str, limit: usize) -> Result<String, Fault> {
+        convert(html, limit, &mut Fuel::new(u64::MAX))
+    }
+
     #[test]
     fn html_gives_the_markdown_of_the_vectors() {
         let vectors: Value = serde_json::from_str(include_str!("../vectors/html.json")).unwrap();
@@ -1099,10 +1330,37 @@ mod tests {
             from_html(&html.into(), &mut fuel).unwrap();
             (1 << 30) - fuel.remaining()
         };
-        assert_eq!(used(&"word ".repeat(1000)), 2 * 5000 + 4999);
-        assert_eq!(used(&"<b></b>".repeat(1000)), 2 * 7000);
+        assert_eq!(used(&"word ".repeat(1000)), 5000 + 4999 + 1);
+        // Each end tag is compared with one open element.
+        assert_eq!(used(&"<b></b>".repeat(1600)), 7 * 1600 + 100);
+        // The marks before each line count too.
+        let quoted = format!("<blockquote><pre>{}x", "\n".repeat(1000));
+        assert_eq!(used(&quoted), 1018 + 6 + 999 * 2 + 4 + 6);
         let refused = from_html(&"word ".repeat(1000).as_str().into(), &mut Fuel::new(9999));
         assert_eq!(refused, Err(Fault::Fuel));
+    }
+
+    /// Long markers before many lines end the work at the limit of the
+    /// result, not after a text of many times that size.
+    #[test]
+    fn the_limit_holds_while_a_block_is_written() {
+        let html = format!(
+            "{}<blockquote><pre>{}x",
+            "<ol start=999999999><li>".repeat(15),
+            "\n".repeat(100_000)
+        );
+        let mut fuel = Fuel::new(u64::MAX);
+        let mut writer = Writer::new(1000, &mut fuel);
+        for token in Tokens::new(&html) {
+            match token {
+                Token::Start(tag) => drop(writer.start(&tag)),
+                Token::End(tag) => writer.end(tag.name.as_bytes()),
+                Token::Text(text) => writer.text(&text),
+            }
+        }
+        writer.close(0);
+        assert_eq!(writer.fault, Some(Fault::Range));
+        assert!(writer.out.len() < 1200, "{}", writer.out.len());
     }
 
     #[test]
@@ -1152,7 +1410,7 @@ mod tests {
             "<p>x</p></a><a href=/y>",
         ] {
             let html = piece.repeat(20_000 / piece.len() + 1);
-            let markdown = convert(&html, usize::MAX).unwrap();
+            let markdown = converted(&html, usize::MAX).unwrap();
             assert!(
                 markdown.len() <= html.len() * 40,
                 "{piece}: {}",
@@ -1161,8 +1419,34 @@ mod tests {
         }
         // A link is written once, whatever it holds.
         let html = format!("{long}{}", "<p>x".repeat(1000));
-        assert_eq!(convert(&html, usize::MAX).unwrap().matches("](").count(), 1);
-        assert_eq!(convert(&"<li>x".repeat(100), 100), None);
+        let markdown = converted(&html, usize::MAX).unwrap();
+        assert_eq!(markdown.matches("](").count(), 1);
+        assert_eq!(converted(&"<li>x".repeat(100), 100), Err(Fault::Range));
+    }
+
+    /// Whatever stays open inside a hidden element, its own end shows the text
+    /// after it.
+    #[test]
+    fn hidden_content_ends_with_its_element() {
+        for (html, expected) in [
+            ("<svg>{}</svg>after", "<symbol><path/></symbol>"),
+            ("<svg>{}</svg>after", "<path>"),
+            ("<select>{}</select>after", "<option>x"),
+            ("<div hidden>{}</div>after", "<b>"),
+            ("<div hidden>{}</div>after", "<p><i>x"),
+            ("<video>{}</video>after", "<source><div>"),
+        ]
+        .map(|(html, piece)| (html.replace("{}", &piece.repeat(600)), "after"))
+        {
+            let shown = &html[..html.len().min(40)];
+            let markdown = converted(&html, usize::MAX).unwrap();
+            assert_eq!(markdown, expected, "{shown}");
+            let nested = format!("{}{html}", "<div>".repeat(DEPTH));
+            let markdown = converted(&nested, usize::MAX).unwrap();
+            assert_eq!(markdown, expected, "{shown}");
+        }
+        let deep = format!("{}<p>one</p><p>two</p>", "<div>".repeat(DEPTH));
+        assert_eq!(converted(&deep, usize::MAX).unwrap(), "one\n\ntwo");
     }
 
     /// Random markup always gives a result, and the same one each time.
@@ -1224,8 +1508,8 @@ mod tests {
         };
         for _ in 0..3000 {
             let html: String = (0..next(60)).map(|_| pieces[next(pieces.len())]).collect();
-            let markdown = convert(&html, usize::MAX).unwrap();
-            assert_eq!(convert(&html, usize::MAX), Some(markdown), "{html}");
+            let markdown = converted(&html, usize::MAX).unwrap();
+            assert_eq!(converted(&html, usize::MAX), Ok(markdown), "{html}");
         }
     }
 }

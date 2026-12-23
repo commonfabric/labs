@@ -224,7 +224,7 @@
       "inputs": [
         "<p>snake_case _x_ a_ 5*6 ~7 [x](y) `z` \\d &lt;b&gt; | 1986\\.</p>"
       ],
-      "output": "snake_case \\_x\\_ a\\_ 5\\*6 \\~7 \\[x\\](y) \\`z\\` \\\\d \\<b> | 1986\\\\."
+      "output": "snake_case \\_x\\_ a\\_ 5\\*6 \\~7 \\[x\\](y) \\`z\\` \\\\d &lt;b> | 1986\\\\."
     },
     {
       "operation": "htmlToMarkdown",
@@ -245,7 +245,7 @@
       "inputs": [
         "</p></b></table>x<"
       ],
-      "output": "x\\<"
+      "output": "x&lt;"
     },
     {
       "operation": "htmlToMarkdown",
@@ -253,6 +253,181 @@
         "a&#0;b&#xD800;c&#x1F600;d\u0007e"
       ],
       "output": "a�b�c😀de"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "www.z.example&lt;script&gt;alert(1)&lt;/script&gt;"
+      ],
+      "output": "www.z.example&lt;script>alert(1)&lt;/script>"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a &lt; b, 1&lt;2, &lt;b> and &lt;<i>!--</i>"
+      ],
+      "output": "a < b, 1<2, &lt;b> and &lt;*!--*"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "!&#7;<a href=/x>x</a> 1.&#7; foo &amp;&#x81;#60;"
+      ],
+      "output": "\\![x](/x) 1. foo \\&#60;"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>1.&#7; foo"
+      ],
+      "output": "1\\. foo"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "See https://z.example/~user/_next/a*b."
+      ],
+      "output": "See <https://z.example/~user/_next/a*b>."
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "(https://z.example/a_b?c=1&amp;d=2) and https://z.example/(a)*"
+      ],
+      "output": "(https://z.example/a_b?c=1&d=2) and https://z.example/(a)\\*"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b>https://z.example/~a</b>, <a href=https://z.example/~a>https://z.example/~a</a>"
+      ],
+      "output": "**<https://z.example/~a>**, [https://z.example/\\~a](https://z.example/~a)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<a href=/l>![x](https://z.example/t.gif) [1]</a>"
+      ],
+      "output": "[!\\[x\\]\\(https://z.example/t.gif) \\[1\\]](/l)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a | b<br>:-- | --"
+      ],
+      "output": "a | b\\\n\\:-- | --"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>one <svg><title/><style>a{}</style><path/><a href=/x><text>t</text></svg> two</p><p>three</p>"
+      ],
+      "output": "one two\n\nthree"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<svg/>a <svg><g><p>b</p>c"
+      ],
+      "output": "a\n\nb\n\nc"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<svg><![CDATA[ <p>x</p> ]]></svg>b <svg><foreignObject><p>x</p></foreignObject><b>c</b>"
+      ],
+      "output": "ab **c**"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<ruby>漢<rp>(<rt>kan<rp>)</ruby> rest"
+      ],
+      "output": "漢kan rest"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<select><optgroup><option>x<option>y<optgroup><option>z</select>after"
+      ],
+      "output": "after"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<div hidden><table><tr><th>x</th></tr></table><ul><li>y</ul></div>a<span hidden><p>x</p></span>b"
+      ],
+      "output": "ab"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<table><tr><th></th></tr></table>b"
+      ],
+      "output": "a\n\nb"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p style='display:none;display:block'>a<p style='display:none'>b"
+      ],
+      "output": "a"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<pre>\n<b></b>\na</pre><pre>a<pre>b</pre></pre><pre><div>a</div>b</pre>"
+      ],
+      "output": "```\n\na\n```\n\n```\na\nb\n```\n\n```\na\nb\n```"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<ol><li>a<li>b</ol><ol><li>c</ol><ul><li>d<ul><li>e</ul><ul><li>f</ul></ul><ul><li>g</ul>"
+      ],
+      "output": "1. a\n2. b\n\n1) c\n\n- d\n  - e\n\n  * f\n\n* g"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<img src=/x width=1px>b"
+      ],
+      "output": "ab"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "www.z.example<code>&lt;img src=x></code>"
+      ],
+      "output": "www.z.example `<img src=x>`"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b>www.z.example</b><a href=/l>x</a> <i>https://z.example/a</i>b"
+      ],
+      "output": "**www.z.example** [x](/l) *https://z.example/a* b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "http://z.example/a_*b<img src=/i alt=c>"
+      ],
+      "output": "<http://z.example/a_*b>![c](/i)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "WWW.<span>z.example</span><b>x</b> y<b>z</b>"
+      ],
+      "output": "WWW.z.example **x** y**z**"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<pre>a<img src=/i alt=b>c</pre>"
+      ],
+      "output": "```\nabc\n```"
     }
   ]
 }

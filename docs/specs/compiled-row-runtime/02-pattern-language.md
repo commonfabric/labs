@@ -1702,6 +1702,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     deeper than 256 levels keep their text and lose their formatting, and a
     line is indented by at most 16 quotes and list items. A result longer than
     1,048,576 UTF-16 code units is a fault.
+  - An event pays for reading the text that it carries (CORE-111). The fuel of
+    the handler's base pays for the result, once to write it and once to store
+    it, which is enough for about 450,000 bytes of Markdown.
 
 ### The standard library
 

@@ -523,6 +523,30 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
 }
 
 #[test]
+fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    // An event pays for reading its own text. The 1,000,000 units of the
+    // handler pay for the result, once to write it and once to store it.
+    let item = r#"<li class="entry item"><a href="/a">word</a></li>"#;
+    let page = format!("<ul>{}", item.repeat((1_048_576 - 4) / item.len()));
+    let run = app.load(&page);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let Value::Text(markdown) = app.written(&run, "out") else {
+        panic!("the field holds text");
+    };
+    assert!(String::from_utf16_lossy(&markdown.to_utf16()).ends_with("- [word](/a)"));
+    let hostile = "<b><!--".repeat(1_048_576 / 7);
+    assert!(app.load(&hostile).result.is_ok());
+}
+
+#[test]
 fn markdown_keeps_the_label_of_the_html() {
     let mut app = App::new(
         r#"
