@@ -900,7 +900,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
 | A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
 | A space's member list is expanded into per-principal atoms in row labels, so label size grows with members and a membership change re-interns labels across the relation | LABEL-110 | T-LABEL-43 | |
-| Text that an agent wrote is stored as the person's own writing, and a later run takes it as the person's command | LABEL-112 | T-LABEL-45 | |
+| Text that an agent wrote is stored as the person's own writing | LABEL-112 | T-LABEL-45 | |
 | An unsealed micro-frame's keyed hash is accepted for a reviewed write, a grant, an outbox request, or a cross-space export before an ML-DSA-65 batch signature seals it | LABEL-79, LABEL-111 | T-LABEL-43 | |
 
 ## Tests

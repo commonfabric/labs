@@ -1348,12 +1348,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. What a run may change
-  follows the integrity of the prompt. A part that is a value a person
-  authored, passed on unchanged, is that person's command to the run. A part
-  the pattern composed is context, whatever it says, so an author who wants a
-  person's words to be a command keeps them a part of their own. The spelling
-  is a placeholder.
+  change of it under the same key starts no second run. A request carries no
+  direct command, whoever wrote its words and whatever they say. The run
+  reads, reports progress and gives its result, and the request gives it no
+  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  label names another person or an outside source reaches the model marked as
+  quoted material, and every other part is context. An author who quotes
+  somebody passes that person's words as a separate part, because a composed
+  part names no author. The spelling is a placeholder.
 
   An invented example:
 
