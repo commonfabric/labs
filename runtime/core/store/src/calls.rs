@@ -33,14 +33,10 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS outgoing_calls(
     target BLOB NOT NULL, event BLOB NOT NULL, destination BLOB NOT NULL,
     record BLOB NOT NULL, UNIQUE(principal, target, event))";
 
+const EXISTS: &str = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outgoing_calls'";
+
 fn exists(db: &Database) -> Result<bool> {
-    Ok(!db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outgoing_calls'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty())
+    Ok(!db.query(EXISTS, [], |_| Ok(()))?.is_empty())
 }
 
 /// Records a call and returns its sequence, or `None` if `limit` calls of the

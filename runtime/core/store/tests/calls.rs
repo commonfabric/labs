@@ -5,7 +5,7 @@
 
 use commonfabric_core_store::{
     binding::{Error, Store},
-    calls::{self, Cause, PendingCall},
+    calls::{self, Cause, PendingCall, Waiting},
     events::PrincipalId,
 };
 
@@ -35,6 +35,7 @@ fn a_space_without_calls_waits_for_nothing() {
             assert_eq!(calls::waiting(s, cause(1, b"a"))?, None);
             assert_eq!(calls::next(s, &NEAR, PrincipalId([1; 32]))?, None);
             assert!(calls::routes(s)?.is_empty());
+            assert!(calls::causes(s)?.is_empty());
             Ok(())
         })
         .unwrap();
@@ -80,6 +81,54 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
     assert_eq!(next(&store, &NEAR, one).unwrap().sequence, second);
     assert_eq!(next(&store, &FAR, two).unwrap().sequence, other);
     assert_eq!(waiting(&store, cause(1, b"a")), None);
+}
+
+#[test]
+fn the_events_behind_waiting_calls_are_in_the_order_of_the_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let first = insert(&mut store, cause(2, b"b"), NEAR).unwrap();
+    insert(&mut store, cause(1, b"a"), FAR).unwrap();
+    insert(&mut store, cause(2, b"a"), NEAR).unwrap();
+    let waiting = |principal, event: &[u8]| Waiting {
+        principal: PrincipalId([principal; 32]),
+        target: [9; 32],
+        event: event.into(),
+    };
+    assert_eq!(
+        store.read(calls::causes).unwrap(),
+        [waiting(2, b"b"), waiting(1, b"a"), waiting(2, b"a")]
+    );
+    store.write(|w| calls::remove(w, first)).unwrap();
+    assert_eq!(
+        store.read(calls::causes).unwrap(),
+        [waiting(1, b"a"), waiting(2, b"a")]
+    );
+}
+
+/// A call that cannot be read must not look like one that was settled.
+#[test]
+fn a_damaged_table_is_an_error_and_not_an_empty_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(Store::open(&path).unwrap());
+    let damage = |columns: &str| {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "DROP TABLE IF EXISTS outgoing_calls; CREATE TABLE outgoing_calls({columns})"
+        ))
+        .unwrap();
+    };
+    for columns in ["sequence", "sequence, principal, destination"] {
+        damage(columns);
+        let mut store = Store::open(&path).unwrap();
+        let person = PrincipalId([1; 32]);
+        assert!(store.read(|s| calls::waiting(s, cause(1, b"a"))).is_err());
+        assert!(store.read(|s| calls::next(s, &NEAR, person)).is_err());
+        assert!(store.read(calls::causes).is_err());
+        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a", 2));
+        assert!(inserted.is_err());
+    }
 }
 
 #[test]
