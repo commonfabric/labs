@@ -16,6 +16,7 @@ use std::{
     fs,
     hint::black_box,
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +36,35 @@ struct Run<'a> {
     emit: &'a dyn Fn(serde_json::Value),
     samples: usize,
     selectors: Vec<String>,
+    checkout: Checkout,
+}
+
+/// The commit of the checkout this binary was built in, and whether that
+/// checkout has changes or could not be read, as Git reports them when the
+/// floors start.
+struct Checkout {
+    revision: String,
+    dirty: bool,
+}
+
+impl Checkout {
+    fn read() -> Self {
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(args)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let revision = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+        let status = git(&["status", "--porcelain"]);
+        let dirty = revision.is_empty() || status.is_none_or(|status| !status.is_empty());
+        Self { revision, dirty }
+    }
 }
 
 fn selects(key: &str, floor: &str) -> bool {
@@ -109,8 +139,8 @@ impl Run<'_> {
             .collect::<BTreeMap<_, _>>();
         (self.emit)(json!({
             "floor": floor,
-            "revision": env!("CF_FLOORS_REVISION"),
-            "dirty": env!("CF_FLOORS_DIRTY") != "false",
+            "revision": self.checkout.revision,
+            "dirty": self.checkout.dirty,
             "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
             "p95Ms": rank[(self.samples*95).div_ceil(100)-1], "samples": raw,
             "naiveCheck": true, "counts": counts, "endpoint": detail,
@@ -643,6 +673,7 @@ pub(super) fn run() -> Result<()> {
         samples,
         selectors,
         emit: &|record| println!("{record}"),
+        checkout: Checkout::read(),
     })
 }
 
@@ -658,6 +689,7 @@ fn collect_floors(selectors: Vec<String>) -> Result<BTreeMap<String, serde_json:
             let name = record["floor"].as_str().unwrap().to_owned();
             assert!(records.borrow_mut().insert(name, record).is_none());
         },
+        checkout: Checkout::read(),
     })?;
     Ok(records.into_inner())
 }
