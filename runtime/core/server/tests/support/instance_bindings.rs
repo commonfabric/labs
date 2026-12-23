@@ -4313,7 +4313,7 @@ async fn a_list_row_must_have_the_content_that_its_columns_declare() {
     let server = expect_refusals(dir.path(), server, &shaped, calls).await;
     let mut owner = server.connect(1).await;
     // Both forms of an identity are stored in one form.
-    let bytes = did(&id(2)).as_str().as_bytes().to_vec();
+    let bytes = did(&id(2)).as_bytes().to_vec();
     let mut apps = Vec::new();
     for (n, who) in [(40, principal(2)), (41, Value::Opaque(bytes))] {
         let reply = invoke(&mut owner, create(n, "who", who)).await;
