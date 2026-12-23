@@ -34,6 +34,7 @@ mod query;
 mod records;
 mod removal;
 mod schema;
+mod temporal;
 mod text;
 mod view;
 use crate::LinkedPlan;
@@ -42,7 +43,6 @@ use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
-use text::group_number;
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.
@@ -77,6 +77,8 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
@@ -97,6 +99,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -436,6 +440,7 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
@@ -454,6 +459,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,

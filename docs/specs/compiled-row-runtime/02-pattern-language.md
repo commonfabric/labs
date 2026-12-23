@@ -1634,7 +1634,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   there ends the narrowing by that test. In a condition only the truth of the
   operands of `&&` and `||` counts, so they need no type in common, as in
   `if (found && count > 1)`. Comparing distinct literal types by `===` or
-  `!==` is a type error even where both widen to the same base type.
+  `!==` is a type error even where both widen to the same base type. A
+  comparison with `undefined` is accepted also where the value is always
+  there, as in TypeScript.
   - In a loop, a narrowing from before the loop holds if it also holds at the
     end of every round, because the next round starts there. So a variable
     that the loop assigns, or a field when the loop writes, has its declared
@@ -1963,6 +1965,73 @@ declarations. Compiling a pattern requires no TypeScript type check.
     server alone runs such a handler, and the browser shows the result when that
     arrives. The server keeps no `PerSession` state, so it is also a compile
     error if such a handler changes any.
+- **LANG-165.** A pattern has a part of the standard `Temporal` object, with the
+  names, the arguments and the results of the standard. It counts whole
+  milliseconds, so finer digits of a text are dropped, and its calendar is that
+  of ISO 8601. Any other member is a compile error that names it.
+
+  | Type | Members |
+  | --- | --- |
+  | `Temporal.Instant` | `from`, `fromEpochMilliseconds`, `compare`; `epochMilliseconds`, `equals`, `add`, `subtract`, `toString`, `toZonedDateTimeISO` |
+  | `Temporal.PlainDate` | `new` with year, month and day, `from`, `compare`; `year`, `month`, `day`, `dayOfWeek`, `daysInMonth`, `equals`, `add`, `subtract`, `until`, `since`, `toString`, `toPlainDateTime`, `toZonedDateTime` |
+  | `Temporal.PlainDateTime` | `new` with the parts from year to millisecond, `from`, `compare`; the properties of a date, `hour`, `minute`, `second`, `millisecond`, `equals`, `add`, `subtract`, `toString`, `toPlainDate`, `toZonedDateTime` |
+  | `Temporal.ZonedDateTime` | `from`, `compare`; the properties of a date and time, `epochMilliseconds`, `timeZoneId`, `offset`, `add`, `subtract`, `startOfDay`, `withTimeZone`, `toString`, `toInstant`, `toPlainDate`, `toPlainDateTime` |
+
+  - A duration is a record of `years`, `months`, `weeks`, `days`, `hours`,
+    `minutes`, `seconds` and `milliseconds`, all optional. A part that would have
+    no effect, such as `days` for an instant, is a compile error, and so is a
+    duration without parts. `until` and `since` give `{ days }`.
+  - `from` takes a string, and a text that it cannot read ends the event as a
+    `throw` does. It does not read an offset with a fraction of a second. There
+    are no options: a day that a month does not have becomes its last day, and a
+    local time that a zone skips or repeats is resolved as `"compatible"` says.
+  - There is no `Temporal.Now`. A handler reads the time of its event from its
+    context.
+- **LANG-166.** The four types can be the type of a field, an event, an input, an
+  output or a local value. A plan and a stored row hold the plain value: a
+  number of milliseconds since 1970 for an instant, a number of days since 1970
+  for a plain date, the milliseconds that UTC would show for a plain date and
+  time, and `{ instant, zone }` for a date and time in a zone. A caller outside
+  a pattern sends and receives these values.
+  - A field that held milliseconds can become a `Temporal.Instant` in the next
+    version of a pattern without a change to its rows.
+  - The plan does not record which of the four types a number stands for. When
+    the next version changes a plain date to a plain date and time or to an
+    instant, or back, the stored numbers stay and mean another date. The
+    compiler cannot see this. Such a change needs a new field.
+  - A number from outside can stand for no date, such as 0.5 or one beyond the
+    years that the standard covers. Reading its text, its date or its zone ends
+    the event as a `throw` does.
+  - The compiler refuses each use in which the plain value would act unlike the
+    object of the standard: arithmetic, `===` and `<` between two values, a value
+    as a condition, `includes`, `indexOf`, `join`, `sort` without a comparator,
+    `String`, a template literal, `JSON.stringify`, a child of an element in a
+    view, and a key of a `Map` or `Set`.
+  - A sort whose comparator returns `Temporal.Instant.compare(a.at, b.at)`, or
+    the same for a plain date or a plain date and time, reads an index as
+    `a.at - b.at` does.
+- **LANG-167.** `decode<T>(text)`, where `T` is one of the four types, reads a
+  text that may not be a date. The result has the form of LANG-142.
+  - It reads the texts that `T.from` reads, with an annotation for the zone and
+    one for the ISO calendar.
+  - For `Temporal.Instant` it also reads the dates of mail (RFC 5322), in the
+    current and the obsolete forms: without a weekday or seconds, with a day of
+    one digit, a year of two or three digits, comments, folded white space, and
+    `GMT`, `UT` or one of the North American zones by its letters. The RFC lets
+    a reader treat any other letters as `-0000`, a time in UTC whose zone is not
+    known, and so they are read here.
+  - No other form is read, and no text of more than 200 characters.
+  - There are three reasons: the text is no date of the type, it names an
+    unknown time zone, or the zone does not have the offset of the text at that
+    time. A reason does not repeat the text. It carries the text's label.
+- **LANG-168.** Time zones come from the snapshot of the time zone database that
+  the operation library pins ([Core execution](04-core-execution.md)), never
+  from the host. A zone is named by its identifier, such as `Europe/Zurich`, in
+  any case, or by an offset, such as `+05:30`. `timeZoneId` gives the name as
+  the database writes it. An unknown name ends the event as a `throw` does, or
+  gives the second reason of LANG-167. The snapshot follows the rules of each
+  zone for all later years. It adds about 16 KB to the compressed browser build
+  (CORE-82), for clocks in the zone of a reader or of a sender.
 
 ### The standard library
 
@@ -1988,7 +2057,7 @@ with the fixtures that the compiler refuses.
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
-| Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
+| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored

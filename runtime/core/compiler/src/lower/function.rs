@@ -1492,7 +1492,7 @@ impl<'a> Lower<'a, '_> {
                         .arguments
                         .first()
                         .and_then(Argument::as_expression)
-                        .and_then(group_number)
+                        .and_then(|e| self.group_number(f, e))
                         .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
                     return self.chain(f, member, Some(&index.to_string()));
                 }
@@ -1706,7 +1706,8 @@ impl<'a> Lower<'a, '_> {
                     Ty::Match(_)
                 ) =>
             {
-                let index = group_number(&m.expression)
+                let index = self
+                    .group_number(f, &m.expression)
                     .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
                 let found = self.expr(f, &m.object)?;
                 self.match_text(f, &found, index)
@@ -1922,8 +1923,7 @@ impl<'a> Lower<'a, '_> {
                 )
             }
             Expression::LogicalExpression(l) => {
-                let condition = matches!(self.graph.checked(&f.file, s), Ok(Ty::Bool));
-                if condition && l.operator.as_str() != "??" && self.undefined(f, &l.left) {
+                if self.is_condition(f, s) && self.undefined(f, &l.left) {
                     return match l.operator.as_str() {
                         "&&" => self.condition(f, &l.left),
                         _ => self.condition(f, &l.right),

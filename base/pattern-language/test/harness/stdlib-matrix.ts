@@ -581,7 +581,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "the values of && and ||": admitted(
     `type V = { v: number };
     function both(n: number, t: string, b: bigint, q: V | null, r?: V) {
-      const number = n && 7, text = t && "x", big = b && 3n, record = q && q.v, optional = r && r.v;
+      const number: number = n && 7, text: string = t && "x", big: bigint = b && 3n;
+      const record = q && q.v, optional = r && r.v;
       return [
         String(1 / number), text, String(big), record === null ? "null" : String(record),
         optional === undefined ? "absent" : String(optional),
@@ -619,6 +620,87 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       ];
     }`,
     ["ig", "ig", "habcdf", "iefg", "iefg"],
+  ),
+  "an optional chain in a condition": admitted(
+    `type R = { p?: { t: string } | null; b: number };
+    type Shape = { kind: "a"; x: string } | { kind: "b"; y: string } | { kind: "c"; z: string };
+    type Pair = [string | undefined, number];
+    function tests(r: R | null, l?: number[], u?: Shape | null, t?: Pair) {
+      let found = "";
+      if (r?.p?.t === "k") found += "a" + r.p.t + String(r.b);
+      if (r?.p?.t) found += "b" + r.p.t;
+      if (r?.p === null) found += "c" + String(r.b);
+      if (r?.p !== undefined) found += "d" + String(r.b);
+      if (l?.length) found += "e" + String(l.length);
+      if (u) found += "f" + u.kind;
+      if (u?.kind === "a") found += "g" + u.x;
+      if (u?.kind === "a" || u?.kind === "b") found += "h";
+      else found += u ? "i" + u.z : "j";
+      if (t?.[0]) found += "k" + t[0] + String(t.length);
+      if (!t?.[0] || t[1] > 1) found += "l";
+      return found + (r?.p?.t === "k" ? "yes" : "no") + String(t?.[1] ?? 0) + String(t?.length ?? 0);
+    }
+    export function probe() {
+      const found = "b".match(/(a)?b/), none = "x".match(/(a)?b/), all = "ab".match(/(a)?b/);
+      const groups = [found, none, all].map((m) => {
+        if (!m?.[1]) return m?.[0] ?? "none";
+        return m[1] + m[0];
+      });
+      const rows: R[] = [{ b: 1 }, { p: { t: "k" }, b: 2 }];
+      const wanted = rows.find((row) => row.b === 3);
+      return {
+        groups, wanted: wanted?.p?.t === "k" ? "yes" : "no",
+        rows: rows.map((row) => row.p?.t === "k" ? "yes" : "no"),
+        tests: [
+          tests(null), tests({ b: 1 }, [], null, [undefined, 1]), tests({ p: null, b: 2 }, [1], { kind: "c", z: "z" }),
+          tests({ p: { t: "k" }, b: 3 }, [1, 2], { kind: "a", x: "x" }, ["t", 2]),
+          tests({ p: { t: "" }, b: 4 }, undefined, { kind: "b", y: "y" }, ["", 5]),
+        ],
+      };
+    }`,
+    {
+      groups: ["b", "none", "aab"],
+      wanted: "no",
+      rows: ["no", "yes"],
+      tests: [
+        "jlno00",
+        "jlno12",
+        "c2d2e1fcizlno00",
+        "ak3bkd3e2fagxhkt2lyes22",
+        "d4fbhlno52",
+      ],
+    },
+  ),
+  "a tagged union after a test for another tag": admitted(
+    `type Shape = { kind: "a"; x: string } | { kind: "b"; y: string } | { kind: "c"; z: string };
+    function name(u?: Shape) {
+      if (u?.kind === "a" || u?.kind === "b") return "ab";
+      return u ? u.z : "none";
+    }
+    export function probe() {
+      const shapes: Shape[] = [{ kind: "a", x: "x" }, { kind: "b", y: "y" }, { kind: "c", z: "z" }];
+      return [name(), ...shapes.map((shape) => name(shape))].join();
+    }`,
+    "none,ab,ab,z",
+  ),
+  "a generic helper with && and ||": admitted(
+    `function or<T>(a: T, b: T): T { return a || b; }
+    function and<T>(a: T, b: T): T { return a && b; }
+    export function probe() {
+      return [or("", "x"), String(or(0, 2)), String(or(false, true)), and("", "x"), String(and(3, 2)), String(and(true, false))];
+    }`,
+    ["x", "2", "true", "", "2", "false"],
+  ),
+  "a tuple in a record": admitted(
+    `type Pair = [{ kind: "a"; x: string } | { kind: "b"; y: string }, string | undefined];
+    function read(t: Pair) {
+      const first = t[0].kind === "a" ? t[0].x : t[0].y;
+      return t[1] ? first + t[1] : first;
+    }
+    export function probe() {
+      return [read([{ kind: "a", x: "x" }, "z"]), read([{ kind: "b", y: "y" }, undefined])];
+    }`,
+    ["xz", "y"],
   ),
   "every match with its groups": expression(
     '[...value.matchAll(/([a-z])(\\d)?/g)].map((m) => `${m[1]}${m[2] ?? "-"}${m.index}`)',

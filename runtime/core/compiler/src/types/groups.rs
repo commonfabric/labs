@@ -7,16 +7,13 @@ impl<'a> Checker<'a, '_> {
     /// The position of `rows.filter((r) => r.f === group).toSorted(order)[0]`
     /// where the callback of `groups.map(callback)` returns it and `groups` is
     /// `[...new Set(rows.map((r) => r.f))]`. Each group is the value of some
-    /// row, so it has a first row. A change of the rows after `groups` was made
-    /// could take the last row of a group away.
+    /// row, so it has a first row, unless the rows changed after `groups` was
+    /// made.
     pub(super) fn first_of_each_group(
         &self,
-        call: &CallExpression<'a>,
-        callback: &Expression<'a>,
+        call: &'a CallExpression<'a>,
+        callback: &'a Expression<'a>,
     ) -> Option<u32> {
-        if self.flow.effect.is_some() {
-            return None;
-        }
         let Expression::ArrayExpression(groups) =
             self.constant_value(call.callee.as_member_expression()?.object())
         else {
@@ -53,7 +50,7 @@ impl<'a> Checker<'a, '_> {
         let (row, Expression::BinaryExpression(test)) = one_expression(test)? else {
             return None;
         };
-        let compares = |value: &Expression, other: &Expression| {
+        let compares = |value: &'a Expression<'a>, other: &'a Expression<'a>| {
             self.field_of(value, row) == Some(field) && self.names(other, group)
         };
         let same_rows = {
@@ -68,7 +65,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The expression that a `const` stands for.
-    fn constant_value<'e>(&'e self, mut e: &'e Expression<'a>) -> &'e Expression<'a> {
+    fn constant_value(&self, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Expression::Identifier(id) = e.get_inner_expression() else {
                 break;
@@ -98,7 +95,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The name of the field of `row` that `e` reads.
-    fn field_of<'e>(&self, e: &'e Expression<'a>, row: SymbolId) -> Option<&'e str> {
+    fn field_of(&self, e: &'a Expression<'a>, row: SymbolId) -> Option<&'a str> {
         let Expression::StaticMemberExpression(m) = e.get_inner_expression() else {
             return None;
         };
@@ -107,10 +104,10 @@ impl<'a> Checker<'a, '_> {
 }
 
 /// The receiver and the only argument of a call of the method `name`.
-fn called<'e, 'a>(
-    e: &'e Expression<'a>,
+fn called<'a>(
+    e: &'a Expression<'a>,
     name: &str,
-) -> Option<(&'e Expression<'a>, &'e Expression<'a>)> {
+) -> Option<(&'a Expression<'a>, &'a Expression<'a>)> {
     let Expression::CallExpression(call) = e.get_inner_expression() else {
         return None;
     };
@@ -124,7 +121,7 @@ fn called<'e, 'a>(
 }
 
 /// The parameter of an arrow function and the one expression that it returns.
-fn one_expression<'e, 'a>(e: &'e Expression<'a>) -> Option<(SymbolId, &'e Expression<'a>)> {
+fn one_expression<'a>(e: &'a Expression<'a>) -> Option<(SymbolId, &'a Expression<'a>)> {
     let Expression::ArrowFunctionExpression(arrow) = e.get_inner_expression() else {
         return None;
     };

@@ -1,33 +1,78 @@
 //! Contextual expression types and path-sensitive facts about narrowed reads.
 use super::*;
+/// What a test found at the end of an optional chain.
+enum Found {
+    /// Exactly `null`.
+    Null,
+    /// A value, which can be `null`.
+    Present,
+    /// A value other than `null`.
+    Value,
+}
+
+impl Found {
+    /// What `===` finds if the other side has the type `ty`, which excludes
+    /// absence.
+    fn equal_to(ty: &Ty) -> Self {
+        match ty {
+            T::Null => Self::Null,
+            ty if ty.admits_null() => Self::Present,
+            _ => Self::Value,
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn checked(&mut self, e: &'a Expression<'a>, want: &Ty) -> Result<Ty> {
         let t = self.expr(e, Some(want))?;
         self.require(&t, want, e.span())?;
         Ok(t)
     }
+
+    /// The names and constant numbers through which `e` reads a variable.
     pub(super) fn path(&self, e: &Expression) -> Option<Path> {
-        if let Some(MemberExpression::ComputedMemberExpression(m)) = e.as_member_expression()
-            && let Expression::NumericLiteral(number) = m.expression.get_inner_expression()
-        {
-            let (root, mut fields) = self.path(&m.object)?;
-            fields.push(number.value.to_string());
+        if let Some(m) = e.as_member_expression() {
+            let name = match (m.static_property_info(), m) {
+                (Some((_, name)), _) => name.to_owned(),
+                (None, MemberExpression::ComputedMemberExpression(m)) => {
+                    self.constant_index(&m.expression)?
+                }
+                _ => return None,
+            };
+            let (root, mut fields) = self.path(m.object())?;
+            fields.push(name);
             return Some((root, fields));
         }
         crate::resolve::path(e, |id| self.symbol(id))
     }
 
+    /// The number that `e` writes, or that a constant with its name has.
+    fn constant_index(&self, e: &Expression) -> Option<String> {
+        match e.get_inner_expression() {
+            Expression::NumericLiteral(number) => Some(number.value.to_string()),
+            Expression::Identifier(id) => match self.values.get(&self.symbol(id)?)? {
+                T::Numeric(number) => Some(number.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The path of a value whose type a test can narrow. An element of an array
-    /// has none, because another name of the array can change it.
+    /// has none, and neither has what it holds, because another name of the
+    /// array can change it.
     fn narrowable(&mut self, e: &'a Expression<'a>) -> Result<Option<Path>> {
-        if let Some(m) = e.as_member_expression()
-            && m.static_property_info().is_none()
-            && !matches!(
-                self.expr(m.object(), None)?.present(),
-                T::Match(_) | T::Tuple(_)
-            )
-        {
-            return Ok(None);
+        let mut part = e;
+        while let Some(m) = part.as_member_expression() {
+            if m.static_property_info().is_none()
+                && !matches!(
+                    self.expr(m.object(), None)?.present(),
+                    T::Match(_) | T::Tuple(_)
+                )
+            {
+                return Ok(None);
+            }
+            part = m.object();
         }
         Ok(self.path(e))
     }
@@ -37,10 +82,9 @@ impl<'a> Checker<'a, '_> {
         let name = if let Some((_, name)) = m.static_property_info() {
             name.to_owned()
         } else if let MemberExpression::ComputedMemberExpression(m) = m
-            && let Expression::NumericLiteral(number) = m.expression.get_inner_expression()
             && matches!(object.present(), T::Match(_) | T::Tuple(_))
         {
-            number.value.to_string()
+            self.constant_index(&m.expression)?
         } else {
             return None;
         };
@@ -48,6 +92,7 @@ impl<'a> Checker<'a, '_> {
         fields.push(name);
         Some((root, fields))
     }
+
     pub(super) fn write(&mut self, span: Span) {
         self.change(Effect::STATE, span);
     }
@@ -310,7 +355,22 @@ impl<'a> Checker<'a, '_> {
         Ok(ty)
     }
 
+    /// Narrows `e` after a test for equality with a value of the type `v`.
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
+        self.narrowing(|c| c.refine_value(e, v, equal))
+    }
+
+    /// Runs `narrow`, which reads parts of a test again with what the test
+    /// found. The test itself ran before that, so the types that are recorded
+    /// for its parts stay.
+    fn narrowing<T>(&mut self, narrow: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.narrows, true);
+        let result = narrow(self);
+        self.narrows = outer;
+        result
+    }
+
+    fn refine_value(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
         let Some(path) = self.narrowable(e)? else {
             return Ok(());
         };
@@ -356,13 +416,16 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Keeps the records of a tagged union whose field `m` can have the tested
-    /// value `v`, or another one if the test found them different.
+    /// value `v`, or another one if the test found them different. A union that
+    /// can be absent or `null` stays so.
     fn refine_tag(&mut self, m: &'a MemberExpression<'a>, v: &Ty, equal: bool) -> Result<()> {
-        let (Some(path), Some((_, name))) = (self.path(m.object()), m.static_property_info())
+        let (Some(path), Some((_, name))) =
+            (self.narrowable(m.object())?, m.static_property_info())
         else {
             return Ok(());
         };
-        let T::Union(records) = self.expr(m.object(), None)? else {
+        let known = self.expr(m.object(), None)?;
+        let T::Union(records) = known.present() else {
             return Ok(());
         };
         let tag = |record: &Ty| {
@@ -382,12 +445,24 @@ impl<'a> Checker<'a, '_> {
             .cloned()
             .collect();
         if !keep.is_empty() {
-            let kept = self.union(keep, m.span())?;
+            let mut kept = self.union(keep, m.span())?;
+            if known.admits_null() {
+                kept = T::Nullable(kept.into());
+            }
+            if matches!(known, T::Optional(_)) {
+                kept = kept.optional();
+            }
             self.flow.facts.insert(path, kept);
         }
         Ok(())
     }
+
+    /// Records what holds after the condition `e` was found true or false.
     pub(super) fn narrow(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
+        self.narrowing(|c| c.narrow_condition(e, yes))
+    }
+
+    fn narrow_condition(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
         match e {
             Expression::ParenthesizedExpression(p) => self.narrow(&p.expression, yes)?,
             Expression::UnaryExpression(u) if u.operator.as_str() == "!" => {
@@ -427,7 +502,7 @@ impl<'a> Checker<'a, '_> {
                         let v = self.expr(y, None)?;
                         if yes == (b.operator.as_str() == "===") {
                             if v.excludes_absence() {
-                                self.narrow_chain(chain, v.admits_null())?;
+                                self.narrow_chain(chain, Found::equal_to(&v))?;
                                 if matches!(v, T::Literal(_))
                                     && let Some(m) = chain.expression.as_member_expression()
                                 {
@@ -435,7 +510,12 @@ impl<'a> Checker<'a, '_> {
                                 }
                             }
                         } else if v == T::Undefined {
-                            self.narrow_chain(chain, true)?;
+                            self.narrow_chain(chain, Found::Present)?;
+                        } else if matches!(v, T::Literal(_))
+                            && let Some(m) = chain.expression.as_member_expression()
+                            && crate::frontend::chain_links(m).len() == 1
+                        {
+                            self.refine_tag(m, &v, false)?;
                         }
                     }
                 }
@@ -484,7 +564,7 @@ impl<'a> Checker<'a, '_> {
             }
             Expression::ChainExpression(chain) => {
                 if yes {
-                    self.narrow_chain(chain, false)?;
+                    self.narrow_chain(chain, Found::Value)?;
                 }
             }
             _ => {
@@ -500,9 +580,8 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Narrows what an optional chain read, after a test that found a value:
-    /// the receivers of its `?.` and its last field. `null` says that this
-    /// value can be `null`.
-    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, null: bool) -> Result<()> {
+    /// the receivers of its `?.` and its last field.
+    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, found: Found) -> Result<()> {
         let (member, field) = match &chain.expression {
             ChainElement::CallExpression(call) => (call.callee.as_member_expression(), false),
             element => (element.as_member_expression(), true),
@@ -511,20 +590,20 @@ impl<'a> Checker<'a, '_> {
             return Ok(());
         };
         for link in crate::frontend::chain_links(member) {
-            if link.optional() && self.path(link.object()).is_some() {
+            if link.optional() && self.narrowable(link.object())?.is_some() {
                 self.narrow(link.object(), true)?;
             }
         }
-        if field && self.path(member.object()).is_some() {
+        if field && self.narrowable(member.object())?.is_some() {
             let object = self.expr(member.object(), None)?;
             let Some(path) = self.chain_path(member, &object) else {
                 return Ok(());
             };
             let ty = self.read_member(member, object, false)?;
-            let found = if null {
-                ty.without_absence()
-            } else {
-                ty.present()
+            let found = match found {
+                Found::Null => T::Null,
+                Found::Present => ty.without_absence(),
+                Found::Value => ty.present(),
             };
             if found != ty {
                 self.flow.facts.insert(path, found);
@@ -610,6 +689,31 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "Temporal" => {
+                    return Temporal::named(name)
+                        .map(T::Constructor)
+                        .ok_or_else(|| c.error(s, &temporal::missing(name)));
+                }
+                T::Constructor(kind) => {
+                    return match kind.member(&format!(".{name}")) {
+                        Some(_) if name != "new" => Ok(T::Method(obj.into(), name.into())),
+                        _ => Err(c.error(s, &kind.unknown(name))),
+                    };
+                }
+                T::Temporal(kind) => {
+                    let member = kind
+                        .member(name)
+                        .ok_or_else(|| c.error(s, &kind.unknown(name)))?;
+                    if member.parameters.is_some() {
+                        return Ok(T::Method(obj.into(), name.into()));
+                    }
+                    let result = member.result.clone();
+                    c.facts.dates.insert(
+                        (c.file.clone(), s.start, s.end),
+                        DateUse::property(obj, member),
+                    );
+                    return Ok(result);
+                }
                 T::Headers(_) if name == "get" => {
                     return Ok(T::Method(obj.into(), name.into()));
                 }
@@ -1105,6 +1209,9 @@ impl<'a> Checker<'a, '_> {
             }
             c.error(s, &message)
         };
+        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
         match op {
             "===" | "!=="
                 if [&l, &r].iter().any(|t| t.present() == T::Opaque)
@@ -1155,7 +1262,9 @@ impl<'a> Checker<'a, '_> {
 
     pub(super) fn record_at(&mut self, span: Span, ty: &Ty) {
         let place = (self.file.clone(), span.start, span.end);
-        self.facts.expressions.insert(place, ty.clone());
+        if !self.narrows || !self.facts.expressions.contains_key(&place) {
+            self.facts.expressions.insert(place, ty.clone());
+        }
     }
 
     /// The type of an expression that was checked before.
@@ -1167,29 +1276,39 @@ impl<'a> Checker<'a, '_> {
 
     /// Checks a condition. Only the truth of its operands counts, so they need
     /// no type in common.
-    pub(super) fn test(&mut self, e: &'a Expression<'a>) -> Result<()> {
-        let Expression::LogicalExpression(l) = e.get_inner_expression() else {
-            return self.expr(e, None).map(drop);
-        };
-        let and = match l.operator.as_str() {
-            "&&" => true,
-            "||" => false,
-            _ => return self.expr(e, None).map(drop),
+    pub(super) fn condition(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+        let l = match e.get_inner_expression() {
+            Expression::LogicalExpression(l) if l.operator.as_str() != "??" => l,
+            _ => {
+                let ty = self.expr(e, None)?;
+                self.testable(e, &ty)?;
+                return Ok(ty);
+            }
         };
         self.step(|c| {
             let reads = c.session_reads;
-            c.test(&l.left)?;
+            c.condition(&l.left)?;
             let guard = c.session_guard;
             c.session_guard |= reads != c.session_reads;
             let saved = c.flow.facts.clone();
-            c.narrow(&l.left, and)?;
-            c.test(&l.right)?;
+            c.narrow(&l.left, l.operator.as_str() == "&&")?;
+            c.condition(&l.right)?;
             c.session_guard = guard;
             meet(&mut c.flow.facts, &saved);
             Ok(())
         })?;
         self.record(e, &T::Bool);
-        Ok(())
+        let place = (self.file.clone(), l.span.start, l.span.end);
+        self.facts.conditions.insert(place);
+        Ok(T::Bool)
+    }
+
+    /// Refuses a value whose truth a condition cannot read.
+    fn testable(&self, e: &Expression, ty: &Ty) -> Result<()> {
+        match ty.present() {
+            T::Temporal(kind) => Err(self.error(e.span(), &kind.always_true())),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
@@ -1269,12 +1388,14 @@ impl<'a> Checker<'a, '_> {
                 for x in &l.expressions {
                     let ty = c.expr(x, None)?;
                     if !ty.printable() {
-                        let message = if ty.present() == T::Opaque {
-                            UNKNOWN
-                        } else {
-                            "expected printable scalar. Use cf-principal to display a principal"
-                        };
-                        return Err(c.error(x.span(), message));
+                        return Err(match ty.present() {
+                            T::Opaque => c.error(x.span(), UNKNOWN),
+                            T::Temporal(kind) => c.error(x.span(), &kind.text()),
+                            _ => c.error(
+                                x.span(),
+                                "expected printable scalar. Use cf-principal to display a principal",
+                            ),
+                        });
                     }
                 }
                 T::String
@@ -1337,7 +1458,7 @@ impl<'a> Checker<'a, '_> {
                 T::IntLiteral(i64::MIN)
             }
             UnaryExpression(u) if u.operator.as_str() == "!" => {
-                c.test(&u.argument)?;
+                c.condition(&u.argument)?;
                 T::Bool
             }
             UnaryExpression(u) => {
@@ -1359,6 +1480,9 @@ impl<'a> Checker<'a, '_> {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
                 let a = c.expr(&l.left, None)?;
+                if op != "??" {
+                    c.testable(&l.left, &a)?
+                }
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
@@ -1411,7 +1535,7 @@ impl<'a> Checker<'a, '_> {
             }
             ConditionalExpression(x) => {
                 let reads = c.session_reads;
-                c.test(&x.test)?;
+                c.condition(&x.test)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();

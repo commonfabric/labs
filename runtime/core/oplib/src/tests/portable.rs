@@ -220,6 +220,41 @@ fn local_operations_match_reference_vectors() {
     assert_eq!(count, 150);
 }
 
+#[test]
+fn time_zones_match_reference_vectors() {
+    use crate::profile::{BootstrapLibraryOp as Op, operation};
+    let mut count = 0;
+    for case in cases(include_str!("../../vectors/time-zone.json")) {
+        let id = match case["operation"].as_str().unwrap() {
+            "name" => Op::TimeZoneName,
+            "offset" => Op::TimeZoneOffset,
+            "instant" => Op::TimeZoneInstant,
+            other => panic!("unknown operation {other}"),
+        };
+        let args: Vec<_> = case["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect();
+        let run = |fuel| {
+            operation(id as u32)
+                .unwrap()
+                .run(args.clone(), None, &mut Fuel::new(fuel))
+        };
+        assert_eq!(run(500), Err(Error::Fault(Fault::Fuel)));
+        assert_eq!(
+            outcome(run(20_000)),
+            case["output"],
+            "{} {}",
+            case["operation"],
+            case["inputs"]
+        );
+        count += 1;
+    }
+    assert_eq!(count, 68);
+}
+
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn nearest_rejects_null_keys_and_targets() {
@@ -370,7 +405,10 @@ fn regexp_groups_are_certain_when_every_match_has_them() {
         assert_eq!(groups.join(" "), expected, "{source}");
     }
     let broken: Vec<_> = "(a".encode_utf16().collect();
-    assert_eq!(collections::regexp_groups(&broken, &[]).err(), Some(Fault::Syntax));
+    assert_eq!(
+        collections::regexp_groups(&broken, &[]).err(),
+        Some(Fault::Syntax)
+    );
 }
 
 #[cfg(feature = "text")]
