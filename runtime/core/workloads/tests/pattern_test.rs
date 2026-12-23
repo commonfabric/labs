@@ -110,6 +110,116 @@ export const query = test("follows provider rows and caller arguments", t=>{
 }
 
 #[test]
+fn instance_arrays_preserve_order_multiplicity_and_the_position_of_a_filter() {
+    let app = r#"import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Row={repo:string;title:string};
+export const App=pattern((s:PatternState<{board:InstanceRef<{items:Row[]}>}>)=>{
+    const prefix=s.board.items.slice(0,2);
+    const reversed=prefix.toReversed();
+    return {reversed:reversed.at(0)?.title ?? "empty",
+    titles:s.board.items.map(r=>r.title),
+    first:s.board.items.slice(0,1).at(0)?.title ?? "empty",
+    match:s.board.items.filter(r=>r.repo==="labs").slice(0,1).at(0)?.title ?? "empty",
+    prefix:s.board.items.slice(0,1).filter(r=>r.repo==="labs").length,
+};});"#;
+    let board = r#"import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+type Row={repo:string;title:string;extra:number};
+type State={rows:PerSpace<Default<Row[],[]>>};
+const replace=handler<{rows:Row[]},State>(({rows},s)=>{for(const r of s.rows.slice()) s.rows.remove(r);for(const r of rows)s.rows.push(r);});
+export const Board=pattern((s:PatternState<State>)=>({
+    replace:replace(s),
+    items:s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const arrays=test("preserves the order of the provider",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [
+        ada.sees(app.first,"empty"),
+        ada.sends(board.replace,{rows:[{title:"Other",repo:"cfs",extra:1},{title:"Found",repo:"labs",extra:2},{title:"Found",repo:"labs",extra:2}]}),
+        ada.sees(app.titles,["Other","Found","Found"]),
+        ada.sees(app.first,"Other"),
+        ada.sees(app.reversed,"Found"),
+        ada.sees(app.match,"Found"),
+        ada.sees(app.prefix,0),
+        ada.sends(board.replace,{rows:[{title:"Found",repo:"labs",extra:2},{title:"Other",repo:"cfs",extra:1}]}),
+        ada.sees(app.titles,["Found","Other"]),
+        ada.sees(app.prefix,1),
+        ada.sends(board.replace,{rows:[]}),
+        ada.sees(app.match,"empty"),
+        ada.sees(app.titles,[]),
+    ];
+});"#;
+    for board in [
+        board.to_string(),
+        board.replace("=>({\n    replace:replace(s),\n    items:s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo})),\n})",
+        "=>{const items=s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo}));return {replace:replace(s),items};}"),
+    ] {
+        let plan = compile_test_bundle(&CompileRequest {
+            entry: "main.test.ts".into(),
+            modules: [
+                ("main.test.ts".into(), test.into()),
+                ("board.ts".into(), board),
+                ("app.ts".into(), app.into()),
+            ]
+            .into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            edits: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let report = run_test_plan(&plan, 4786, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+#[test]
+fn an_optional_singleton_array_keeps_one_wrapper() {
+    let app = r#"import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{items?:{title:string}[]}>;
+export const App=pattern((s:PatternState<{board:Board}>)=>{
+    const items:{title:string}[]=s.board.items ?? [];
+    return {title:items.at(0)?.title ?? "absent"};
+});"#;
+    let board = r#"import {pattern,type PatternState,handler,type PerSpace,type Default} from "@commonfabric/pattern-language";
+type State={on:PerSpace<Default<boolean,false>>};
+const flip=handler<void,State>((_,s)=>{s.on=!s.on;});
+export const Board=pattern((s:PatternState<State>)=>({
+    flip:flip(s),
+    items:s.on?[{other:1,title:"present"}]:undefined,
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const optional=test("retains a present optional value",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [ada.sees(app.title,"absent"),ada.sends(board.flip,undefined),ada.sees(app.title,"present"),ada.sends(board.flip,undefined),ada.sees(app.title,"absent")];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_stored_instance_reference_reads_the_selected_board_after_a_change() {
     let app = r#"import {handler, pattern, myRole, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{revision:number}>;
@@ -185,15 +295,16 @@ export const select = test("reads the selected board", t=>{
 // XSPACE-47. An instance that a handler creates answers the same reads as one
 // bound at setup.
 #[test]
-fn a_created_instance_answers_queries() {
+fn a_created_instance_answers_queries_and_windows() {
     let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
 type CardState={title:string;notes:string[]};
 export const Card=pattern((s:PatternState<CardState>)=>({
     title:s.title,
     other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    all:s.notes.map(n=>({text:n})),
     [UI]:<p>{s.title}</p>,
 }));
-type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[];all:{text:string}[]}>;
 type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
 const create=handler<{title:string},State>(({title},s)=>{
     const card:Ref=Card({title,notes:["one","two","three"]});
@@ -203,6 +314,7 @@ export const Main=pattern((s:PatternState<State>)=>({
     create:create(s),
     titles:s.cards.map(r=>r.card.title),
     found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+    second:s.cards.map(r=>r.card.all.slice(1,2).at(0)?.text ?? "none"),
 }));
 "#;
     let tests = r#"import {test} from "@commonfabric/pattern-language/test";
@@ -214,6 +326,7 @@ export const created=test("reads a created card",t=>{
         ada.sends(main.create,{title:"Rye"}),
         ada.sees(main.titles,["Rye"]),
         ada.sees(main.found,["one three"]),
+        ada.sees(main.second,["two"]),
     ];
 });"#;
     let report = list_test(main, tests);
@@ -384,6 +497,35 @@ fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test
 
 fn list_test(source: &str, tests: &str) -> commonfabric_core_workloads::pattern_test::Report {
     run_test_plan(&compile_list(source, tests), 42, None)
+}
+
+#[test]
+fn a_nested_export_preserves_the_selected_row_handle() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+interface Item { title:string }
+type State={items:PerSpace<Default<Item[],[]>>; chosen:PerSpace<Default<string,"">>};
+const add=handler<{title:string},State>((e,s)=>{s.items.push({title:e.title});});
+const choose=handler<{item:Item},State>((e,s)=>{
+  const current=s.items.find(r=>r===e.item);
+  if(current===undefined) throw new Error("Missing item");
+  s.chosen=current.title;
+});
+function entry(row:Item) {return {title:row.title,meta:{address:row}};}
+export const Board=pattern((s:PatternState<State>)=>({
+  add:add(s), choose:choose(s), chosen:s.chosen,
+  listing:s.items.map(r=>entry(r)).toSorted((a,b)=>a.title < b.title ? -1 : 1)
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Board} from "./main.tsx";
+export const selection=test("passes a nested handle to a verb",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    return [ada.sends(board.add,{title:"one"}),ada.sends(board.add,{title:"two"}),
+        ada.sends(board.choose,({read})=>({item:read(board.listing)[1].meta.address})),
+        ada.sees(board.chosen,"two")];
+});"#;
+    let report = list_test(main, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]
@@ -1317,6 +1459,135 @@ export const loops = test("loops", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+fn board_report(app: &str, board: &str, test: &str) -> Report {
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    run_test_plan(&plan, 4786, None)
+}
+
+#[test]
+fn loops_visit_the_rows_of_a_live_instance() {
+    let app = r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Item = { title: string; size: number };
+type State = { board: InstanceRef<{ items: Item[] }> };
+function upTo(items: readonly Item[], limit: number): string {
+  let titles = "";
+  for (const item of items) {
+    if (item.size === 0) continue;
+    if (item.size > limit) break;
+    titles += item.title;
+  }
+  return titles;
+}
+function longest(items: readonly Item[]): number {
+  let best = 0;
+  let i = 0;
+  while (i < items.length) {
+    best = Math.max(best, items.at(i)?.size ?? 0);
+    i++;
+  }
+  return best;
+}
+export const App = pattern((s: PatternState<State>) => ({
+  all: upTo(s.board.items, 9), some: upTo(s.board.items, 3), two: upTo(s.board.items.slice(0, 2), 9),
+  match: upTo(s.board.items.filter(item => item.title === "c").slice(0, 1), 9),
+  longest: longest(s.board.items),
+}));"#;
+    let board = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Item = { title: string; size: number };
+type State = { rows: Default<Item[], []> };
+const add = handler<Item, State>((item, s) => { s.rows.push(item); });
+export const Board = pattern((s: PatternState<State>) => ({
+  add: add(s), items: s.rows.map(row => ({ title: row.title, size: row.size })),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const rows = test("rows of a live instance", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({ board });
+  return [
+    ada.sees(app.all, ""), ada.sees(app.longest, 0),
+    ada.sends(board.add, { title: "a", size: 2 }),
+    ada.sends(board.add, { title: "b", size: 0 }),
+    ada.sends(board.add, { title: "c", size: 5 }),
+    ada.sends(board.add, { title: "d", size: 1 }),
+    ada.sees(app.all, "acd"), ada.sees(app.some, "a"), ada.sees(app.two, "a"),
+    ada.sees(app.match, "c"), ada.sees(app.longest, 5),
+  ];
+});"#;
+    let report = board_report(app, board, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The contract that the reader declares names no readers, so the compiler
+/// cannot refuse these outputs.
+#[test]
+fn an_output_that_a_loop_over_a_live_instance_decides_keeps_its_readers() {
+    let roles = r#"type Staff = readonly [UserRole<"staff">]; type Guests = readonly [UserRole<"guests">];"#;
+    let app = r#"import {pattern, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+ROLES
+type Item = { size: number };
+type State = { staff: Principal[]; guests: Principal[]; board: InstanceRef<{ items: Item[] }>; visible: Confidential<Default<number, 3>, Guests> };
+type Out = { total: number; open: Confidential<number, Guests>; arm: Confidential<number, Guests>; window: Confidential<number, Guests> };
+function passes(items: readonly Item[]): number {
+  for (const item of items) { if (item.size > 1) break; }
+  return 1;
+}
+export const App = pattern<State, Out>((s: PatternState<State>) => {
+  const total = passes(s.board.items);
+  return {
+    total, open: s.visible,
+    arm: s.visible > 1 ? passes(s.board.items) : 0,
+    window: s.visible > 1 ? passes(s.board.items.slice(0, 2)) : 0,
+  };
+});"#
+        .replace("ROLES", roles);
+    let board = r#"import {pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+ROLES
+type State = { staff: Principal[]; guests: Principal[]; rows: Confidential<Default<{ size: number }[], []>, Staff> };
+export const Board = pattern((s: PatternState<State>) => ({
+  items: s.rows.map(row => ({ size: row.size })),
+}));"#
+        .replace("ROLES", roles);
+    for (output, seen) in [("open", 3), ("arm", 1), ("window", 1)] {
+        for readers in ["Staff", "Guests"] {
+            let board = board.replace("[]>, Staff>", &format!("[]>, {readers}>"));
+            let tests = format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{App}} from "./app.ts";
+import {{Board}} from "./board.ts";
+export const labels = test("labels", t => {{
+  const ada = t.owner("Ada"); const sam = t.writer("Sam"); const lin = t.reader("Lin");
+  const board = Board({{ staff: [sam], guests: [lin] }});
+  const app = App({{ staff: [sam], guests: [lin], board }});
+  return [lin.sees(app.{output}, {seen})];
+}});"#
+            );
+            let report = board_report(&app, &board, &tests);
+            let shown = output == "open" || readers == "Guests";
+            assert_eq!(
+                report.kind == ResultKind::Passed,
+                shown,
+                "{output} {readers} {report}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_endless_loop_uses_up_the_fuel_and_changes_nothing() {
     let tests = r#"import {test} from "@commonfabric/pattern-language/test";
@@ -1331,4 +1602,36 @@ export const endless = test("endless", t => {
 });"#;
     let report = list_test(TASKS, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn an_endless_loop_in_a_function_of_a_view_refuses_the_query_of_that_view() {
+    let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { size: Default<number, 4> };
+const resize = handler<{ size: number }, State>(({ size }, s) => { s.size = size; });
+function halvings(size: number): number {
+  let n = 0;
+  for (let rest = size; rest !== 1; rest = rest / 2) n++;
+  return n;
+}
+export default pattern((s: PatternState<State>) => ({
+  resize: resize(s), size: s.size, halvings: halvings(s.size),
+}));"#;
+    let tests = |size: i32, sees: &str| {
+        format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const endless = test("endless", t => {{
+  const ada = t.owner("Ada");
+  const app = App({{}});
+  return [ada.sees(app.halvings, 2), ada.sends(app.resize, {{ size: {size} }}), {sees}];
+}});"#
+        )
+    };
+    let report = list_test(app, &tests(8, "ada.sees(app.halvings, 3)"));
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    // Halving a negative number never gives 1.
+    let report = list_test(app, &tests(-8, "ada.sees(app.halvings, 3)"));
+    assert_ne!(report.kind, ResultKind::Passed, "{report}");
+    assert!(report.to_string().contains("Limit"), "{report}");
 }

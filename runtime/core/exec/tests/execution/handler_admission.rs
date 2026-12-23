@@ -468,10 +468,36 @@ fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
         format!("switch {value} {{ case 1: break; default: s.visible = 1; }}"),
         format!("switch {value} {{ case 1: case 2: break; case 0: s.visible = 1; }}"),
         format!("switch (1) {{ case {value}: break; default: s.visible = 1; }}"),
-        format!("switch (1) {{ default: case 2: s.visible = 1; break; case {value}: break; }}"),
+        format!("switch (one) {{ default: case 2: s.visible = 1; break; case {value}: break; }}"),
+        format!("switch (one) {{ case 2: case {value}: break; default: s.visible = 1; }}"),
     ] {
-        check_jump(&body, true);
+        check_jump(&format!("const one: number = 1; {body}"), true);
     }
+}
+
+#[test]
+fn a_write_does_not_depend_on_a_case_after_the_one_that_matched() {
+    let handler = |switch: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+const run = handler<void, State>((_, s) => {{ const one: number = 1; {switch} }});"
+        ))
+    };
+    for switch in [
+        "switch (one) { case 1: case s.secret: s.visible = 1; }",
+        "switch (one) { case 1: s.visible = 1; break; case s.secret: }",
+    ] {
+        let handler = handler(switch);
+        assert_ne!(handler.flows[0].decision, Decision::Refused, "{switch}");
+        for allowed in [true, false] {
+            handler.check(OPEN_ZERO, allowed, PublicWrites(1));
+        }
+    }
+    // The first case does not match, so the second one is read.
+    let handler = handler("switch (one) { case 2: case s.secret: break; default: s.visible = 1; }");
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(OPEN_ZERO, true, WriteRefused);
 }
 
 #[test]

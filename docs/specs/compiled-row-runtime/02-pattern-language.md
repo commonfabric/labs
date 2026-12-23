@@ -45,7 +45,8 @@ one of the four rules below requires it.
   value over the rows that remain. A comparison of two strings with `<`
   follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
   only the fields its declared type names, and `JSON.stringify` writes
-  fields in the order of their names (LANG-141).
+  fields in the order of their names (LANG-141). `Object.keys` gives the
+  fields of the record's type that have a value, in that same order.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -1560,8 +1561,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   can come before the test. The narrowing of a field ends at the next
   write, at the next assignment to any field, and at the next call of a
   function that writes (LANG-73) or changes a variable or a record outside it,
-  because the field may then hold another value. A field of an event keeps its narrowing, because nothing can
-  change an event. The right side of `&&` or `||` runs after the test on
+  because the field may then hold another value. A field of an event keeps its
+  narrowing, because nothing can change an event. The right side of `&&` or `||` runs after the test on
   its left, so a change there ends the narrowing by that test. Comparing
   distinct literal types by `===` or `!==` is a type error even where both
   widen to the same base type.

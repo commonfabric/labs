@@ -1356,6 +1356,69 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Lowers `Object.keys`. The type of a record names its fields, and an
+    /// optional field contributes its name if it has a value. The order is that
+    /// of `JSON.stringify`. The names depend on the read of the record even if
+    /// it has no optional field, because the call evaluates its argument.
+    pub(super) fn record_keys(
+        &mut self,
+        f: &mut Frame,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let Ty::Record(fields) = self.graph.checked(&f.file, argument.span())?.clone() else {
+            return Err(self.plan_error(
+                &f.file,
+                argument.span(),
+                "`Object.keys` lists the fields of a record. Copy the fields of a row into one",
+            ));
+        };
+        self.graph.budget.charge(&f.file, 64 * fields.len())?;
+        let record = self.expr(f, argument)?;
+        let index = |name: &str| {
+            let index = name.parse::<u32>().ok().filter(|i| i.to_string() == name);
+            index.unwrap_or(u32::MAX)
+        };
+        let mut names: Vec<_> = fields
+            .iter()
+            .filter(|(_, field)| !matches!(field.ty, Ty::Undefined))
+            .collect();
+        names.sort_by_key(|(name, _)| index(name));
+        let (int, string) = (self.ty(TypeDef::Int), self.ty(TypeDef::String));
+        let array = self.ty(TypeDef::Array { element: string });
+        let empty = Operation::ArrayNew { elements: vec![] };
+        let mut keys = f.push(array, empty, record.trace.clone());
+        for (name, field) in names {
+            let value = Literal::String {
+                value: name.as_str().into(),
+            };
+            let key = self.literal(f, TypeDef::String, value);
+            let append = Operation::ArrayPush {
+                array: keys.id,
+                value: key.id,
+            };
+            if !matches!(field.ty, Ty::Optional(_)) {
+                f.push(int, append, record.trace.clone());
+                continue;
+            }
+            let value = self.member(f, record.clone(), name, argument.span())?;
+            let present = Operation::OptionalIsSome { value: value.id };
+            let present = f.push(self.ty(TypeDef::Bool), present, value.trace);
+            let mut yes = self.branch_frame(f, 0)?;
+            yes.push(int, append, present.trace.clone());
+            let no = self.branch_frame(f, 1)?;
+            f.effect(Operation::If {
+                condition: present.id,
+                yes: Box::new(yes.into_arm()),
+                no: Box::new(no.into_arm()),
+            });
+            if !f.pure {
+                f.branch.extend(present.trace.iter().cloned());
+            }
+            keys.trace.extend(present.trace);
+        }
+        Ok(keys)
+    }
+
     /// Lowers a `switch` as a statement.
     pub(super) fn switch(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
         if self.selects_variant(f, sw)? {
@@ -1502,14 +1565,10 @@ impl<'a> Lower<'a, '_> {
         for (index, group) in groups.iter().enumerate() {
             let mut matched: Option<Value> = None;
             for test in group.iter().filter_map(|case| case.test.as_ref()) {
-                let equal = self
-                    .equal(&mut tests, value.clone(), test)
-                    .map_err(|error| self.locate(&tests.file, test.span(), error))?;
-                tests.branch.extend(equal.trace.iter().cloned());
-                matched = Some(match matched {
-                    Some(earlier) => self.either(&mut tests, earlier, equal)?,
-                    None => equal,
-                });
+                matched = Some(
+                    self.case_matches(&mut tests, matched, &value, test)
+                        .map_err(|error| self.locate(&tests.file, test.span(), error))?,
+                );
             }
             let Some(matched) = matched else {
                 continue;
@@ -1578,19 +1637,36 @@ impl<'a> Lower<'a, '_> {
         Ok(arm)
     }
 
-    /// Whether one of two conditions holds, both of which are known.
-    fn either(&mut self, f: &mut Frame, a: Value, b: Value) -> Result<Value> {
-        let yielded = |value: &Value| Exit::Yield {
-            value: Some(value.id),
+    /// Whether `value` equals that of `test`, or a case before it that shares
+    /// its statements matched. The test runs only where none of those did.
+    fn case_matches(
+        &mut self,
+        f: &mut Frame,
+        earlier: Option<Value>,
+        value: &Value,
+        test: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let Some(earlier) = earlier else {
+            let equal = self.equal(f, value.clone(), test)?;
+            f.branch.extend(equal.trace.iter().cloned());
+            return Ok(equal);
         };
-        let mut trace = a.trace.clone();
-        trace.extend(b.trace.iter().cloned());
+        let mut later = self.branch_frame(f, 1)?;
+        let equal = self.equal(&mut later, value.clone(), test)?;
+        f.merge_bindings(&later, self.graph.budget)?;
+        later.branch.extend(equal.trace.iter().cloned());
+        some_reads(&mut f.branch, &later.branch);
+        let mut trace = earlier.trace.clone();
+        some_reads(&mut trace, &equal.trace);
+        let yes = Exit::Yield {
+            value: Some(earlier.id),
+        };
         let op = Operation::If {
-            condition: a.id,
-            yes: self.forwarding_arm(f, Some(a.ty), yielded(&a))?,
-            no: self.forwarding_arm(f, Some(a.ty), yielded(&b))?,
+            condition: earlier.id,
+            yes: self.forwarding_arm(f, Some(earlier.ty), yes)?,
+            no: Box::new(later.arm(equal.ty, Some(equal.id))),
         };
-        Ok(f.push(a.ty, op, trace))
+        Ok(f.push(earlier.ty, op, trace))
     }
 
     fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<()> {

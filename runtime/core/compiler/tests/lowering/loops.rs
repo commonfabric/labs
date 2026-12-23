@@ -37,6 +37,35 @@ fn code_that_a_jump_skips_is_refused() {
 }
 
 #[test]
+fn a_case_of_a_switch_ends_with_a_jump() {
+    let switch = |case: &str| {
+        let types = "type Step = { kind: 'a'; by: number } | { kind: 'b' };";
+        let body = format!(
+            "const steps: Step[] = [{{ kind: 'b' }}]; for (const step of steps) {{ switch (step.kind) {{\n{case}\ncase 'b': break; }} }}"
+        );
+        handler_with(types, &body)
+    };
+    for jump in ["break;", "continue;", "return;", "throw new Error('no');"] {
+        accepted(&switch(&format!("case 'a': s.visible = step.by; {jump}")));
+        let d = refused(
+            &switch(&format!("case 'a': {jump}\ns.visible = 1;")),
+            "PLAN-61",
+        );
+        assert_eq!(d.line, 7, "{jump} {d:?}");
+        assert_eq!(
+            d.message,
+            "unreachable statement after `return`, `throw`, `break` or `continue`"
+        );
+    }
+    let d = refused(&switch("case 'a': s.visible = step.by;"), "Type error");
+    assert_eq!(d.line, 6, "{d:?}");
+    assert_eq!(
+        d.message,
+        "end each case with `break`, `continue`, `return` or `throw`"
+    );
+}
+
+#[test]
 fn an_unsupported_loop_form_names_its_line_and_a_replacement() {
     for (body, message) in [
         (
@@ -63,6 +92,58 @@ fn an_unsupported_loop_form_names_its_line_and_a_replacement() {
     );
     assert_eq!(d.line, 6);
     assert_eq!(d.message, "use const or let instead of var");
+}
+
+/// The compiler recommends this loop in place of `for … in`.
+#[test]
+fn the_names_of_a_record_replace_a_loop_over_its_properties() {
+    let types = "type Rec = { a: number; b?: number }; function list(record: Rec): string { let t = ''; for (const key of Object.keys(record)) t += key; return t; }";
+    for record in ["constant", "event.record", "s.record"] {
+        let source = format!(
+            "import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ record: Rec; out: Default<string, ''> }}; {types}
+const run = handler<{{ record: Rec }}, State>((event, s) => {{
+const constant: Rec = {{ a: 1 }};
+for (const key of Object.keys({record})) s.out += key;
+s.out += list({record});
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), names: list(s.record) }}));"
+        );
+        accepted(&request(&source));
+    }
+    let d = refused(
+        &request(
+            "import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+interface Item { name: string }
+type State = { items: Item[]; out: Default<string, ''> };
+const run = handler<void, State>((_, s) => { for (const item of s.items) {
+for (const key of Object.keys(item)) s.out += key; } });
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));",
+        ),
+        "PLAN-61",
+    );
+    assert_eq!(d.line, 5, "{d:?}");
+    assert!(d.message.contains("Copy the fields of a row"), "{d:?}");
+}
+
+/// Whether an optional field has a value is part of the record.
+#[test]
+fn the_names_of_a_secret_record_are_secret() {
+    let source = |to: &str, record: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Rec = {{ a: number; b?: number }}; type State = {{ secret: Confidential<Rec, Alice>; visible: Rec; open: number; hidden: Confidential<number, Alice> }};
+const run = handler<void, State>((_, s) => {{
+s.{to} = Object.keys(s.{record}).length; }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"#
+        ))
+    };
+    let d = refused(&source("open", "secret"), "D18");
+    assert_eq!(d.line, 5, "{d:?}");
+    assert!(d.message.contains("reads secret"), "{d:?}");
+    accepted(&source("open", "visible"));
+    accepted(&source("hidden", "secret"));
 }
 
 #[test]
@@ -171,6 +252,31 @@ fn a_write_before_the_jump_depends_on_the_passes_before_it() {
     }
 }
 
+/// The record of a write in a child names what the parent bound to the input
+/// that an earlier pass read.
+#[test]
+fn a_childs_write_has_the_reads_its_parent_bound_to_an_earlier_pass() {
+    for jump in ["break", "return"] {
+        let source = format!(
+            r#"import {{UI, handler, pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type State = {{ secret: number; visible: Default<number, 0> }};
+type Parent = {{ secret: Confidential<number, Alice>; visible: Default<number, 0> }};
+const save = handler<void, State>((_, s) => {{ for (;;) {{ s.visible = 1; if (s.secret > 0) {jump}; }} }});
+export const Button = pattern((s: PatternState<State>) => ({{ [UI]: <button onClick={{save(s)}}>Save</button> }}));
+export default pattern((s: PatternState<Parent>) => ({{ [UI]: <Button visible={{s.visible}} secret={{s.secret}} /> }}));"#
+        );
+        let (compiled, _) = linked(&request(&source));
+        let mut flows = compiled.links.iter().flat_map(|child| &child.flows);
+        let write = flows.find(|f| f.sink == "write to visible").unwrap();
+        let mut reads = write.branch.iter().filter(|read| read.read == "secret");
+        let lines: Vec<_> = reads.by_ref().map(|read| read.location.as_str()).collect();
+        assert_eq!(lines.len(), 2, "{jump} {lines:?}");
+        assert!(lines[0].starts_with("main.tsx:5:"), "{lines:?}");
+        assert!(lines[1].starts_with("main.tsx:7:"), "{lines:?}");
+    }
+}
+
 /// Each body runs for a row of the collection that it can remove.
 #[test]
 fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
@@ -212,5 +318,211 @@ fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
         let d = refused(&removal("", &each(body)), "LANG-44");
         assert_eq!(d.line, line, "{body} {d:?}");
         assert!(d.message.contains(message), "{body} {d:?}");
+    }
+}
+
+/// A pattern with the outputs `total` for alice and `open` for bob.
+fn view(helpers: &str, total: &str, open: &str) -> CompileRequest {
+    request(&format!(
+        r#"import {{pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Bob = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "bob" }}];
+type State = {{ secret: Confidential<number, Alice>; visible: Confidential<number, Bob> }};
+type Out = {{ total: Confidential<number, Alice>; open: Confidential<number, Bob> }}; {helpers}
+export default pattern<State, Out>((s: PatternState<State>) => {{
+const total = {total};
+return {{ total,
+open: {open} }}; }});"#
+    ))
+}
+
+/// The body of a function whose number `limit` decides how its loop ends.
+const LIMITED: [&str; 7] = [
+    "let n = 0; while (true) { if (limit > n) break; n++; } return 0;",
+    "let n = 0; do { if (limit > n) break; n++; } while (n < 3); return 0;",
+    "let n = 0; do { n++; } while (n < limit); return 0;",
+    "let n = 0; for (let i = 0; i < 3; i++) { if (i > limit) continue; n = 1; } return n;",
+    "for (const x of [1, 2]) { if (x > limit) break; } return 0;",
+    "for (const x of [1, 2]) { if (x > limit) return 1; } return 0;",
+    "const a: number[] = []; do { a.push(1); } while (a.length < limit); return a.length;",
+];
+
+fn open_reads(request: &CompileRequest) -> Vec<String> {
+    let (compiled, _) = accepted(request);
+    let open = compiled.flows.iter().find(|f| f.sink == "output open");
+    let open = open.expect("the flow of the output");
+    assert_eq!(open.decision, flow::Decision::Allowed);
+    let reads = open.value.iter().chain(&open.branch);
+    let mut reads: Vec<_> = reads.map(|read| read.read.clone()).collect();
+    reads.dedup();
+    reads
+}
+
+#[test]
+fn a_loop_in_a_function_decides_only_the_outputs_that_use_its_result() {
+    for body in LIMITED {
+        let helpers = format!("function f(limit: number): number {{ {body} }}");
+        assert_eq!(
+            open_reads(&view(&helpers, "f(s.secret)", "s.visible")),
+            ["visible"],
+            "{body}"
+        );
+    }
+    let sum = "function sum(limit: number): number { let t = 0; for (const x of [limit]) t += x; return t; }";
+    for total in ["sum(s.secret)", "sum(s.secret) + sum(1)"] {
+        let reads = open_reads(&view(sum, total, "s.visible"));
+        assert_eq!(reads, ["visible"], "{total}");
+    }
+}
+
+#[test]
+fn an_output_depends_on_the_jumps_in_the_functions_it_calls() {
+    let uses = [
+        "f(ARG)",
+        "s.visible > 1 ? f(ARG) : 0",
+        "s.visible > 1 && f(ARG) > 0 ? 1 : 0",
+        "[1, 2].reduce((a, b) => a + f(ARG), 0)",
+        "[1, 2].find((x) => f(ARG) > x) ?? 0",
+        "[1, 2].map((x) => x + f(ARG)).at(0) ?? 0",
+        "[1, 2].some((x) => f(ARG) > x) ? 1 : 0",
+        // The function that calls `f` uses its result, or runs on after it.
+        "inArm(ARG, s.visible)",
+        "inLoop(ARG, s.visible)",
+        "inCallback(ARG, s.visible)",
+        "unused(ARG, s.visible)",
+    ];
+    for body in LIMITED {
+        let helpers = format!(
+            "function f(limit: number): number {{ {body} }} \
+             function inArm(limit: number, n: number): number {{ return n > 1 ? f(limit) : 0; }} \
+             function inLoop(limit: number, n: number): number {{ for (const x of [1, 2]) {{ if (f(limit) > x) break; }} return n; }} \
+             function inCallback(limit: number, n: number): number {{ return [n].map((x) => f(limit) + x).at(0) ?? 0; }} \
+             function unused(limit: number, n: number): number {{ const m = f(limit); return n; }}"
+        );
+        for site in uses {
+            let open = |argument: &str| view(&helpers, "0", &site.replace("ARG", argument));
+            let d = refused(&open("s.secret"), "D18");
+            assert_eq!(d.line, 9, "{body} {site} {d:?}");
+            assert!(d.message.contains("value reads secret"), "{body} {d:?}");
+            assert_eq!(open_reads(&open("s.visible")), ["visible"], "{body} {site}");
+        }
+    }
+}
+
+#[test]
+fn an_output_depends_on_the_loops_in_its_callbacks() {
+    for looped in [
+        "let n = 0; while (true) { if (limit > n) break; n++; }",
+        "let n = 0; do { n++; } while (n < limit);",
+        "for (const y of [1, 2]) { if (y > limit) break; }",
+    ] {
+        for result in [
+            format!("return [1, 2].map((x) => {{ {looped} return x; }}).length;"),
+            format!("return [1, 2].flatMap((x) => {{ {looped} return [x]; }}).at(0) ?? 0;"),
+            format!("return [1, 2].filter((x) => {{ {looped} return x > 1; }}).length;"),
+            format!("return [1, 2].find((x) => {{ {looped} return x > 1; }}) ?? 0;"),
+            format!("return [1, 2].reduce((a, x) => {{ {looped} return a + x; }}, 0);"),
+            format!(
+                "return [2, 1].toSorted((a, b) => {{ {looped_a} return a - b; }}).at(0) ?? 0;",
+                looped_a = looped.replace("limit", "a")
+            ),
+            format!("let t = 0; [1, 2].forEach((x) => {{ t += x; {looped} }}); return t;"),
+        ] {
+            let captured = !result.contains("toSorted");
+            let helpers = format!("function g(limit: number): number {{ {result} }}");
+            if captured {
+                let d = refused(&view(&helpers, "0", "g(s.secret)"), "D18");
+                assert!(d.message.contains("value reads secret"), "{result} {d:?}");
+            }
+            let reads = open_reads(&view(&helpers, "g(s.secret)", "g(s.visible)"));
+            assert_eq!(reads.is_empty(), !captured, "{result} {reads:?}");
+        }
+    }
+    // The callback of a view can have a loop that changes no local variable.
+    let open = |limit: &str| {
+        let site = format!(
+            "[1].map((x) => {{ for (const y of [1, 2]) {{ if (y > {limit}) break; }} return x; }}).at(0) ?? 0"
+        );
+        view("", "0", &site)
+    };
+    let d = refused(&open("s.secret"), "D18");
+    assert!(d.message.contains("value reads secret"), "{d:?}");
+    assert_eq!(open_reads(&open("s.visible")), ["visible"]);
+}
+
+#[test]
+fn a_loop_over_a_live_instance_decides_only_the_outputs_that_use_it() {
+    let source = |total: &str, open: &str| {
+        request(&format!(
+            r#"import {{pattern, type Confidential, type InstanceRef, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Bob = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "bob" }}];
+type Row = {{ n: number }};
+type Board = InstanceRef<{{ hidden: Confidential<Row[], Alice>; items: Row[] }}>;
+type State = {{ board: Board; visible: Confidential<number, Bob> }};
+type Out = {{ total: Confidential<number, Alice>; open: Confidential<number, Bob> }};
+function first(rows: readonly Row[]): number {{ for (const row of rows) {{ if (row.n > 1) return 1; }} return 0; }}
+function count(rows: readonly Row[]): number {{ let n = 0; while (true) {{ if (n >= rows.length) break; n++; }} return 0; }}
+export default pattern<State, Out>((s: PatternState<State>) => {{
+const total = {total};
+return {{ total,
+open: {open} }}; }});"#
+        ))
+    };
+    for call in [
+        "first(ROWS)",
+        "count(ROWS)",
+        "ROWS.map((row) => { for (const n of [1, 2]) { if (n > row.n) break; } return 1; }).length",
+    ] {
+        for rows in ["s.board.hidden", "s.board.hidden.slice(0, 3)"] {
+            let total = call.replace("ROWS", rows);
+            assert_eq!(open_reads(&source(&total, "s.visible")), ["visible"]);
+        }
+        for open in [call.to_owned(), format!("s.visible > 1 ? {call} : 0")] {
+            let hidden = open.replace("ROWS", "s.board.hidden");
+            let d = refused(&source("0", &hidden), "D18");
+            assert!(d.message.contains("value reads hidden"), "{hidden} {d:?}");
+            // The label of these rows is known when the view runs.
+            for rows in ["s.board.items", "s.board.items.slice(0, 3)"] {
+                let (compiled, _) = accepted(&source("0", &open.replace("ROWS", rows)));
+                let mut flows = compiled.flows.iter();
+                let flow = flows.find(|f| f.sink == "output open").unwrap();
+                assert_eq!(flow.decision, flow::Decision::DecidedAtRunTime, "{open}");
+                assert!(flow.value.iter().any(|read| read.read == "items"));
+            }
+        }
+    }
+}
+
+/// A test before a loop does not narrow a variable that the loop assigns.
+#[test]
+fn a_later_pass_does_not_keep_what_a_test_before_the_loop_showed() {
+    let source = |body: &str| {
+        let types =
+            "function maybe(n: number): string | undefined { return n > 0 ? 'a' : undefined; }";
+        let body = format!(
+            "let v = maybe(s.visible); let n = 0; if (v !== undefined) {{ {body} }} s.visible = n;"
+        );
+        handler_with(types, &body)
+    };
+    for body in [
+        "while (n < 3) { n += v.length; if (n === 2) v = undefined; }",
+        "while (v.length < 3) { n++; if (n === 2) v = undefined; }",
+        "do { n += v.length; if (n === 2) v = undefined; } while (n < 3);",
+        "do { n++; if (n === 2) v = undefined; } while (v.length < n);",
+        "for (;;) { n += v.length; if (n === 2) v = undefined; if (n > 2) break; }",
+        "for (;;) { n += v.length; if (n === 2) { v = undefined; continue; } if (n > 2) break; }",
+        "for (;; n += v.length) { if (n > 2) break; if (n === 2) v = undefined; }",
+        "for (const x of [1, 2]) { n += v.length; if (n === 2) v = undefined; }",
+    ] {
+        let d = refused(&source(body), "Type error");
+        assert!(d.message.contains("narrow the receiver"), "{body} {d:?}");
+        accepted(&source(&body.replace("v = undefined", "v = 'bb'")));
+        // A pass that assigns and leaves the loop has no later pass.
+        if body.contains("if (n === 2) v = undefined;") {
+            let last = "if (n === 2) { v = undefined; break; }";
+            let body = body.replace("if (n === 2) v = undefined;", last);
+            accepted(&source(&body));
+        }
     }
 }

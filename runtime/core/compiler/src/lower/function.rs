@@ -8,9 +8,6 @@ use crate::{limits::Budget, places::Sites};
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use std::{cell::Cell, rc::Rc};
 
-pub(super) const UNREACHABLE: &str =
-    "unreachable statement after `return`, `throw`, `break` or `continue`";
-
 #[derive(Clone)]
 pub(super) struct Value {
     pub id: ValueId,
@@ -107,6 +104,9 @@ pub(super) struct Frame {
     /// What the earlier passes of the loops around this block added to `branch`.
     pub(super) earlier: Trace,
     pub pure: bool,
+    /// The frame belongs to a function that runs each of its statements in
+    /// turn. A view computes an output from the instructions that it needs.
+    pub(super) in_turn: bool,
     pub returns: Option<TypeId>,
     pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
@@ -128,6 +128,9 @@ pub(super) struct Frame {
     pub(super) rows: RowUses,
     pub ready: Set<InputId>,
 }
+
+pub(super) const UNREACHABLE: &str =
+    "unreachable statement after `return`, `throw`, `break` or `continue`";
 
 /// The blocks that `break` and `continue` leave, each named by the length of
 /// its path. A block without the target refuses the statement.
@@ -163,6 +166,7 @@ impl Frame {
             id,
             block,
             pure,
+            in_turn: !pure,
             returns: None,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
@@ -2014,6 +2018,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             pure: f.pure,
+            in_turn: f.in_turn,
             returns: f.returns,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
@@ -2641,6 +2646,7 @@ impl<'a> Lower<'a, '_> {
         }
         let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
         let mut inner = self.frame(&key.0, f.pure);
+        inner.in_turn = true;
         inner.branch = f.branch.clone();
         inner.earlier = f.earlier.clone();
         inner.calls = f.calls.clone();
@@ -2795,7 +2801,17 @@ impl<'a> Lower<'a, '_> {
         {
             view::prune(&mut arguments, &ids);
         }
-        f.branch.extend(inner.branch.clone());
+        // The result exists only where the jumps in the helper let it return.
+        let decided = inner.branch.difference(&f.branch).cloned().collect();
+        if inner.pure
+            && let Some(value) = &mut result
+        {
+            value.trace = flow::control(&value.trace, &decided);
+        }
+        // Statements that run after the call depend on its return as well.
+        if f.in_turn || result.is_none() {
+            f.branch.extend(decided);
+        }
         let ty = result
             .as_ref()
             .map(|v| v.ty)

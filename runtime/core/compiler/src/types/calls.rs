@@ -446,7 +446,7 @@ impl<'a> Checker<'a, '_> {
             self.require(&r, &t, e.span())?
         }
         let write = write.unwrap_or((w, e.span()));
-        Ok(((*r).clone(), (w != Effect::Pure).then_some(write)))
+        Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
@@ -525,7 +525,7 @@ impl<'a> Checker<'a, '_> {
                 .calls
                 .get(&(self.file.clone(), site.start, site.end))
         else {
-            if effect != Effect::State {
+            if !effect.has(Effect::STATE) {
                 return local();
             }
             return self.error(
@@ -546,7 +546,7 @@ impl<'a> Checker<'a, '_> {
                 site,
                 "A view or derived expression cannot invoke a verb. Call it from a handler.",
             ),
-            _ if effect != Effect::State => local(),
+            _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
                 "A view or derived value cannot call a function that writes state. \
@@ -1106,7 +1106,7 @@ impl<'a> Checker<'a, '_> {
         if writes {
             let effect = match (obj, call.callee.as_member_expression()) {
                 (T::Array(_, Mode::Mutable), Some(m)) => self.changed_array(m.object()),
-                _ => Effect::State,
+                _ => Effect::STATE,
             };
             self.change(effect, s)
         }
@@ -1296,7 +1296,7 @@ impl<'a> Checker<'a, '_> {
                         self.for_each = prior;
                         let (t, write) = callback?;
                         if let Some((effect, site)) = write {
-                            if effect == Effect::State {
+                            if effect.has(Effect::STATE) {
                                 self.facts
                                     .writes
                                     .insert((self.file.clone(), x.span().start));

@@ -340,3 +340,27 @@ fn an_earlier_return_gives_away_its_array_before_a_final_error() {
     let body = "const all = f(text); all.push(2); for (const n of all) log += digit(n);";
     check_with(helper, body, ["12"; 3]);
 }
+
+#[test]
+fn a_matching_case_skips_the_tests_after_it() {
+    let late = "function late(text: string, value: string): string {
+        if (text === 'a') throw new Error('late');
+        return value;
+    }";
+    for (body, expected) in [
+        (
+            "switch (text) { case 'a': case late(text, 'b'): log += '1'; break; default: log += 'd'; }",
+            ["1", "1", "d"],
+        ),
+        (
+            "switch (text) { case 'a': log += '1'; break; case late(text, 'b'): log += '2'; break; default: log += 'd'; }",
+            ["1", "2", "d"],
+        ),
+        (
+            "switch (text) { default: case 'a': case late(text, 'b'): log += '1'; break; case late(text, 'c'): log += '3'; }",
+            ["1", "1", "3"],
+        ),
+    ] {
+        check_with(late, body, expected);
+    }
+}

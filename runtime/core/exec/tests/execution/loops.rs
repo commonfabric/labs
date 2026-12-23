@@ -260,3 +260,33 @@ fn an_endless_loop_stops_when_the_fuel_is_used() {
         }
     }
 }
+
+#[test]
+fn a_loop_visits_the_names_of_a_record() {
+    for (body, expected) in [
+        (
+            "for (const key of Object.keys({ b: 1, a: 2 })) log += key;",
+            "ab",
+        ),
+        (
+            "const record: { a: number; b: string } = { a: 1, b: text }; for (const key of Object.keys(record)) { if (key === 'b') continue; log += key; }",
+            "a",
+        ),
+        // A field without a value contributes no name.
+        (
+            "const record: { a?: number; b?: number; c: number } = { b: 1, c: 2 }; for (const key of Object.keys(record)) log += key;",
+            "bc",
+        ),
+        // Array indexes come first, in the order of the numbers.
+        (
+            "const record = { b: 1, '10': 1, '9': 1, '09': 1 }; for (const key of Object.keys(record)) log += key + ' ';",
+            "9 10 09 b ",
+        ),
+        (
+            "const keys = Object.keys({ a: 1, b: 2 }); keys.push('c'); for (const key of keys) log += key; log += digit(Object.keys({ a: 1 }).length);",
+            "abc1",
+        ),
+    ] {
+        check(body, expected);
+    }
+}
