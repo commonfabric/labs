@@ -108,6 +108,16 @@ when the reader has no access to it or the provider fails. For example,
 rest of the page. Without the test, the whole page is unavailable to that
 reader.
 
+A handler can read a member too, for example with
+`state.total = state.board.count`. It reads with the access of the person who
+sent the event and gets the value at that moment, so the stored copy does not
+follow later changes. The event is refused when that person cannot read the
+member, or when the board is on another server. A handler that only stores or
+passes the reference does not need that access. When the board is in another
+space on the same server, the handler can use the value, but the runtime
+refuses to store it in a field that everyone in the handler's own space can
+read.
+
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,

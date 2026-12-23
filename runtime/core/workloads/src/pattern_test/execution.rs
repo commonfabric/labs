@@ -105,6 +105,24 @@ pub(super) struct Snapshot {
     partition: u32,
     pub(super) browser: client::BrowserSession,
     pub(super) policy: client::BrowserPolicy,
+    /// The readable members of the instances that the state fields name. A
+    /// handler has a state input for each member that it reads.
+    members: Map<InputId, Datum>,
+}
+
+impl Snapshot {
+    /// Returns the value of a handler's state input.
+    pub(super) fn state_input(
+        &self,
+        eval: &Evaluator<'_>,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> std::result::Result<Datum, Refusal> {
+        match self.members.get(&id) {
+            Some(member) => Ok(member.clone()),
+            None => eval.input(id, labels),
+        }
+    }
 }
 
 /// Each hop uses the clearances of the actor reading the export.
@@ -499,9 +517,10 @@ impl Runner<'_> {
                     && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
                         *value.value
                 {
-                    reader
+                    let members = reader
                         .input_arguments(name, id, interface, &mut snap.world)
                         .map_err(debug)?;
+                    snap.members.extend(members);
                 }
             }
         }
@@ -743,6 +762,7 @@ impl Runner<'_> {
             partition: partition_id,
             browser,
             policy,
+            members: Default::default(),
         };
         if snapshot
             .policy
@@ -1586,7 +1606,14 @@ impl Runner<'_> {
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
-            args.push(eval.input(input, &mut self.labels).map_err(debug)?);
+            match snap.state_input(&eval, input, &mut self.labels) {
+                Ok(value) => args.push(value),
+                // VIEW-84: a handler does not run without one of its inputs.
+                Err(refusal) => {
+                    self.store.0.admission_mut().release(&admission);
+                    return Ok(refused(refusal.into()));
+                }
+            }
         }
         let mut cause = None;
         let mut returned = None;
