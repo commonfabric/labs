@@ -252,7 +252,7 @@ impl<'a> Lower<'a, '_> {
 
     /// Reads a text that is always present, although the type of the operation
     /// library's result does not say so.
-    fn certain_text(&mut self, f: &mut Frame, text: Value) -> Result<Value> {
+    pub(super) fn certain_text(&mut self, f: &mut Frame, text: Value) -> Result<Value> {
         let string = self.ty(TypeDef::String);
         let present = f.push(
             self.ty(TypeDef::Bool),

@@ -590,6 +590,11 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'function probe(n: number) { return "a".match(/(a)/)?.[n]; }',
   ),
   "power operator": expression("[2 ** 10, 2 ** -1]", [1024, 0.5]),
+  "bigint arithmetic": expression(
+    "[2n ** 40n + 3n - 1n, 7n * 5n / 2n, -7n % 4n, 1n << 3n, -16n >> 2n, -value]",
+    [1099511627778n, 17n, -3n, 8n, -4n, -5n],
+    "const value = 5n;",
+  ),
   "numbers from text": expression(
     '[Number.parseInt("12px", 10), Number.parseFloat("2.5em"), (255).toString(16)]',
     [12, 2.5, "ff"],

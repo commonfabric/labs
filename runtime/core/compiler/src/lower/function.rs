@@ -1525,6 +1525,9 @@ impl<'a> Lower<'a, '_> {
                     "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Number => {
                         Operation::NumberNegate { value: v.id }
                     }
+                    "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Int => {
+                        Operation::IntNegate { value: v.id }
+                    }
                     _ => return Err(f.fail("unsupported unary operation")),
                 };
                 Ok(f.push(v.ty, operation, v.trace))
@@ -2267,6 +2270,15 @@ impl<'a> Lower<'a, '_> {
         self.fresh_array(f, result)
     }
 
+    /// The value that `++` and `--` add to or take from a value of type `ty`.
+    fn one(&mut self, f: &mut Frame, ty: TypeId) -> Value {
+        if self.plan.types[ty.0 as usize] == TypeDef::Int {
+            return self.literal(f, TypeDef::Int, Literal::Int { value: 1 });
+        }
+        let value = Number::new(1.);
+        self.literal(f, TypeDef::Number, Literal::Number { value })
+    }
+
     pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
         if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Optional { .. })
             || matches!(self.plan.types[b.ty.0 as usize], TypeDef::Optional { .. })
@@ -2328,11 +2340,36 @@ impl<'a> Lower<'a, '_> {
         if a.ty != b.ty {
             return Err(f.fail("mixed numeric operands"));
         }
-        if let Some(op) = arithmetic {
-            if self.plan.types[a.ty.0 as usize] != TypeDef::Number {
+        let number = match self.plan.types[a.ty.0 as usize] {
+            TypeDef::Number => true,
+            TypeDef::Int => false,
+            _ if arithmetic.is_some() || matches!(op, "**" | "<<" | ">>") => {
                 return Err(f.fail("use number arithmetic"));
             }
-            return Ok(f.push(a.ty, Operation::NumberArithmetic { op, left, right }, trace));
+            _ => false,
+        };
+        if let Some(op) = arithmetic {
+            let operation = if number {
+                Operation::NumberArithmetic { op, left, right }
+            } else {
+                Operation::IntArithmetic { op, left, right }
+            };
+            return Ok(f.push(a.ty, operation, trace));
+        }
+        let library = match op {
+            "**" if number => Some(Op::MathPower),
+            "**" => Some(Op::IntPower),
+            "<<" if !number => Some(Op::IntShiftLeft),
+            ">>" if !number => Some(Op::IntShiftRight),
+            _ => None,
+        };
+        if let Some(op) = library {
+            let operation = Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: vec![left, right],
+                regex: None,
+            };
+            return Ok(f.push(a.ty, operation, trace));
         }
         let op = match op {
             "===" => Comparison::Equal,
@@ -3185,13 +3222,7 @@ impl<'a> Lower<'a, '_> {
             let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace.clone());
             let rhs = match rhs {
                 Some(e) => self.expr(f, e)?,
-                None => self.literal(
-                    f,
-                    TypeDef::Number,
-                    Literal::Number {
-                        value: Number::new(1.),
-                    },
-                ),
+                None => self.one(f, lhs.ty),
             };
             let op = match op {
                 "++" => "+",
@@ -3257,13 +3288,7 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("update a bound state field"));
                 }
                 let old = self.read(f, name, u.span)?;
-                let one = self.literal(
-                    f,
-                    TypeDef::Number,
-                    Literal::Number {
-                        value: Number::new(1.),
-                    },
-                );
+                let one = self.one(f, old.ty);
                 let v = self.binary(
                     f,
                     old,
