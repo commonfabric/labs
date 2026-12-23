@@ -245,6 +245,28 @@ fn an_expression_with_two_known_outcomes_gets_a_notice() {
 }
 
 #[test]
+fn handlers_that_share_a_callback_get_one_notice() {
+    let mut req = request("s.visible=s.gate ? s.secret : 1;");
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source
+        .replace(
+            "const copy=handler<{flag:boolean},State>((event,s)=>{",
+            "function run(event:{flag:boolean},s:State){",
+        )
+        .replace(
+            "});\nexport",
+            "}\nconst copy=handler<{flag:boolean},State>(run);\nconst again=handler<{flag:boolean},State>(run);\nexport",
+        )
+        .replace("({copy:copy(s)})", "({copy:copy(s),again:again(s)})");
+    // A build refuses a callback that is not written in place.
+    let CompileResponse::Analyzed { diagnostics, .. } = check_types(&req) else {
+        panic!("expected a successful check");
+    };
+    let rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    assert_eq!(rules, ["D18"]);
+}
+
+#[test]
 fn completed_batches_include_late_reads_and_abandoned_writes() {
     let r = report(
         "s.visible=1; if(s.gate){if(read(s)>0){throw new Error('stop');}return;} s.visible=2;",

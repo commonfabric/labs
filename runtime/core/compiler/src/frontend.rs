@@ -997,6 +997,9 @@ pub(crate) fn analyze_with(
         for handler in &handlers {
             diagnostics.extend(handler.diagnostics.iter().cloned());
         }
+        // Handlers that share a callback repeat its diagnostics.
+        let mut seen = BTreeSet::new();
+        diagnostics.retain(|d| seen.insert(d.clone()));
         diagnostics.sort_by_key(|d| d.severity == crate::Severity::Notice);
         if stage == crate::Stage::Emit {
             match crate::lower::compile(graph, types, owners, &handlers) {
