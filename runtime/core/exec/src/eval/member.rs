@@ -274,13 +274,16 @@ fn has_optional_fields(types: &[TypeDef], root: TypeId) -> bool {
     false
 }
 
+/// A shared value and its changed form. Keeping the value here prevents
+/// another one from taking its address.
+type Shared = (Rc<Value>, Option<Datum>);
+
 struct Bare<'a> {
     types: &'a [TypeDef],
     labels: &'a mut LabelDictionary,
     /// The results for values that several places share. A few nested records
-    /// can hold one value at exponentially many places. Each entry keeps its
-    /// source, so that no other value takes the same address.
-    shared: BTreeMap<(TypeId, *const Value), (Rc<Value>, Option<Datum>)>,
+    /// can hold one value at exponentially many places.
+    shared: BTreeMap<(TypeId, *const Value), Shared>,
 }
 
 impl<'a> Bare<'a> {
