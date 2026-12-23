@@ -2587,6 +2587,7 @@ impl<'a> Lower<'a, '_> {
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
+                    let path = schema::output_path(Some(&self.lock), &path, role);
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
                 if field.attributes.iter().any(|(role, _)| {

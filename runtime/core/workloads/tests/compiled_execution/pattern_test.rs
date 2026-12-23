@@ -636,7 +636,7 @@ export const check=test("clock",t=>{
  const a=t.owner("ada");
  const p=P({});
  return [
-  a.sends(p.mark),a.sees(p.whole,true),a.sees(p.begun,true),a.sees(p.ended,false),
+  a.sends(p.mark,undefined),a.sees(p.whole,true),a.sees(p.begun,true),a.sees(p.ended,false),
   wait(900000),a.sees(p.whole,true),a.sees(p.begun,false),a.sees(p.ended,true),
   a.sees(p.nextHour,false),
   wait(2700000),a.sees(p.nextHour,true),

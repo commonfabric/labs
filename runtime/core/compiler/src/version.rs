@@ -15,6 +15,7 @@ const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
+    "A private field can be exported under its own name.",
     "A derived value can read the start of a period with `time`.",
     "A function in a pattern body takes only the context values that it uses.",
 ];
