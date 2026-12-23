@@ -1596,7 +1596,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   authoring module (LANG-91, LANG-92). The first value of a `let` with a
   written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
-  the block has the narrowing of the other branch. What is narrowed is a
+  the block has the narrowing of the other branch. Where a test leaves no
+  case, as in the last `else` of a chain over every case, the code never
+  runs and the tested value has its declared type there. The records around
+  the value stay narrowed, unless only their declared types give it another
+  case. What is narrowed is a
   variable, a parameter, or a field read from one of these through constant
   property names. An assignment to the binding ends its narrowing, unless
   the assigned value has the narrowed type too. A function expression that
@@ -1733,7 +1737,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
-    value it is a fault, so the view that reads the value is unavailable. The
+    value it is a fault, so that value is unavailable (VIEW-79). The
     message gives the place in the value, the declared kind and the kind
     found, for example `JSON.parse at items[3].count: expected a number,
     found a string`. It lists at most 8 declared values and has at most 500

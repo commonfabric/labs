@@ -1991,6 +1991,7 @@ impl Shared {
                                 Field {
                                     value: Some(v?),
                                     wrapped: false,
+                                    reason: None,
                                     labels: vec![Default::default()],
                                     references: Default::default(),
                                 },
@@ -13129,8 +13130,13 @@ export const Form=pattern((s:PatternState<State>)=>({
 
     #[tokio::test]
     async fn a_failed_trigger_query_keeps_the_deferred_key_pinned_to_its_cause() -> HostResult<()> {
-        check_local_retry(LocalRetry::ExhaustFuel, Call::Once).await?;
         check_local_retry(LocalRetry::ExhaustFuel, Call::Agent).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_trigger_query_leaves_the_creators_event_to_the_next_commit() -> HostResult<()>
+    {
+        check_local_retry(LocalRetry::ExhaustFuel, Call::Once).await
     }
 
     #[tokio::test]
@@ -13355,7 +13361,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  })};
 });"#;
         let code = match personal {
-            true => code.replace("=once(", "=once<PerUser<void>>("),
+            true => code.replace("=once(", "=once<PerUser<boolean>>("),
             false => code.into(),
         };
         let space = RuleSpace::install(&directory, &creator, &code, |_| {}).await?;
@@ -13514,10 +13520,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// An event that waited sets its writer's own field, removes a row and
-    /// causes the event of another call, without the session that caused it.
-    /// The retry sends it also where the server stopped before it stored which
-    /// events the last attempt left. Returns whether its rule comes first.
+    /// An event that waited sets a field, removes a row and causes the event of
+    /// another call, without the session that caused it. The retry sends it also
+    /// where the server stopped before it stored which events the last attempt
+    /// left. Returns whether its rule comes first.
     async fn check_held_effects(name: &str, interrupted: bool) -> HostResult<bool> {
         use commonfabric_core_store::schema::Value;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -14108,7 +14114,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             lines.retain(|line| line.starts_with("Rule "));
             assert_eq!(lines.len(), reports, "{n} {name} {lines:?}");
             let report = |line: &String| {
-                line.starts_with("Rule left out rows of its list for a writer in ")
+                line.starts_with("Rule left out rows of its list for one principal in ")
                     && line.contains(" failed: for some rows, it ")
             };
             assert!(lines.iter().all(report), "{lines:?}");
@@ -14327,8 +14333,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     Ok(store.write(|w| w.upsert(unread, &row))?)
                 })?;
             }
-            // The second event is held. The server sends it later without a
-            // session of its writer.
+            // The second event is held. The server sends it later without the
+            // session that caused it.
             rows.push(rows_loaded(|| {
                 turn.slot.update(|mut live| {
                     let deadlines = &live.application.issue_deadlines;
@@ -14538,6 +14544,182 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Another member caused the events with a change in another space, and may
+    /// not read the instance that has the calls.
+    #[tokio::test]
+    async fn an_event_that_another_space_caused_needs_only_the_rights_of_the_creator()
+    -> HostResult<()> {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{labels::LabelStore, members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_c, delegate, _out_c) = connect_as(&host, AuthorityCase::Delegate, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &creator, code, |plan| {
+            let budget = &mut plan.rules.values_mut().next().unwrap().budget;
+            budget.effects = 1;
+            budget.interval_seconds = 1;
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        space.submit(shared, &mut turn, 1, &creator, "add")?;
+        space.edit(shared, &mut turn, |store| {
+            store.set_member(
+                Subject::Principal(member.session.principal),
+                Some(Role::Writer),
+            )?;
+            let user = crate::auth::did(&creator.session.principal.0);
+            let label = commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(user)]],
+                integrity: vec![],
+            };
+            let shape = commonfabric_core_kernel::FactoredLabel::try_from(label)?;
+            let class =
+                LabelStore::open(store)?.write(store, |tx| tx.intern_class_shape(&shape))?;
+            let instance = commonfabric_core_ir::identity::Id::from_bytes(space.instance);
+            Ok(store.write(|w| w.label_instance(instance, class))?)
+        })?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
+        let relation = space.key(space.plan.rules.keys().next().unwrap().0);
+        let markers = |turn: &Turn| {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            store.read(|s| s.scan_relation(relation))
+        };
+        assert_eq!(markers(&turn)?.len(), 1);
+        // The first change keeps the two events that its allowance holds. A
+        // newer change in the other space does not take them from the creator.
+        for (n, (id, peer, current, held)) in (2..).zip([
+            (7, &member, true, 2),
+            (7, &member, false, 1),
+            (8, &delegate, true, 1),
+            (7, &member, false, 0),
+        ]) {
+            let cause = PendingRule {
+                id,
+                consumer: space.id,
+                cut: RuleCut {
+                    source: [9; 32],
+                    generation: 0,
+                    position: 1,
+                },
+                writer: RuleWriter::new(peer.session.principal, Some(peer)),
+            };
+            let mut retry = None;
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(start + n * 2_000);
+                let live = live.fire_space_issues(&cause, None, current, &shared.policy)?;
+                retry = live.1;
+                Ok(live.0)
+            })?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            assert_eq!(store.queued_issues(7)?.len(), held, "{n}");
+            assert_eq!(retry.is_some(), id == 7 && held > 0, "{n}");
+        }
+        let rows = markers(&turn)?;
+        assert_eq!(rows.len(), 4);
+        let actor = Value::Bytes(creator.session.principal.0.to_vec());
+        assert!(rows.iter().all(|row| row.fields[&7] == actor));
+        Ok(())
+    }
+
+    /// Two instances of one pattern in a space, made by two people. A sender's
+    /// change causes the event of a `once` call and starts no agent.
+    #[tokio::test]
+    async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
+        use commonfabric_core_ir::plan::RulePrincipal;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_c, sender, _out_c) = connect_as(&host, AuthorityCase::Direct, 6);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let mut own = [0; 32];
+        space.edit(shared, &mut turn, |store| {
+            for (peer, role) in [(&second, Role::Writer), (&sender, Role::Sender)] {
+                store.set_member(Subject::Principal(peer.session.principal), Some(role))?;
+            }
+            Ok(())
+        })?;
+        turn.slot.update(|mut live| {
+            let created = space.created as i64;
+            let place = Some((&[34; 32], live.position + 1));
+            let made = live.core.instantiate_event(
+                second.session,
+                space.plan.header.lineage,
+                &Default::default(),
+                false,
+                created,
+                place,
+            );
+            own = *made.unwrap().instance_id.as_bytes();
+            Ok(live)
+        })?;
+        let sent = |turn: &Turn, agent: bool| -> HostResult<Vec<Value>> {
+            let personal =
+                |rule: &RulePrincipal| commonfabric_core_exec::firing::personal(rule) == agent;
+            let mut rules = space.plan.rules.iter();
+            let (rule, _) = rules.find(|(_, r)| personal(&r.principal)).unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+            Ok(rows.iter().map(|row| row.fields[&7].clone()).collect())
+        };
+        for (n, instance, creator) in [(1, space.instance, &first), (2, own, &second)] {
+            let space = RuleSpace {
+                instance,
+                plan: space.plan.clone(),
+                lock: space.lock.clone(),
+                ..space
+            };
+            space.submit(shared, &mut turn, n, &sender, "add")?;
+            let actors = sent(&turn, false)?;
+            assert_eq!(actors.len(), n.into());
+            let creator = Value::Bytes(creator.session.principal.0.to_vec());
+            assert!(actors.contains(&creator), "{n}");
+            assert!(sent(&turn, true)?.is_empty(), "{n}");
+        }
+        Ok(())
+    }
+
     async fn check_local_retry(case: LocalRetry, call: Call) -> HostResult<()> {
         let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_store::{members::Subject, schema::Value};
@@ -14700,6 +14882,27 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let before = live.core.store().read(|s| s.scan_relation(markers))?;
             assert_eq!(before.len(), 1, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
+            if matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once)) {
+                // The other member's commit finds the held event and its own.
+                // One of the two waits for the next interval.
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(at + 2_000);
+                    let held = live.application.issue_deadlines.keys().copied();
+                    for ingress in held.collect::<Vec<_>>() {
+                        live = live
+                            .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                            .0;
+                    }
+                    Ok(live)
+                })?;
+                let live = turn.slot.live.as_ref().unwrap();
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 3);
+                assert!(rows.iter().any(|row| row.id == key[36..]));
+                let actor = Value::Bytes(creator.0.to_vec());
+                assert!(rows.iter().all(|row| row.fields[&7] == actor));
+                return Ok(());
+            }
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;
             assert_eq!(rows.len(), 2);
@@ -14708,10 +14911,33 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 // The second writer's commit finds both events. One of them
                 // uses up what the rule may send in this interval.
                 let error = Value::text(&"creator-lost-access".into());
-                assert_eq!(
-                    new.fields[&11],
-                    Value::Record([(0, error), (1, Value::Bool(false))].into())
-                );
+                let error = Value::Record([(0, error), (1, Value::Bool(false))].into());
+                assert_eq!(new.fields[&11], error);
+                // A member who joins later may read it too.
+                let labels = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
+                let label = labels.class_shape(new.field_labels[&11]).unwrap();
+                assert!(label.confidentiality().is_empty());
+                // With access again, the other member's commit sends an event
+                // that was not refused, and the refused one stays refused.
+                turn.slot.update(|mut live| {
+                    let mut store = live.core.into_store()?;
+                    store.set_member(Subject::Principal(creator), Some(Role::Writer))?;
+                    live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                    shared.policy.configure(&mut live.core);
+                    live.application.issue_time = Some(at + 2_000);
+                    Ok(live)
+                })?;
+                submit(&mut turn, 4, &second, "y")?;
+                let live = turn.slot.live.as_ref().unwrap();
+                let later = live.core.store().read(|s| s.scan_relation(markers))?;
+                let sent = later.iter().find(|m| rows.iter().all(|row| row.id != m.id));
+                let sent = sent.expect("The creator's event should have been sent");
+                let returned =
+                    Value::Record([(1, Value::Bool(false)), (2, Value::Bool(true))].into());
+                assert_eq!(sent.fields[&11], returned);
+                assert_eq!(sent.fields[&7], Value::Bytes(creator.0.to_vec()));
+                let refused = later.iter().find(|row| row.id == new.id).unwrap();
+                assert_eq!(refused.fields[&11], error);
                 return Ok(());
             }
             assert_ne!(new.id, key[36..]);
@@ -14818,8 +15044,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     )
                 )
             );
-            // Nothing states what the handler read, so only its writer may
-            // read the refusal.
+            // Nothing states what the handler read, so only the person it ran
+            // as may read the refusal.
             let labels = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
             let label = labels.class_shape(row.field_labels[&11]).unwrap();
             let user =
@@ -15986,11 +16212,9 @@ export const Work=pattern((s:PatternState<State>)=>{
                         }
                         Ok(attempts)
                     })?;
-                    // The last event records the refusal and runs no handler.
-                    assert_eq!(
-                        attempts,
-                        [(first.0, true), (second.0, false), (second.0, true)]
-                    );
+                    // The host refuses the second request before the commit, so
+                    // one event records the refusal and sends nothing.
+                    assert_eq!(attempts, [(first.0, true), (second.0, true)]);
                     assert_eq!(
                         live.core.store().read(|s| s.scan_relation(key))?[0].fields[&incoming],
                         Value::text(&"19".into())
@@ -16013,7 +16237,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 );
                 assert_eq!(pending[0].writer.actor, first);
                 // The rule waits for its budget. Another space's recovery
-                // must not start it again without its writer's session.
+                // must not start it again without the person's session.
                 drop(turn);
                 shared
                     .hold_fences

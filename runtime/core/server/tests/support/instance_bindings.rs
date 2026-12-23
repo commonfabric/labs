@@ -3096,6 +3096,316 @@ async fn an_oversized_list_is_unavailable_on_its_own() {
     server.stop().await;
 }
 
+// VIEW-79, VIEW-80. A row keeps its other fields when one of them failed. A
+// list of plain values with a failed element is unavailable as a whole, and so
+// is a selection that the failed value could decide.
+#[tokio::test]
+async fn a_list_from_another_instance_shows_which_part_of_it_failed() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const first=(text:string):string=>{ if(text==="")throw new Error("empty"); return text.slice(0,1); };
+export const Page=pattern((s:PatternState<{items:{title:string}[]}>)=>({
+    items:s.items.map(r=>({title:r.title,first:first(r.title)})),
+    marks:s.items.map(r=>first(r.title))
+}));
+"#;
+    let contract = "{items:{title:string,first:string}[],marks:string[]}";
+    let mut wrong = vec![];
+    let mut n = 1;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut cards = vec![];
+    for space in [near, middle] {
+        let leaf = pattern(&mut owner, space, source, next()).await;
+        let title = |title: &str| {
+            let Value::Array(one) = items(&leaf, title) else {
+                unreachable!()
+            };
+            one[0].clone()
+        };
+        let rows = Value::Array(vec![title("fig"), title("")]);
+        let made = instance(&mut owner, space, &leaf, next(), &[("items", rows)]).await;
+        cards.push(if space == near {
+            Value::Ref(made.1)
+        } else {
+            address(&server, made)
+        });
+    }
+    for (body, shown) in [
+        (
+            r#"<p>{isUnavailable(s.card.marks) ? "failed" : "ok"}</p>"#,
+            "failed",
+        ),
+        (
+            r#"<p>{isUnavailable(s.card.marks.slice(0,2)) ? "failed" : "ok"}</p>"#,
+            "failed",
+        ),
+        (r#"<p>{`${s.card.items.length} rows`}</p>"#, "2 rows"),
+        (
+            r#"<div>{s.card.items.map(r=><p>{isUnavailable(r.first) ? "no first" : r.first}</p>)}</div>"#,
+            "no first",
+        ),
+        (
+            r#"<div>{s.card.items.slice(0,2).map(r=><p>{isUnavailable(r.first) ? "no first" : r.first}</p>)}</div>"#,
+            "no first",
+        ),
+        (
+            r#"<p>{isUnavailable(s.card.items.filter(r=>r.first==="f").slice(0,2)) ? "undecided" : "ok"}</p>"#,
+            "undecided",
+        ),
+        (
+            r#"<p>{`${s.card.items.filter(r=>r.title==="fig").slice(0,2).length} match`}</p>"#,
+            "1 match",
+        ),
+    ] {
+        let lock = pattern(&mut owner, near, &page(contract, body), next()).await;
+        for card in &cards {
+            let inputs = [("card", card.clone())];
+            let app = instance(&mut owner, near, &lock, next(), &inputs).await;
+            let ServerMessage::First(first) = open(&server, 1, app, &lock).await else {
+                wrong.push((body, "refused"));
+                continue;
+            };
+            let table = [first.rows, first.dictionaries.identifiers].concat();
+            if !contains_value(&table, text(shown)) {
+                wrong.push((body, shown));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// VIEW-80. A list that a pattern makes from a failed list, or orders by a
+// failed row, fails for the same reason. The rest of its page stays.
+#[tokio::test]
+async fn a_list_made_from_a_failed_one_fails_alone() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const first=(text:string):string=>{ if(text==="")throw new Error("empty"); return text.slice(0,1); };
+export const Page=pattern((s:PatternState<{items:{title:string}[]}>)=>({
+    marks:s.items.map(r=>first(r.title))
+}));
+"#;
+    let between = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+const sized=(title:string):{title:string;size:number}=>{
+    if(title==="")throw new Error("empty");
+    return {title,size:title.length};
+};
+export const Page=pattern((s:PatternState<{card:InstanceRef<{marks:string[]}>;items:{title:string}[]}>)=>({
+    name:"named",
+    again:s.card.marks.map(mark=>({mark})),
+    top:s.items.map(r=>sized(r.title)).toSorted((a,b)=>a.size-b.size).slice(0,3)
+}));
+"#;
+    let contract = "{name:string,again:{mark:string}[],top:{title:string,size:number}[]}";
+    let leaf = pattern(&mut owner, near, source, 1).await;
+    let middle = pattern(&mut owner, near, between, 2).await;
+    let mut n = 2;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let rows = |lock: &PlanLock, titles: [&str; 2]| {
+        let one = |title| {
+            let Value::Array(one) = items(lock, title) else {
+                unreachable!()
+            };
+            one[0].clone()
+        };
+        Value::Array(titles.map(one).to_vec())
+    };
+    let mut wrong = vec![];
+    for (titles, failed) in [(["fig", "plum"], false), (["fig", ""], true)] {
+        let list = [("items", rows(&leaf, titles))];
+        let card = instance(&mut owner, near, &leaf, next(), &list).await;
+        let inputs = [
+            ("card", Value::Ref(card.1)),
+            ("items", rows(&middle, titles)),
+        ];
+        let made = instance(&mut owner, near, &middle, next(), &inputs).await;
+        for list in ["again", "top"] {
+            let guarded = format!(
+                r#"<p>{{`${{s.card.name}} ${{isUnavailable(s.card.{list}) ? "gone" : "there"}}`}}</p>"#
+            );
+            let bare = format!(
+                r#"<div><p>{{`${{s.card.name}} page`}}</p><p>{{s.card.{list}.length}}</p></div>"#
+            );
+            let answer = if failed { "named gone" } else { "named there" };
+            for (body, shown) in [(guarded, answer), (bare, "named page")] {
+                let page = pattern(&mut owner, near, &page(contract, &body), next()).await;
+                let inputs = [("card", Value::Ref(made.1))];
+                let app = instance(&mut owner, near, &page, next(), &inputs).await;
+                let ServerMessage::First(first) = open(&server, 1, app, &page).await else {
+                    wrong.push((body, "refused"));
+                    continue;
+                };
+                let table = [first.rows, first.dictionaries.identifiers].concat();
+                if !contains_value(&table, text(shown)) {
+                    wrong.push((body, shown));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// VIEW-84. A handler does not run on with a value of which one part failed.
+#[tokio::test]
+async fn a_handler_stops_at_a_failed_part_of_another_instance() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const good=(text:string):boolean=>{ if(text==="")throw new Error("empty"); return text!=="new"; };
+export const Page=pattern((s:PatternState<{title:string,text:string}>)=>({
+    title:s.title,
+    row:{title:s.title,phase:good(s.text)?"sent" as const:"draft" as const,paid:good(s.text),note:good(s.text)?"late":undefined},
+    rows:[{title:s.title,phase:good(s.text)?"sent" as const:"draft" as const}]
+}));
+"#;
+    let consumer = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Row={title:string;phase:"draft"|"sent";paid:boolean;note?:string};
+type Card={title:string;row:Row;rows:{title:string;phase:"draft"|"sent"}[]};
+type State={cards:{card:InstanceRef<Card>}[];log:Default<string,"none">};
+const phase=handler<{},State>((_,s)=>{for(const c of s.cards)if(c.card.row.phase!=="draft")s.log="phase";});
+const paid=handler<{},State>((_,s)=>{for(const c of s.cards)if(c.card.row.paid===false)s.log="paid";});
+const note=handler<{},State>((_,s)=>{for(const c of s.cards)if(c.card.row.note!==undefined)s.log="note";});
+const list=handler<{},State>((_,s)=>{for(const c of s.cards)for(const r of c.card.rows)if(r.phase!=="draft")s.log="list";});
+const title=handler<{},State>((_,s)=>{for(const c of s.cards)s.log=c.card.title;});
+export const Page=pattern((s:PatternState<State>)=>({
+    phase:phase(s),paid:paid(s),note:note(s),list:list(s),title:title(s),
+    [UI]:<p>{s.log}</p>
+}));
+"#;
+    let page = pattern(&mut owner, near, consumer, 1).await;
+    let mut n = 1;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut wrong = vec![];
+    let leaf = pattern(&mut owner, near, source, next()).await;
+    let relation = page.relations.active["entry#Page.cards"];
+    let field = page.fields[&relation].active["card"];
+    for content in ["new", "old", ""] {
+        let inputs = [("title", text("fig")), ("text", text(content))];
+        let made = instance(&mut owner, near, &leaf, next(), &inputs).await;
+        let card = Value::Record([(field, Value::Ref(made.1))].into());
+        let cards = Value::Array(vec![Some(card)]);
+        let app = instance(&mut owner, near, &page, next(), &[("cards", cards)]).await;
+        let mut writer = watch(&server, 1, app, &page, "none").await;
+        for name in ["phase", "paid", "note", "list", "title"] {
+            let event = unit_event(&mut writer, app, name, next()).await;
+            let reply = invoke(&mut writer, event).await;
+            let ran = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            if ran != (!content.is_empty() || name == "title") {
+                wrong.push((content, name, ran));
+            }
+        }
+        shows(open(&server, 1, app, &page).await, "fig");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    server.stop().await;
+}
+
+// VIEW-83. A reader who may not read what decided a value learns nothing from
+// whether the page opens.
+#[tokio::test]
+async fn a_refused_value_does_not_tell_what_led_to_it() {
+    let (_dir, server, mut owner, [near, middle, far]) = three_spaces().await;
+    let between = r#"
+import {myRole,pattern,type Confidential,type InstanceRef,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={team:Principal[];secret:Confidential<boolean,readonly [UserRole<"team">]>;card:InstanceRef<{title:string}>};
+export const Page=pattern((s:PatternState<State>)=>({
+    shown:s.secret?(myRole(s.card)==="owner"?"mine":"other"):"plain"
+}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{shown:string}>}>)=>({
+    [UI]:<div><b>open</b><p>{s.card.shown}</p></div>
+}));
+"#;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    // The second person may open every space except the one of this card.
+    commit(&mut owner, far, 230, SpaceVerb::Revoke(person(2))).await;
+    let lock = pattern(&mut owner, far, CARD, next()).await;
+    let card = instance(&mut owner, far, &lock, next(), &[("title", text("far"))]).await;
+    let card = address(&server, card);
+    let page = pattern(&mut owner, near, consumer, next()).await;
+    let mut wrong = vec![];
+    for space in [near, middle] {
+        let lock = pattern(&mut owner, space, between, next()).await;
+        let mut answers = vec![];
+        for secret in [true, false] {
+            let inputs = [
+                ("team", team(1)),
+                ("secret", Value::Bool(secret)),
+                ("card", card.clone()),
+            ];
+            let made = instance(&mut owner, space, &lock, next(), &inputs).await;
+            let card = if space == near {
+                Value::Ref(made.1)
+            } else {
+                address(&server, made)
+            };
+            let app = instance(&mut owner, near, &page, next(), &[("card", card)]).await;
+            let shown = if secret { "mine" } else { "plain" };
+            let ServerMessage::First(first) = open(&server, 1, app, &page).await else {
+                panic!("The owner may read all of it")
+            };
+            let table = [first.rows, first.dictionaries.identifiers].concat();
+            assert!(contains_value(&table, text(shown)));
+            answers.push(match open(&server, 2, app, &page).await {
+                ServerMessage::Refusal(refusal) => format!("{:?}", refusal.reason),
+                ServerMessage::First(_) => "opened".into(),
+                other => panic!("{other:?}"),
+            });
+        }
+        if answers[0] != answers[1] {
+            wrong.push((space == near, answers));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A role that is refused is not a failure. A page shows nothing for it, and
+    // a comparison with it is false.
+    for (body, shown) in [
+        ("{myRole(s.card)}", "open"),
+        (r#"{myRole(s.card)==="owner"?"mine":"other"}"#, "other"),
+    ] {
+        let page = r#"
+import {myRole,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    [UI]:<div><b>open</b><p>BODY</p></div>
+}));
+"#
+        .replace("BODY", body);
+        let page = pattern(&mut owner, near, &page, next()).await;
+        let app = instance(&mut owner, near, &page, next(), &[("card", card.clone())]).await;
+        let ServerMessage::First(first) = open(&server, 2, app, &page).await else {
+            panic!("{body}")
+        };
+        let shows = |shown| {
+            contains_value(&first.rows, text(shown))
+                || contains_value(&first.dictionaries.identifiers, text(shown))
+        };
+        assert!(shows(shown) || shown == "open", "{body}");
+        assert!(!shows("owner") && !shows("mine"), "{body}");
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn query_results_follow_both_declarations_through_a_spread() {
     let dir = tempfile::tempdir().unwrap();
@@ -3341,6 +3651,17 @@ async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
 
 #[tokio::test]
 async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
+    check_rule_over_an_instance_in_a_row(1).await;
+}
+
+#[tokio::test]
+async fn a_rule_reads_an_instance_in_a_row_as_a_creator_who_is_not_connected() {
+    check_rule_over_an_instance_in_a_row(2).await;
+}
+
+/// Person 1 creates both instances. `member` makes the changes that cause the
+/// event, after the sessions of person 1 have ended.
+async fn check_rule_over_an_instance_in_a_row(member: u8) {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -3370,10 +3691,15 @@ export const List = pattern((s:PatternState<State>)=>{
     let task = instance(&mut owner, space, &installed, 2, &[]).await;
     let installed = pattern(&mut owner, space, list, 3).await;
     let list = instance(&mut owner, space, &installed, 4, &[]).await;
+    if member != 1 {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 5, grant).await;
+    }
+    drop(owner);
     let mut client = Client::connect(
         &format!("ws://{}", server.addr),
         Arc::new(Credentials {
-            signer: key(1),
+            signer: key(member),
             chain: vec![],
             scope: None,
             deployment: Some(key(99).did().clone()),

@@ -19,7 +19,7 @@ fn only_bob() -> Label {
     }
 }
 
-/// Runs the pattern's only rule for the writer `alice`.
+/// Evaluates the pattern's only rule as `alice`.
 fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
     let verified = verify_plan(&tasks.plan).unwrap();
     let alice = session(&tasks.labels, "alice", 1);

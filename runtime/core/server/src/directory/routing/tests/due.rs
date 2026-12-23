@@ -133,7 +133,9 @@ impl Reminders {
     /// The people whose events have a marker, and whether each was refused.
     fn sent_by(&self) -> HostResult<Vec<(Vec<u8>, bool)>> {
         let store = Store::open(self.path())?;
-        let markers = self.space.key(self.space.plan.rules.keys().next().unwrap().0);
+        let markers = self
+            .space
+            .key(self.space.plan.rules.keys().next().unwrap().0);
         let rows = store.read(|s| s.scan_relation(markers))?;
         Ok(rows
             .iter()
