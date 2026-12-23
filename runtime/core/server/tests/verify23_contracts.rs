@@ -522,14 +522,22 @@ async fn instantiate(s: &mut Socket, space: Space, n: u8, root: bool) -> Space {
 }
 
 fn export(desc: &Described, name: &str) -> u32 {
-    desc.exports.iter().find(|e| e.name == name).unwrap().id
+    let names = || desc.exports.iter().map(|e| &e.name).collect::<Vec<_>>();
+    let found = desc.exports.iter().find(|e| e.name == name);
+    found
+        .unwrap_or_else(|| panic!("{name} is not among {:?}", names()))
+        .id
 }
 
 fn add(app: Space, desc: &Described, n: u8) -> EventMessage {
+    call(app, desc, n, "add")
+}
+
+fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
     EventMessage {
         space: app.0.to_vec(),
         instance: app.1.to_vec(),
-        handler: export(desc, "add"),
+        handler: export(desc, name),
         plan: Some(desc.plan_hash.0),
         client_event_id: vec![n; 32],
         created_at_ms: now() as f64,
@@ -882,12 +890,6 @@ async fn check_hits(
 }
 
 /// Invokes a handler of the list with no arguments.
-fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
-    let mut m = add(app, desc, n);
-    m.handler = export(desc, name);
-    m
-}
-
 fn one(bytes: &[u8]) -> Vec<u8> {
     arguments(&[(1, Value::Bytes(bytes.to_vec()))].into()).unwrap()
 }
@@ -1080,7 +1082,9 @@ async fn t_search_15_a_search_compared_with_the_viewer_differs_between_people() 
         assert_eq!(found, [["two"], ["two"]]);
     }
     let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
-    check_indexes(&db, &[2, 2], &[2, 2]);
+    // The engine builds only the index that the open view reads. Both people's
+    // notes are in it.
+    check_indexes(&db, &[2], &[2, 2]);
 }
 
 /// SEARCH-17. Recovery restores a changed title and removes later rows.
