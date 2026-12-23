@@ -159,23 +159,21 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+11. [x] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
     declared type, on the server and in the browser
     ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
-    faults on the first value that does not match, so one malformed item refuses
-    a whole page. Add a form that checks one item at a time and gives its value,
-    or the reason that it does not match.
+    faults on the first value that does not match. `decode` checks one item at a
+    time and gives its value, or the reason that it does not match
+    ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
     limit.
-13. [ ] **A response with its status and headers.** An author's `fetch` gives
-    the text of the response alone. The connector keeps six headers that never
-    reach the pattern, and drops the rest, among them `Link` and `Retry-After`.
-    Give the author the status and headers, following the standard `Response`
-    where it fits. The sink's binding lists the headers it may return, and a
-    request chooses among them. `Set-Cookie` and authentication headers cannot
-    be listed.
+13. [x] **A response with its status and headers.** An author's `fetch` gives
+    the status, the text and the headers of the response, following the standard
+    `Response` where it fits. The sink's binding lists the headers it may
+    return, and a request chooses among them. `Set-Cookie` and authentication
+    headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
 14. [ ] **Dates and time zones.** Parse the common written forms, convert
@@ -237,12 +235,15 @@ result on every target
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. Functions, local records and JSON can
-    hold a `null`. The compiler refuses a nullable field in an event, an output
-    or stored state, and the verifier refuses a stored null. Most JSON from
-    services holds nulls, such as `"closed_at": null`. Accept null in stored
-    fields, with the comparisons of LANG-98 in filters, joins, grouping,
-    distinct keys and indexes.
+    in a function, a record, an event, an output and a stored field. Most JSON
+    from services holds nulls, such as `"closed_at": null`. Filters, joins,
+    grouping and distinct values compare as LANG-98 states, and an index serves
+    a lookup by such a field in a handler (LANG-126). Three parts are left. The
+    keys of the query operators that group rows and remove duplicates do not
+    carry `null` yet (CORE-91), so a pattern does this in a function. The filter
+    of a view does not use an index for a field that can be `null` or absent,
+    which goes with step 17. A text above 512 bytes in a field that can be `null`
+    is also stored in its row and in each index, and not once as STORE-76 says.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.

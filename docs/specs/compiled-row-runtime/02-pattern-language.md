@@ -371,8 +371,9 @@ State is declared by TypeScript types, and by nothing else.
   `orders.find((o) => o.number === typed)`. The number is a field like any
   other, and uniqueness is kept by the handler that assigns it.
 - **LANG-21.** A value from outside, such as a fetched document, is decoded
-  against a declared type where it enters, or kept as an opaque value. An
-  opaque value holds no reference, and no query selects on its content.
+  against a declared type where it enters. An item of parsed JSON can have the
+  type `unknown` until `decode` checks it (LANG-142). It holds no reference,
+  and it is not stored, so no query selects on its content.
 - **LANG-22.** A reference into another space is typed by the row type or
   the exported interface it refers to. The consumer does not restate the
   provider's fields. A pattern's module does not change the declarations of
@@ -555,7 +556,8 @@ ends.
   a lookup by those values. The value can be a constant, the event or one
   of its fields, a variable, a destructured parameter, a field of a row,
   the caller's principal, or a reference to a row. The field can be
-  optional: a row without it does not match. The handler reads each value
+  optional: a row without it does not match. The field and the value can be
+  `null`, which matches only `null`. The handler reads each value
   once, before the lookup and also when the collection is empty. So a
   value that is read from a removed row fails the event, whatever the
   collection holds. The call is made on the collection itself, a field of
@@ -739,7 +741,8 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. No field, input,
+  children and binds no event handlers for that arm. A child whose value is
+  `null` or absent shows no text. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
@@ -1680,7 +1683,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
   `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
   Each is a finite set of strings, taken from the emoji data of the
-  execution profile's Unicode version (CORE-90), and a class that holds
+  build's Unicode version (CORE-90, CORE-113), and a class that holds
   strings matches the longest of them that matches at the position. A
   match is therefore still bounded as CORE-71 bounds it. A handler tests
   that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.
@@ -1725,6 +1728,33 @@ declarations. Compiling a pattern requires no TypeScript type check.
     One event can read 4,096 records with three short fields each with less
     than a third of its work, and 1,000 records with twenty fields each with
     about two thirds.
+- **LANG-142.** `decode<T>(item)` checks one item of parsed JSON. The item has
+  the type `unknown`, as in `const page: { items: unknown[] } =
+  JSON.parse(text)`. The result is `{ status: "fulfilled", value }` or
+  `{ status: "rejected", reason }`, the names that `Promise.allSettled` uses,
+  so one item that does not match leaves the others usable.
+  - `T` follows the rules for the declared type of `JSON.parse` (LANG-141), and
+    the reason is the message that `JSON.parse` would give. The place in it
+    starts at the item.
+  - Both the value and the reason carry the label of the item. A branch on
+    `status` depends on the item too.
+  - An array inside a value that `decode` or `JSON.parse` returns cannot be
+    changed. `value.slice()` gives a copy that `push` can change.
+  - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
+    write for it. A record's fields are in the order of their names, and `-0`
+    is `0`. `decode` and `JSON.stringify` are the operations that read it. It
+    cannot be compared, stored, sent or shown, except that a value which can be
+    absent is compared with `undefined`.
+  - Only `JSON.parse` and `decode` make a value of type `unknown`. No other
+    value converts to it, and it covers `null`, so a union does not contain it.
+    The compiler applies these rules. A plan gives such a value the type
+    `Opaque`, whose content no instruction but the two operations reads.
+  - The work follows the length of the item's text. `JSON.parse` and `decode`
+    each read it once, and the event pays for most of both (CORE-111). One event
+    can decode and store about 2,900 items with 3 short fields each, or about
+    700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
+    each of 20 fields, about 350 items fit. The handler's base pays for decoding
+    an `unknown` value that `decode` returned.
 
 ### The standard library
 
