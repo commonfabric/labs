@@ -41,11 +41,10 @@ impl Positions {
     /// Advances ambient revisions without opening a database snapshot.
     pub fn tick(&mut self, now: u64) {
         for (input, revision) in &mut self.inputs {
-            match input {
-                ViewInput::CurrentDate => *revision = now / 86400,
-                ViewInput::TimeBucket { seconds } if *seconds > 0 => *revision = now / seconds,
-                ViewInput::NextExpiry { .. } if now >= *revision => *revision = 0,
-                _ => {}
+            if let Some(period) = input.period() {
+                *revision = now / period;
+            } else if matches!(input, ViewInput::NextExpiry { .. }) && now >= *revision {
+                *revision = 0;
             }
         }
     }
