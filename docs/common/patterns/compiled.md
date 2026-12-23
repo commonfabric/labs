@@ -88,8 +88,9 @@ collection field.
 A handler or a function at module scope can use `for (const item of items)`,
 `for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
 leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
-`break` leaves the `switch` and `continue` goes on with the loop around it. A
-pattern function has no loops, so a view calls a function that has one.
+`break` leaves the `switch` and `continue` goes on with the loop around it. The
+body of a pattern cannot assign a variable or have a `while`, `do ... while` or
+`for (;;)` loop, so a view calls a function that has one.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -130,8 +131,8 @@ export default pattern((state: PatternState<State>) => ({
 ```
 
 A loop that does not end uses up the budget of its event. The event is refused
-and changes nothing. In a function that a view calls, such a loop refuses the
-query of that view with `Limit`.
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write

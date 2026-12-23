@@ -711,7 +711,7 @@ fn a_view_runs_an_endless_loop_of_a_function_whose_result_it_uses() {
 }
 
 #[test]
-fn the_body_of_a_pattern_loops_only_over_an_array() {
+fn the_body_of_a_pattern_cannot_have_a_loop_with_a_test() {
     let source = |body: &str, find: &str| {
         request(&format!(
             "import {{pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
@@ -737,7 +737,7 @@ find: (name: string) => {{ {find} return s.items.filter((i) => i.name === name);
         "for (const i of s.items) { while (i.n > 1) {} }",
     ] {
         for (request, line) in [(source(looped, ""), 6), (source("", looped), 8)] {
-            let d = refused(&request, "LANG-35");
+            let d = refused(&request, "LANG-116");
             assert_eq!(d.line, line, "{looped} {d:?}");
             assert!(d.message.contains("a function at module scope"), "{d:?}");
         }

@@ -2932,9 +2932,9 @@ impl<'a> Lower<'a, '_> {
                 Err(self.graph.error(
                     &f.file,
                     st.span(),
-                    "LANG-35",
-                    "The body of a pattern can only loop with `for ... of`. Move this loop to a \
-                     function at module scope that returns the result.",
+                    "LANG-116",
+                    "The body of a pattern cannot have this loop. Move the loop to a function at \
+                     module scope that returns the result.",
                 ))
             }
             Statement::ForStatement(st) => self.for_loop(f, st),
