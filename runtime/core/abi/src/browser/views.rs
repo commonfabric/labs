@@ -1,7 +1,7 @@
 //! Encodes view edits inside the subscription's opaque row payload.
 
 use super::*;
-use commonfabric_core_exec::client::views::{Changes, Edit};
+use commonfabric_core_exec::client::views::{Changes, Edit, Field};
 use commonfabric_core_kernel::Label;
 
 pub(crate) fn write(
@@ -62,8 +62,7 @@ pub(crate) fn write(
                         out.u32(*id)?;
                         out.byte(u8::from(field.is_some()))?;
                         if let Some(field) = field {
-                            out.byte(u8::from(field.wrapped))?;
-                            server::optional_value(out, field.value.as_ref(), 0)?;
+                            field_value(out, field)?;
                             count(out, field.labels.len())?;
                             for v in &field.labels {
                                 label(out, v)?;
@@ -80,6 +79,16 @@ pub(crate) fn write(
         }
     }
     Ok(())
+}
+
+/// Writes a field's value, or the reason that it has none.
+pub(crate) fn field_value(out: &mut Writer, field: &Field) -> Result<()> {
+    if let Some(reason) = field.reason {
+        out.byte(2)?;
+        return super::reason(out, reason);
+    }
+    out.byte(u8::from(field.wrapped))?;
+    server::optional_value(out, field.value.as_ref(), 0)
 }
 
 pub(super) fn read(input: &mut Reader) -> Result<Changes> {
@@ -117,6 +126,48 @@ fn view_edits_reject_duplicate_classes_and_unordered_references() {
             out.u32(0).unwrap();
         }
         assert!(read(&mut Reader::payload(&out.finish())).is_err());
+    }
+}
+
+#[test]
+fn a_field_carries_a_reason_and_one_label_instead_of_a_value() {
+    use commonfabric_core_kernel::Atom;
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    for reason in [
+        UnavailableReason::Pending,
+        UnavailableReason::Syncing,
+        UnavailableReason::Refused,
+        UnavailableReason::Error,
+        UnavailableReason::Obsolete,
+    ] {
+        let changes = |labels| {
+            let field = Field {
+                wrapped: false,
+                reason: Some(reason),
+                value: None,
+                labels,
+                references: Default::default(),
+            };
+            let edit = Edit::Update {
+                support: None,
+                id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+                label: Some(Label::default()),
+                fields: [(4, Some(field))].into(),
+            };
+            Changes::from([((ViewId(1), 0), vec![edit])])
+        };
+        let sent = changes(vec![secret.clone()]);
+        let mut out = Writer::payload();
+        write(&mut out, &sent, &Label::clone).unwrap();
+        assert_eq!(read(&mut Reader::payload(&out.finish())).unwrap(), sent);
+        for labels in [vec![], vec![secret.clone(), Label::default()]] {
+            let mut out = Writer::payload();
+            write(&mut out, &changes(labels), &Label::clone).unwrap();
+            assert!(read(&mut Reader::payload(&out.finish())).is_err());
+        }
     }
 }
 

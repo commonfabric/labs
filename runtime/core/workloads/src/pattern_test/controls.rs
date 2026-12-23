@@ -10,16 +10,18 @@ pub(super) enum Draft {
     Message(TemplateId, commonfabric_core_ir::identity::Id, String),
 }
 
-/// Returns the arm of a region that `selector` shows.
-pub(super) fn selected_arm(selector: &Datum) -> Result<u32> {
-    Ok(match &*selector.value {
+/// Returns the arm of a region that `selector` shows. An unavailable condition
+/// shows none (LANG-92).
+pub(super) fn selected_arm(selector: &Datum) -> Result<Option<u32>> {
+    Ok(Some(match &*selector.value {
         Value::Bool(b) => u32::from(*b),
         Value::Enum(n) | Value::Union { tag: n, .. } => *n,
         Value::Int(n) => u32::try_from(*n).map_err(debug)?,
         Value::Some(_) => 1,
         Value::Undefined => 0,
+        Value::Reason(_) => return Ok(None),
         _ => return Err("invalid region selector".into()),
-    })
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -303,7 +305,9 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let arm = selected_arm(self.hole(row, t, *selector)?)?;
+                let Some(arm) = selected_arm(self.hole(row, t, *selector)?)? else {
+                    return Ok(Shown::default());
+                };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(Shown::default());
                 };

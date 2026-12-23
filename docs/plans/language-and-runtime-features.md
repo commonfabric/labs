@@ -205,6 +205,24 @@ _Done when_, for each pure function, there are test vectors that give the same
 result on every target
 ([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
 
+## Large responses
+
+25. [ ] **A large response is a stored file.** A response reaches its handler
+    as one event. A batch has to hold that event, so no response above about
+    9 MiB can be delivered, and a value cannot hold a text above 1,048,576
+    UTF-16 code units. EFFECT-50 stores a large response as a file and puts a reference
+    in the response row. The HTTP connector lacks four things for it. It keeps
+    the whole response in memory, and has to write it to the space's files while
+    it arrives. It does not count those bytes against the limit for one file.
+    Its response has no form with a `BlobRef` in place of the text. And a
+    handler cannot read a stored file in parts, which an import needs for a
+    large archive.
+    _Done when_ a response of 50 MB arrives as a file that a view offers for
+    download and a handler reads in parts, the server's memory does not grow
+    with it, and a restart during the transfer leaves no bytes that nothing
+    refers to. A response above the limit for one file is refused and leaves
+    no bytes either. _Needs_ step 13.
+
 ## Cost of naming a collection
 
 17. [ ] **Naming a collection must not change its cost.** The compiler follows
@@ -299,10 +317,10 @@ result on every target
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22 follows 5. Step 10
-waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
-composition](https://github.com/commonfabric/labs/pull/10794) and change the
-compiler's lowering. Check them before editing the same files.
+step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
+follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
+the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
+and change the compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
@@ -332,6 +350,18 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with

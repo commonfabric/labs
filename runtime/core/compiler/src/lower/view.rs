@@ -982,7 +982,11 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && (self.is_instance(value)
                 || self.plan.types[value.0 as usize] == TypeDef::Blob
-                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+                || deferred
+                    && matches!(
+                        self.plan.types[value.0 as usize],
+                        TypeDef::Principal | TypeDef::Union { .. }
+                    ))
         {
             FieldType {
                 optional: true,
@@ -1666,9 +1670,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
