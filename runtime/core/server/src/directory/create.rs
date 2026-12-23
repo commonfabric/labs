@@ -61,6 +61,11 @@ pub struct CreationPolicy {
     pub upload_lifetime_ms: u64,
     #[serde(default)]
     pub file_retention_ms: u64,
+    /// How long the restore journal keeps a request after it has expired, 30
+    /// days if absent (SERVER-48). An older backup no longer gets its answer.
+    #[serde(default)]
+    pub journal_retention_ms: Option<u64>,
+
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
@@ -1611,6 +1616,7 @@ impl SpaceSlot {
                 || !reader
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
+            application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
