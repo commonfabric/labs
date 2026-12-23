@@ -39,6 +39,13 @@ impl Children {
         self.committed.is_empty()
     }
 
+    /// Whether the new instance's plan has a rule that sends events.
+    pub(super) fn sends_events(&self, child: &Created) -> bool {
+        let plan = self.imports[child.provider].verified();
+        let mut rules = plan.rules.values();
+        rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+    }
+
     pub(super) fn insert(&mut self, child: Created) {
         self.committed.insert(child.state.id, child);
     }
@@ -90,6 +97,7 @@ impl Instance<'_> {
             self.id,
             entry,
             world,
+            &store.space_identity().map_err(debug)?,
             labels,
             &LabelStore::open(store).map_err(debug)?,
         )
@@ -130,6 +138,8 @@ impl Instance<'_> {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
+                .clone()
+                .with_lent_rows(&snap.world)
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
             let site = ReferenceSite {

@@ -320,7 +320,8 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Verb(event))
             }
             (T::Pattern(input, output), [x]) => {
-                self.checked(x, &self.creation(&input, s)?)?;
+                let arguments = self.instance_arguments(x, &input, s)?;
+                self.checked(x, &arguments)?;
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {
@@ -400,6 +401,60 @@ impl<'a> Checker<'a, '_> {
             }
         }
         Ok(T::Record(fs.into()))
+    }
+
+    /// The arguments of a new instance. A list input takes a stored
+    /// collection of the same row type, or the first rows as plain records,
+    /// which can leave out columns with a default (LANG-59, DATA-32).
+    fn instance_arguments(
+        &mut self,
+        argument: &'a Expression<'a>,
+        input: &Ty,
+        s: Span,
+    ) -> Result<Ty> {
+        let mut input = self.creation(input, s)?;
+        let (Expression::ObjectExpression(object), T::Record(fields)) =
+            (argument.get_inner_expression(), &mut input)
+        else {
+            return Ok(input);
+        };
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                continue;
+            };
+            let name = self.property_key(&property.key)?;
+            let Some(T::Array(item, _)) = fields.get(&name).map(|field| field.ty.present()) else {
+                continue;
+            };
+            // Type arguments of `pattern` name the plain record of a row.
+            if !matches!(&*item, T::Row(..) | T::Record(_)) {
+                continue;
+            }
+            let stored = self.path(&property.value).is_some()
+                && matches!(self.expr(&property.value, None)?.present(),
+                    T::Array(item, _) if matches!(&*item, T::Row(..) | T::Ref(_)));
+            if !stored {
+                // The declarations of the columns stay with the collection.
+                let mut row = self.creation(&item, s)?;
+                if let T::Record(columns) = &mut row {
+                    for field in Rc::make_mut(columns).values_mut() {
+                        *field = Field::new(field.ty.clone());
+                    }
+                }
+                if let Expression::ArrayExpression(list) = property.value.get_inner_expression() {
+                    for row_value in list.elements.iter().filter_map(|e| e.as_expression()) {
+                        self.check_creation(row_value, &row)?;
+                    }
+                }
+                let rows = T::Array(row.into(), Mode::Readonly);
+                let field = Rc::make_mut(fields).get_mut(&name).unwrap();
+                field.ty = match field.ty {
+                    T::Optional(_) => rows.optional(),
+                    _ => rows,
+                };
+            }
+        }
+        Ok(input)
     }
 
     /// Checks the exact set of writable columns and locates errors on the row
@@ -844,11 +899,11 @@ impl<'a> Checker<'a, '_> {
             }
             ("principalOf", [], [value, kind]) => {
                 self.expr(value, None)?;
-                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "represents-principal"))
+                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "authored-for" | "represents-principal"))
                 {
                     return Err(self.error(
                         s,
-                        "principalOf expects the literal authored-by or represents-principal",
+                        "principalOf expects the literal authored-by, authored-for or represents-principal",
                     ));
                 }
                 T::Principal.optional()

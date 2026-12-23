@@ -402,7 +402,7 @@ fn planner_posts_one_poll_twice() {
             .find(|s| matches!(s.change, Change::CreateInstance { .. }))
             .unwrap();
         let mut body = parent
-            .instantiate(&p, &poll, creation, &space.labels)
+            .instantiate(&p, &poll, creation, &space.identity, &space.labels)
             .unwrap();
         record_instance(poll.name, body.id);
         assert!(ids.insert(body.id));

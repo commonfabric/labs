@@ -1037,11 +1037,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
   set, it requires an explicit binding or endorsement of the plan by hash
-  (or a valid succession chain under LABEL-97). Empty lists admit none.
-  With the flag off (the temporary default), the plan may declare its own
-  reviewed bindings. This exception applies only to the verified template
-  and grants no trust in the plan for other purposes. An explicitly
-  configured binding constrains the inputs in both modes.
+  (or a recompilation under LABEL-126, or a valid succession chain under
+  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  default), the plan may declare its own reviewed bindings. This exception
+  applies only to the verified template and grants no trust in the plan
+  for other purposes. An explicitly configured binding constrains the
+  inputs in both modes.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit

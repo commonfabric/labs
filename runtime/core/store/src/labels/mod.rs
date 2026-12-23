@@ -132,7 +132,7 @@ pub type PolicyKey = (LineageId, PolicyId);
 
 /// A writer floor can gain requirements but cannot lose them (§8.12.4.1).
 /// Keep disjunctions intact. An alternative is not itself a requirement.
-fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
+pub(crate) fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
     fn conjuncts(expr: &IntegrityExpr) -> Vec<&IntegrityExpr> {
         let mut result = Vec::new();
         let mut pending = vec![expr];
@@ -146,9 +146,14 @@ fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
         result
     }
     let required = conjuncts(proposed);
-    conjuncts(current)
-        .iter()
-        .all(|term| required.contains(term))
+    conjuncts(current).iter().all(|term| {
+        required.iter().any(|next| match (next, term) {
+            (IntegrityExpr::Atom { atom: next }, IntegrityExpr::Atom { atom: term }) => {
+                next.implies(term)
+            }
+            _ => next == term,
+        })
+    })
 }
 
 /// Store declarations carry requirements separately from value evidence.

@@ -29,6 +29,9 @@ T-CLIENT-37
 # runtime/lib-shell/test/row-shell.test.ts, outside any package.
 T-CLIENT-38
 
+# Labels and policy: what a delegate writes for a principal (LABEL-112).
+T-LABEL-45
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2
@@ -62,6 +65,6 @@ T-LABEL-44
 T-CORE-20
 
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
-# LIFE-93), which are proposed and not built.
+# LIFE-93), which are not built.
 T-LIFE-26
 T-LIFE-27

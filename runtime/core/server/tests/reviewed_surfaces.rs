@@ -411,6 +411,42 @@ async fn a_mounted_control_can_satisfy_a_named_field_contract() {
     server.stop().await;
 }
 
+/// The creation registers the label class of the new instance's policy in the
+/// commit that consumes the signed gesture.
+#[tokio::test]
+async fn a_reviewed_action_can_create_an_instance_with_a_policy() {
+    let source = SOURCE
+        .replace(
+            "import { pattern,",
+            "import { type Confidential, type InstanceRef, pattern,",
+        )
+        .replace(
+            "type State = {",
+            r#"type Reader = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "READER" }];
+type AlbumState = {
+  title: string;
+  pages: Default<{ text: string }[], []>;
+  note: Confidential<Default<string, "">, Reader>;
+};
+export const Album = pattern((s: PatternState<AlbumState>) => ({ title: s.title, [UI]: <p>{s.note}</p> }));
+type Shown = InstanceRef<{ title: string }>;
+type State = {
+  albums: Default<{ album: Shown }[], []>;"#,
+        )
+        .replace(
+            "  s.saved = detail.value;",
+            r#"  const album: Shown = Album({ title: "New", pages: [{ text: "one" }] });
+  s.albums.push({ album });
+  s.saved = detail.value;"#,
+        )
+        .replace("READER", &did(&id(9)));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) =
+        mount_source(dir.path(), false, endorse_plan, &source).await;
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_review_of_a_signed_draft_survives_restart() {
     let source = r#"

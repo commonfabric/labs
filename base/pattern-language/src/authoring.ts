@@ -280,10 +280,14 @@ export declare function onInsert(
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
 
-/** Reads the one subject attested by the projected label. */
+/**
+ * Reads the one subject attested by the projected label. `"authored-by"` names
+ * the person who wrote the value. `"authored-for"` names that person too, and
+ * also the person for whom an agent wrote it.
+ */
 export declare function principalOf(
   value: unknown,
-  kind: "authored-by" | "represents-principal",
+  kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined;
 
 /**
@@ -335,6 +339,19 @@ type PatternInput<Input> =
   }
   & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
+/** An input at creation. A collection also takes its first rows written out. */
+type InputArgument<T> = T extends Members<object> ? T
+  : T extends (infer Row)[]
+    ? [Row] extends [object] ? T | readonly NewRow<Row>[] : T
+  : T;
+
+/** The arguments of a call that creates an instance. */
+type PatternArguments<Input> = {
+  [Key in keyof PatternInput<Input>]: Key extends keyof Input
+    ? PatternInput<Input>[Key] | InputArgument<Input[Key]>
+    : PatternInput<Input>[Key];
+};
+
 /** All keys that may be supplied when binding inputs. */
 type BoundKeys<Bound> = Bound extends unknown ? keyof Bound : never;
 
@@ -346,7 +363,7 @@ type BoundInputs<Input, Bound> = {
 
 /** A callable reference to a pattern with its remaining inputs and minimum exports. */
 export interface PatternRef<Input, Output extends object> {
-  (input: PatternInput<Input>): InstanceRef<Output>;
+  (input: PatternArguments<Input>): InstanceRef<Output>;
   bind<const Bound extends object>(
     inputs: Bound & BoundInputs<Input, Bound>,
   ): PatternRef<Omit<Input, keyof Bound>, Output>;
