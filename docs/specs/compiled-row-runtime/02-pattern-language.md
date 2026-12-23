@@ -1852,9 +1852,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - What cannot be read is left out or kept as it is written, and `problems`
     says so in a sentence for a person. The sentences are not an interface.
   - Multiparts are followed 32 levels deep. At most 4096 headers, parts,
-    addresses of one list and identifiers are read, and a text is cut at
-    1,048,576 UTF-16 code units. The work and the memory follow the length of
-    the message.
+    addresses of one list and identifiers are read. A text is cut at 1,048,576
+    UTF-16 code units, and a header ends before the line that would take it past
+    1,048,576 bytes. The work and the memory follow the length of the message.
   - An event pays for reading the bytes that it carries (CORE-111). Bytes that
     the handler decodes from text, or reads from a field, come out of its own
     fuel, which is enough for a message of about 550,000 bytes with a file. A

@@ -25,6 +25,8 @@ const DEPTH: usize = 32;
 const BYTES_PER_UNIT: usize = 4;
 /// The most problems that are listed.
 const PROBLEMS: usize = 32;
+const LONG_HEADER: &str =
+    "A header is longer than 1,048,576 bytes, so the rest of it was left out.";
 const NO_PARTS: &str = "The parts of the message could not be told apart, so they were read as one \
                         text.";
 
@@ -169,6 +171,8 @@ impl Reader<'_> {
     /// The headers at the start of `raw`, and what follows the empty line.
     fn headers<'a>(&mut self, raw: &'a [u8]) -> Result<(Vec<Header<'a>>, &'a [u8])> {
         let mut headers: Vec<Header> = Vec::new();
+        // Whether a line that continues a header belongs to the last one kept.
+        let mut open = true;
         let mut rest = raw;
         while !rest.is_empty() {
             let end = line_end(rest);
@@ -180,20 +184,32 @@ impl Reader<'_> {
             }
             if matches!(line[0], b' ' | b'\t') {
                 match headers.last_mut() {
-                    Some(header) => header.value.push_str(&plain(line)),
+                    _ if !open => {}
+                    Some(header) if header.value.len() + line.len() <= MAX_STRING_UNITS => {
+                        header.value.push_str(&plain(line));
+                    }
+                    Some(_) => {
+                        open = false;
+                        self.problem(LONG_HEADER);
+                    }
                     None => self.problem("The first line continues a header that is missing."),
                 }
                 continue;
             }
+            open = false;
             match header_line(line) {
                 None => self.problem("A line among the headers is not a header."),
                 Some(_) if headers.len() == ITEMS => {
                     self.problem(format!("Only the first {ITEMS} headers were read."));
                 }
-                Some((name, value)) => headers.push(Header {
-                    name: String::from_utf8_lossy(name),
-                    value: plain(value).into_owned(),
-                }),
+                Some(_) if line.len() > MAX_STRING_UNITS => self.problem(LONG_HEADER),
+                Some((name, value)) => {
+                    open = true;
+                    headers.push(Header {
+                        name: String::from_utf8_lossy(name),
+                        value: plain(value).into_owned(),
+                    });
+                }
             }
         }
         Ok((headers, rest))
@@ -1234,6 +1250,30 @@ mod tests {
                 "{problem}: {problems:?}"
             );
         }
+    }
+
+    /// A line that continues a header belongs to that header alone, also where
+    /// the header was left out.
+    #[test]
+    fn a_header_ends_at_the_limit_of_a_text() {
+        let long = "x".repeat(MAX_STRING_UNITS);
+        for (raw, subject) in [
+            (format!("Subject: a\n b\n {long}\n c\n\n"), Some("a b")),
+            (format!("Subject: {long}\n b\n\n"), None),
+            (format!("Subject: a\nX: {long}\n b\n\n"), Some("a")),
+        ] {
+            let mail = read(raw.as_bytes());
+            assert_eq!(mail["subject"].as_str(), subject);
+            assert_eq!(mail["problems"], json!([LONG_HEADER]));
+        }
+        let many = format!("{}B: c\n d\n\n", "A: b\n".repeat(ITEMS));
+        let mail = read(many.as_bytes());
+        assert_eq!(
+            mail["headers"].as_array().unwrap().last().unwrap()["value"],
+            "b"
+        );
+        let damaged = read(b"Subject: a\nnonsense\n b\n\n");
+        assert_eq!(damaged["subject"], "a");
     }
 
     /// Numbers that repeat in each run of the test.
