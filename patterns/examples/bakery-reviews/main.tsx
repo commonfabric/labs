@@ -59,6 +59,7 @@ const edit = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
 });
 
 const add = handler<NewReview, State>(({ text, stars }, s) => {
+  if (stars !== 1 && stars !== 5) throw new Error("Give one or five stars.");
   s.reviews.push({ text, stars });
   s.draft = "";
 });
@@ -68,7 +69,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   return {
     [TITLE]: "Bakery reviews",
     add: send,
-    total: s.reviews.reduce((sum, review) => sum + review.stars, 0),
     [UI]: (
       <cf-theme>
         <cf-input aria-label="Review" value={s.draft} oncf-input={edit(s)} />

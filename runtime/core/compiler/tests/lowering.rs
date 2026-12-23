@@ -2,9 +2,9 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportQueryId, FunctionKind, Instruction,
-    Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
-    decode_hashed_executable,
+    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
+    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
+    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -223,6 +223,33 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     let strict = plan.queries.keys().find(|id| **id != listing).unwrap();
     assert_eq!(run(*strict), Ok(()));
     assert_eq!(run(listing), Err(PlanRejection::QueryRowSetMode));
+
+    // Another pattern could count the rows of an exported query.
+    let export = |query: QueryId| {
+        let mut plan = plan.clone();
+        let def = &plan.queries[&query];
+        let export = ExportQuery {
+            name: ExportName {
+                current: "rows".into(),
+                former: Default::default(),
+            },
+            query,
+            parameters: def.parameters.clone(),
+            row_type: def.output.row_type,
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        };
+        plan.interface.queries.insert(ExportQueryId(999), export);
+        verify_plan(&plan).map(|_| ())
+    };
+    assert_eq!(export(*strict), Ok(()));
+    assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
 #[test]

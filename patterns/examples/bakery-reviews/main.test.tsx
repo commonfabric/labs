@@ -41,8 +41,8 @@ export const total = test("the baker reads the total", (t) => {
   return [
     sam.sends(app.add, { text: "Too sweet", stars: 1 }),
     lee.sends(app.add, { text: "Try the new glaze", stars: 5 }),
+    sam.sends(app.add, { text: "Best ever", stars: 500 }).refused("handler"),
     lee.sees(control("status", "Total").textContent, "6"),
-    lee.sees(app.total, 6),
     sam.sees(control("note", "Review", app).all.textContent, [
       "1 of 5: Too sweet",
     ]),
