@@ -371,13 +371,13 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   fails in that retry, an event that runs as a person stays held and is never
   sent, also when the query succeeds later. So does an event of `once` that was
   held for a change in another space, where that space is removed before the
-  retry. The pattern shows the call as pending. The operator
-  sees "Rule did not run for a writer" in the log, and the store's
-  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
-  lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed (VIEW-110). Release the event
-  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
-  second case, and count the events that stay held.
+  retry. The pattern shows the call as pending. The operator sees "Rule did not
+  run for a writer" in the log, and the store's `issue_sources` table keeps a
+  row that no entry of `deferred_issue_scans` lists. An event held for a change
+  in another space is refused when a retry does not find it, also when only its
+  row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
+  one row of a list, change VIEW-110 for the second case, and count the events
+  that stay held.
 
 ## Not in this plan
 
