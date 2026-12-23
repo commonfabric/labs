@@ -246,27 +246,26 @@ when the reader has no access to it or the provider fails. For example,
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 
+The provider can be in a space on another server, whose value takes a moment to
+arrive. `isSyncing(state.board.title)` is true while the value is loading and
+while its server cannot be reached. `isUnavailable` is true then too, so test
+`isSyncing` first, and show "Loading…" for a value that is on its way. Every
+other reason, such as a reader without access, leaves `isSyncing` false.
+
 A handler can read a member too, for example with
 `state.total = state.board.count`. It reads with the access of the person who
 sent the event and gets the value at that moment, so the stored copy does not
 follow later changes. The event is refused when that person cannot read the
-member, or when the board is on another server. A handler that only stores or
-passes the reference does not need that access. When the board is in another
-space on the same server, the handler can use the value, but the runtime
+member. A handler cannot read a member of a board on another server: the event
+is refused as unavailable and changes nothing. A handler that only stores or
+passes the reference does not need to read the board. When the board is in
+another space on the same server, the handler can use the value, but the runtime
 refuses to store it in a field that everyone in the handler's own space can
 read, unless everyone can read the board's space.
 
-A handler that asks `isUnavailable` about a member needs access to it, so
-`isUnavailable(state.board.count) ? 0 : state.board.count` does not help in a
-handler: without access, the event is refused.
-
-Only the server runs a handler that reads a member, and the server does not keep
-changes to `PerSession` state. The handler can set one `PerSession` field to its
-literal default, for example with `state.draft = ""` as its last statement. The
-compiler refuses any other change of `PerSession` state there, also a reset in a
-condition or after an early `return`. Store the value in a `PerUser` or
-`PerSpace` field, or change the `PerSession` state in another handler. The same
-holds for a handler that reads a `Wish` field.
+A handler that asks `isUnavailable` or `isSyncing` about a member needs access
+to it, so `isUnavailable(state.board.count) ? 0 : state.board.count` does not
+help in a handler: without access, the event is refused.
 
 A handler cannot read members yet when it runs without a live session of the
 person that it acts for. This is the case for the answer of a connector, for
@@ -418,6 +417,99 @@ one event for each.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Read and compute with dates
+
+Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
+`Temporal.PlainDate` a day without a time or a zone, `Temporal.PlainDateTime` a
+day and a time without a zone, and `Temporal.ZonedDateTime` an instant with the
+time zone in which to read it.
+Declare a field with one of them, and compute with `add`, `until` and the other
+methods. `decode` reads a text that may not be a date, such as the `Date` header
+of a mail:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Mail {
+  subject: string;
+  sent: Temporal.Instant;
+}
+
+type State = {
+  zone: Default<string, "Europe/Zurich">;
+  mails: Default<Mail[], []>;
+  problem: Default<string, "">;
+};
+
+const receive = handler<{ subject: string; date: string }, State>(
+  ({ subject, date }, s) => {
+    const sent = decode<Temporal.Instant>(date);
+    if (sent.status === "fulfilled") {
+      s.mails.push({ subject, sent: sent.value });
+    } else {
+      s.problem = sent.reason;
+    }
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  problem: s.problem,
+  mails: s.mails
+    .toSorted((a, b) => Temporal.Instant.compare(b.sent, a.sent))
+    .slice(0, 50)
+    .map((mail) => {
+      const local = mail.sent.toZonedDateTimeISO(s.zone);
+      return {
+        subject: mail.subject,
+        day: local.toPlainDate().toString(),
+        answerBy: local.toPlainDate().add({ days: 3 }).toString(),
+      };
+    }),
+}));
+```
+
+`decode<Temporal.Instant>` reads ISO 8601 with an offset, such as
+`2026-12-23T10:00:00+01:00`, and the dates of mail, such as
+`Wed, 23 Dec 2026 10:00:00 +0100 (CET)`. It reads no other form. A mail that
+names its zone by letters other than `GMT`, `UT` and the North American ones is
+read as UTC, as RFC 5322 suggests, because such letters are ambiguous. An
+unreadable text gives a `reason` that does not repeat it. `from`, for example
+`Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
+texts that you wrote yourself.
+
+- A pattern cannot ask for the present time. A handler gets the time of its event
+  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
+  since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
+  date.
+- Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
+  `if (date)` are compile errors. Test a date that can be absent with
+  `date !== undefined`.
+- Write `date.toString()`, or a text of its parts, to show a date in a view.
+- Instants keep milliseconds.
+- One event can read the dates of about 100 mails, and has little budget left
+  after that. Send a longer page in several events.
+- A time zone that the runtime does not know fails: the view above would be
+  unavailable. A handler that stores the name of a zone from outside can call
+  `toZonedDateTimeISO` with it first, which refuses the event.
+- A caller outside a pattern, such as the command line, sends and gets an instant
+  as its milliseconds since 1970, a plain date as its days since 1970, and a
+  zoned date and time as `{ instant, zone }`.
+- Instants, plain dates, and plain dates with a time are stored as numbers that
+  count different things. When a new version of a pattern changes a field from
+  one of these types to another, the stored numbers stay and mean another date,
+  and nothing reports it. Add a new field instead.
+
+LANG-165 lists the members that a pattern has.
 
 ## Convert bytes and text
 

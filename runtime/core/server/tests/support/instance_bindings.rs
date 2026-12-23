@@ -1056,6 +1056,100 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
     server.stop().await;
 }
 
+// A record holds the bare value of an optional field, at every depth. The
+// provider's value arrives in another form.
+#[tokio::test]
+async fn a_reader_passes_an_optional_export_on_in_the_records_of_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let provider = r#"
+import {pattern,handler,type PatternState} from "@commonfabric/pattern-language";
+type State = {picture?:string};
+const clear = handler<void,State>((_,s)=>{s.picture=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({clear:clear(s), picture:s.picture}));
+"#;
+    let reader = r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type File = {file?:string};
+type Item = {kind:"file";file?:string} | {kind:"none"};
+type Shown = {file?:string;inner:File;all:File[];item:Item};
+type Book = {cover:InstanceRef<{picture?:string}>};
+export const Page = pattern((s:PatternState<{books:Book[]}>)=>{
+    const shown = s.books.map(({cover}): Shown=>({
+        file:cover.picture, inner:{file:cover.picture}, all:[{file:cover.picture}],
+        item:{kind:"file",file:cover.picture},
+    }));
+    return {shown, [UI]: <div>{shown.map(b=><p>{
+        `${b.file ?? "none"}, ${b.inner.file ?? "none"}, ${b.all.at(0)?.file ?? "none"}, ${b.item.kind==="file" ? b.item.file ?? "none" : ""}`
+    }</p>)}</div>};
+});
+"#;
+    let cover = pattern(&mut owner, target, provider, 1).await;
+    let page = pattern(&mut owner, target, reader, 2).await;
+    let relation = page.relations.active["entry#Page.books"];
+    let field = page.fields[&relation].active["cover"];
+    let source = instance(&mut owner, target, &cover, 3, &[("picture", text("a.png"))]).await;
+    let books = Value::Array(vec![Some(Value::Record(
+        [(field, Value::Ref(source.1))].into(),
+    ))]);
+    let app = instance(&mut owner, target, &page, 4, &[("books", books)]).await;
+    let shown = page.views.active["entry#Page.shown"];
+    let read = rows(&mut owner, app, shown, None).await;
+    let file: Vec<u8> = "a.png".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let count = |rows: &[u8]| rows.windows(10).filter(|part| *part == file).count();
+    assert_eq!(count(&read), 4, "{read:?}");
+    shows(
+        open(&server, 1, app, &page).await,
+        "a.png, a.png, a.png, a.png",
+    );
+    invoke_unit(&mut owner, source, "clear", 5).await;
+    assert_eq!(count(&rows(&mut owner, app, shown, None).await), 0);
+    shows(open(&server, 1, app, &page).await, "none, none, none, none");
+    server.stop().await;
+}
+
+// A handler computes each optional argument of a call. The receiver gets it in
+// the form that an event from a page has.
+#[tokio::test]
+async fn a_handler_sends_optional_arguments_to_a_verb_of_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let provider = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Card = {text:string;tag?:string};
+type State = {shown:Default<string,"empty">};
+const set = handler<{id:string;note?:string;card?:Card},State>(({id,note,card},s)=>{
+    s.shown = `${id} ${note ?? "none"} ${card?.text ?? "none"} ${card?.tag ?? "none"}`;
+});
+export const Page = pattern((s:PatternState<State>)=>({set:set(s), shown:s.shown}));
+"#;
+    let sender = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Card = {text:string;tag?:string};
+type Board = {shown:string;set:Verb<{id:string;note?:string;card?:Card}>};
+type State = {board:InstanceRef<Board>;draft?:string};
+const send = handler<void,State>((_,s)=>{
+    s.board.set({id:"a", note:s.draft, card:s.draft===undefined ? undefined : {text:"b",tag:s.draft}});
+});
+const clear = handler<void,State>((_,s)=>{s.draft=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({send:send(s), clear:clear(s), [UI]:<p>{s.board.shown}</p>}));
+"#;
+    let board = pattern(&mut owner, target, provider, 1).await;
+    let page = pattern(&mut owner, target, sender, 2).await;
+    let source = instance(&mut owner, target, &board, 3, &[]).await;
+    let bindings = [("board", Value::Ref(source.1)), ("draft", text("x"))];
+    let app = instance(&mut owner, target, &page, 4, &bindings).await;
+    shows(open(&server, 1, app, &page).await, "empty");
+    invoke_unit(&mut owner, app, "send", 5).await;
+    shows(open(&server, 1, app, &page).await, "a x b x");
+    invoke_unit(&mut owner, app, "clear", 6).await;
+    invoke_unit(&mut owner, app, "send", 7).await;
+    shows(open(&server, 1, app, &page).await, "a none none none");
+    server.stop().await;
+}
+
 // A computed value has no author, even if it equals the stored one.
 #[tokio::test]
 async fn an_optional_export_keeps_its_author_only_if_it_is_unchanged() {
@@ -4899,77 +4993,6 @@ export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{s.se
     invoke_unit(&mut owner, board, "review", 6).await;
     invoke_unit(&mut owner, app, "copy", 7).await;
     shows(open(&server, 1, app, &page).await, "null");
-    server.stop().await;
-}
-
-/// CLIENT-54. The page applies the session changes of a handler that reads a
-/// member, or the compiler refuses the handler.
-#[tokio::test]
-async fn a_session_change_beside_a_member_is_applied_or_refused_by_the_compiler() {
-    use super::gesture::{Viewer, click, compiled_or_refused, on};
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
-    let board = r#"
-import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{title:Default<string,"saved">}>)=>({title:s.title}));
-"#;
-    let source = r#"
-import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
-type Draft=PerSession<Default<string,"">>;
-type State={board:InstanceRef<{title:string}>;title:Default<string,"">;draft:Draft;other:Draft};
-const edit=handler<{detail:{value:string}},State>(({detail},s)=>{s.draft=detail.value;});
-const go=handler<void,State>((_,s)=>{BODY});
-export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
-    <cf-input value={s.draft} oncf-input={edit(s)}/>
-    <p>{s.title}</p>
-    <button type="button" onClick={go(s)}>Go</button>
-</div>}));
-"#;
-    let lock = pattern(&mut owner, space, board, 1).await;
-    let board = instance(&mut owner, space, &lock, 2, &[]).await;
-    let mut nonces = 3..;
-    let mut lost = Vec::new();
-    for (body, expected) in [
-        (r#"s.title=s.board.title; s.draft="";"#, Some("")),
-        (r#"s.title="saved"; s.draft=s.board.title;"#, None),
-        (r#"s.title=s.board.title; s.draft="next";"#, None),
-        (r#"s.title=s.board.title; s.draft=""; s.other="";"#, None),
-        (r#"s.title="saved"; s.draft="next";"#, Some("next")),
-    ] {
-        let source = source.replace("BODY", body);
-        if let Err(errors) = compiled_or_refused(&source) {
-            assert!(expected.is_none(), "{body}: {errors}");
-            assert!(errors.contains("`PerSession`"), "{body}: {errors}");
-            continue;
-        }
-        let page = pattern(&mut owner, space, &source, nonces.next().unwrap()).await;
-        let inputs = [("board", Value::Ref(board.1))];
-        let app = instance(&mut owner, space, &page, nonces.next().unwrap(), &inputs).await;
-        let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-        let view = page.views.active["entry#Page.[UI]"];
-        let (socket, first) =
-            socket::subscription(socket, app.0.to_vec(), app.1.to_vec(), false, view).await;
-        let mut page = Viewer::start(socket, first, 1);
-        let typed = on(
-            "cf-input",
-            "cf-input",
-            serde_json::json!({"value": "typed"}),
-        );
-        page.fire(typed).await;
-        assert_eq!(page.view().one("cf-input").value, "typed", "{body}");
-        let outcome = page.fire(click("Go")).await;
-        assert!(
-            matches!(outcome, Some(Outcome::Committed { .. })),
-            "{body}: {outcome:?}"
-        );
-        assert_eq!(page.view().one("p").text, "saved", "{body}");
-        let draft = page.view().one("cf-input").value.clone();
-        if Some(draft.as_str()) != expected {
-            lost.push((body, draft));
-        }
-    }
-    assert!(lost.is_empty(), "The page shows these drafts: {lost:#?}");
     server.stop().await;
 }
 

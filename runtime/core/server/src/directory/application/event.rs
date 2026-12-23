@@ -1746,7 +1746,7 @@ impl Live {
             &mut external,
         )
         .ok_or(ReasonClass::Invalid)?;
-        let mut reader = None;
+        let mut assets = None;
         for (handle, interface) in edges {
             let Some(&target) = external.get(&handle) else {
                 continue;
@@ -1757,10 +1757,14 @@ impl Live {
             {
                 continue;
             }
-            if reader.is_none() {
-                reader = Some(worker.checked(p).ok_or(ReasonClass::Unavailable)?);
+            // A plan that links to others verifies only together with them.
+            if assets.is_none() {
+                let loaded = worker.assets(self.core.store(), p.hash);
+                assets = Some(loaded.map_err(|_| ReasonClass::Unavailable)?);
             }
-            let reader = reader.as_ref().expect("checked plan").verified();
+            let plans = &assets.as_ref().expect("loaded plans").entries;
+            let reader = plans.get(&p.hash).ok_or(ReasonClass::NotFound)?;
+            let reader = reader.installed.verified();
             if self
                 .argument_image(&directory, peer, &reader, interface, target)?
                 .is_some()
