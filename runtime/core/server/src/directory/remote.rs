@@ -10,25 +10,26 @@ use std::{
 };
 
 use commonfabric_core_exec::{
-    VerifiedPlan, World,
+    Datum, VerifiedPlan, World,
     cfc::Session,
     client::views::Field,
+    eval::member,
     runtime::{MemberSnapshot, SpaceMember},
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{InterfaceId, PlanHash},
+    plan::{FieldType, InterfaceId, PlanHash},
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
     events::PrincipalId, instances::ExternalInstance, log::RemoteBasisEntry, schema::Role,
 };
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, MemberResult};
 
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite},
+    exec_core::composition::{Frame, ReferenceSite, Unreadable},
     interconnect::GateRefusal,
 };
 
@@ -112,6 +113,27 @@ impl ExportImage {
         }
     }
 
+    /// Returns one export as the reader's contract declares it. An image holds
+    /// no rows, so it cannot supply an array that the provider lists as rows.
+    fn export(
+        &self,
+        plan: &VerifiedPlan,
+        name: &str,
+        ty: &FieldType,
+        shape: Option<&MemberResult>,
+        labels: &mut LabelDictionary,
+    ) -> Option<Datum> {
+        let field = self.fields.get(name)?;
+        let Some(shape) = shape else {
+            return field.restore(plan, ty, labels).ok();
+        };
+        let column = shape.column?;
+        let mut columns = plan.interface.outputs.get(&shape.view)?.fields.values();
+        let column = columns.find(|field| field.field == column)?;
+        let value = field.restore(plan, &column.ty, labels).ok()?;
+        member::column(shape, &value, labels, &mut 16_777_216).ok()
+    }
+
     /// Whether the viewer may learn that the instance exists. A reference
     /// must never reveal a protected existence label.
     pub(super) fn visible(&self) -> bool {
@@ -157,13 +179,15 @@ impl ExportImage {
             },
             &plan,
             &viewer,
+            false,
             labels,
             world,
             session,
-            |name, ty, labels| {
-                Ok((!self.pending.contains(name))
-                    .then(|| self.fields.get(name)?.restore(&plan, ty, labels).ok())
-                    .flatten())
+            |name, ty, shape, labels| {
+                let value = (!self.pending.contains(name))
+                    .then(|| self.export(&plan, name, ty, shape, labels))
+                    .flatten();
+                Ok(value.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;
