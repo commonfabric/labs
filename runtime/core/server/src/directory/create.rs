@@ -888,6 +888,8 @@ pub(crate) struct Shared {
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// The peer streams that read each space.
+    pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
@@ -1178,6 +1180,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
             effects,
@@ -1739,6 +1742,10 @@ impl Shared {
     /// Whether this directory answers to `gate`.
     pub(crate) fn answers_to(&self, gate: &Arc<dyn InterconnectGate>) -> bool {
         self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    pub(crate) fn gate(&self) -> Option<Arc<dyn InterconnectGate>> {
+        self.gate.clone()
     }
 
     /// Admits a write to `id` that no routed stream carries. A directory

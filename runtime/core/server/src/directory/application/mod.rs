@@ -11,6 +11,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod subscription;
@@ -1199,8 +1200,13 @@ impl Execution<'_> {
                 },
             )
         };
+        let mut viewer_role = self.core.and_then(|c| c.role(actor));
+        // A reference shows the role its session may use in the other space.
+        if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
+            viewer_role = viewer_role.map(|role| role.min(peer.verified.cap()));
+        }
         let mut policy = BrowserPolicy {
-            viewer_role: self.core.and_then(|c| c.role(actor)),
+            viewer_role,
             instance,
             partition,
             time,
