@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { expect } from "@std/expect";
 import { expandGlob } from "@std/fs";
 import { fromFileUrl, normalize, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
@@ -846,6 +847,36 @@ test("the lanes run as many lanes, and with the arguments, the plan says", async
     tests.env?.LANE_ARGS,
     `--lane \${{ matrix.lane }} --of ${of} \${{ needs.plan.outputs.args }}`,
   );
+});
+
+test("every job restoring the runtime's Rust builds keys the cache alike", async () => {
+  // The Rust cache action keys on some of its inputs, and on every variable
+  // the job holds under these prefixes, after setting `CARGO_INCREMENTAL` to 0
+  // itself. The lanes find what the `rust-cache` job saved only where those
+  // agree, so this holds every input but `save-if` to agreeing.
+  const ci = await parsedWorkflow("deno.yml");
+  const restores = Object.entries(ci.jobs).flatMap(([id, job]) =>
+    (job.steps ?? [])
+      .filter((step) => step.uses?.startsWith("Swatinem/rust-cache@"))
+      .map((step) => {
+        const { "save-if": _saves, ...inputs } = step.with ?? {};
+        const env = Object.entries({
+          ...ci.env,
+          ...job.env,
+          ...step.env,
+          CARGO_INCREMENTAL: "0",
+        }).filter(([name]) => /^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)/.test(name));
+        return [id, { inputs, env: Object.fromEntries(env) }] as const;
+      })
+  );
+  expect(restores.map(([id]) => id).sort()).toEqual(
+    [...LANE_JOBS, "rust-cache"].sort(),
+  );
+  const keyed = Object.fromEntries(restores);
+  for (const id of LANE_JOBS) {
+    expect(keyed[id], `${id} keys the Rust cache unlike rust-cache`)
+      .toEqual(keyed["rust-cache"]);
+  }
 });
 
 test("a lane runs the lane runner and holds the token alone", async () => {
