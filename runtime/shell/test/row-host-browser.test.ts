@@ -1171,9 +1171,10 @@ async function exerciseRefusal(page: Page, address: string) {
   const place = () =>
     alert.evaluate((message) => {
       const { x, y } = message.getBoundingClientRect();
+      const tree = message.getRootNode() as Document | ShadowRoot;
       return {
         y,
-        uncovered: message.contains(document.elementFromPoint(x + 2, y + 2)),
+        uncovered: message.contains(tree.elementFromPoint(x + 2, y + 2)),
       };
     });
 
@@ -1210,11 +1211,18 @@ async function exerciseRefusal(page: Page, address: string) {
   ).toBe(true);
   await page.evaluate(() => host.close("first"));
 
-  // A modal dialog of the host makes the rest of the page inert.
+  // A modal dialog of the host makes the rest of the page inert. This one is
+  // in a component's shadow tree and shows the view through a slot. The
+  // view's own element has no size.
   await page.evaluate(() => {
+    const component = document.createElement("div");
     const dialog = document.createElement("dialog");
-    dialog.append(document.getElementById("second")!);
-    document.body.append(dialog);
+    dialog.append(document.createElement("slot"));
+    component.attachShadow({ mode: "open" }).append(dialog);
+    const second = document.getElementById("second")!;
+    second.style.display = "contents";
+    component.append(second);
+    document.body.append(component);
     dialog.showModal();
   });
   await mount("second");

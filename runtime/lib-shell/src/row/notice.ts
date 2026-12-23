@@ -24,13 +24,13 @@ export interface Notice {
 export function pageNotice(root: HTMLElement): Notice {
   let card: HTMLElement | undefined;
   let before: Element | null;
-  const removal = new ResizeObserver(() => {
+  const removal = new MutationObserver(() => {
     if (!root.isConnected) hide();
   });
   function hide() {
     if (!card) return;
     const column = card.parentElement;
-    const focused = card.contains(document.activeElement);
+    const focused = card.contains(focusedElement());
     removal.disconnect();
     card.remove();
     card = undefined;
@@ -44,7 +44,7 @@ export function pageNotice(root: HTMLElement): Notice {
     hide,
     show(text) {
       hide();
-      before = document.activeElement;
+      before = focusedElement();
       // Inserting a new alert announces a repeated message again.
       const message = document.createElement("p");
       message.id = "cf-notice-" + crypto.randomUUID();
@@ -72,21 +72,42 @@ export function pageNotice(root: HTMLElement): Notice {
         "font:14px/1.5 system-ui; box-shadow:0 4px 16px #0004;" +
         "pointer-events:auto";
       card.append(message, dismiss);
-      columnOver(root).append(card);
-      removal.observe(root);
+      columnIn(layerOf(root)).append(card);
+      // A view without a size of its own can leave the page too, so this
+      // watches each tree that holds the view and not the view's size.
+      for (let at: Element | undefined = root; at;) {
+        const tree = at.getRootNode();
+        removal.observe(tree, { childList: true, subtree: true });
+        at = tree instanceof ShadowRoot ? tree.host : undefined;
+      }
     },
   };
 }
 
+/** Returns the element with the keyboard focus, also in a shadow tree. */
+function focusedElement() {
+  let at = document.activeElement;
+  while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+  return at;
+}
+
 /**
- * Returns the column of messages in the layer that shows `root`, adding it
- * when there is none. An open dialog, popover or fullscreen element covers
- * the rest of the page, so a view inside one has its messages there too.
+ * Returns the element that holds the messages of the view in `root`. An open
+ * modal dialog, popover or fullscreen element covers the rest of the page, so
+ * a view that is drawn inside one has its messages there.
  */
-function columnOver(root: HTMLElement) {
-  const layer = root.closest<HTMLElement>(
-    ":is(dialog:modal, :popover-open, :fullscreen)",
-  ) ?? document.body;
+function layerOf(root: Element): Element {
+  for (let at: Element | null = root; at;) {
+    if (at.matches(":is(dialog:modal, :popover-open, :fullscreen)")) return at;
+    const tree = at.getRootNode();
+    at = at.assignedSlot ?? at.parentElement ??
+      (tree instanceof ShadowRoot ? tree.host : null);
+  }
+  return document.body;
+}
+
+/** Returns the column of messages in `layer`, adding it when there is none. */
+function columnIn(layer: Element) {
   const existing = layer.querySelector<HTMLElement>(
     ":scope > ." + columnClass,
   );

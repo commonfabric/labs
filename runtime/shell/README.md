@@ -83,8 +83,8 @@ guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
 host page on another origin than the server.
 
 `mountAddress` shows the reason for a refused action at the top of the host's
-window, or in the open dialog, popover or fullscreen element that holds the
-view. A host that keeps a bar at the top of its page sets `scroll-padding-top`
-on its root element to the bar's height, and the message starts below the bar. A
-`transform`, `filter` or `contain` on the host's `body` makes the message scroll
-with the page.
+window, or in the open modal dialog, popover or fullscreen element that holds
+the view. A host that keeps a bar at the top of its page sets
+`scroll-padding-top` on its root element to the bar's height, and the message
+starts below the bar. A `transform`, `filter` or `contain` on the host's `body`
+makes the message scroll with the page.
