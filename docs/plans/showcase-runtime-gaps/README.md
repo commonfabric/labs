@@ -16,7 +16,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
-| 1 | Let every visitor in | SHOW-36 | | | ☐ | | | ☐ | ☐ | not started |
+| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | reproducing |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | | | ☐ | | | ☐ | ☐ | not started; compare with #10898 first |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | | | ☐ | | | ☐ | ☐ | not started |
 | 4 | Shapes and colors in a drawing follow data |  | | | ☐ | | | ☐ | ☐ | not started; see the files below |
@@ -93,7 +93,8 @@ after another. Items 1 to 3 can run beside them.
 
 Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
 
-**Files:** to be named by the owner. #10932, #10852 and #10821 change `server/src/exec_core/projection.rs`.
+**Files:** expected before the cause is known: `server/src/exec_core/projection.rs`, `roots.rs`, `world.rs` and a new test in
+`server/tests/`. #10932, #10852 and #10821 change `projection.rs`.
 
 **Where to look first,** from reading and not from a run: `attach` in `server/src/exec_core/roots.rs` gives a wish an absent
 value only if the home is recorded as `Unregistered` and the session is unrestricted and has no read grant. In any other case
