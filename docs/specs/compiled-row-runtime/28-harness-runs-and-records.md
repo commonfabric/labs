@@ -80,7 +80,11 @@ agent's work
   in flight whose session is refused a restore (RUN-5) fails with the class
   `interrupted`, and the failure names what differs. A provider that cannot be
   reached is no difference: the run stays in flight, and the next request that
-  names the session tries the restore again.
+  names the session tries the restore again. A `run` that states no prompt
+  reports the terminal state of the run that was in flight when the command
+  opened the store, even where that run ends at once, or, where another process
+  serves the home, when that process returned the session's state. With none in
+  flight then, the command fails.
 
 ### The control protocol
 

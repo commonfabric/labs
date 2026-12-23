@@ -73,26 +73,32 @@ impl Resolver<'_> {
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }
-        describe_path(store, request, |member| {
-            let id = Id::from_bytes(member.instance);
-            let instance = store.read(|s| s.instance(id)).ok()??;
-            if !may_receive(instance.plan)
-                || !self.active_owner(store, member.instance).ok()?
-                || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
-            {
-                return None;
-            }
-            let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
-            let plan = decode_executable(&bytes).ok()?;
-            if plan.header.lineage != instance.lineage
-                || executable_hash(&plan).ok()? != instance.plan
-            {
-                return None;
-            }
-            let lock = store.source_lock(instance.plan).ok()?;
-            let described = describe_plan(member, access, instance.plan, &plan, lock.as_deref())?;
-            Some((std::sync::Arc::new(plan), described))
-        })
+        describe_path(
+            store,
+            request,
+            |member, names| {
+                let id = Id::from_bytes(member.instance);
+                let instance = store.read(|s| s.instance(id)).ok()??;
+                if !may_receive(instance.plan)
+                    || !self.active_owner(store, member.instance).ok()?
+                    || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
+                {
+                    return None;
+                }
+                let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
+                let plan = decode_executable(&bytes).ok()?;
+                if plan.header.lineage != instance.lineage
+                    || executable_hash(&plan).ok()? != instance.plan
+                {
+                    return None;
+                }
+                let lock = store.source_lock(instance.plan).ok()?;
+                let described =
+                    describe_plan(member, access, instance.plan, &plan, lock.as_deref(), names)?;
+                Some((std::sync::Arc::new(plan), described))
+            },
+            Some,
+        )
     }
 
     /// The fixed row query takes one binary identifier through the normal
@@ -207,11 +213,7 @@ impl Resolver<'_> {
                 fields.insert(id.0, (value.clone(), label));
             }
         }
-        let ty = Schema {
-            plan: &plan,
-            remaining: 65536,
-        }
-        .ty(def.row_type, 0)?;
+        let ty = Names::project(|names| Schema::new(&plan, names).ty(def.row_type, 0))?;
         Some(ReferencedRow {
             plan_hash: hash,
             ty,

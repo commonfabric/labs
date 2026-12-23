@@ -624,6 +624,157 @@ fn a_query_gives_each_row_the_label_of_its_own_reads() {
     }
 }
 
+/// Adds what a function reads of all left rows, given as `rows`: the number of
+/// the first row, and how many rows there are.
+fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] {
+    let index = body.add(Operation::Constant { constant: index }, Some(NUMBER));
+    let get = Operation::ArrayGet {
+        array: rows,
+        index,
+        out_of_range: OutOfRange::Fault,
+    };
+    let row = body.add(get, Some(ROW));
+    let first = body.add(Operation::RowGet { row, field: FIELD }, Some(INT));
+    let count = body.add(Operation::ArrayLen { array: rows }, Some(INT));
+    [first, count]
+}
+
+fn new_record(body: &mut Body, ty: TypeId, fields: &[(FieldId, ValueId)]) -> ValueId {
+    let field = |&(field, value): &(FieldId, ValueId)| RecordEntry {
+        field: field.0,
+        value,
+    };
+    let fields = fields.iter().map(field).collect();
+    body.add(Operation::RecordNew { fields }, Some(ty))
+}
+
+/// Adds a query over the left rows. Each row shows its own number beside what
+/// `summarize` reads. The arguments decide where the function gets that from.
+fn summarized(
+    plan: &mut ExecutablePlan,
+    row_type: TypeId,
+    function: FunctionId,
+    arguments: Vec<QueryArgument>,
+) -> QueryId {
+    let id = QueryId(plan.queries.len() as u32);
+    let mut query = plan.queries[&QueryId(2)].clone();
+    let output = query.nodes.len() as u32;
+    query.nodes.push(QueryNode {
+        row_type,
+        operator: Operator::Project {
+            from: edge(0, ROW),
+            sources: vec![edge(0, ROW)],
+            arguments,
+            function,
+            filter: false,
+            first: false,
+        },
+    });
+    query.output = edge(output, row_type);
+    plan.queries.insert(id, query);
+    id
+}
+
+#[test]
+fn a_shared_value_equals_the_value_that_a_row_calculates() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let pure = |plan: &mut ExecutablePlan, body: Body, value: ValueId, result| {
+        let body = body.finish(ret(value.0));
+        let kind = FunctionKind::Pure;
+        let effects = EffectSummary::default();
+        typed_function(plan, body, result, &[], kind, effects, BTreeSet::new())
+    };
+    let index = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: NUMBER,
+        value: Literal::Number {
+            value: Number::new(0.0),
+        },
+    });
+    let rows = add_type(&mut plan, TypeDef::Array { element: ROW });
+    let fields = [FIELD, COUNT, AMOUNT].map(|field| (field, required(INT)));
+    let row_type = TypeDef::Row {
+        fields: fields.into(),
+    };
+    let row_type = add_type(&mut plan, row_type);
+
+    // Each row calculates the values itself.
+    let mut body = Body::new(&[rows, ROW]);
+    let [first, count] = summarize(&mut body, index, v(0));
+    let get = |row| Operation::RowGet { row, field: FIELD };
+    let own = body.add(get(v(1)), Some(INT));
+    let fields = [(FIELD, first), (COUNT, count), (AMOUNT, own)];
+    let record = new_record(&mut body, row_type, &fields);
+    let function = pure(&mut plan, body, record, row_type);
+    let repeated = summarized(&mut plan, row_type, function, vec![]);
+
+    // One function calculates them, and each row receives them.
+    let mut body = Body::new(&[rows]);
+    let [first, count] = summarize(&mut body, index, v(0));
+    let fields = [(FIELD, first), (COUNT, count)];
+    let record = new_record(&mut body, row_type, &fields);
+    let function = pure(&mut plan, body, record, row_type);
+    let field = |field: FieldId| QueryArgument::Shared {
+        function,
+        field: field.0,
+    };
+    let mut body = Body::new(&[rows, INT, INT, ROW]);
+    let own = body.add(get(v(3)), Some(INT));
+    let fields = [(FIELD, v(1)), (COUNT, v(2)), (AMOUNT, own)];
+    let record = new_record(&mut body, row_type, &fields);
+    let row = pure(&mut plan, body, record, row_type);
+    let shared = summarized(&mut plan, row_type, row, vec![field(FIELD), field(COUNT)]);
+
+    hide_first(&mut fixture, 5);
+    let mut results = [repeated, shared].map(|query| {
+        let result = evaluate(&mut fixture, &plan, query, 4096).result.unwrap();
+        let Value::Array(rows) = &*result.value else {
+            panic!("expected a row set")
+        };
+        let rows = rows.iter().map(|row| {
+            let Value::Record(fields) = &*row.value else {
+                panic!("expected a record")
+            };
+            fields.clone()
+        });
+        rows.collect::<Vec<_>>()
+    });
+    let [repeated, shared] = &mut results;
+    assert_eq!(shared, repeated);
+    assert!(shared.len() > 1);
+    for row in shared {
+        assert_eq!(*row[&FIELD.0].value, Value::Int(5));
+        assert_eq!(row[&FIELD.0].label, fixture.secret);
+    }
+
+    // The interpreter refuses what the verifier does not let through.
+    let mut body = Body::new(&[rows]);
+    let [first, _] = summarize(&mut body, index, v(0));
+    let number = pure(&mut plan, body, first, INT);
+    let not_a_record = QueryArgument::Shared {
+        function: number,
+        field: 0,
+    };
+    let constant = QueryArgument::Constant { id: ConstantId(0) };
+    for arguments in [
+        vec![field(FIELD), field(FieldId(99))],
+        vec![field(FIELD), constant],
+        vec![not_a_record],
+    ] {
+        let query = summarized(&mut plan, row_type, row, arguments);
+        let result = evaluate(&mut fixture, &plan, query, 4096).result;
+        assert_eq!(result.unwrap_err().fault, RunFault::InvalidPlan);
+    }
+    let window = plan.queries.get_mut(&QueryId(9)).unwrap();
+    let Operator::Window { spec, .. } = &mut window.nodes[9].operator else {
+        panic!("expected a window")
+    };
+    spec.count = field(FIELD);
+    let result = evaluate(&mut fixture, &plan, QueryId(9), 4096).result;
+    assert_eq!(result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
 #[test]
 fn a_query_that_stops_has_the_label_of_the_rows_read_before() {
     let mut fixture = Fixture::new();

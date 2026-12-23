@@ -1105,6 +1105,11 @@ impl Lower<'_, '_> {
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
+            Ty::Null => return Ok(self.null_type()),
+            Ty::Nullable(inner) => {
+                let value = self.scalar(inner)?;
+                return Ok(self.nullable(value));
+            }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Literal(_))) => {
                 let names = items
                     .iter()

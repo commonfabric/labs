@@ -211,10 +211,9 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(QueryOrder);
                     };
                     let column = rel.fields.get(&field).ok_or(InvalidRelationShape)?;
+                    // A key is never absent, so it matches no absent field.
                     require(
-                        !column.ty.optional
-                            && column.ty.requires_integrity.is_none()
-                            && column.nested_path.is_none(),
+                        column.ty.requires_integrity.is_none() && column.nested_path.is_none(),
                         OperandType,
                     )?;
                     self.typed(*value, column.ty.ty)?;

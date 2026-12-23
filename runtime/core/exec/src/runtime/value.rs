@@ -267,6 +267,16 @@ impl Datum {
         }
     }
 
+    /// Record a projected occurrence without retaining provider sort fields.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
+        self.query_cursor = Some(Rc::new(QueryCursor {
+            id,
+            input_order: Rc::new(super::QueryOrder::Ordinal(position)),
+            fields: Default::default(),
+        }));
+    }
+
     /// Returns the saved order position of a row returned by a window query.
     /// The host labels an opaque cursor token with this datum's label.
     pub fn query_cursor(&self) -> Option<&QueryCursor> {
@@ -544,6 +554,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -579,6 +590,7 @@ impl Value {
         let child = |value: &Datum| value.value.to_literal();
         Some(match self {
             Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {

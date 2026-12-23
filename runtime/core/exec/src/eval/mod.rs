@@ -747,9 +747,7 @@ impl<'a> Evaluator<'a> {
         }
         let row = self.world.rows.get(key)?;
         let public = labels.public();
-        if row.existence != public
-            || cfc::membership(self.world, key.relation, labels).ok()? != public
-        {
+        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
             return None;
         }
         let value = cfc::project_field(
@@ -784,7 +782,7 @@ impl<'a> Evaluator<'a> {
             return Err(Refusal::Refused);
         }
         let data = self.world.rows.get(row);
-        let mut binding = cfc::membership(self.world, row.relation, labels)?;
+        let mut binding = cfc::row_membership(self.world, row, labels)?;
         if let Some(existence) = data
             .map(|r| &r.existence)
             .or_else(|| self.world.tombstones.get(row))

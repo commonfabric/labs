@@ -4582,7 +4582,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         assert!(
             matches!(
                 name.to_str().unwrap(),
-                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm"
+                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm" | "space.sqlite-synced"
             ),
             "{name:?}"
         );
