@@ -100,13 +100,16 @@ the same pull request.
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
-   `rows.find((r) => r.id === id)` uses an index, and the same call with
-   `e.id`, a destructured parameter, a field of a stored row, or a reference
-   reads every row. LANG-126 promises a lookup for each. Looking a row up and
-   then writing it is also how a handler avoids duplicates (LANG-38), so an
-   import depends on this step. A view reads every row for the same calls, and
-   for a `filter` on a stored reference. That costs about 300 units of fuel per
-   row, so a browser reaches its limit of 1,048,576 at about 3,500 rows.
+   `rows.find((r) => r.id === id)` uses an index however the value is written:
+   as `e.id`, a destructured parameter, a field of a stored row, or a reference
+   (LANG-126). A call that no index serves produces a notice. Looking a row up
+   and then writing it is also how a handler avoids duplicates (LANG-38), so an
+   import depends on this step. Two parts are left. Before a handler's lookup,
+   the server still loads the list whole when its rows hold a reference, a record
+   or an array, or when the same handler reads the list in another way. A view
+   reads every row for the same calls, and for a `filter` on a stored reference.
+   That costs about 300 units of fuel per row, so a browser reaches its limit of
+   1,048,576 at about 3,500 rows.
    _Done when_ each spelling reads only the rows it returns at 20,000 rows, in a
    handler and in a view, and an expression that cannot use an index produces a
    notice.
@@ -204,6 +207,24 @@ _Done when_, for each pure function, there are test vectors that give the same
 result on every target
 ([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
 
+## Large responses
+
+25. [ ] **A large response is a stored file.** A response reaches its handler
+    as one event. A batch has to hold that event, so no response above about
+    9 MiB can be delivered, and a value cannot hold a text above 1,048,576
+    UTF-16 code units. EFFECT-50 stores a large response as a file and puts a reference
+    in the response row. The HTTP connector lacks four things for it. It keeps
+    the whole response in memory, and has to write it to the space's files while
+    it arrives. It does not count those bytes against the limit for one file.
+    Its response has no form with a `BlobRef` in place of the text. And a
+    handler cannot read a stored file in parts, which an import needs for a
+    large archive.
+    _Done when_ a response of 50 MB arrives as a file that a view offers for
+    download and a handler reads in parts, the server's memory does not grow
+    with it, and a restart during the transfer leaves no bytes that nothing
+    refers to. A response above the limit for one file is refused and leaves
+    no bytes either. _Needs_ step 13.
+
 ## Cost of naming a collection
 
 17. [ ] **Naming a collection must not change its cost.** The compiler follows
@@ -218,12 +239,12 @@ result on every target
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. The compiler refuses a `null` value in
-    a function, and a nullable field in a record, an event or stored state. The
-    verifier refuses a stored null. Most JSON from services holds nulls, such as
-    `"closed_at": null`. Accept null in functions first, then in stored fields,
-    with the comparisons of LANG-98 in filters, joins, grouping, distinct keys
-    and indexes.
+    in a function and in a stored field. Functions, local records and JSON can
+    hold a `null`. The compiler refuses a nullable field in an event, an output
+    or stored state, and the verifier refuses a stored null. Most JSON from
+    services holds nulls, such as `"closed_at": null`. Accept null in stored
+    fields, with the comparisons of LANG-98 in filters, joins, grouping,
+    distinct keys and indexes.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
@@ -246,9 +267,23 @@ result on every target
 ## Events of a shared list
 
 20. [ ] **Events of a shared list are independent.** Send the `once` event of
-    each row of a shared list whatever the results of the other rows are.
+    each row of a shared list whatever the results of the other rows are. This
+    holds for a callback that reads its own row and single values
+    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)).
+    Open: a callback that also reads another list, as in
+    `s.reviews.map((r) => once(classify, { text: r.text, topics: s.topics.map((t) => t.name).join() }))`.
+    It is evaluated with all rows together, because reading the second list
+    again for each row costs the product of both lists. The part that does not
+    depend on the row can be computed once, before the rows, with a label of its
+    own. Its cost then counts once and not for each row, so a row's share of the
+    fuel (VIEW-110) pays only for the work of that row. An event then has the
+    label of its row and of that part. A failure of that part stops all events,
+    because all of them depend on it. VIEW-110 lists the other rules that take all
+    rows together: after a sort, a `slice` or a `flatMap`, and where a callback
+    reads the index, the array or another instance. They stay as they are.
     _Done when_ each row's event is sent on a first run, after a change of a
-    single value, and on a retry. _Needs_ steps 1 and 2.
+    single value, and on a retry, also for a callback that reads another list.
+    _Needs_ steps 1 and 2.
 
 ## Lists that show what a reader may see
 
@@ -284,10 +319,10 @@ result on every target
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22 follows 5. Step 10
-waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
-composition](https://github.com/commonfabric/labs/pull/10794) and change the
-compiler's lowering. Check them before editing the same files.
+step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
+follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
+the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
+and change the compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
@@ -321,6 +356,16 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
+- **Held events after a failed retry.** The server tries an event of `once` that
+  the rate limit held again after the interval (VIEW-69). If the whole trigger
+  query fails in that retry, the event stays held and is never sent, also when
+  the query succeeds later. The pattern shows the call as pending. The operator
+  sees "Rule did not run for a writer" in the log, and the store's
+  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
+  lists. An event held for a change in another space is refused when a retry
+  does not find it, also when only its row failed (VIEW-110). Release the event
+  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
+  second case, and count the events that stay held.
 
 ## Not in this plan
 

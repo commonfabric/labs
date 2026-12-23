@@ -1202,7 +1202,8 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    event.label = self.operation_label()?;
+                    let used = self.operation_label()?;
+                    event.label = Self::join(self.labels, &event.label, &used)?;
                     pending
                         .events
                         .borrow_mut()

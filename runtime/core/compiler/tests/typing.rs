@@ -50,6 +50,10 @@ fn narrowing() {
     fixtures("narrowing");
 }
 #[test]
+fn null_and_absence() {
+    fixtures("null_and_absence");
+}
+#[test]
 fn written_types_and_inference() {
     fixtures("written_types_and_inference");
 }
@@ -323,12 +327,17 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
         ),
     ] {
         let source = source(&format!("{start} {body}"));
-        let result = check(&source);
-        assert_eq!(
-            matches!(result, CompileResponse::Analyzed { .. }),
-            accepted,
-            "{body}: {result:?}"
-        );
+        for (missing, source) in [
+            ("null", source.replace("undefined", "null")),
+            ("undefined", source),
+        ] {
+            let result = check(&source);
+            assert_eq!(
+                matches!(result, CompileResponse::Analyzed { .. }),
+                accepted,
+                "{body} with {missing}: {result:?}"
+            );
+        }
     }
     for (body, accepted) in [
         // The first value of a union narrows it, up to a loop that assigns it.
@@ -1249,7 +1258,10 @@ fn json_parse_reads_only_types_that_json_can_write() {
         ("Item[]", true),
         ("{ kind: 'a'; n: number } | { kind: 'b' }", true),
         ("'all' | number", true),
+        ("{ closed: string | null; left?: number | null }", true),
+        ("(null | [number, null])[]", true),
         ("Principal", false),
+        ("Principal | null", false),
         ("{ by?: Principal }[]", false),
         ("[string, Principal]", false),
         ("{ total: bigint }", false),
@@ -1280,36 +1292,6 @@ fn json_parse_reads_only_types_that_json_can_write() {
 }
 
 #[test]
-fn json_conversions_refuse_null_and_name_the_alternative() {
-    let parse = "JSON.parse cannot give a null. Leave the field out of the declared type";
-    let write = "JSON.stringify cannot write a null. Leave the field out of the record";
-    for ty in [
-        "string | null",
-        "{ closed: string | null }",
-        "{ closed?: string | null }[]",
-        "[number, null]",
-    ] {
-        for (source, message) in [
-            (
-                format!(
-                    "function read(text: string) {{ const value: {ty} = JSON.parse(text); return value }}"
-                ),
-                parse,
-            ),
-            (
-                format!("function show(value: {ty}) {{ return JSON.stringify(value) }}"),
-                write,
-            ),
-        ] {
-            let CompileResponse::Rejected(ds) = check(&source) else {
-                panic!("accepted {source}")
-            };
-            assert!(ds[0].message.starts_with(message), "{source}: {ds:?}");
-        }
-    }
-}
-
-#[test]
 fn mixed_optional_chain() {
     let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = { a?: { b: { c: string } } };
@@ -1327,4 +1309,49 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
         );
     }
     assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
+}
+
+#[test]
+fn a_value_that_can_be_null_says_how_to_check_it() {
+    let read = |body| {
+        format!(
+            "type Note = {{ text?: string }};
+             function text(x: string | null): string {{ return {body} }}
+             function note(x: string | null): Note {{ return {{ text: 'a' }} }}"
+        )
+    };
+    let check_first = "The value can be `null`, and this type does not allow it. Check the value \
+                       with `=== null` first. `??` replaces an absent value and keeps `null`.";
+    for (body, refusal) in [
+        ("x", check_first),
+        ("x ?? 'none'", check_first),
+        ("null", "This type does not allow `null`."),
+    ] {
+        let CompileResponse::Rejected(ds) = check(&read(body)) else {
+            panic!("accepted {body}")
+        };
+        assert_eq!(ds[0].message, refusal, "{body}");
+    }
+    let absent = read("x || 'none'").replace("{ text: 'a' }", "{ text: null }");
+    let CompileResponse::Rejected(ds) = check(&absent) else {
+        panic!("accepted {absent}")
+    };
+    assert_eq!(
+        ds[0].message,
+        "This type allows an absent value and not `null`. Write `undefined`, or leave the field \
+         out."
+    );
+    let keep = "function keep(x: string | null): string | null { return x ?? undefined }";
+    let response = check(keep);
+    assert!(
+        matches!(response, CompileResponse::Analyzed { .. }),
+        "{response:?}"
+    );
+    for body in ["x === null ? 'none' : x", "x || 'none'"] {
+        let response = check(&read(body));
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{body}: {response:?}"
+        );
+    }
 }

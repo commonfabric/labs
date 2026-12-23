@@ -227,6 +227,23 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Reports whether `null` is one of the type's values.
+    pub(crate) fn admits_null(&self) -> bool {
+        match self {
+            Self::Null | Self::Nullable(_) => true,
+            Self::Optional(x) => x.admits_null(),
+            _ => false,
+        }
+    }
+    /// The type of `value` in `value ?? fallback` where the fallback is not
+    /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
+    /// replaces both.
+    fn without_absence(&self) -> Self {
+        match self {
+            Self::Optional(x) => (**x).clone(),
+            _ => self.clone(),
+        }
+    }
     fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
@@ -928,6 +945,20 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.admits_null() && !b.admits_null() {
+                message = match (a, b) {
+                    (T::Null, T::Optional(_)) => {
+                        "This type allows an absent value and not `null`. Write `undefined`, or \
+                         leave the field out."
+                    }
+                    (T::Null, _) => "This type does not allow `null`.",
+                    _ => {
+                        "The value can be `null`, and this type does not allow it. Check the \
+                         value with `=== null` first. `??` replaces an absent value and keeps \
+                         `null`."
+                    }
+                }
+                .into();
             }
             Err(self.error(s, &message))
         }
