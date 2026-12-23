@@ -1,7 +1,7 @@
 //! Bootstrap library operation IDs, type signatures, and entry points.
 
 use crate::{
-    Fuel,
+    Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
     markdown,
     numeric::{self, Approximation, Predicate, Unary},
@@ -29,6 +29,7 @@ pub enum Shape {
     Int,
     Number,
     String,
+    Bytes,
     Null,
     ScalarVariable,
     NonArrayVariable,
@@ -363,8 +364,15 @@ profile! {
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
         Execute::Direct(|args, fuel| entries(ProfileCollection::Record("Object.entries"), args, fuel));
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record("Object.assign"));
+    108 => BytesFromBase64 [String, Bool] [] None, Bytes, None, Execute::Direct(bytes::from_base64);
+    109 => BytesFromHex [String] [] None, Bytes, None, Execute::Direct(bytes::from_hex);
+    110 => BytesToBase64 [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::to_base64);
+    111 => BytesToHex [Bytes] [] None, String, None, Execute::Direct(bytes::to_hex);
+    112 => BytesFromText [String] [] None, Bytes, None, Execute::Direct(bytes::encode);
+    113 => BytesToText [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::decode);
     114 => HtmlToMarkdown [String] [] None, String, None,
         Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
+    115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
 }
 
 /// Looks up an operation by its portable profile ID.

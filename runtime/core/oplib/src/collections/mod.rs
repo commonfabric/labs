@@ -64,6 +64,7 @@ const VALUE_HEADER: usize = 32;
 pub enum Data {
     Scalar(ScalarValue),
     Null,
+    Bytes(Vec<u8>),
     Array(Vec<Data>),
     Record(Vec<(Vec<u16>, Data)>),
 }
@@ -86,6 +87,8 @@ pub enum Error {
     Fault(Fault),
     InvalidOperands,
     UnknownOperation,
+    /// The value cannot be converted, for the reason that its sender reads.
+    Refused(&'static str),
 }
 
 impl From<Fault> for Error {
@@ -120,6 +123,10 @@ impl Data {
                 let bytes = text_bytes(units)?;
                 charge(bytes as u64)?;
                 bytes
+            }
+            Self::Bytes(value) => {
+                charge(value.len() as u64)?;
+                value.len()
             }
             Self::Array(values) => {
                 elements(values.len())?;
