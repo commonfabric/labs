@@ -1895,6 +1895,67 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
 }
 
 #[test]
+fn an_index_takes_keys_that_have_no_order_and_a_window_does_not() {
+    let mut plan = query_fixture();
+    let types = [TypeDef::Principal, TypeDef::Array { element: INT }];
+    let first = plan.types.len() as u32;
+    plan.types.extend(types);
+    let (principal, array) = (TypeId(first), TypeId(first + 1));
+    let columns = [(1, ROW_REF), (2, principal), (3, array)];
+    for (id, ty) in columns {
+        let id = FieldId(id);
+        let ty = field(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(id, ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        (column.ty, column.default) = (ty, None);
+        relation.fields.insert(id, column);
+        let argument = EventArgument::Column { field: id };
+        event_mut(&mut plan).arguments.insert(id, argument);
+    }
+    let keys = |id| {
+        let field = OrderColumn::Field { field: FieldId(id) };
+        [field, OrderColumn::InputOrder, OrderColumn::RowIdentity]
+            .map(|column| OrderKey {
+                column,
+                direction: Direction::Ascending,
+            })
+            .to_vec()
+    };
+    let index = |plan: &mut ExecutablePlan, id| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let index = IndexDef::Ordered { keys: keys(id) };
+        relation.indexes.insert(SearchIndexId(0), index);
+    };
+    for id in [0, 1, 2] {
+        index(&mut plan, id);
+        assert!(verify_plan(&plan).is_ok(), "{id}");
+    }
+    mutation(&plan, QueryOrder, |plan| index(plan, 3));
+    for id in [1, 2, 3] {
+        mutation(&plan, QueryOrder, |plan| {
+            index(plan, 0);
+            let from = QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            };
+            let spec = Window {
+                order: keys(id),
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            };
+            plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator =
+                Operator::Window { from, spec };
+        });
+    }
+}
+
+#[test]
 fn applies_recompute_only_when_declared() {
     let mut plan = query_fixture();
     let array = TypeId(plan.types.len() as u32);
@@ -6168,47 +6229,45 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
     }
     let constant = ConstantId(plan.constants.len() as u32);
-    for (points, valid) in [
-        ("0,1 -2.5,3e2", true),
-        ("", false),
-        ("0,1 2", false),
-        ("0,1 2,1e309", false),
-        ("0,1 2,x", false),
+    // The client's test reads the same list.
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../vectors/svg.json")).unwrap();
+    for (name, values) in vectors.as_object().unwrap() {
+        for (valid, text) in ["accepted", "refused"]
+            .iter()
+            .flat_map(|key| values[key].as_array().unwrap().iter().map(|v| (*key, v)))
+        {
+            let text = text.as_str().unwrap();
+            plan.constants.truncate(constant.0 as usize);
+            plan.constants.push(Constant::Value {
+                ty: STRING,
+                value: Literal::String { value: text.into() },
+            });
+            let mut shape = element("polygon", vec![]);
+            let TemplateNode::Element { attributes, .. } = &mut shape else {
+                unreachable!()
+            };
+            attributes.insert(
+                name.as_str().into(),
+                Attribute::Constant { value: constant },
+            );
+            plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![shape]);
+            assert_eq!(
+                verify_plan(&plan).is_ok(),
+                valid == "accepted",
+                "{name}={text:?}"
+            );
+        }
+    }
+    for (name, valid) in [
+        ("aria-hidden", true),
+        ("aria-label", false),
+        ("fill", false),
     ] {
         plan.constants.truncate(constant.0 as usize);
         plan.constants.push(Constant::Value {
-            ty: STRING,
-            value: Literal::String {
-                value: points.into(),
-            },
-        });
-        let mut polygon = element("polygon", vec![]);
-        let TemplateNode::Element { attributes, .. } = &mut polygon else {
-            unreachable!()
-        };
-        attributes.insert("points".into(), Attribute::Constant { value: constant });
-        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
-    }
-    for (name, ty, value, valid) in [
-        ("role", STRING, "img".into(), true),
-        ("role", STRING, "presentation".into(), true),
-        ("role", STRING, "button".into(), false),
-        ("aria-label", STRING, "Full moon".into(), true),
-        ("aria-hidden", STRING, "true".into(), true),
-        ("aria-hidden", STRING, "yes".into(), false),
-        ("aria-expanded", STRING, "true".into(), false),
-    ]
-    .map(|(name, ty, value, valid): (_, _, Text, _)| (name, ty, Literal::String { value }, valid))
-    .into_iter()
-    .chain([
-        ("aria-hidden", BOOL, Literal::Bool { value: true }, true),
-        ("fill", BOOL, Literal::Bool { value: true }, false),
-    ]) {
-        plan.constants.truncate(constant.0 as usize);
-        plan.constants.push(Constant::Value {
-            ty,
-            value: value.clone(),
+            ty: BOOL,
+            value: Literal::Bool { value: true },
         });
         let mut svg = element("svg", vec![]);
         let TemplateNode::Element { attributes, .. } = &mut svg else {
@@ -6216,7 +6275,7 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         };
         attributes.insert(name.into(), Attribute::Constant { value: constant });
         plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {value:?}");
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
     }
 }
 
@@ -7128,4 +7187,67 @@ fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
         plan(NUMBER, cents, &convert(ConversionLoss::Saturate)),
         Err(InvalidNumericOperation)
     );
+}
+
+#[test]
+fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    });
+    let nullable = ty(TypeDef::Union {
+        cases: [(0, null), (1, STRING)].into(),
+    });
+    let nested = ty(TypeDef::Union {
+        cases: [(0, null), (1, nullable)].into(),
+    });
+    let either = ty(TypeDef::Union {
+        cases: [(0, NUMBER), (1, STRING)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let admits = |offset| JsonShape::Nullable {
+        value: ConstantId(base + offset),
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (nullable, admits(0)),
+            (NUMBER, JsonShape::Scalar),
+            (null, JsonShape::Scalar),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    for (ty, shape) in [
+        // The type holds no null.
+        (STRING, admits(0)),
+        (either, admits(0)),
+        // The other case has another type.
+        (nullable, admits(2)),
+        // A null would have two readings.
+        (nested, admits(1)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.constants.push(Constant::Json { ty, shape })
+        });
+    }
+    for (expected, ty, value) in [
+        (StoredNull(null), null, Literal::Null),
+        (
+            StoredNull(null),
+            nullable,
+            Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+        ),
+        (InvalidConstant, STRING, Literal::Null),
+    ] {
+        mutation(&plan, expected, |plan| {
+            plan.constants.push(Constant::Value { ty, value })
+        });
+    }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::{Session, resolve_readers},
+    cfc::{self, Session, resolve_readers},
     client::views,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
@@ -27,6 +27,64 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
+
+/// Starts the failure of a view with a declaration that no style can hold.
+pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
+
+/// Returns a refused declaration that a computed style on the page of `view`
+/// holds. A style in a branch that is not shown does not count.
+fn refused_style(
+    plan: &ExecutablePlan,
+    delivered: &views::Delivered,
+    view: ViewId,
+) -> Option<String> {
+    let rows = |view: ViewId, slot| {
+        let output = delivered.get(&(plan.views[&view].query, slot));
+        output.into_iter().flat_map(|output| &output.rows)
+    };
+    let root = plan.views[&view].template?;
+    let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
+    while let Some((row, id)) = shown.pop() {
+        let template = &plan.templates[&id];
+        for hole in template.holes.values() {
+            if hole.sink != SinkClass::Style {
+                continue;
+            }
+            let style = row.field(hole.field).ok();
+            let style = style.and_then(|style| cfc::disclosure_text(plan, hole.ty, style));
+            if let Some(style) = style
+                && let Some(refused) = commonfabric_core_verify::refused_declaration(&style)
+            {
+                return Some(refused.trim().to_owned());
+            }
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    let selector = row.field(template.holes[selector].field).ok()?;
+                    let arm = controls::selected_arm(selector).ok()?;
+                    shown.extend(arms.get(&arm).or(default.as_ref()).map(|&arm| (row, arm)));
+                }
+                TemplateNode::List {
+                    view, item, window, ..
+                } => {
+                    let slot = views::window_id(plan, window).ok()?;
+                    shown.extend(rows(*view, slot).map(|row| (row, *item)));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
@@ -796,12 +854,37 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(views::Delivered, Snapshot)> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
-            return Err("read refused: not-found".into());
-        }
+        self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
         self.demand(actor, index, view, &mut snap)?;
+        let delivered = self.delivered(index, view, params, &snap)?;
+        Ok((delivered, snap))
+    }
+
+    fn check_readable(&self, actor: usize) -> Result<()> {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+            return Err("read refused: not-found".into());
+        }
+        Ok(())
+    }
+
+    /// Evaluates `view` for `actor` as its state stands, without the rules and
+    /// requests that a read of the view causes.
+    pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
+        self.check_readable(actor)?;
+        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.delivered(index, view, None, &snap).map(|_| ())
+    }
+
+    /// Evaluates `view` over `snap` as the server delivers it.
+    fn delivered(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -909,19 +992,23 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            views::check(
+            if let Err(error) = views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            )
-            .map_err(|e| format!("display refused: {e:?}"))?;
+            ) {
+                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+                return Err(match refused_style(&plan, &delivered, view) {
+                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
+                    None => format!("display refused: {error:?}"),
+                });
+            }
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(
