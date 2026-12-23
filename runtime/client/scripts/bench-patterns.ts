@@ -94,7 +94,7 @@ async function deploy(
     new WritableStream({
       write(chunk) {
         log = (log + chunk).slice(-8192);
-        const found = /^Compiled-row server listening on (\S+)\n/m.exec(log);
+        const found = /^Common Fabric server listening on (\S+)\n/m.exec(log);
         if (found) address.resolve(found[1]);
       },
       close() {
