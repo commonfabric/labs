@@ -4120,6 +4120,7 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
+        self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let (mut replies, mut more) = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule

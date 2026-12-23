@@ -278,6 +278,12 @@ impl OutboxDispatcher {
         Ok((dispatcher, block))
     }
 
+    /// Removes the requests from the restore journal that had ended and expired
+    /// by `before` (SERVER-48). Returns whether more are left.
+    pub fn sweep_journal(&self, before: i64) -> HostResult<bool> {
+        crate::directory::restore::sweep(&self.outbox, before)
+    }
+
     pub fn outbox(&self) -> &Outbox {
         &self.outbox
     }
