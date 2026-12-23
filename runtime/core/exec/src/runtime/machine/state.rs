@@ -772,6 +772,7 @@ impl Machine<'_, '_, '_> {
                         sender: subject,
                         message_id: None,
                     }),
+                    // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
                     // RULING-PENDING(LABEL-112)
                     (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
                         principal: subject,

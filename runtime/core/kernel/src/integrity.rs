@@ -173,6 +173,7 @@ impl IntegrityPattern {
             ) => {
                 accepts(sender, Some(actual_sender)) && accepts(message_id, actual_message.as_ref())
             }
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
             // RULING-PENDING(LABEL-112)
             (
                 Self::AuthoredFor { principal },
