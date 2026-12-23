@@ -2571,7 +2571,7 @@ impl Choices {
 /// Adds a type for plain content. The first kinds contain other types.
 fn plain_type(types: &mut Vec<TypeDef>, choices: &mut Choices, depth: usize) -> TypeId {
     let first = if depth == 0 { 4 } else { 0 };
-    let ty = match first + choices.below(18 - first) {
+    let ty = match first + choices.below(19 - first) {
         0 => {
             let fields = (0..=choices.below(3))
                 .map(|id| {
@@ -2613,6 +2613,7 @@ fn plain_type(types: &mut Vec<TypeDef>, choices: &mut Choices, depth: usize) -> 
         16 => TypeDef::Vector {
             source: VectorSource::Numbers,
         },
+        17 => TypeDef::Null,
         _ => TypeDef::Enum {
             cases: [(0, Text::from("a")), (3, Text::from("b"))].into(),
         },
