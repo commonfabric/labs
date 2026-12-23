@@ -3,7 +3,7 @@
 use super::request;
 use commonfabric_core_compiler::{CompileResponse, compile_in_process};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LabelExpr, Operator, Text, decode_hashed_executable,
+    ExecutablePlan, LabelExpr, Operator, QueryDef, Text, TypeDef, decode_hashed_executable,
 };
 use std::collections::BTreeSet;
 
@@ -135,17 +135,20 @@ fn plan(statement: &str, list: &str) -> ExecutablePlan {
     decode_hashed_executable(&compiled.plan_bytes).unwrap().0
 }
 
-/// The operators of the query behind the exported list.
-fn operators(plan: &ExecutablePlan) -> Vec<std::mem::Discriminant<Operator>> {
+/// The query behind the exported list.
+fn output(plan: &ExecutablePlan) -> &QueryDef {
     let (view, _) = plan
         .interface
         .outputs
         .iter()
         .find(|(_, output)| output.name.current == Text::from("list"))
         .unwrap();
-    plan.queries[&plan.views[view].query]
-        .nodes
-        .iter()
+    &plan.queries[&plan.views[view].query]
+}
+
+fn operators(plan: &ExecutablePlan) -> Vec<std::mem::Discriminant<Operator>> {
+    let nodes = output(plan).nodes.iter();
+    nodes
         .map(|node| std::mem::discriminant(&node.operator))
         .collect()
 }
@@ -196,6 +199,34 @@ fn a_whole_row_carries_the_influence_of_each_column() {
     let columns = ["at", "done", "group", "labels", "note", "pair", "text"];
     assert!(reads("s.items.map(i=>i)").is_superset(&columns.map(str::to_owned).into()));
     assert!(!reads("s.linked.map(i=>i.link)").contains("name"));
+}
+
+#[test]
+fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
+    let by_reference = |list: &str| {
+        let plan = plan("", list);
+        let scan = &output(&plan).nodes[0];
+        matches!(
+            plan.types[scan.row_type.0 as usize],
+            TypeDef::Reference { .. }
+        )
+    };
+    for list in [
+        "s.items.map(i=>i.text)",
+        "s.items.map(({text,pair:[first]})=>text+first)",
+        "s.items.filter(i=>i.at>5).map(i=>i.text)",
+        "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=>i.text)",
+    ] {
+        assert!(!by_reference(list), "{list}");
+    }
+    for list in [
+        "s.items.map(i=>line(i))",
+        "s.items.toSorted((a,b)=>newer(a,b)).map(i=>i.text)",
+        "s.items.filter(i=>i.at>5).length",
+        "s.items.some(i=>i.at>5)",
+    ] {
+        assert!(by_reference(list), "{list}");
+    }
 }
 
 #[test]

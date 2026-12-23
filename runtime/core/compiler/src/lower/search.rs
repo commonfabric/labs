@@ -457,6 +457,8 @@ impl<'a> Lower<'a, '_> {
                 self.graph.checked(&f.file, member.object().span()),
                 Ok(Ty::Row(..) | Ty::Ref(_))
             )
+            && !matches!(self.binding(f, member.object()), Some(Binding::Local(row))
+                if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Row { .. }))
         {
             let link = self.expr(f, member.object())?;
             let relation = self.relation(link.ty)?;

@@ -408,6 +408,21 @@ impl<'a> Graph<'a, '_> {
         refs.map(|(_, symbol)| (file.to_owned(), *symbol))
     }
 
+    /// Whether each use of a parameter in `body` names one of its fields.
+    pub fn reads_only_fields(&self, file: &str, body: &Body) -> bool {
+        let source = &self.sources[file];
+        let parameters = body.params.items.iter().filter_map(|p| {
+            let name = p.pattern.get_binding_identifier()?;
+            name.symbol_id.get()
+        });
+        let parameters = BTreeSet::from_iter(parameters);
+        source
+            .refs
+            .range(body.body.span.start..body.body.span.end)
+            .filter(|(_, symbol)| parameters.contains(symbol))
+            .all(|(at, _)| source.accesses.contains_key(at))
+    }
+
     /// Finds each symbol that a callback, or a helper it calls, refers to.
     pub fn callback_symbols(&mut self, file: &str, span: Span) -> Result<BTreeSet<Key>> {
         self.free(file, span, BTreeSet::new())

@@ -302,6 +302,9 @@ impl<'a> Lower<'a, '_> {
         if self.plan.inputs[&slot.input].wish.is_some() {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
+        // A function takes at most 4,096 rows by value. It reads a longer list
+        // of references from the store. A field costs less to read by value.
+        let mut by_reference = reduction;
         // A stage holds one expression over its row, or over two for an order.
         // The function evaluator takes a callback with an index or with more
         // than one statement.
@@ -329,6 +332,7 @@ impl<'a> Lower<'a, '_> {
             {
                 return Ok(false);
             }
+            by_reference |= !self.graph.reads_only_fields(&module, &body);
         }
         // Each stage below sees only its row. The function evaluator gives a
         // callback the bindings of the pattern body.
@@ -353,12 +357,12 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.declared_floor != rel.policies.write_ceiling,
         );
-        // A function takes at most 4,096 rows by value. It reads a longer list
-        // of references from the store.
-        let row_type = rel.row_type;
-        let row_type = self.ty(TypeDef::Reference {
-            kind: RefKind::RowRef { row_type },
-        });
+        let row_type = match rel.row_type {
+            row_type if by_reference => self.ty(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            }),
+            row_type => row_type,
+        };
         let query = QueryId(id);
         let mut nodes = vec![QueryNode {
             row_type,

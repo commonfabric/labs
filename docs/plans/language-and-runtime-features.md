@@ -214,8 +214,8 @@ result on every target
     and it is refused when its result has more than 4,096 rows. A list that
     reads a value the pattern body computes becomes such a function too.
     A `const` that the list does not read has no effect on its plan, unless its
-    calculation can throw. `runtime/core/compiler/tests/lowering/lists.rs` holds
-    the table of forms.
+    calculation contains a `throw`.
+    `runtime/core/compiler/tests/lowering/lists.rs` holds the table of forms.
     _Done when_ each form in the table gives the same plan with and without the
     name. _Needs_ steps 1 and 7, which change the same files.
 
