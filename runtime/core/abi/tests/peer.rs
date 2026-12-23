@@ -365,3 +365,134 @@ fn t_xspace_18_a_watch_names_at_least_one_export() {
         .insert("n".repeat(MAX_EXPORT_NAME_BYTES + 1));
     assert!(Framed::from(Request::Watch(watch)).encode().is_err());
 }
+
+#[test]
+fn t_xspace_18_malformed_frames_and_bounds_are_refused() {
+    // Empty text is rejected on both encode and decode, and exceeding the export
+    // count or argument byte limit fails cleanly.
+    let Request::Watch(mut watch) = requests().remove(3) else {
+        unreachable!()
+    };
+    watch.export_names = BTreeSet::from([String::new()]);
+    assert!(
+        Framed::from(Request::Watch(watch.clone()))
+            .encode()
+            .is_err()
+    );
+    watch.export_names = (0..=MAX_WATCHED_EXPORTS).map(|i| format!("e{i}")).collect();
+    assert!(
+        Framed::from(Request::Watch(watch.clone()))
+            .encode()
+            .is_err()
+    );
+    watch.export_names = BTreeSet::from(["ok".into()]);
+    watch.arguments = Some(QueryArguments::new(vec![0; MAX_ARGUMENT_BYTES + 1]));
+    assert!(Framed::from(Request::Watch(watch)).encode().is_err());
+
+    // Decoding a Watch with zero export names, empty export name, or non-ascending
+    // export names is refused.
+    let zero_names = 0u32.to_le_bytes().to_vec();
+    let empty_name = [1u32.to_le_bytes().as_slice(), 0u32.to_le_bytes().as_slice()].concat();
+    let mut dup_names = 2u32.to_le_bytes().to_vec();
+    for name in ["b", "a"] {
+        dup_names.extend((name.len() as u32).to_le_bytes());
+        dup_names.extend(name.as_bytes());
+    }
+    for bad_names in [zero_names, empty_name, dup_names] {
+        let frame = envelope(
+            97,
+            &[
+                (1, 1u64.to_le_bytes().to_vec()),
+                (2, vec![1; 32]),
+                (3, bad_names),
+            ],
+        );
+        assert!(Framed::<Request>::decode(&frame).is_err());
+    }
+
+    // Open must carry exactly one of ForwardedSession (4) or SignedReadProof (5),
+    // and inner evidence refuses any trailing/advisory fields.
+    let no_evidence = envelope(
+        96,
+        &[
+            (1, vec![9; 32]),
+            (2, 7u64.to_le_bytes().to_vec()),
+            (3, 0u32.to_le_bytes().to_vec()),
+        ],
+    );
+    assert!(Framed::<Request>::decode(&no_evidence).is_err());
+
+    let extra_inner = envelope(
+        96,
+        &[
+            (1, vec![9; 32]),
+            (2, 7u64.to_le_bytes().to_vec()),
+            (3, 0u32.to_le_bytes().to_vec()),
+            (
+                4,
+                // ForwardedSession with an unexpected advisory tag 128 inside evidence.
+                {
+                    let mut body = 6u32.to_le_bytes().to_vec();
+                    let mut binding = 3u16.to_le_bytes().to_vec();
+                    binding.extend([4u8; 32]);
+                    binding.extend(60_000u64.to_le_bytes());
+                    binding.extend([5u8; 8]);
+                    for (tag, val) in [
+                        (1u8, vec![1u8; 32]),
+                        (2, binding),
+                        (3, vec![6u8; 8]),
+                        (5, {
+                            let mut s = 1u32.to_le_bytes().to_vec();
+                            s.push(b'a');
+                            s
+                        }),
+                        (FIRST_ADVISORY_TAG, vec![]),
+                    ] {
+                        body.push(tag);
+                        body.extend((val.len() as u32).to_le_bytes());
+                        body.extend(val);
+                    }
+                    // Fix field count to 5.
+                    body[..4].copy_from_slice(&5u32.to_le_bytes());
+                    body
+                },
+            ),
+        ],
+    );
+    assert!(Framed::<Request>::decode(&extra_inner).is_err());
+
+    // Image refuses unknown ReadRole or Pending variants on decode.
+    let good_image = Framed::from(Reply::Image(Box::new(image())))
+        .encode()
+        .unwrap();
+    // Flip role tag 4 value from 1 to 2 by decoding raw envelope fields.
+    let mut role_bad = good_image.clone();
+    // Tag 4 is encoded as: tag=4, len=1 (01 00 00 00), val=1.
+    let needle = [4u8, 1, 0, 0, 0, 1];
+    let pos = role_bad
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap();
+    role_bad[pos + 5] = 2;
+    assert!(Framed::<Reply>::decode(&role_bad).is_err());
+
+    // Flip Pending::Separate (2) to invalid variant (3) inside tag 8 ("inherited").
+    let mut pending_bad = good_image.clone();
+    let p_needle = b"inherited\x02";
+    let p_pos = pending_bad
+        .windows(p_needle.len())
+        .position(|w| w == p_needle)
+        .unwrap();
+    pending_bad[p_pos + p_needle.len() - 1] = 3;
+    assert!(Framed::<Reply>::decode(&pending_bad).is_err());
+
+    // Ended refuses unknown reason codes and unexpected current_epoch on non-EpochMismatch.
+    assert!(Framed::<Reply>::decode(&envelope(116, &[(1, vec![6])])).is_err());
+    assert!(
+        Framed::<Reply>::decode(&envelope(
+            116,
+            &[(1, vec![0]), (2, 1u64.to_le_bytes().to_vec())]
+        ))
+        .is_err()
+    );
+}
