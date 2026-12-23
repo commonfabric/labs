@@ -339,7 +339,12 @@ impl<'a> Lower<'a, '_> {
             let result = body
                 .returned()
                 .ok_or_else(|| stage.fail("return a scalar row projection"))?;
-            let mut value = self.expr(&mut stage, result)?;
+            if kind == "sort" {
+                self.ordering = Some((module.clone(), result.get_inner_expression().span()));
+            }
+            let value = self.expr(&mut stage, result);
+            self.ordering = None;
+            let mut value = value?;
             if kind == "every" {
                 value = stage.push(value.ty, Operation::Not { value: value.id }, value.trace);
             }
