@@ -643,6 +643,10 @@ impl Live {
                     continue;
                 }
                 let Some(runner) = runner(&rule.principal, creator, person) else {
+                    // The next commit finds the events of the instance again.
+                    // Those of a person stay with the act that caused them.
+                    *incomplete.entry(rule.handler).or_insert(0usize) +=
+                        usize::from(firing::personal(&rule.principal));
                     continue;
                 };
                 let Runner { actor, peer, .. } = runner;

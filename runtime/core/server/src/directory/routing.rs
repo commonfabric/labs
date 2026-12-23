@@ -13088,51 +13088,59 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
-    async fn local_budget_retries_only_the_causing_writers_keys_at_the_deadline() -> HostResult<()>
+    async fn local_budget_retries_only_the_keys_of_the_same_cause_at_the_deadline() -> HostResult<()>
     {
-        check_local_retry(LocalRetry::Live).await
+        check_local_retry(LocalRetry::Live, Call::Once).await?;
+        check_local_retry(LocalRetry::Live, Call::Agent).await
     }
 
     #[tokio::test]
-    async fn reopening_restores_local_retry_deadlines_and_writer_pins() -> HostResult<()> {
-        check_local_retry(LocalRetry::Restart).await
+    async fn reopening_restores_local_retry_deadlines_and_pins() -> HostResult<()> {
+        check_local_retry(LocalRetry::Restart, Call::Once).await?;
+        check_local_retry(LocalRetry::Restart, Call::Agent).await
     }
 
     #[tokio::test]
     async fn a_parked_retry_rearms_while_its_ancestor_is_reserved() -> HostResult<()> {
-        check_local_retry(LocalRetry::Busy).await
+        check_local_retry(LocalRetry::Busy, Call::Once).await?;
+        check_local_retry(LocalRetry::Busy, Call::Agent).await
     }
 
     #[tokio::test]
     async fn disabled_connectors_recover_pending_scans_without_a_deferred_table() -> HostResult<()>
     {
-        check_local_retry(LocalRetry::Legacy).await
+        check_local_retry(LocalRetry::Legacy, Call::Once).await
     }
 
     #[tokio::test]
     async fn a_withdrawn_deferred_key_can_fire_for_the_same_writer_again() -> HostResult<()> {
-        check_local_retry(LocalRetry::Withdraw).await
+        check_local_retry(LocalRetry::Withdraw, Call::Once).await
     }
 
     #[tokio::test]
     async fn a_revoked_writers_deferred_key_stays_pinned_after_refusal() -> HostResult<()> {
-        check_local_retry(LocalRetry::Revoke).await
+        check_local_retry(LocalRetry::Revoke, Call::Agent).await
     }
 
     #[tokio::test]
-    async fn a_failed_trigger_query_keeps_the_deferred_key_pinned_to_its_writer() -> HostResult<()>
-    {
-        check_local_retry(LocalRetry::ExhaustFuel).await
+    async fn the_next_commit_refuses_what_a_revoked_creator_would_have_sent() -> HostResult<()> {
+        check_local_retry(LocalRetry::Revoke, Call::Once).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_trigger_query_keeps_the_deferred_key_pinned_to_its_cause() -> HostResult<()> {
+        check_local_retry(LocalRetry::ExhaustFuel, Call::Once).await?;
+        check_local_retry(LocalRetry::ExhaustFuel, Call::Agent).await
     }
 
     #[tokio::test]
     async fn a_deferred_key_whose_row_failed_can_fire_after_the_row_is_mended() -> HostResult<()> {
-        check_local_retry(LocalRetry::FailHeld).await
+        check_local_retry(LocalRetry::FailHeld, Call::Once).await
     }
 
     #[tokio::test]
     async fn a_deferred_key_is_withdrawn_beside_a_row_that_fails() -> HostResult<()> {
-        check_local_retry(LocalRetry::FailBesideWithdrawn).await
+        check_local_retry(LocalRetry::FailBesideWithdrawn, Call::Once).await
     }
 
     /// A sink's grant names one writer, and the commit checks it.
@@ -13311,10 +13319,15 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
-    /// A person's handler refuses because of a field that only they may read.
-    /// The person is not the one who created the instance.
+    /// A handler refuses because of a field that only the person it runs as may
+    /// read. The commit is another member's than the creator's.
     #[tokio::test]
-    async fn a_call_that_depends_on_a_refusal_is_sent_as_the_same_writer() -> HostResult<()> {
+    async fn a_call_that_depends_on_a_refusal_is_sent_as_the_same_person() -> HostResult<()> {
+        check_dependent_call(false).await?;
+        check_dependent_call(true).await
+    }
+
+    async fn check_dependent_call(personal: bool) -> HostResult<()> {
         use commonfabric_core_store::{labels::LabelStore, members::Subject, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
@@ -13341,7 +13354,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
   return {error:checked.error,told:told.pending};
  })};
 });"#;
-        let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+        let code = match personal {
+            true => code.replace("=once(", "=once<PerUser<void>>("),
+            false => code.into(),
+        };
+        let space = RuleSpace::install(&directory, &creator, &code, |_| {}).await?;
         let path = super::super::sharded_path(&dir.path().join("data"), space.id);
         let mut store = Store::open(path.join("space.sqlite"))?;
         store.set_member(
@@ -13354,7 +13371,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         space.submit(shared, &mut turn, 1, &peer, "add")?;
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let labels = LabelStore::open(store)?;
-        let actor = peer.session.principal.0;
+        let runner = if personal { &peer } else { &creator };
+        let actor = runner.session.principal.0;
         let mut outcomes = vec![];
         for rule in space.plan.rules.keys() {
             let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
@@ -13473,12 +13491,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
     #[tokio::test]
     async fn a_held_event_does_not_need_the_session_that_caused_it() -> HostResult<()> {
-        check_local_retry(LocalRetry::Ended).await
+        check_local_retry(LocalRetry::Ended, Call::Once).await
     }
 
     #[tokio::test]
     async fn a_refusal_that_no_marker_records_is_recorded_by_the_next_scan() -> HostResult<()> {
-        check_local_retry(LocalRetry::Refused).await
+        check_local_retry(LocalRetry::Refused, Call::Once).await
     }
 
     /// The name of the pattern decides the order of its rules, so the call that
@@ -13727,6 +13745,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
     enum LocalRetry {
         Ended,
         ExhaustFuel,
@@ -13739,6 +13758,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Busy,
         Legacy,
         Withdraw,
+    }
+
+    /// `once` runs as the creator of the instance, and an agent as the person
+    /// whose commit asked for it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Call {
+        Once,
+        Agent,
     }
 
     /// A bound that a trigger query passes with `COPIES` rows and not with the
@@ -14387,13 +14414,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         space.copies(shared, &mut turn, tasks, 0..COPIES, true)?;
         space.submit(shared, &mut turn, 2, &first, "add")?;
         assert_eq!((reported(), scan()?), (1, b"failed".to_vec()));
-        // Each writer whose commit asks for the rule learns that it fails.
-        for (n, peer, lines) in [(3, &first, 0), (4, &second, 1), (5, &second, 0)] {
+        // The rule runs as the creator, whoever commits, and fails the same way.
+        for (n, peer) in [(3, &first), (4, &second), (5, &second)] {
             let rows = rows_loaded(|| space.submit(shared, &mut turn, n, peer, "other"))?;
             if !crate::exec_core::cursor::check_loads() {
                 assert!(rows < COPIES as usize, "{rows}");
             }
-            assert_eq!((reported(), scan()?), (lines, b"failed".to_vec()));
+            assert_eq!((reported(), scan()?), (0, b"failed".to_vec()));
         }
         assert_eq!(sent(&turn)?, 1);
 
@@ -14511,7 +14538,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    async fn check_local_retry(case: LocalRetry) -> HostResult<()> {
+    async fn check_local_retry(case: LocalRetry, call: Call) -> HostResult<()> {
         let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_store::{members::Subject, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -14527,7 +14554,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         )?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+import {pattern,handler,once,agent,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
 interface Task {text:string}
 interface State {tasks:Default<Task[],[]>; stamp:PerSpace<Default<string,"">>}
 const seed=handler<void,State>((_,s)=>{s.tasks.push({text:"seed"});});
@@ -14553,19 +14580,32 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),breakX:breakX(s),mendX:mendX(s),breakSeed:breakSeed(s),send,
  tasks:s.tasks.map(task=>{
- const saved=once(send,{text:task.text},{key:task.text==="fails"?"x".repeat(-1):task.text});
+ const saved=CALL;
  return {pending:saved.pending};
  })};
 });"#;
-        // One call takes the rows together (see `QUERY_FUEL`).
-        let together = code
-            .replace("s.tasks.map(task=>", "s.tasks.map((task,index)=>")
-            .replace("{text:task.text}", r#"{text:index<0?"":task.text}"#);
-        let code = match case {
-            LocalRetry::ExhaustFuel => &together[..],
-            _ => code,
+        let mut code = code.replace(
+            "CALL",
+            match call {
+                Call::Once => "once(send,{text:TEXT},{key:KEY})",
+                Call::Agent => "agent<string>({prompt:TEXT,key:KEY})",
+            },
+        );
+        let mut text = "task.text";
+        if matches!(case, LocalRetry::ExhaustFuel) {
+            // One call takes the rows together (see `QUERY_FUEL`).
+            code = code.replace("s.tasks.map(task=>", "s.tasks.map((task,index)=>");
+            text = r#"index<0?"":task.text"#;
+        }
+        let code = code
+            .replace("TEXT", text)
+            .replace("KEY", r#"task.text==="fails"?"x".repeat(-1):task.text"#);
+        let creator = first.session.principal;
+        let runs_as = |cause: PrincipalId| match call {
+            Call::Once => creator,
+            Call::Agent => cause,
         };
-        let space = RuleSpace::install(&directory, &first, code, |plan| {
+        let space = RuleSpace::install(&directory, &first, &code, |plan| {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
             if matches!(case, LocalRetry::ExhaustFuel) {
                 budget.fuel = QUERY_FUEL;
@@ -14648,7 +14688,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 );
                 resize(&mut turn, false)?;
             } else {
-                assert_eq!(outcome, b"refused");
+                let expected = match call {
+                    Call::Once => "delivered",
+                    Call::Agent => "refused",
+                };
+                assert_eq!(outcome, expected.as_bytes());
                 assert!(failed(&turn).is_empty());
             }
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
@@ -14659,11 +14703,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;
             assert_eq!(rows.len(), 2);
-            assert!(rows.iter().all(|row| row.id != key[36..]));
-            assert!(
-                rows.iter()
-                    .any(|row| row.fields[&7] == Value::Bytes(second.session.principal.0.to_vec()))
-            );
+            let new = rows.iter().find(|row| row.id != before[0].id).unwrap();
+            if matches!((case, call), (LocalRetry::Revoke, Call::Once)) {
+                // The second writer's commit finds both events. One of them
+                // uses up what the rule may send in this interval.
+                let error = Value::text(&"creator-lost-access".into());
+                assert_eq!(
+                    new.fields[&11],
+                    Value::Record([(0, error), (1, Value::Bool(false))].into())
+                );
+                return Ok(());
+            }
+            assert_ne!(new.id, key[36..]);
+            let runner = runs_as(second.session.principal);
+            assert_eq!(new.fields[&7], Value::Bytes(runner.0.to_vec()));
             let writer: Vec<u8> = db.query_row(
                 "SELECT writer FROM issue_writers JOIN issue_sources USING(target) WHERE target=?",
                 [key],
@@ -14889,7 +14942,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 .store()
                 .read(|s| s.get(markers, key[36..].try_into().unwrap()))?
                 .unwrap();
-            assert_eq!(row.fields[&7], Value::Bytes(actor.0.to_vec()));
+            assert_eq!(row.fields[&7], Value::Bytes(runs_as(actor).0.to_vec()));
             assert!(matches!(row.fields[&6], Value::Int(at) if at as u64 >= (start/1000+1)*1000));
         }
         Ok(())
@@ -14920,7 +14973,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Direct).await?;
         check_rule_delivery(true, Role::Writer, AuthorityCase::Direct).await?;
+        // The creator of the instance may write, so the event is sent even if
+        // the person whose commit caused it may not.
         check_rule_delivery(true, Role::Reader, AuthorityCase::Direct).await?;
+        check_rule_delivery(true, Role::Reader, AuthorityCase::Agent).await?;
         Ok(())
     }
 
@@ -14934,6 +14990,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[derive(Clone, Copy)]
     enum AuthorityCase {
         Direct,
+        Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
         Narrowed,
@@ -15077,7 +15134,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         role: Role,
         case: AuthorityCase,
     ) -> HostResult<()> {
-        let permitted = role.can_write() && matches!(case, AuthorityCase::Direct);
+        // An agent runs as the person whose commit caused it, and `once` as the
+        // creator of the instance.
+        let personal = matches!(
+            case,
+            AuthorityCase::Agent
+                | AuthorityCase::Delegate
+                | AuthorityCase::Narrowed
+                | AuthorityCase::Revoked
+                | AuthorityCase::Independent
+                | AuthorityCase::Deferred
+        );
         use super::super::{
             catalog::EdgeKind,
             catchup::{BoundRange, ColdEngine, Export, Input, Refresh, TransientExportDelta},
@@ -15201,17 +15268,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         let code = r#"
-import {pattern, handler, once, fetch, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
+import {pattern, handler, once, agent, fetch, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
 interface State { incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<string,"">> }
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;fetch({method:"POST",url:"/save",body:text,sink:"save"});});
 export const Work=pattern((s:PatternState<State>)=>{
  const send=save(s);
- const saved=once(send,{text:s.incoming},{key:s.incoming});
+ const saved=CALL;
  return {send,stamp:s.stamp,pending:saved.pending};
 });"#;
+        let call = match personal {
+            true => "agent<string>({prompt:s.incoming,key:s.incoming})",
+            false => "once(send,{text:s.incoming},{key:s.incoming})",
+        };
         let request = CompileRequest {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), code.into())].into(),
+            modules: [("main.tsx".into(), code.replace("CALL", call))].into(),
             lock: None,
             edits: Default::default(),
             lock_mode: LockMode::Init,
@@ -15309,6 +15380,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Reply::Immediate(Ok(vec![]))
             }
         }
+        let sinks = &mut plan.effects.iter();
+        let sink = sinks.find(|(_, effect)| (effect.sink == "harness".into()) == personal);
         let mut registry = Registry::default();
         registry.register(
             SinkSpec {
@@ -15329,8 +15402,8 @@ export const Work=pattern((s:PatternState<State>)=>{
             },
             vec![SinkBinding {
                 plan: commonfabric_core_ir::plan::executable_hash(&plan)?,
-                effect: *plan.effects.keys().next().unwrap(),
-                name: "save".into(),
+                effect: *sink.unwrap().0,
+                name: if personal { "harness" } else { "save" }.into(),
                 site: commonfabric_core_ir::identity::SiteId([8; 32]),
                 grant: [9; 32],
                 lifetime: std::time::Duration::from_secs(60),
@@ -15416,14 +15489,16 @@ export const Work=pattern((s:PatternState<State>)=>{
         let mut store = Store::open(path(consumer))?;
         store.set_member(Subject::Principal(peer.session.principal), Some(role))?;
         use commonfabric_core_store::labels::{Grant, LabelStore};
+        let runner = match personal {
+            true => peer.session.principal.0,
+            false => consumer,
+        };
         LabelStore::open(&store)?.write(&mut store, |tx| {
             tx.record_grant(Grant {
                 id: [9; 32],
                 kind: "send".into(),
                 resource: [7; 32],
-                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                    &peer.session.principal.0,
-                )),
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(&runner)),
                 deadline: None,
             })
         })?;
@@ -16173,10 +16248,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             assert_eq!(calls.lock().unwrap().len(), 1);
             return Ok(());
         }
-        let expected = Value::text(&if permitted { "42" } else { "" }.into());
+        let expected = Value::text(&if personal { "" } else { "42" }.into());
         assert_eq!(rows[0].fields[&stamp], expected);
         assert_eq!(*observed.lock().unwrap(), [expected]);
-        assert_eq!(calls.lock().unwrap().len(), usize::from(permitted));
+        assert_eq!(calls.lock().unwrap().len(), usize::from(!personal));
         assert!(!live.application.pending);
         {
             let event = live
@@ -16189,9 +16264,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                 .unwrap()
                 .events
                 .remove(0);
-            assert_eq!(event.principal, peer.session.principal.0);
-            assert_ne!(event.principal, consumer);
-            if !role.can_write() || matches!(case, AuthorityCase::Revoked) {
+            assert_eq!(event.principal, runner);
+            if personal && !role.can_write() || matches!(case, AuthorityCase::Revoked) {
                 assert!(matches!(
                     event.outcome,
                     commonfabric_core_store::log::EventOutcome::Refused(_)
@@ -16199,7 +16273,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             assert_eq!(
                 live.core.store().event_provenance(event.ingress)?,
-                peer.provenance()
+                peer.provenance().filter(|_| personal)
             );
             if matches!(case, AuthorityCase::Delegate) {
                 let floor = commonfabric_core_kernel::FactoredLabel::try_from(
