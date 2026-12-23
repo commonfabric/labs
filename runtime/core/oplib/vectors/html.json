@@ -799,6 +799,27 @@
         "<ruby>漢<rp>(<rt>kan<rp>)</ruby>x"
       ],
       "output": "漢kanx"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>a<th>b<th>c<tr><td colspan=2>x<table><td>n</table><td>y</table>"
+      ],
+      "output": "| a | b | c |\n| --- | --- | --- |\n| x n |  | y |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th><img src=/i alt=a><th>b<tr><td>1<td>2</table>"
+      ],
+      "output": "| ![a](/i) | b |\n| --- | --- |\n| 1 | 2 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>a<select><option>b<template></select>c</template></select>d"
+      ],
+      "output": "ad"
     }
   ]
 }

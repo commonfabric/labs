@@ -253,15 +253,30 @@ impl<'a> Lower<'a, '_> {
     /// browser applies such a change (CLIENT-54).
     pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
         let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        // The type names the row also where a child pattern writes a field of
+        // its parent, which is no slot of the child's own state.
+        let refers = |input: &InputId| {
+            let input = &self.plan.inputs[input];
+            let TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::Collection { row_type }
+                    | RefKind::Output { row_type },
+            } = &self.plan.types[input.ty.0 as usize]
+            else {
+                return false;
+            };
+            let mut relations = self.plan.relations.values();
+            input.scope == Some(Scope::PerSession)
+                || relations.any(|r| r.row_type == *row_type && r.scope == Scope::PerSession)
+        };
         let effects = &h.effects;
+        let mut written = effects.writes_through_parameters.keys();
         effects.creates.iter().chain(&effects.removes).any(session)
             || effects.writes.iter().any(|field| session(&field.relation))
-            || effects.writes_through_parameters.keys().any(|param| {
-                let input = h.state.get(param).copied();
-                self.state
-                    .values()
-                    .any(|slot| slot.writable == input && session(&slot.relation))
-            })
+            || written.any(|param| h.state.get(param).is_some_and(refers))
     }
 
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {

@@ -297,6 +297,8 @@ struct Table {
     cells: usize,
     /// For each column, the number of rows below that a cell above covers.
     spans: Vec<u32>,
+    /// The columns and rows that the open cell takes.
+    span: (u32, u32),
     /// Whether a cell has content.
     filled: bool,
 }
@@ -349,7 +351,6 @@ struct Writer<'a> {
     /// Whether one of the tables is written as a Markdown table.
     grid: bool,
     /// The columns and rows of the open cell in that table.
-    span: (u32, u32),
     /// The levels of the open headings.
     headings: Vec<usize>,
     /// Each open link, with its destination until the first text uses it.
@@ -397,7 +398,6 @@ impl<'a> Writer<'a> {
             ended: None,
             tables: Vec::new(),
             grid: false,
-            span: (1, 1),
             headings: Vec::new(),
             links: Vec::new(),
             link_count: 0,
@@ -528,20 +528,21 @@ impl<'a> Writer<'a> {
                     row: String::new(),
                     cells: 0,
                     spans: Vec::new(),
+                    span: (1, 1),
                     filled: false,
                 });
             }
             Kind::Cell => {
                 self.boundary();
-                if let Some(table) = self.tables.last_mut()
-                    && table.grid.is_none()
-                {
-                    let grid = name == b"th" && !self.grid;
-                    table.grid = Some(grid);
-                    self.grid |= grid;
+                if let Some(table) = self.tables.last_mut() {
+                    let span = |name| attribute(name).and_then(number).unwrap_or(1);
+                    table.span = (span("colspan"), span("rowspan"));
+                    if table.grid.is_none() {
+                        let grid = name == b"th" && !self.grid;
+                        table.grid = Some(grid);
+                        self.grid |= grid;
+                    }
                 }
-                let span = |name| attribute(name).and_then(number).unwrap_or(1);
-                self.span = (span("colspan"), span("rowspan"));
             }
             _ => self.boundary(),
         }
@@ -1090,7 +1091,8 @@ impl<'a> Writer<'a> {
 
     // Blocks
 
-    /// A first row that holds more than text is layout, and so is its table.
+    /// A first row that holds a block other than a paragraph is layout, and so
+    /// is its table.
     /// Its cells so far become blocks.
     fn lay_out(&mut self) {
         let grid = |table: &&mut Table| table.grid == Some(true);
@@ -1203,7 +1205,7 @@ impl<'a> Writer<'a> {
             table.row.push(c);
         }
         table.row.push(' ');
-        let (columns, rows) = self.span;
+        let (columns, rows) = table.span;
         let end = SPANS.min(column.saturating_add(columns.max(1) as usize));
         for column in column..end {
             if column >= table.cells {

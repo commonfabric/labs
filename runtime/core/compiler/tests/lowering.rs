@@ -333,17 +333,28 @@ export default pattern((s: PatternState<State>) => ({
             .replace("SHOWN", "s.text");
         request(&source)
     };
+    let discarded = "the server does not keep changes to `PerSession` state";
     accepted(&session("s.text = htmlToMarkdown(s.html);"));
     accepted(&session("s.text = s.html; s.draft = \"\";"));
     for body in [
         "s.draft = htmlToMarkdown(s.html);",
         "s.text = htmlToMarkdown(s.html); s.draft = \"\";",
         "s.drafts.push({ text: short(s.html) });",
-        "s.text = short(s.html); s.drafts = [];",
+        "s.text = short(s.html); const draft = s.drafts.at(0); if (draft !== undefined) s.drafts.remove(draft);",
     ] {
-        let message = "the server does not keep changes to `PerSession` state";
-        refused_with(&session(body), message, body);
+        refused_with(&session(body), discarded, body);
     }
+    // A child pattern writes the field that its parent gives it.
+    let child = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+type Inner = { html: string; draft: PerSession<Default<string, "">> };
+const load = handler<void, Inner>((_, s) => { s.draft = htmlToMarkdown(s.html); });
+const Child = pattern((s: PatternState<Inner>) => ({ [UI]: <button onClick={load(s)}>{s.draft}</button> }));
+type State = { html: Default<string, "">; draft: PerSession<Default<string, "">> };
+export default pattern((s: PatternState<State>) => ({
+    [UI]: <div><Child html={s.html} draft={s.draft} /></div>,
+}));"#;
+    refused_with(&request(child), discarded, "child");
     // The browser computes the data that an inline function sends.
     for sent in ["htmlToMarkdown(s.html)", "short(s.html)"] {
         for tag in ["button", "cf-button"] {

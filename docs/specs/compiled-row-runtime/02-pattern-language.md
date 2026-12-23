@@ -1714,12 +1714,12 @@ declarations. Compiling a pattern requires no TypeScript type check.
     find the main content of a page, and it is not a filter for text that
     tries to mislead a reader or a model.
   - A table becomes a Markdown table when its first cell is a `th`, and its
-    first row has several cells that hold only text. The cells of another
-    table are paragraphs, because mail and older pages use tables for layout.
-    Markdown has only text in a table's cells, so lists, paragraphs and rules
-    in the rows below the first become text. Where a cell takes several columns
-    or rows, empty cells keep the others in their places, for the first 64
-    columns.
+    first row has several cells and none of them holds a heading, a list, a
+    quote, preformatted text or another table. The cells of another table are
+    paragraphs, because mail and older pages use tables for layout. A cell in
+    Markdown is one line, so these elements, paragraphs and rules become text
+    in the rows of such a table. Where a cell takes several columns or rows,
+    empty cells keep the others in their places, for the first 64 columns.
   - A space is added beside bold, italic, struck or code text where Markdown
     would otherwise not see the end of it. Code text that a reader of Markdown
     could take for a link becomes ordinary text. A link around several blocks
