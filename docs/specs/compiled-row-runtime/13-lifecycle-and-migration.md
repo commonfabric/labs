@@ -486,7 +486,8 @@ and a case that shows it:
   that it may send. The next step observes the effects of those events. Each
   rule runs as the principal that VIEW-90 gives it: the creator of the
   instance, or the principal of the step, or, where a response at a wait
-  causes it, the principal whose request is answered. It runs under the
+  causes it, the principal whose request is answered. A time that comes at a
+  wait causes it as the principal of the event at that time. It runs under the
   allowance and the hop limit of [VIEW-69 and
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
   is held until a wait reaches the time at which it may be sent, and is then

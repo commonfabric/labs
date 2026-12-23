@@ -1334,15 +1334,16 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   of whole `hours` and `minutes`, which are added. The shortest period is one
   minute, and a shorter one is a compile error. The first event is sent one
   period after the instance was created, and each later one at a multiple of
-  the period from that time. Where several came due while none could be sent,
-  one is sent. An event that is `undefined` at the time is not sent, and the
-  next time is unchanged. The event runs as the creator of the instance
-  (VIEW-90). The call's value holds the `result` or the `error` of the latest
-  event, and is pending until the first has settled. `every` is written in the
-  body of a pattern and not inside a `map`. A period has no days, because the
-  days of a calendar are not all equally long. A date that a calendar decides,
-  such as the first of a month, is a time the pattern computes and gives to
-  `once`.
+  the period from that time. An upgrade that adds the call or changes its
+  period starts the times anew. Where several came due while none could be
+  sent, one is sent. An event that is `undefined` at the time, or that cannot
+  be computed, is not sent, and the next time is unchanged. The event runs as
+  the creator of the instance (VIEW-90), so the call takes no scope. The call's
+  value holds the `result` or the `error` of the latest event, and is pending
+  until the first has settled. `every` is written in the body of a pattern and
+  not inside a `map`. A period has no days, because the days of a calendar are
+  not all equally long. A date that a calendar decides, such as the first of a
+  month, is a time the pattern computes and gives to `once`.
 - **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A

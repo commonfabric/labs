@@ -50,25 +50,16 @@ the same pull request.
    ([LIFE-89](../specs/compiled-row-runtime/13-lifecycle-and-migration.md)).
    _Done when_ a test of a two-step pipeline passes without sending an internal
    event itself, and fails when the `once` call is removed.
-3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
-   stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
-   `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
-   LANG-136 passes as the third argument of `once` moves into the same options.
-   A wake works in a space with nothing in memory (STORE-60). It does not need
-   the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who created the instance, checked when it fires, and so has a
-   repeating run. Write these rules into the specification first.
+3. [x] **Wake at a time.** `once(remind, { task }, { at: task.due })` sends its
+   event at a time, and `every({ hours: 1 }, check, {})` sends one in each
+   period
+   ([VIEW-71](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). An
+   event at a time runs as the creator of the instance and sends what the data
+   says then.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the instance's creator, a creator who lost access
-   causes no run, and a restart neither loses nor repeats one. _Needs_ steps 1
-   and 2.
+   causes no run, and a restart neither loses nor repeats one.
 4. [ ] **Settle time, stated by the author.** Let `once` and `agent` wait for
    further changes before they run, written `settle: { minutes: 5 }` in the
    options. That extends LANG-136, by which a later change under the same key

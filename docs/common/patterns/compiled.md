@@ -643,7 +643,49 @@ export default pattern((s: PatternState<State>) => {
   the error `creator-lost-access`.
 - **A call that reads the date starts with the next change.** A call whose event
   depends on today's date is evaluated after a change in the space, and not at
-  midnight.
+  midnight. To look at the date by itself, use `every`.
+
+`every(period, verb, event)` sends an event again and again. This pattern counts
+the open orders once an hour:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  every,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  orders: Default<{ cake: string; open: boolean }[], []>;
+  counts: Default<{ open: number }[], []>;
+}
+
+const count = handler<Record<string, never>, State>((_, s) => {
+  s.counts.push({ open: s.orders.filter((order) => order.open).length });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const countOrders = count(s);
+  const latest = every({ hours: 1 }, countOrders, {});
+  return { countOrders, counts: s.counts, error: latest.error };
+});
+```
+
+- **The period is written as numbers** in `hours` and `minutes`, and is one
+  minute or longer. The first event is sent one period after the instance was
+  made.
+- **Missed times are sent as one event.** If no server ran for five hours, the
+  event is sent once when one runs, and then at the next full period.
+- **To pause it, make the event `undefined`**, for example
+  `s.running ? {} : undefined`. The times stay the same.
+- **It runs as the creator of the instance.** While the creator may not write in
+  the space, nothing is sent. It goes on when they may again.
+- **The call holds the latest result.** `latest.result` is what the handler
+  returned last, and `latest.error` says why the last event was refused.
+- Write `every` in the body of the pattern, and not inside a `map`.
 
 ## Review a saved copy
 

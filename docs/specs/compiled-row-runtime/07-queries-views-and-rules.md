@@ -758,10 +758,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   (LANG-137) has the principal of the person whose commit started the
   evaluation, or whose request was answered, because a run works for one
   person. That holds as well where an event that ran as the creator made the
-  agent's event due in the same evaluation. An evaluation that a sender's
-  commit started sends no event of an `agent` call. The record that
-  fixes the principal (LABEL-99) is the record of the instance's creation, or
-  the causing event's own record, beside which the firing is written
+  agent's event due in the same evaluation. Where a time started the
+  evaluation (VIEW-71), no person did, and an event of an `agent` call that the
+  event at that time makes due has the principal of that event. An evaluation
+  that a sender's commit started sends no event of an `agent` call. The record
+  that fixes the principal (LABEL-99) is the record of the instance's creation,
+  or the causing event's own record, beside which the firing is written
   (VIEW-65), so no party chooses it afterwards. The check of VIEW-67 is made
   for that principal when the firing runs. A person whose access ended between
   the write and the firing causes a refusal, which is recorded. Where the
@@ -777,8 +779,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   it, or a newer change in another space replaced the one that caused it, the
   next evaluation of the instance sends it. Where the causing event of a
   person's firing came from a session with an `acts-for` link, the firing is
-  bound by that chain as the event was (IDENT-14) and records the same
-  delegate (IDENT-16).
+  bound by that chain as the event was (IDENT-14) and records the same delegate
+  (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -863,14 +865,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal alone. A row that the event refers to is not part of the event. The
   handler reads it as it is when the firing runs, and each value in it keeps
   the integrity of whoever wrote it (LABEL-108). The row of an issue is removed
-  in the transaction that writes the marker, and the row of a period is moved
-  to its next time in the transaction that records the run, so a restart
-  repeats nothing. Where the query fails, or the principal may not write to the
-  space at the time, the row stays. It is tried again after the next commit in
-  the space, which refuses the event of a creator without access (VIEW-90), or
-  the next time the space opens (VIEW-95). When its space parks, that time and
-  the spaces its trigger watches are written to the directory of parked spaces
-  (STORE-60), so the rule fires in a space that has nothing in memory.
+  in the transaction that writes the marker, so a restart repeats nothing. A
+  period has one marker, which holds its latest event, and admits an event once
+  for each of its times. Its row is moved to the next time after the event is
+  recorded, or after the query failed or had no event. Where the query of
+  another issue fails, or the principal may not write to the space at the time,
+  the row stays. It is tried again after the next commit in the space, which
+  refuses the event of a creator without access (VIEW-90), or the next time the
+  space opens (VIEW-95). The row of a call that an upgrade removed is removed
+  too. When its space parks, that time and the spaces its trigger watches are
+  written to the directory of parked spaces (STORE-60), so the rule fires in a
+  space that has nothing in memory.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 
