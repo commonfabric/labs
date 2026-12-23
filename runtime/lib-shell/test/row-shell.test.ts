@@ -345,7 +345,7 @@ describe("Compiled-row shell", () => {
       "The action could not be completed (guard).",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
-      "Choose a room",
+      "The pattern says: Choose a room",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",

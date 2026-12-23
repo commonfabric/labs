@@ -39,9 +39,12 @@ first view that needs no arguments, or a read-only preview of the first output
 that needs no arguments.
 
 When an action is refused, the reason appears at the top of the window, below
-the navigation bar, at any scroll position. It stays until the next action of
-the same view commits or the person chooses Dismiss. Embedded pages and patterns
-shown inside another pattern use the same place, and several messages stack.
+the navigation bar, at any scroll position. Text from the pattern's handler
+follows "The pattern says:". The message goes when the next action of the same
+view commits, when the shell opens the view again, or when the person chooses
+Dismiss. A pattern shown inside another pattern uses the same place, and several
+messages stack. A page embedded in a frame shows its messages at the top of the
+frame, so a host keeps the frame no taller than its own window.
 
 Inspector lists the plan hash and exported interfaces. Show source history
 requests the entry module and any earlier versions available for restoration.
@@ -76,8 +79,12 @@ serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
 host's page directly, so the host sets its own policy, which the guest also runs
 under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
 `default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The reason for a refused action appears at the top of the host's
-window. A host that keeps a bar there sets `scroll-padding-top` on its root
-element to the bar's height, and the message starts below it. The
-[host browser test](test/row-host-browser.test.ts) runs a host page on another
-origin than the server.
+guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
+host page on another origin than the server.
+
+`mountAddress` shows the reason for a refused action at the top of the host's
+window, or in the open dialog, popover or fullscreen element that holds the
+view. A host that keeps a bar at the top of its page sets `scroll-padding-top`
+on its root element to the bar's height, and the message starts below the bar. A
+`transform`, `filter` or `contain` on the host's `body` makes the message scroll
+with the page.

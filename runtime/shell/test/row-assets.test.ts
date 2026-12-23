@@ -1656,20 +1656,14 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
       ),
     ).toBeLessThanOrEqual(2);
 
-    // Shell rejection alerts and tall notices must not collapse or un-bleed a sole guest.
+    // Tall shell notices must not collapse or un-bleed a sole guest.
     const underStress = await page.evaluate(() => {
-      const main = document.querySelector(".row-shell > main")!;
-      const alert = document.createElement("p");
-      alert.setAttribute("role", "alert");
-      alert.textContent = "Action refused";
-      main.prepend(alert);
       const notices = document.querySelector(".row-shell > section")!;
       const filler = document.createElement("div");
       filler.style.height = "900px";
       notices.append(filler);
       const frame = document.querySelector("cf-iframe")!.shadowRoot!
         .querySelector("iframe")!.getBoundingClientRect();
-      alert.remove();
       filler.remove();
       return {
         width: frame.width,
@@ -2434,7 +2428,9 @@ describe("row-assets", () => {
         await input(page, "Option title").fill(title);
         await input(page, "Option title").press("Enter");
         await settled(page);
-        expect(await alert.innerText()).toBe("Option already listed.");
+        expect(await alert.innerText()).toBe(
+          "The pattern says: Option already listed.",
+        );
         expect(await input(page, "Option title").inputValue()).toBe(title);
         const beforeReceipt = await holdGestures(page);
         await page.reload();
@@ -2838,7 +2834,7 @@ it("shows a refusal in the window from the end of a long page, an embedded page 
     const source = "runtime/shell/test/refusal.fixture.tsx";
     const address = await install(source, "root");
     const other = await install(source, "root");
-    const text = "Only one loaf is left.";
+    const text = "The pattern says: Only one loaf is left.";
     const alerts = page.getByRole("alert");
     const buy = (view: Page | Locator, count: "one" | "two") =>
       view.getByRole("button", { name: "Buy " + count }).click();
@@ -2893,6 +2889,8 @@ it("shows a refusal in the window from the end of a long page, an embedded page 
     await buy(own, "two");
     await shown(2);
     await buy(own, "one");
+    // The count shows a prediction. The receipt removes the message.
+    await settled(page);
     await own.getByText("Sold 2", { exact: true }).waitFor();
     await shown(1);
     await inline.evaluate((slot) => slot.remove());

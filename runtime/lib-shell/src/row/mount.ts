@@ -41,10 +41,16 @@ import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
 
-/** Only local review refusals and public handler text carry displayable detail. */
+/**
+ * Returns what a person reads about a refused action. Only local review
+ * refusals and public handler text carry displayable detail. The message is
+ * drawn outside the pattern's box, so it attributes the handler's text.
+ */
 export function refusalMessage(reason: Reason): string {
   if (reason === changedReview) return changedReview.detail;
-  if (reason.class === "handler" && reason.detail) return reason.detail;
+  if (reason.class === "handler" && reason.detail) {
+    return "The pattern says: " + reason.detail;
+  }
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";
   }
@@ -166,7 +172,7 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const notice = pageNotice();
+    const notice = pageNotice(root);
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
