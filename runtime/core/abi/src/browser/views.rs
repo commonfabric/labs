@@ -311,6 +311,22 @@ fn a_session_result_keeps_its_values_and_labels() {
     assert_eq!(read_session(&mut input).unwrap(), result);
     input.finish().unwrap();
     assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
+
+    // A reason has one label, like that of a field in a view.
+    let mut failed = result.clone();
+    failed.values[0].1 = Field {
+        wrapped: false,
+        reason: Some(UnavailableReason::Error),
+        value: None,
+        labels: vec![Label::default(); 2],
+        references: Default::default(),
+    };
+    let mut out = Writer::payload();
+    write_session(&mut out, &failed, &Label::clone).unwrap();
+    assert!(matches!(
+        read_session(&mut Reader::payload(&out.finish())),
+        Err(Error::Encoding)
+    ));
     // The server allows the tab to name these rows from now on.
     #[cfg(feature = "tooling")]
     {

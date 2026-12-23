@@ -749,6 +749,39 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_carries_the_session_values_of_an_event_among_the_edits() {
+        use commonfabric_core_exec::client::SessionResult;
+        use commonfabric_core_ir::plan::PlanHash;
+        let result = SessionResult {
+            event: vec![7; 24],
+            plan: PlanHash([5; 32]),
+            values: vec![],
+        };
+        let message = Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![result.clone()],
+                subscription: 9,
+                policy: None,
+                request_id: None,
+                space_position: 1,
+                user_position: None,
+                edits: vec![],
+                window: None,
+            }],
+        };
+        let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
+        let mut edits = Writer::payload();
+        edits.u32(1).unwrap();
+        edits.byte(4).unwrap();
+        super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
+        let edits = edits.finish();
+        assert!(bytes.windows(edits.len()).any(|part| part == edits));
+    }
+
+    #[test]
     fn stored_and_literal_numbers_require_canonical_nan() {
         use super::super::{Reader, literal, stored};
         for bits in [0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0000] {

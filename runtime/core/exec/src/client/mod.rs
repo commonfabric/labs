@@ -826,7 +826,7 @@ impl BrowserCore {
                         .filter(|result| result.plan == event.plan)
                     {
                         let mut edits = replay.unwrap_or_else(|| event.edits.clone());
-                        self.replace_session(index, result, &mut edits)?;
+                        self.replace_session(index, result, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), edits);
@@ -1908,28 +1908,23 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    fn replace_session(
-        &mut self,
-        index: usize,
-        result: &SessionResult,
-        edits: &mut Vec<Staged>,
-    ) -> Result<(), Refusal> {
+    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
-        let instance = event
-            .instance
-            .as_slice()
-            .try_into()
-            .map_err(|_| Refusal::InvalidInput)?;
+        let Ok(instance) = event.instance.as_slice().try_into() else {
+            return;
+        };
         let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
             instance
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
+        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
+            return;
+        };
         edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
-        edits.extend(result.restore(&plan, owner, policy.partition, &mut self.labels)?);
-        Ok(())
+        edits.extend(values);
     }
 
     // A finalized session owns current row state, independent of pending capacity.

@@ -3639,3 +3639,28 @@ async fn a_tab_value_that_depends_on_stored_rows_reaches_the_next_handler() {
     assert_eq!(rows(app.view(0)), ["spring: ", "count 1: ", "no count: "]);
     app.shutdown().await;
 }
+
+/// The server also sends the identity of a row that the page does not show, so
+/// that the tab may name it in the next event.
+#[tokio::test]
+async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
+    let source = SELECTION
+        .replace(
+            "{s.rows.map((row)",
+            r#"{s.rows.filter((row) => row.why === "written").map((row)"#,
+        )
+        .replace(
+            "<button onClick={report(s)}>",
+            r#"<button onClick={() => found(s)({ name: "spring" })}>Pick</button>
+    <button onClick={report(s)}>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    let picked = app.fire(0, click("Pick")).await;
+    assert!(matches!(picked.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).all("p").count(), 0);
+    let written = app.fire(0, click("Write")).await;
+    assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "spring: written*");
+    app.shutdown().await;
+}

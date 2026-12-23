@@ -72,7 +72,21 @@ pub fn session_values(
             continue;
         }
         let ty = &relation.fields[field].ty;
+        let inner = match &*value.value {
+            Value::Some(inner) => inner,
+            _ => value,
+        };
+        // The packed form of a pattern reference has no bound inputs.
+        if matches!(*inner.value, Value::Reference(Reference::Pattern { .. })) {
+            return None;
+        }
         let mut packed = views::Field::pack(plan, ty, value, labels).ok()?;
+        // The browser's own run creates the rows of a tab list, with other
+        // identities than this run.
+        let mut rows = packed.references.values();
+        if rows.any(|id| plan.relations[id].scope == Scope::PerSession) {
+            return None;
+        }
         // The browser holds the value from now on, and cannot vouch for it. A
         // later event carries it without its label, so a value is returned only
         // if every read of the field adds the same confidentiality again.

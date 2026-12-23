@@ -717,6 +717,8 @@ server's durable store (DATA-24).
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
     (CALL-16).
+  - One of the values is a pattern reference or names a row of a session-scope
+    list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The outcome reaches the client without the rows of its frame, or from
     the receipt of an earlier run.
