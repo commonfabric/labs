@@ -291,7 +291,7 @@ fn cases() -> Vec<Case> {
             NAMED,
             "s.items.map(r => {
                 const found = named.filter(m => m.id === r.group);
-                return <li>{found[0]?.amount ?? 0}</li>;
+                return <li>{found.at(0)?.amount ?? 0}</li>;
             })",
             JOINED,
         ),
@@ -412,18 +412,19 @@ fn a_row_cannot_see_what_another_row_wrote() {
 }
 
 #[test]
-fn a_conditional_find_compares_each_item_with_a_shared_value() {
+fn a_conditional_filter_compares_each_item_with_a_shared_value() {
     let per_items = |sizes: u8| {
         let fuel = |parts| {
             let mut list = board(
-                "const last = s.config.sizes.filter(n => n < 3).length;
-                 const found = last === 99 ? undefined : s.parts.find(p => p.id === last);",
-                "<p>{found === undefined ? 0 : found.amount}</p>",
-                "",
+                "const { parts, config } = s;
+                 const last = config.sizes.filter(n => n < 3).length;
+                 const found = last === 99 ? [] : parts.filter(p => p.id === last);",
+                "<ul>{found.map(p => <li>{p.amount}</li>)}</ul>",
+                "/list/0",
             );
             let mut nodes = list.app.plan.queries[&list.query].nodes.iter();
             assert!(nodes.any(|node| {
-                matches!(&node.operator, Operator::Project { arguments, first: true, .. }
+                matches!(&node.operator, Operator::Project { arguments, filter: true, .. }
                     if matches!(arguments.last(), Some(QueryArgument::Shared { .. })))
             }));
             list.fill(0, parts);
@@ -484,15 +485,18 @@ fn rows_can_share_more_references_than_an_array_value_holds() {
 #[test]
 fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
     // The check runs once, but no row would exist if it had failed.
-    for (first, kept) in [
-        ("s.parts.find(p => p.id === 1)?.amount ?? 0", false),
-        ("s.parts.filter(p => p.id === 1).length", true),
+    for (check, kept) in [
+        ("if (all > 1000) throw new Error('large');", false),
+        ("", true),
     ] {
-        let mut list = board(
-            &format!("const first = {first};"),
-            "<ul>{s.items.map(r => <li>{first} {r.n}</li>)}</ul>",
-            "/list/0",
+        let ui = format!(
+            "<ul>{{s.items.map(r => {{
+                const all = total(s.parts);
+                {check}
+                return <li>{{all}} {{r.n}}</li>;
+            }})}}</ul>"
         );
+        let mut list = board("", &ui, "/list/0");
         list.fill(2, 5);
         let author = IntegrityAtom::AuthoredBy {
             sender: "alice".into(),
@@ -520,7 +524,7 @@ fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
                 let label = list.app.labels.resolve(&value.label).unwrap();
                 !label.integrity().is_empty()
             });
-            assert_eq!(authored, kept, "{first}");
+            assert_eq!(authored, kept, "{check}");
         }
     }
 }

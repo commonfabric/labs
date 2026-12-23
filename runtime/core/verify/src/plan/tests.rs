@@ -4439,6 +4439,11 @@ fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
             field: 0,
         };
     });
+    // The evaluator takes the values from the function's last instruction.
+    mutation(&plan, FunctionSignature, |plan| {
+        let body = &mut plan.functions[shared.0 as usize].body;
+        body.instructions.push(body.instructions[0].clone());
+    });
     // An operator without rows has nothing to share between them.
     mutation(&plan, QueryOperatorType, |plan| {
         let arguments = arguments(plan).clone();
@@ -4449,7 +4454,10 @@ fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
                 row_type: ROW,
             },
             spec: Window {
-                order: vec![],
+                order: vec![OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    direction: Direction::Ascending,
+                }],
                 anchor: WindowAnchor::Slice,
                 count: arguments[1].clone(),
                 offset: None,
