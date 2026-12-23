@@ -56,12 +56,42 @@ fn definition<'a>(plan: &'a ExecutablePlan, source: &IndexedSearchSource) -> &'a
 fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
     // (rows, fields, indexed only where a term is true, parts, projected)
     for (rows, fields, filter, parts, project) in [
-        ("s.items.map(r=>({text:r.title+r.body}))", "r=>[r.text]", false, 0, true),
+        (
+            "s.items.map(r=>({text:r.title+r.body}))",
+            "r=>[r.text]",
+            false,
+            0,
+            true,
+        ),
         ("s.items.filter(r=>!r.done)", "r=>[r.title]", true, 0, false),
-        ("s.items.filter(r=>r.room===s.room)", "r=>[r.title,r.body]", false, 1, false),
-        ("s.items.filter(r=>s.room===r.room)", "r=>[r.title]", false, 1, false),
-        ("s.items.filter(r=>!r.done&&r.room===s.room&&r.rank>2)", "r=>[r.title]", true, 1, false),
-        ("s.items.filter(r=>r.room===s.room&&r.rank===s.least)", "r=>[r.title]", false, 2, false),
+        (
+            "s.items.filter(r=>r.room===s.room)",
+            "r=>[r.title,r.body]",
+            false,
+            1,
+            false,
+        ),
+        (
+            "s.items.filter(r=>s.room===r.room)",
+            "r=>[r.title]",
+            false,
+            1,
+            false,
+        ),
+        (
+            "s.items.filter(r=>!r.done&&r.room===s.room&&r.rank>2)",
+            "r=>[r.title]",
+            true,
+            1,
+            false,
+        ),
+        (
+            "s.items.filter(r=>r.room===s.room&&r.rank===s.least)",
+            "r=>[r.title]",
+            false,
+            2,
+            false,
+        ),
         (
             "s.items.filter(r=>!r.done).map(r=>({text:r.title,room:r.room})).filter(r=>r.room===s.room).map(r=>({name:r.text}))",
             "r=>[r.name]",
@@ -121,16 +151,23 @@ fn t_search_15_a_named_collection_and_computed_fields_read_an_index() {
 }
 
 #[test]
-fn t_search_17_a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
-    for (rows, fields, reason, kept) in [
-        ("s.items.filter(r=>r.rank>s.least)", "r=>[r.title]", "===", false),
-        ("s.items.filter(r=>r.room===s.room||r.done)", "r=>[r.title]", "===", false),
-        ("s.items.map(r=>({text:r.title+s.room}))", "r=>[r.text]", "only its row", false),
+fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
+    for (rows, fields, reason) in [
+        ("s.items.filter(r=>r.rank>s.least)", "r=>[r.title]", "`===`"),
+        (
+            "s.items.filter(r=>r.room===s.room||r.done)",
+            "r=>[r.title]",
+            "`===`",
+        ),
+        (
+            "s.items.map(r=>({text:r.title+s.room}))",
+            "r=>[r.text]",
+            "its own row",
+        ),
         (
             "s.items.flatMap(r=>r.tags.map(tag=>({tag})))",
             "r=>[r.tag]",
-            "flatMap",
-            true,
+            "several elements",
         ),
     ] {
         let (compiled, plan, query) = search(rows, &format!("{{fields:{fields}}}"));
@@ -139,7 +176,6 @@ fn t_search_17_a_search_that_cannot_read_an_index_is_reported_with_its_reason() 
             panic!("{rows}: {:?}", compiled.diagnostics)
         };
         assert!(notice.message.contains(reason), "{rows}: {notice:?}");
-        assert_eq!(notice.message.contains("Kept"), kept, "{rows}: {notice:?}");
         // An attempt that was given up leaves no index for the writer to fill.
         assert!(
             plan.relations

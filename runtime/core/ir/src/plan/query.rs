@@ -729,4 +729,113 @@ impl ExecutablePlan {
             })
             .collect()
     }
+
+    /// The number of elements of a function that returns an array literal.
+    pub fn literal_length(&self, function: FunctionId) -> Option<usize> {
+        let body = &self.functions.get(function.0 as usize)?.body;
+        let last = body.instructions.last()?;
+        let results = body.instructions.iter().filter(|i| i.result.is_some());
+        let value = body.parameters.len() + results.count();
+        let value = ValueId(value.checked_sub(1)? as u32);
+        match &last.operation {
+            Operation::ArrayNew { elements }
+                if body.exit == Exit::Return { value: Some(value) } =>
+            {
+                Some(elements.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// Lists the columns that a function reads where nothing but the stored
+    /// row it is given decides its result (SEARCH-38). Returns nothing for a
+    /// function that follows a reference, or that reads another row, the
+    /// viewer, the context or a column that needs more than its row to check.
+    /// `charge` pays for a number of instructions, or ends the search.
+    pub fn row_fields(
+        &self,
+        function: FunctionId,
+        relation: RelationId,
+        charge: impl FnMut(usize) -> bool,
+    ) -> Option<PlanKeys<FieldId>> {
+        let mut reads = RowReads {
+            plan: self,
+            relation,
+            fields: PlanKeys::default(),
+            calls: PlanKeys::default(),
+            charge,
+        };
+        reads.call(function, vec![true])?;
+        Some(reads.fields)
+    }
+}
+
+/// Follows a row through a function and the functions that it calls.
+struct RowReads<'p, C> {
+    plan: &'p ExecutablePlan,
+    relation: RelationId,
+    fields: PlanKeys<FieldId>,
+    calls: PlanKeys<(FunctionId, Vec<bool>)>,
+    charge: C,
+}
+
+impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
+    /// `rows` marks the arguments that are the row.
+    fn call(&mut self, function: FunctionId, rows: Vec<bool>) -> Option<()> {
+        (self.charge)(1 + rows.len()).then_some(())?;
+        if !self.calls.insert((function, rows.clone())) {
+            return Some(());
+        }
+        let plan = self.plan;
+        self.block(&plan.functions.get(function.0 as usize)?.body, rows)
+    }
+
+    /// `rows` marks the values that are the row, from the parameters on.
+    fn block(&mut self, block: &Block, mut rows: Vec<bool>) -> Option<()> {
+        use Operation::*;
+        (self.charge)(rows.len() + block.instructions.len()).then_some(())?;
+        for instruction in &block.instructions {
+            let is_row = |id: &ValueId| rows.get(id.0 as usize) == Some(&true);
+            let pass = |ids: &[ValueId]| ids.iter().map(is_row).collect::<Vec<_>>();
+            let mut row = false;
+            match &instruction.operation {
+                RowResolve { relation, row: id } if *relation == self.relation && is_row(id) => {
+                    row = true;
+                }
+                RowGet { row: id, field } if is_row(id) => {
+                    let field_def = self.plan.relations.get(&self.relation)?.fields.get(field)?;
+                    let stored = matches!(
+                        field_def.storage,
+                        StorageClass::Column | StorageClass::Packed
+                    );
+                    if !stored || field_def.ty.requires_integrity.is_some() {
+                        return None;
+                    }
+                    self.fields.insert(*field);
+                }
+                Block { arm } => self.block(&arm.body, pass(&arm.arguments))?,
+                If { yes, no, .. } => {
+                    self.block(&yes.body, pass(&yes.arguments))?;
+                    self.block(&no.body, pass(&no.arguments))?;
+                }
+                Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        self.block(&arm.body, pass(&arm.arguments))?;
+                    }
+                }
+                Loop { initial, body } => self.block(body, pass(initial))?,
+                Call {
+                    function,
+                    arguments,
+                } => self.call(*function, pass(arguments))?,
+                ArraySort { compare, .. } => self.call(*compare, vec![false; 2])?,
+                operation if operation.uses_operands_only() => {}
+                _ => return None,
+            }
+            if instruction.result.is_some() {
+                rows.push(row);
+            }
+        }
+        Some(())
+    }
 }
