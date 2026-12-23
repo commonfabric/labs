@@ -1867,6 +1867,33 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
+test("a publication that hangs ends and lets the next one start", async () => {
+  // The next publication waits for this one, and GitHub's own bound on a job
+  // is six hours.
+  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const headroom = 10;
+  for (const [id, job] of Object.entries(jobs)) {
+    const jobBound = job["timeout-minutes"];
+    assert(typeof jobBound === "number", `${id}: job has no timeout-minutes`);
+    assert(jobBound <= 60, `${id}: a bound of ${jobBound} minutes is too long`);
+    for (const step of job.steps!) {
+      const name = step.name ?? step.uses;
+      const bounded = step.run?.includes("playwright-core") ||
+        step.name !== undefined && phaseOf(step.name) === "work";
+      if (!bounded) continue;
+      const stepBound = step["timeout-minutes"];
+      assert(
+        typeof stepBound === "number",
+        `${id}: "${name}" has no timeout-minutes`,
+      );
+      assert(
+        jobBound - stepBound >= headroom,
+        `${id}: "${name}" leaves under ${headroom} minutes to its job's bound`,
+      );
+    }
+  }
+});
+
 for (
   const [name, id, script] of [
     ["Topics", "topics-timing", "bench-topics-guard"],

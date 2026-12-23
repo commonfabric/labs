@@ -290,6 +290,12 @@ edit. The environment variables are how a workflow declares a value an anchor
 can name; nothing reads them, and merge keys (`<<:`) remain unsupported, so an
 anchor cannot carry a block that a job then overrides.
 
+`compiled-row-publish.yml` has anchors of its own with the same two bounds, and
+a shorter one for the step that installs the browsers. A publication holds back
+the next one until it ends, so a step that hangs there would otherwise stop
+every later build from reaching Watershed for the six hours that GitHub allows a
+job.
+
 The lanes take a pair of bounds of their own, `*lane-work-timeout` at 60 minutes
 and `*lane-job-timeout` at 70, and neither is a lane's budget. A lane packs its
 work against a budget derived from `LANE_BOUND_SECONDS`, five minutes, for a
