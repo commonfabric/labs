@@ -564,6 +564,36 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// One function supplies every shared value of a projection. It takes the
+    /// arguments that stay the same for each row and returns one record.
+    fn shared_arguments(
+        &self,
+        sources: usize,
+        fixed: &[QueryArgument],
+        shared: &[QueryArgument],
+        inputs: &[TypeId],
+        values: &[TypeId],
+    ) -> Check {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let record = self.function(*function, inputs)?;
+        self.consumer_arguments(*function, &inputs[sources..], fixed)?;
+        let TypeDef::Record { fields } = self.schema.ty(record)? else {
+            return Err(FunctionSignature);
+        };
+        for (argument, ty) in shared.iter().zip(values) {
+            require(
+                matches!(argument, QueryArgument::Shared { function: f, field }
+                    if f == function && fields.get(field).is_some_and(|f| {
+                        f.ty == *ty && !f.optional && f.requires_integrity.is_none()
+                    })),
+                FunctionSignature,
+            )?;
+        }
+        Ok(())
+    }
+
     fn consumer_argument(
         &self,
         function: FunctionId,
@@ -602,6 +632,8 @@ impl QueryCheck<'_, '_> {
         match argument {
             QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
             QueryArgument::GuardedParameter { .. } => Err(InvalidAvailability),
+            // Only a projection has the rows that share one of these values.
+            QueryArgument::Shared { .. } => Err(QueryOperatorType),
             QueryArgument::Constant { id } => self.schema.value_constant(*id),
             QueryArgument::Column { field } => {
                 let ty = self
@@ -1228,7 +1260,10 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 self.array_sources(index, sources, actual)?;
-                self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                self.consumer_arguments(*function, &actual[sources.len()..], fixed)?;
+                let (inputs, values) = actual.split_at(sources.len() + fixed.len());
+                self.shared_arguments(sources.len(), fixed, shared, inputs, values)?;
                 let source = edge(from)?;
                 require(actual.last() == Some(&source), FunctionSignature)?;
                 self.function_dependencies(*function)?;

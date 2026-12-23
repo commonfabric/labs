@@ -136,7 +136,8 @@ impl Operation {
         false
     }
 
-    fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
+    /// Adds the blocks directly inside this operation.
+    pub fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {
             Self::Block { arm } => pending.push(&arm.body),
             Self::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
@@ -271,6 +272,17 @@ impl Block {
 }
 
 impl ExecutablePlan {
+    /// Whether a function reads no other relation, and no query or input.
+    pub fn reads_only(&self, function: FunctionId, relation: RelationId) -> bool {
+        self.functions.get(function.0 as usize).is_some_and(|f| {
+            let reads = &f.effects.reads;
+            reads.relations.iter().all(|r| *r == relation)
+                && reads.fields.iter().all(|r| r.relation == relation)
+                && reads.queries.is_empty()
+                && reads.inputs.is_empty()
+        })
+    }
+
     /// A direct projection of members preserves SPACE-9 entry identity.
     /// Only this exact function returns the unmodified snapshot in source order.
     pub fn member_scan<'a>(&self, operator: &'a Operator) -> Option<&'a [QueryArgument]> {

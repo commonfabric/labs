@@ -302,10 +302,11 @@ fn inspect(
     Some((views, relations))
 }
 
-/// A final JSX projection with no additional sources, arguments or
+/// A final JSX projection with no additional sources, inputs or
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
-/// always receives the original verified plan.
+/// always receives the original verified plan. Values that the rows share
+/// come from a function with the same limits on what it reads.
 pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
@@ -324,8 +325,9 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
         else {
             continue;
         };
+        let (fixed, _) = QueryArgument::split_shared(arguments);
         if !sources.is_empty()
-            || !arguments.is_empty()
+            || !fixed.is_empty()
             || !matches!(
                 query.nodes.get(from.node.0 as usize).map(|n| &n.operator),
                 Some(Operator::Window { .. })
@@ -346,7 +348,10 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             function: *function,
             sub_key: None,
         };
-        if let Some(window) = sorted_window_for(lookup, id, &[]) {
+        if let Some(window) = sorted_window_for(lookup, id, &[])
+            && QueryArgument::shared_function(arguments)
+                .is_none_or(|shared| plan.reads_only(shared, window.relation))
+        {
             windows.insert(id, window);
         }
     }

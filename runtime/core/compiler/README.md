@@ -108,6 +108,31 @@ array. The query builds that stage once and preserves its order and labels. The
 callback still pays for its own lookup on each row. Replaying a list across a
 mutation of its source or captures fails the compiler's replay check.
 
+## Values shared by the rows of a list
+
+A list callback often reads a value that is the same for every row, such as a
+total or a lookup table made above the list. When that work contains a loop, a
+read of a collection or a search, the compiler moves everything that does not
+depend on the row into one function. The query calls it when it reaches the
+first row and passes its results to each row, so an empty list calculates
+nothing. Work written directly in the callback counts too, up to its first
+return that depends on the row.
+
+The values and labels are the same as with a calculation per row. Every row
+joins the labels of everything the shared function read, and a fault in it fails
+the list even when no row uses the value.
+
+These stay with the row:
+
+- Scalar steps that need no shared value. Repeating them is cheap, and it keeps
+  direct uses of an input visible to editors, links and index reads.
+- Work written inside a condition, a loop or a nested callback that depends on
+  the row.
+- A new array, map or set that the callback changes while it handles a row.
+
+Each `filter`, `map` and rendered list shares its own values. A value that two
+of them use is calculated once for each.
+
 ## Handler state bindings
 
 An edit to a `PerSession` draft can run locally even when its state type also

@@ -405,6 +405,12 @@ an `Apply`.
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and
   compare them.
+- **PLAN-106.** Where a callback over rows does work that does not depend
+  on the row, and that work reads or walks a collection, the plan
+  calculates it once for each use of the operator, when the first row
+  arrives. The rows give the same values, labels and faults as they would
+  if each did the work itself. An operator that receives no row does none
+  of it.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 

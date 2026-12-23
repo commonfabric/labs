@@ -239,20 +239,21 @@ impl Evaluator<'_> {
         let query = self.plan.queries.get(&id)?;
         // A second scan or a nested query would see only the candidates.
         for node in query.nodes.iter().skip(1) {
-            let function = match &node.operator {
+            let (function, shared) = match &node.operator {
                 Operator::Project {
-                    sources, function, ..
-                } if sources.is_empty() => function,
-                Operator::Sort { compare, .. } => compare,
+                    sources,
+                    function,
+                    arguments,
+                    ..
+                } if sources.is_empty() => (*function, QueryArgument::shared_function(arguments)),
+                Operator::Sort { compare, .. } => (*compare, None),
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if !self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-                .is_empty()
-            {
+            if [Some(function), shared].into_iter().flatten().any(|function| {
+                let effects = &self.plan.functions[function.0 as usize].effects;
+                !effects.reads.queries.is_empty()
+            }) {
                 return None;
             }
         }
@@ -1472,7 +1473,7 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let (args, guarded, inputs) = match operator {
+        let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
                 sources,
@@ -1480,7 +1481,11 @@ impl Read<'_, '_> {
                 ..
             } => {
                 let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
-                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                let guarded = self.append_arguments(&mut args, fixed, params)?;
+                if !input.is_empty() {
+                    self.append_shared(&mut args, shared, &guarded, &inputs)?;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
                     && !args.is_empty()
@@ -1511,9 +1516,14 @@ impl Read<'_, '_> {
                 Operator::Project {
                     function, filter, ..
                 } => {
-                    let Some(record) =
-                        self.project_row(*function, &args, &guarded, *filter, row, inputs.clone())?
-                    else {
+                    let record =
+                        self.project_row(*function, &args, &checked, *filter, row, inputs.clone())?;
+                    // Only the row changes after the first call. Checking a
+                    // large array again would cost its length for every row.
+                    if checked.len() != args.len() {
+                        checked = (0..args.len()).collect();
+                    }
+                    let Some(record) = record else {
                         continue;
                     };
                     record
@@ -1702,6 +1712,31 @@ impl Read<'_, '_> {
             args.push(self.argument(argument, params)?);
         }
         Ok(guarded)
+    }
+
+    /// Calculates the values that every row of a projection reads. The labels
+    /// and faults are those the first row would have had. A projection without
+    /// rows skips this, so it observes nothing on their behalf.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn append_shared(
+        &mut self,
+        args: &mut Vec<Datum>,
+        shared: &[QueryArgument],
+        guarded: &[usize],
+        inputs: &QueryInputs,
+    ) -> Result<(), Refusal> {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let (values, _) = self.call_observed(*function, args.clone(), guarded, inputs.clone())?;
+        let fields = record(&values)?;
+        for argument in shared {
+            let QueryArgument::Shared { field, .. } = argument else {
+                return Err(Refusal::InvalidInput);
+            };
+            args.push(fields.get(field).ok_or(Refusal::InvalidInput)?.clone());
+        }
+        Ok(())
     }
 
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
@@ -2011,7 +2046,9 @@ impl Read<'_, '_> {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } => Err(Refusal::InvalidInput),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(Refusal::InvalidInput)
+            }
         }
     }
 
@@ -2984,6 +3021,7 @@ impl Evaluator<'_> {
             | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
             QueryArgument::Constant { .. }
             | QueryArgument::Compute { .. }
+            | QueryArgument::Shared { .. }
             | QueryArgument::Column { .. } => None,
         };
         let ids = [
