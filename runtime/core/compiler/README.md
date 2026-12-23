@@ -222,7 +222,8 @@ property, even where the page shows it only under a condition or for some rows.
 It leaves a case to the server when it cannot be sure, such as:
 
 - a reference to a row or an instance, whose label is known only at run time;
-- a private `value` text or editor list, for which the server sends an empty
+- a private `value` of a text control, which follows CLIENT-62;
+- a private list of an editor's decorations, for which the server sends an empty
   one;
 - a part of a record or list that the pattern makes from public and private
   values, and a result of a pattern called with both.

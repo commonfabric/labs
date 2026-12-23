@@ -21,7 +21,7 @@ const DRAWN: &[(&str, &[&str])] = &[
     ("cf-checkbox", &["disabled", "indeterminate"]),
     ("cf-chip", &["color", "label", "size"]),
     ("cf-collapsible", &["disabled"]),
-    ("cf-copy-button", &["disabled", "iconOnly", "size", "variant"]),
+    ("cf-copy-button", &["disabled", "feedbackDuration", "iconOnly", "size", "variant"]),
     ("cf-heading", &["level", "noMargin"]),
     ("cf-hstack", &[
         "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse", "wrap",

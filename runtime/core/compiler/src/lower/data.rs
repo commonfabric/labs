@@ -416,13 +416,19 @@ impl<'a> Lower<'a, '_> {
         Ok(trace)
     }
 
+    /// Whether `ty` is a row or an instance, which can be absent. The label of
+    /// one is known only at run time.
+    fn referenced(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Reference { .. } => true,
+            TypeDef::Optional { value } => self.referenced(value),
+            _ => false,
+        }
+    }
+
     /// Records the reads that reach a child's input.
     pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
-        // The label of a row or an instance is known only at run time.
-        if !matches!(
-            self.plan.types[value.ty.0 as usize],
-            TypeDef::Reference { .. }
-        ) {
+        if !self.referenced(value.ty) {
             let carried = self.carried(&f.file, &value.trace)?;
             self.passed.entry(input).or_default().extend(carried);
         }
@@ -445,6 +451,7 @@ impl<'a> Lower<'a, '_> {
         use commonfabric_core_verify::{emptied_property, viewer_property};
         if !matches!(sink, SinkClass::Url | SinkClass::ComponentProperty { .. })
             || viewer_property(tag, name)
+            || self.referenced(ty)
         {
             return false;
         }
@@ -453,12 +460,10 @@ impl<'a> Lower<'a, '_> {
             _ => ty,
         };
         match self.plan.types[ty.0 as usize] {
-            // The label of a row or an instance is known only at run time.
-            TypeDef::Reference { .. } => false,
             TypeDef::Array { .. } => !emptied_property(name.as_bytes()),
-            // An editor holds its own private text. The server sends any other
-            // component an empty text.
-            TypeDef::String => name != "value",
+            // A text control shows its own private field (CLIENT-62). The
+            // server sends any other component an empty text.
+            TypeDef::String => name != "value" || !matches!(tag, "cf-input" | "cf-textarea"),
             _ => true,
         }
     }

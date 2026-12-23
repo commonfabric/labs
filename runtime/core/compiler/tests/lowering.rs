@@ -7992,7 +7992,9 @@ type State = {{
   done: Confidential<Default<boolean, false>, {readers}>;
   marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
   rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
+  links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
 }};
+type Titled = {{ title: string; body: string }};
 const Copy = pattern((s: PatternState<{{ text: string }}>) => ({{ [UI]: <cf-copy-button text={{s.text}} /> }}));
 export default pattern((s: PatternState<State>) => {{
   const value = {value};
@@ -8004,8 +8006,11 @@ const Pair = pattern((s: PatternState<Two>) => {{
   return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
 }});
 const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
-const Reader = pattern((s: PatternState<{{ source: InstanceRef<{{ title: string; body: string }}> }}>) => ({{
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => ({{
   [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
+const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
+  [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
 }}));
 "#
         ));
@@ -8030,7 +8035,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         for part in ["cf-copy-button text", "public data only", "note"] {
             assert!(error.message.contains(part), "{error:?}");
         }
-        assert_eq!(error.line, 17);
+        assert_eq!(error.line, 19);
     }
     for (value, jsx) in [
         ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
@@ -8042,6 +8047,8 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ("s.note", "<cf-avatar src={value} />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
         ("s.done", "<cf-checkbox checked={value} />"),
+        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-tabs value={value} />"),
         (
             "s.done",
             "{value ? <cf-copy-button text={`${s.open}!`} /> : null}",
@@ -8090,7 +8097,11 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ("s.open", "<cf-copy-button text={value} />"),
         ("s.note", "<cf-avatar name={value} />"),
         ("s.note", "<cf-input value={value} />"),
-        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-textarea value={value} />"),
+        (
+            "s.note.length",
+            "<cf-copy-button text={s.open} feedbackDuration={value} />",
+        ),
         ("s.marks", "<cf-code-editor highlights={value} />"),
         ("s.note", "<cf-pattern-install patternTitle={value} />"),
         (
@@ -8119,6 +8130,11 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
             "Source({ open: s.open, note: s.note })",
             "<Reader source={value} />",
         ),
+        (
+            "s.links",
+            "{value.map((r) => <Reader source={r.source} />)}",
+        ),
+        ("s.links.at(0)?.source", "<Maybe source={value} />"),
         (
             "s.rows",
             "{value.map((r) => <cf-copy-button text={r.text} />)}",
