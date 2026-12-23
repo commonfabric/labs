@@ -86,7 +86,7 @@ pub fn markers(
 }
 
 /// `functions` with every function that they call, also through a query.
-fn reachable(
+pub(super) fn reachable(
     plan: &ExecutablePlan,
     functions: impl IntoIterator<Item = FunctionId>,
 ) -> Option<BTreeSet<FunctionId>> {
@@ -143,7 +143,7 @@ fn logged(query: &QueryDef) -> bool {
 /// Whether `op` computes with its operands, or reads only rows that its query
 /// declares. Others read a role, the members, an index, an outcome, or an
 /// export of the instance that a row refers to.
-fn computes(op: &Operation) -> bool {
+pub(super) fn computes(op: &Operation) -> bool {
     use Operation::*;
     match op {
         Library { op, .. } => match *op {
