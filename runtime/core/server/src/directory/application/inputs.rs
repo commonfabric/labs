@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::{exec_core, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::initial_occurrence;
-use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
+use commonfabric_core_exec::space_instance::{
+    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
@@ -386,7 +387,7 @@ impl Inputs {
                         if column.ty.requires_integrity.is_some() {
                             return Err(invalid());
                         }
-                        if let Some(stored) = fields.get(&id.0) {
+                        if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
                                 kind: RefKind::Instance { interface },
                             } = plan.types[column.ty.ty.0 as usize]
@@ -397,6 +398,9 @@ impl Inputs {
                                 validate_handle(live, peer, hash, plan, interface, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
+                            } else {
+                                *stored =
+                                    stored_value(plan, column.ty.ty, stored).ok_or_else(invalid)?;
                             }
                         } else if let Some(c) = column.default {
                             let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
@@ -1203,14 +1207,7 @@ pub(in crate::directory) fn rebind(
         return Ok(result);
     };
     let value = match &binding.source {
-        // A row stores the canonical form of a value. It differs from the
-        // argument for a principal, which arrives as text.
-        Source::Value(_) => {
-            let ty = column.ty.ty;
-            client::decode_field(plan, ty, value, &LabelDictionary::new().public())
-                .and_then(|value| client::encode_field(plan, ty, &value))
-                .map_err(|_| invalid())?
-        }
+        Source::Value(_) => stored_value(plan, column.ty.ty, &value).ok_or_else(invalid)?,
         _ => value,
     };
     let key = RelationKey {

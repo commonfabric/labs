@@ -16,7 +16,7 @@ use commonfabric_core_ir::{
         executable_hash,
     },
 };
-use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
 use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
@@ -1947,6 +1947,18 @@ fn compatible_value(types: &[TypeDef], ty: TypeId, value: &Value) -> bool {
     }
 }
 
+/// Returns the form in which a row keeps a value that a caller supplies, or
+/// nothing when the type does not accept the value. An identity arrives as
+/// text or as bytes and is kept as bytes.
+pub fn stored_value(plan: &ExecutablePlan, ty: TypeId, value: &Value) -> Option<Value> {
+    if !compatible_value(&plan.types, ty, value) {
+        return None;
+    }
+    let public = LabelDictionary::new().public();
+    let value = crate::client::decode_field(plan, ty, value.clone(), &public).ok()?;
+    crate::client::encode_field(plan, ty, &value).ok()
+}
+
 /// Resolve the interface of a required or optional instance slot.
 /// Optionality changes whether the handle may be absent.
 pub fn instance_interface(plan: &ExecutablePlan, slot: &InputDef) -> Option<InterfaceId> {
@@ -1979,7 +1991,7 @@ fn instance_binding(
 pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {
-            compatible_value(&plan.types, slot.ty, &value.value)
+            stored_value(plan, slot.ty, &value.value).is_some()
         }
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)

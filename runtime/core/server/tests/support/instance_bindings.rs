@@ -3605,11 +3605,22 @@ async fn expect_refusals(
     shaped: &Shaped,
     calls: Vec<(String, EventMessage, ReasonClass)>,
 ) -> Server {
+    expect_refusals_of(dir, server, shaped, async |_, _| calls).await
+}
+
+/// Makes the calls in the session that sends them, because the identifier of
+/// a row is known only to the session that received it.
+async fn expect_refusals_of(
+    dir: &Path,
+    server: Server,
+    shaped: &Shaped,
+    calls: impl AsyncFnOnce(&Server, &mut Socket) -> Vec<(String, EventMessage, ReasonClass)>,
+) -> Server {
     server.stop().await;
     let before = batches(dir, shaped.target);
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
-    for (name, call, expected) in calls {
+    for (name, call, expected) in calls(&server, &mut owner).await {
         let reply = invoke(&mut owner, call).await;
         assert_eq!(refusal(&reply), expected, "{name}");
         shows(open(&server, 2, shaped.app, &shaped.lock).await, "renamed");
@@ -3700,40 +3711,74 @@ async fn a_row_link_must_name_a_declared_relation() {
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let shaped = Shaped::new(&mut owner, target).await;
-    let title = shaped.view("title");
-    let row = ids(&rows(&mut owner, shaped.app, title, None).await)[0];
-    let relation = shaped.lock.relations.active["entry#Page/PerSpace"];
-    let field = shaped.lock.fields[&relation].active["title"];
-    let mut calls = Vec::new();
-    for (i, (kind, link)) in [
-        ("relation", row_link(shaped.app, row, 99, field, &[])),
-        ("row", row_link(shaped.app, [9; 32], relation, field, &[])),
-        ("field", row_link(shaped.app, row, relation, 99, &[])),
-        (
-            "column",
-            row_link(shaped.app, row, relation, field, &[(1, 99)]),
-        ),
-        (
-            "instance",
-            row_link((target.0, [9; 32]), row, relation, field, &[]),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let n = 20 + 2 * i as u8;
-        for (verb, call) in [
-            ("bind", shaped.bind(n, "title", link.clone())),
-            ("create", shaped.create(n + 1, "title", link)),
-        ] {
-            calls.push((
-                format!("{verb}: unknown {kind}"),
-                call,
-                ReasonClass::NotFound,
-            ));
+    let list = pattern(&mut owner, target, LIST, 1).await;
+    let source = instance(
+        &mut owner,
+        target,
+        &list,
+        2,
+        &[("items", items(&list, "row"))],
+    )
+    .await;
+    let relation = list.relations.active["entry#Page.items"];
+    let field = list.fields[&relation].active["title"];
+    let calls = async |server: &Server, owner: &mut Socket| {
+        // A session can name rows once it has looked up the space.
+        let space = format!("cf://{}/{}", server.addr, did(&target.0));
+        let found = lookup_address(owner, space).await;
+        assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+        // The view releases the identifiers of its row and of what holds it.
+        // Only the link to the row reaches the check of the input's own type.
+        let view = list.views.active["entry#Page.items"];
+        let released = ids(&rows(owner, source, view, None).await);
+        let mut found = Vec::new();
+        for (id, n) in released.into_iter().zip(3..) {
+            let link = row_link(source, id, relation, field, &[(field, field)]);
+            let reply = invoke(owner, shaped.bind(n, "title", link)).await;
+            if refusal(&reply) == ReasonClass::Invalid {
+                found.push(id);
+            }
         }
-    }
-    expect_refusals(dir.path(), server, &shaped, calls)
+        let [row] = found[..] else {
+            panic!("{found:?}")
+        };
+        let link =
+            |relation, field, column| row_link(source, row, relation, field, &[(field, column)]);
+        let mut calls = Vec::new();
+        for (i, (kind, link, expected)) in [
+            (
+                "a correct link",
+                link(relation, field, field),
+                ReasonClass::Invalid,
+            ),
+            ("relation", link(99, field, field), ReasonClass::NotFound),
+            (
+                "row",
+                row_link(source, [9; 32], relation, field, &[(field, field)]),
+                ReasonClass::NotFound,
+            ),
+            ("field", link(relation, 99, field), ReasonClass::NotFound),
+            ("column", link(relation, field, 99), ReasonClass::NotFound),
+            (
+                "instance",
+                row_link((target.0, [9; 32]), row, relation, field, &[(field, field)]),
+                ReasonClass::NotFound,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = 20 + 2 * i as u8;
+            for (verb, call) in [
+                ("bind", shaped.bind(n, "title", link.clone())),
+                ("create", shaped.create(n + 1, "title", link)),
+            ] {
+                calls.push((format!("{verb}: {kind}"), call, expected));
+            }
+        }
+        calls
+    };
+    expect_refusals_of(dir.path(), server, &shaped, calls)
         .await
         .stop()
         .await;
@@ -3877,5 +3922,250 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     bind_title(&mut owner, other, remote.1, &board, 7, text("second")).await;
     assert_value(&direct_delta(&mut reader).await, text("second"));
     shows(open(&server, 1, app, &page).await, "second");
+    server.stop().await;
+}
+
+/// Declares a list whose rows have a column for each kind of plain content.
+const TABLE: &str = r#"
+import {pattern,type PatternState,type Principal,UI} from "@commonfabric/pattern-language";
+type Item = {title:string; who:Principal; meta:{a:string;b?:string}; tags:string[]; n:number};
+export const Page = pattern((s:PatternState<{items:Item[]}>,{viewer})=>({
+  mine:s.items.filter(item=>item.who===viewer).map(item=>({title:item.title})),
+  [UI]:<div>{s.items.map(item=><p>{item.title}</p>)}</div>
+}));
+"#;
+
+#[tokio::test]
+async fn a_list_row_must_have_the_content_that_its_columns_declare() {
+    use commonfabric_core_ir::plan::{FieldId, RelationId, TypeDef};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    let lock = pattern(&mut owner, target, TABLE, 1).await;
+    let plan = compiled(TABLE, &lock);
+    let relation = lock.relations.active["entry#Page.items"];
+    let column = |name: &str| lock.fields[&relation].active[name];
+    let ty = |name: &str| {
+        plan.relations[&RelationId(relation)].fields[&FieldId(column(name))]
+            .ty
+            .ty
+    };
+    let row: std::collections::BTreeMap<_, _> = ["title", "who", "meta", "tags", "n"]
+        .map(|name| (column(name), sample(&plan.types, ty(name))))
+        .into();
+    let create = |n: u8, name: &str, value: Value| {
+        let mut row = row.clone();
+        row.insert(column(name), value);
+        let items = Value::Array(vec![Some(Value::Record(row))]);
+        let input = lock.exports.active["input:entry#Page.items"];
+        let mut request = instantiate(target, &lock, [(input, items)].into());
+        request.client_event_id = vec![n; 32];
+        request
+    };
+    let TypeDef::Record { fields } = &plan.types[ty("meta").0 as usize] else {
+        panic!()
+    };
+    let (&a, _) = fields.iter().find(|(_, field)| !field.optional).unwrap();
+    let (&b, _) = fields.iter().find(|(_, field)| field.optional).unwrap();
+    let record = |fields: &[(u32, Value)]| Value::Record(fields.iter().cloned().collect());
+    let calls = [
+        ("text that is no identity", "who", text("nobody")),
+        (
+            "bytes that are no identity",
+            "who",
+            Value::Opaque(b"nobody".to_vec()),
+        ),
+        ("a record without a required member", "meta", record(&[])),
+        (
+            "a record with an unknown member",
+            "meta",
+            record(&[(a, text("a")), (99, text("b"))]),
+        ),
+        (
+            "a record with a member of another type",
+            "meta",
+            record(&[(a, text("a")), (b, Value::Unit)]),
+        ),
+        ("an array with a gap", "tags", Value::Array(vec![None])),
+        (
+            "an array with an item of another type",
+            "tags",
+            Value::Array(vec![Some(Value::Unit)]),
+        ),
+        ("text for a number", "n", text("1")),
+        ("no text", "title", Value::Unit),
+    ]
+    .into_iter()
+    .zip(20..)
+    .map(|((kind, name, value), n)| (kind.into(), create(n, name, value), ReasonClass::Invalid))
+    .collect();
+    let server = expect_refusals(dir.path(), server, &shaped, calls).await;
+    let mut owner = server.connect(1).await;
+    // Both forms of an identity are stored in one form.
+    let bytes = did(&id(2)).as_str().as_bytes().to_vec();
+    let mut apps = Vec::new();
+    for (n, who) in [(40, principal(2)), (41, Value::Opaque(bytes))] {
+        let reply = invoke(&mut owner, create(n, "who", who)).await;
+        let Value::Bytes(app) = result(&reply) else {
+            panic!("{reply:?}")
+        };
+        apps.push((target.0, app.as_slice().try_into().unwrap()));
+    }
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut reader = server.connect(2).await;
+    let mine = lock.views.active["entry#Page.mine"];
+    for app in apps {
+        assert_value(&rows(&mut reader, app, mine, None).await, text("kept"));
+        shows(open(&server, 2, app, &lock).await, "kept");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_root_stores_an_identity_that_arrives_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {title:string; owner:Principal};
+const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="renamed";});
+export const Page = pattern((s:PatternState<State>,{viewer})=>({
+  title:s.title, mine:viewer===s.owner, rename:rename(s), [UI]:<p>{s.title}</p>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |lock| {
+            let input = |name: &str| lock.exports.active[&format!("input:entry#Page.{name}")];
+            [
+                (input("title"), text("first")),
+                (input("owner"), principal(2)),
+            ]
+            .into()
+        })
+        .await;
+    let Value::Bytes(app) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, app.as_slice().try_into().unwrap());
+    let mine = lock.views.active["entry#Page.mine"];
+    let mut writer = server.connect(2).await;
+    assert_value(&rows(&mut writer, app, mine, None).await, Value::Bool(true));
+    invoke_unit(&mut writer, app, "rename", 14).await;
+    drop(writer);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    shows(open(&server, 2, app, &lock).await, "renamed");
+    let mut reader = server.connect(2).await;
+    assert_value(&rows(&mut reader, app, mine, None).await, Value::Bool(true));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_label_that_a_caller_may_not_use_has_one_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    drop(owner);
+    server.stop().await;
+    let class = |n: u8| {
+        let data = sharded_path(&dir.path().join("directory/data"), target.0);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(did(&id(n)))]],
+            ..Default::default()
+        };
+        LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(label))
+            .unwrap()
+    };
+    let (own, other) = (class(1), class(2));
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let labeled =
+        |class: u32| Value::Record([(1, text("labeled")), (2, Value::Int(class.into()))].into());
+    for (n, class) in [(20, other), (22, other + 100)] {
+        for call in [
+            shaped.bind(n, "title", labeled(class)),
+            shaped.create(n + 1, "title", labeled(class)),
+        ] {
+            let reply = invoke(&mut owner, call).await;
+            assert_eq!(refusal(&reply), ReasonClass::Policy, "{class}");
+        }
+    }
+    let reply = invoke(&mut owner, shaped.bind(24, "title", labeled(own))).await;
+    assert_eq!(result(&reply), &Value::Unit);
+    shows(open(&server, 1, shaped.app, &shaped.lock).await, "labeled");
+    server.stop().await;
+}
+
+/// Shows another instance, and what that instance shows of its own.
+// EFFECT-56. A row holds a file only in the space that stores its bytes.
+#[tokio::test]
+async fn a_file_stays_in_the_space_that_stores_it() {
+    use commonfabric_core_store::schema::{BlobRef, RelationKey};
+    let (dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {pattern,handler,type BlobRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:string;file?:BlobRef};
+const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="renamed";});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, file:s.title === "none" ? undefined : s.file, rename:rename(s), [UI]:<p>{s.title}</p>
+}));
+"#;
+    let keeper = r#"
+import {pattern,handler,type BlobRef,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:string;file?:BlobRef;card:InstanceRef<{title:string;file?:BlobRef}>};
+const keep = handler<{},State>((_,s)=>{s.file=s.card.file;});
+const copy = handler<{},State>((_,s)=>{s.title=s.card.title;});
+const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="renamed";});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, keep:keep(s), copy:copy(s), rename:rename(s), [UI]:<p>{s.title}</p>
+}));
+"#;
+    let there = pattern(&mut owner, middle, source, 1).await;
+    let holder = instance(&mut owner, middle, &there, 2, &[("title", text("holder"))]).await;
+    invoke_unit(&mut owner, holder, "rename", 5).await;
+    let here = pattern(&mut owner, near, keeper, 3).await;
+    let inputs = [("title", text("kept")), ("card", address(&server, holder))];
+    let app = instance(&mut owner, near, &here, 4, &inputs).await;
+    drop(owner);
+    server.stop().await;
+    {
+        let data = sharded_path(&dir.path().join("spaces/data"), middle.0);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        let relation = there.relations.active["entry#Page/PerSpace"];
+        let key = RelationKey {
+            lineage: commonfabric_core_ir::plan::LineageId(
+                hex::decode(&there.lineage).unwrap().try_into().unwrap(),
+            ),
+            relation: commonfabric_core_ir::plan::RelationId(relation),
+        };
+        let mut row = store.read(|s| s.scan_relation(key)).unwrap().pop().unwrap();
+        let file = BlobRef {
+            space: middle.0,
+            hash: content_hash(b"picture"),
+            media_type: "image/png".into(),
+            size: 7,
+            upload: None,
+        };
+        let field = there.fields[&relation].active["file"];
+        row.fields.insert(field, Value::Blob(Box::new(file)));
+        store.write(|w| w.upsert(key, &row)).unwrap();
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    // The label of the other space keeps both values out of this one.
+    for (name, n) in [("copy", 7), ("keep", 8)] {
+        let call = unit_event(&mut owner, app, name, n).await;
+        let reply = invoke(&mut owner, call).await;
+        assert_eq!(refusal(&reply), ReasonClass::Policy, "{name}");
+    }
+    invoke_unit(&mut owner, app, "rename", 9).await;
+    shows(open(&server, 2, app, &here).await, "renamed");
     server.stop().await;
 }
