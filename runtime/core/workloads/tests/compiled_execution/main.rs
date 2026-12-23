@@ -237,6 +237,7 @@ struct Survey {
     labels: LabelDictionary,
     root: String,
     ingress: u64,
+    viewer: &'static str,
 }
 
 fn text(s: &str) -> Value {
@@ -451,15 +452,16 @@ impl Survey {
             labels,
             root,
             ingress: 0,
+            viewer: "alice",
         }
     }
 
     fn session(&self) -> Session {
         Session::authenticated(
-            "alice".into(),
+            self.viewer.into(),
             self.labels.public(),
             Clearance::new(
-                &make_principal(0, &[Atom::User("alice".into())]),
+                &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
             ),
@@ -4600,6 +4602,7 @@ export const Work=pattern((s:PatternState<State>)=>{{
     let query = rule.query;
     let candidates = Candidates::new(id);
     app.world.issues = Some(candidates.clone());
+    app.viewer = "carol";
     let private = vec![vec![Atom::User("carol".into())]];
     for (row, body, author) in [(1, "go", "alice"), (2, "stop", "bob")] {
         let fields = [

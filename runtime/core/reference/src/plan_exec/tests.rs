@@ -1664,7 +1664,8 @@ fn assert_certified_overwrite(requires_floor: bool) {
 
     let replacement = Datum::new(Value::Int(17), certified);
     let run = overwrite_field(&mut fixture, replacement.clone());
-    assert_eq!(run.result.as_ref().unwrap().label, fixture.public);
+    // The handler returns its argument unchanged.
+    assert_eq!(run.result.as_ref().unwrap(), &replacement);
     let mut snapshot = fixture.world.clone();
     run.apply_rows(&mut snapshot);
     assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
