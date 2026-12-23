@@ -419,7 +419,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), or no arguments for a call from another space, whose log has them (XSPACE-66), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), or no arguments for a call from another space, whose log has them (XSPACE-67), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. When the sender charged for a key changes, the record names the sender before and after the batch, if any. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
@@ -764,7 +764,7 @@ around it.
 | Crash point | State after reopening |
 | --- | --- |
 | After admission, before the batch's transaction | Nothing of the batch is durable. Its ingress identifiers are not reused. Senders send again. |
-| Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. |
+| Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. The same holds after a refused transaction: its frames are removed from the log before the next transaction writes there, or when the space opens. |
 | After the sync, before the acknowledgment | The outcome is recorded. A redelivery with the retry key returns it. |
 | After the sync, before a rule's event ran | The event is in `events` with no outcome and is queued again in ingress order. |
 | After the sync, before deliveries | A subscriber resumes from its cursor ([07](07-queries-views-and-rules.md#output-deltas)). |

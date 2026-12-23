@@ -12,7 +12,7 @@ use super::{
     routing::{RuleCause, RuleWriter},
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::{PrincipalId, Role};
+use commonfabric_core_exec::space_instance::{Busy, PrincipalId, Role};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 /// The calls by one person from one space to another. They run in the order
@@ -28,7 +28,8 @@ pub(super) struct Route {
 pub(super) enum Progress {
     /// A task is delivering the calls, in order.
     Running,
-    /// The task ended with an error and left calls behind.
+    /// No task is delivering the calls. The last one ended with an error, or
+    /// none could start yet.
     Stalled,
 }
 
@@ -55,16 +56,17 @@ impl Shared {
         routes.any(|(route, progress)| route.source == source && *progress == Progress::Running)
     }
 
-    /// Continues the deliveries that stopped at `space` or on the way to it.
-    pub(super) fn resume_calls(self: &Arc<Self>, space: SpaceId) {
+    /// Continues the deliveries that stopped at `space` or on the way to it,
+    /// or all that stopped if there is no `space`.
+    pub(super) fn resume_calls(self: &Arc<Self>, space: Option<SpaceId>) {
         let stalled: Vec<_> = self
             .calling
             .lock()
             .unwrap()
             .iter()
             .filter(|(route, progress)| {
-                **progress == Progress::Stalled
-                    && (route.source == space || route.destination == space)
+                let ends = [route.source, route.destination];
+                **progress == Progress::Stalled && space.is_none_or(|space| ends.contains(&space))
             })
             .map(|(&route, _)| route)
             .collect();
@@ -74,12 +76,13 @@ impl Shared {
     }
 
     fn start_calls(self: &Arc<Self>, route: Route) {
-        // A space can open on a thread that runs no tasks. The first request
-        // sets this runtime, and starts the deliveries once it is served.
+        let mut calling = self.calling.lock().unwrap();
+        // A space can open before the host's runtime is known. Reading it
+        // under this lock lets `adopt_runtime` find every route left here.
         let Some(host) = self.runtime.get() else {
+            calling.insert(route, Progress::Stalled);
             return;
         };
-        let mut calling = self.calling.lock().unwrap();
         let earlier = calling.insert(route, Progress::Running);
         drop(calling);
         if earlier == Some(Progress::Running) {
@@ -243,10 +246,8 @@ impl Shared {
         }
         let charge = || {
             let mut spaces = self.ingress.lock().unwrap();
-            let space = spaces.get_mut(&id);
-            space
-                .map(|space| space.charge(delivery.principal(), Role::Owner, now()))
-                .transpose()
+            let space = spaces.get_mut(&id).ok_or(Busy)?;
+            space.charge(delivery.principal(), Role::Owner, now())
         };
         let mut answer = None;
         turn.slot.update(|live| {

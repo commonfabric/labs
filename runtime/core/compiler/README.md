@@ -381,8 +381,11 @@ determines the diagnostic (PLAN-80).
 - If some paths are refused and others allowed or live, a D18 notice names one
   refused path. A later observation that causes a refusal at commit also
   produces a notice at the staged write. Successful checks return notices in
-  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries
-  notices for its bound handlers in its debug frame.
+  `CompileResponse::Analyzed.diagnostics`. A build adds the notices from
+  lowering there: `VIEW-11` for a read that scans or searches a collection,
+  `CLIENT-50` for an event that the browser cannot predict and `PLAN-104` for
+  what a guest receives. Each compiled plan also carries its own notices in its
+  debug frame.
 - A live path alone supplies no refusal to report. Lowering still checks the
   emitted policies, including any influences from linked inputs.
 

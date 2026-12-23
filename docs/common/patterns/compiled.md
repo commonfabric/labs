@@ -183,6 +183,12 @@ the control goes blank while the person types. Derive the other values in the
 view. For example, a search box writes `s.query`, and the view passes
 `s.query` to `searchText`.
 
+When an edit must also change state that the view cannot derive, bind a second
+handler to `onInput`. It runs after the edit handler, receives no text, and
+leaves the private value in its editor. Every edit then sends two events. For
+example, the Topics board forgets which list the viewer chose when they edit
+the search text.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
@@ -517,11 +523,16 @@ as typed text only if all of this is true:
 A handler that calls another space makes that one call and can change
 `PerSession` state, such as clearing a draft. It writes nothing else.
 
-[XSPACE-66 to XSPACE-69](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 list what is refused, including verbs that need a reviewed gesture and spaces
 on another server.
 
 ## Show a pending action
+
+The browser shows the result of some events before the server answers. For each
+event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
+notice, and the page shows the result only when the answer arrives. The notice
+is for information. It remains when the control shows a pending action.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

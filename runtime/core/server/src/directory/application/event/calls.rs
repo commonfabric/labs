@@ -869,7 +869,7 @@ impl Live {
         mut self,
         delivery: &Delivery,
         settings: &CreationPolicy,
-        charge: impl FnOnce() -> Result<Option<QueueSlot>, Busy>,
+        charge: impl FnOnce() -> Result<QueueSlot, Busy>,
     ) -> HostResult<(Self, Answer)> {
         let call = &delivery.call;
         let actor = delivery.principal();

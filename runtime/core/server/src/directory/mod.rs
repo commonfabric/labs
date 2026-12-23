@@ -340,6 +340,7 @@ mod federation;
 mod fence;
 mod gesture;
 mod receipts;
+pub mod remote;
 mod review;
 pub mod system;
 pub use gesture::{Surface, SurfaceKind};

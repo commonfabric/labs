@@ -440,6 +440,7 @@ struct LinkReads {
     reserved: BTreeMap<SpaceId, super::create::Turn>,
     observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
     busy: std::collections::BTreeSet<SpaceId>,
+    remote: super::remote::Pass,
 }
 
 impl LinkReads {
@@ -630,6 +631,7 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
+        self.application.remote.get_mut().absorb(reads.remote);
         self.application
             .remote_dependencies
             .get_mut()
@@ -675,6 +677,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             // Parallel recipients share this lock. Release the exclusive
             // destination turn before the next recipient tries to acquire it.
             let mut reads = self.reads.lock().unwrap();
+            if directory.elsewhere(target.space) {
+                return reads.remote.address(&peer, &target);
+            }
             let reserved = reads.reserved.contains_key(&target.space);
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
@@ -742,6 +747,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
+        display: bool,
     ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
         let Some(peer) = self.peer.upgrade() else {
             return Ok(None);
@@ -773,6 +779,44 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .entry((peer.id, *handle.as_bytes()))
             .or_default()
             .insert(target.space);
+        reads.remote.display = display;
+        if directory.elsewhere(target.space) {
+            if !display {
+                world.withheld.instance(handle, target.space);
+                return Ok(Some(target));
+            }
+            let Some(key) = super::remote::ImageKey::new(&peer, target, reader.hash(), interface)
+            else {
+                return Ok(None);
+            };
+            let super::remote::RemoteLookup::Ready(image) =
+                reads.remote.read(directory.remote.as_ref(), &key)
+            else {
+                return Ok(None);
+            };
+            // XSPACE-59. The provider followed these edges without knowing
+            // the edge that leads to it from here.
+            if image.hops >= super::wave::MAX_DERIVATION_HOPS
+                || image.sources.iter().any(|s| s.space_id == self.space)
+            {
+                return Ok(None);
+            }
+            let LinkReads {
+                observed, remote, ..
+            } = &mut *reads;
+            let view = directory.remote.as_ref();
+            if remote.mixes(view, target.space, &image)
+                || observed
+                    .iter()
+                    .any(|(_, head)| remote.contradicts(view, &head.basis()))
+            {
+                return Ok(None);
+            }
+            let edge = (handle, interface, mark);
+            return Ok(image
+                .project(&peer, reader, world, session, edge, labels)
+                .map(|()| target));
+        }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
             return Ok(None);
@@ -789,6 +833,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
         let path = worker.held.replace(vec![self.space]);
         let cuts = worker.cuts.take();
+        let touched = std::mem::take(&mut reads.remote.touched);
+        worker.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -801,6 +847,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
+        reads.remote = worker.remote.take();
+        let images = std::mem::replace(&mut reads.remote.touched, touched);
+        reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
         let nested_busy = worker.busy_sources.replace(busy);
         let dependencies = worker.remote_dependencies.replace(dependencies);
@@ -814,18 +863,25 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         sources.extend(observed.keys().copied());
         sources.extend(dependencies);
         sources.extend(nested_busy.iter().copied());
+        sources.extend(images);
         sources.remove(&self.space);
         let mut ready = nested_busy.is_empty();
         reads
             .busy
             .extend(nested_busy.into_iter().filter(|&s| s != self.space));
         for (space, cut) in observed {
-            if let Some(head) = cut.head.upgrade()
+            if cut.cut.image().is_some() {
+                continue;
+            }
+            if let Some(head) = cut.cut.head()
                 && reads
                     .observed
                     .get(&space)
                     .is_none_or(|prior| Arc::ptr_eq(prior, &head))
             {
+                ready &= !reads
+                    .remote
+                    .contradicts(directory.remote.as_ref(), &head.basis());
                 reads.observed.insert(space, head);
             } else {
                 reads.busy.insert(space);
@@ -931,8 +987,18 @@ pub(super) fn invocation(
                     .values()
                     .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
     });
+    // The queue settles every event it runs. The directory writer can leave
+    // one unsettled while it lacks an instance on another server.
+    let references = !installed.plan.interface.requires.is_empty()
+        && live
+            .application
+            .directory
+            .upgrade()
+            .is_some_and(|directory| directory.remote.connected())
+        && live.has_presentation(peer, 0, instance, &installed);
     (directory_only
         || directory_mounted
+        || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)

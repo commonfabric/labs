@@ -19,6 +19,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
+use super::remote::{Arrivals, NoRemoteView, RemoteView};
 use super::restore::{Restore, read_restore, record_bound};
 use super::{
     Follow, SpaceId,
@@ -263,6 +264,8 @@ impl SpaceSlot {
         &mut self,
         apply: impl FnOnce(Live) -> HostResult<Live>,
     ) -> HostResult<()> {
+        #[cfg(any(test, debug_assertions))]
+        let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
@@ -857,6 +860,10 @@ pub(crate) struct Shared {
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
+    /// Answers for the spaces that other servers host.
+    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    /// Signals each new answer to the events that wait for one.
+    pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -889,6 +896,8 @@ pub(crate) struct Shared {
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// The peer streams that read each space.
+    pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
@@ -1042,6 +1051,7 @@ impl Directory {
                 spaces: BTreeMap::new(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1057,7 +1067,22 @@ impl Directory {
             shared: Arc::default(),
             spaces: BTreeMap::new(),
         };
-        Self::open_with(path, policy, effects, gate)
+        Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
+    }
+
+    /// Opens a directory that reads the spaces `gate` has no view of from
+    /// `remote`.
+    pub fn with_remote_view(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        remote: Arc<dyn RemoteView>,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::default(),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), remote)
     }
 
     pub(crate) fn with_space_effects(
@@ -1076,6 +1101,7 @@ impl Directory {
                     .collect(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1084,6 +1110,7 @@ impl Directory {
         policy: CreationPolicy,
         effects: Registries,
         gate: Option<Arc<dyn InterconnectGate>>,
+        remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
@@ -1161,6 +1188,8 @@ impl Directory {
             departed_consumers: Default::default(),
             weak: weak.clone(),
             gate,
+            remote,
+            arrivals: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
@@ -1181,6 +1210,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
             effects,
@@ -1202,6 +1232,7 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        shared.remote.attach(Arrivals::new(shared.weak.clone()));
         let mut deadlines = Vec::new();
         let mut resume = Vec::new();
         let deferred = if shared.gate.is_some() {
@@ -1637,7 +1668,7 @@ impl SpaceSlot {
                 // The deliveries wait for the turn that opened the space.
                 if let Some(shared) = directory.weak.upgrade() {
                     shared.deliver_calls(id, &live.application.calls.routes);
-                    shared.resume_calls(id);
+                    shared.resume_calls(Some(id));
                 }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
@@ -1751,6 +1782,10 @@ impl Shared {
         self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
     }
 
+    pub(crate) fn gate(&self) -> Option<Arc<dyn InterconnectGate>> {
+        self.gate.clone()
+    }
+
     /// Admits a write to `id` that no routed stream carries. A directory
     /// without a gate admits everything and has no permit to give.
     pub(crate) fn admit_local(&self, id: SpaceId) -> Result<Option<WritePermit>, GateRefusal> {
@@ -1792,10 +1827,14 @@ impl Shared {
         if self.runtime.get().is_none()
             && let Ok(host) = tokio::runtime::Handle::try_current()
             && self.runtime.set(host).is_ok()
-            && let Some(signal) = &self.registry.lock().unwrap().signal
         {
-            // Spaces that wait to reopen now can.
-            let _ = signal.try_send(());
+            if let Some(shared) = self.weak.upgrade() {
+                shared.resume_calls(None);
+            }
+            if let Some(signal) = &self.registry.lock().unwrap().signal {
+                // Spaces that wait to reopen now can.
+                let _ = signal.try_send(());
+            }
         }
     }
 

@@ -106,7 +106,7 @@ a restart and through a restore that the restore journal covers
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
   An event that calls a verb in another space settles when that space has
-  answered (XSPACE-66). It stays admitted through a crash, because the call
+  answered (XSPACE-67). It stays admitted through a crash, because the call
   is durable. A second sending waits for the same outcome, also after an
   upgrade of the calling pattern. A refusal by the other space, `not-found`
   included, is a recorded outcome of the event.

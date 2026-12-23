@@ -470,7 +470,7 @@ branch label, and what the callee adds stays after it returns.
   write that another instance's handler makes for it (LABEL-94). A sent
   event whose target is in another space
   is a separate event there, and the event that sent it settles with its
-  outcome ([XSPACE-66](12-across-spaces-and-servers.md#writes-across-spaces)). This
+  outcome ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
   requirement is proposed, and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with

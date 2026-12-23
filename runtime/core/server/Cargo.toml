@@ -60,5 +60,6 @@ harness-kit = { path = "../harness/kit" }
 harness-records = { path = "../harness/records" }
 hex = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 commonfabric-core-server = { path = ".", features = ["measure"] }
