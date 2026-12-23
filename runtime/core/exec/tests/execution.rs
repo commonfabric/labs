@@ -2636,6 +2636,35 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         .unwrap();
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
+
+    // The host left out a row. A listing and a lookup of another row still work.
+    // A total and a lookup of the row itself are refused.
+    world.rows.remove(&key(&identity, 3));
+    let mut strict = plan.clone();
+    strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
+    let strict = verify_plan(&strict).unwrap();
+    for (withheld, plan, query, admitted) in [
+        (3, &verified, QUERY, true),
+        (3, &verified, lookup, true),
+        (3, &strict, QUERY, false),
+        (1, &verified, lookup, false),
+    ] {
+        world.withheld = [(key(&identity, withheld), secret.clone())].into();
+        let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
+            query,
+            &[],
+            &mut labels,
+            65536,
+            &mut Default::default(),
+        );
+        let result = result.map(|read| read.rows.len());
+        let expected = if admitted {
+            Ok(1)
+        } else {
+            Err(commonfabric_core_exec::Refusal::Refused)
+        };
+        assert_eq!(result, expected, "row {withheld}, {query:?}");
+    }
 }
 
 #[test]

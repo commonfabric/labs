@@ -180,6 +180,9 @@ impl<'a> Walk<'a, '_> {
         self.trace
             .labels
             .push(self.world.tombstones.get(key).cloned());
+        self.trace
+            .labels
+            .push(self.world.withheld.get(key).cloned());
         Some(row)
     }
 

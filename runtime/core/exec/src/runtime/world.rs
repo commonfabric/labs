@@ -502,6 +502,10 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The existence labels of rows that the host left out because the reader
+    /// of this snapshot may not see them. A listing omits such a row. A read of
+    /// the row itself, or of the whole collection, takes its label.
+    pub withheld: RowTable<TimedLabel>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that

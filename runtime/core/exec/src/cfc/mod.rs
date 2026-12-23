@@ -31,7 +31,7 @@ use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
 use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 
-use crate::{Datum, Refusal, Value, World};
+use crate::{Datum, Refusal, RowKey, Value, World};
 
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
@@ -308,8 +308,36 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
-/// Reads of present and absent rows use the same authenticated bound.
+/// The label of a read of a whole collection. It covers a row that the host
+/// left out because its reader may not see it. The label of one such row is
+/// enough: it refuses the read.
 pub(crate) fn membership(
+    world: &World,
+    relation: ir::RelationId,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let label = membership_bound(world, relation, labels)?;
+    match world.withheld.range(RowKey::start(relation)..).next() {
+        Some((key, withheld)) if key.relation == relation => join(labels, &label, withheld),
+        _ => Ok(label),
+    }
+}
+
+/// The label of a read of one row, whether the host left that row out or not.
+pub(crate) fn row_membership(
+    world: &World,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let label = membership_bound(world, key.relation, labels)?;
+    match world.withheld.get(key) {
+        Some(withheld) => join(labels, &label, withheld),
+        None => Ok(label),
+    }
+}
+
+/// Reads of present and absent rows use the same authenticated bound.
+fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
@@ -429,6 +457,7 @@ pub(crate) fn same_visibility(
             .chain(world.existence_ceilings.values())
             .chain(world.field_labels.values())
             .chain(world.tombstones.values())
+            .chain(world.withheld.values())
             .chain(world.row_order.values().map(|(_, label)| label))
             .all(&mut compare)
         && world.rows.values().all(|row| {

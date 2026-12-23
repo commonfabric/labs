@@ -1764,6 +1764,54 @@ export default pattern((s: PatternState<Chat>) => {
     app.shutdown().await;
 }
 
+/// The server loads a page that waits for a generated answer without the rows
+/// that its viewer may not read. A total on that page still needs all of them.
+#[tokio::test]
+async fn a_total_beside_a_generated_answer_needs_every_row() {
+    let source = r#"
+import {generateText, handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type State = {
+  draft: PerSession<Confidential<Default<string, "">, Own>>;
+  reviews: AllowListingSkip<Confidential<Default<{text: string}[], []>, Own>>;
+};
+const edit = handler<{detail: {value: string}}, State>(({detail}, s) => {
+  s.draft = detail.value;
+});
+const add = handler<{text: Confidential<string, Own>}, State>(({text}, s) => {
+  s.reviews.push({text});
+});
+export default pattern((s: PatternState<State>) => ({[UI]: <div>
+  <cf-input value={s.draft} oncf-submit={edit(s)} />
+  <button onClick={() => add(s)({text: s.draft})}>Send</button>
+  <ul>{listWithSkip(s.reviews).map((r) => <li>{r.text}</li>)}</ul>
+  <p>TOTAL</p>ANSWER
+</div>}));
+"#;
+    for answer in [
+        "",
+        r#"<b>{generateText({prompt: ""}).result ?? "idle"}</b>"#,
+    ] {
+        for total in ["none", "{s.reviews.length}"] {
+            let source = source.replace("TOTAL", total).replace("ANSWER", answer);
+            let case = format!("{total} {answer}");
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            app.leave().await;
+            app.fire(0, publish("Too sweet")).await;
+            let delivery = app.fire(0, click("Send")).await;
+            assert!(
+                matches!(delivery.outcome, Some(Outcome::Committed { .. })),
+                "{case}: {:?}",
+                delivery.outcome
+            );
+            assert_eq!(app.view(0).one("li").text, "Too sweet", "{case}");
+            assert_eq!(app.refusal(1).await, None, "{case}");
+            assert_eq!(app.refusal(2).await.is_some(), total != "none", "{case}");
+            app.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_mounted_response_and_an_array_field_refresh_together() {
     let source = r#"

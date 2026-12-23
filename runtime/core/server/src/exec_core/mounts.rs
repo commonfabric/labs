@@ -615,6 +615,7 @@ pub(crate) fn captured_world(
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
+        withheld: parent.withheld.clone(),
         row_order: Default::default(),
         append_positions: Default::default(),
         cursors: parent.cursors.clone(),
