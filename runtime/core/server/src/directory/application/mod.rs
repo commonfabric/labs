@@ -1250,7 +1250,7 @@ impl Execution<'_> {
                     })
                 {
                     visible.push(row);
-                } else {
+                } else if !row.expired(time) {
                     let key = commonfabric_core_exec::RowKey {
                         relation: row.relation,
                         id: Id::from_bytes(row.row.id),
