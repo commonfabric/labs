@@ -389,6 +389,13 @@ impl<'a> PlanSchema<'a> {
         self.hash
     }
 
+    /// A schema that no check has accepted, for tests of one comparison.
+    #[cfg(test)]
+    pub(crate) fn unchecked(plan: &'a ExecutablePlan) -> Self {
+        let hash = PlanHash([0; 32]);
+        Self { plan, hash }
+    }
+
     /// Returns the checked executable sections.
     pub fn executable(&self) -> &'a ExecutablePlan {
         self.plan

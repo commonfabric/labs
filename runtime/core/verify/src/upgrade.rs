@@ -11,6 +11,7 @@ use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
+mod order;
 mod writers;
 use UpgradeRejection::*;
 pub use writers::{WriterBinding, writer_changes};
@@ -1167,28 +1168,33 @@ pub fn same_parameters(
 
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
+    // An upgrade of the reader alone leaves the provider's plan as it is.
+    if old.hash() == new.hash() && from == to {
+        return true;
+    }
     a.identity == b.identity
         && a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && order(old, a).eq(order(new, b))
+        && same_order(old, a, new, b)
 }
 
-#[derive(PartialEq)]
-enum OrderingRule<'a> {
-    Window(&'a [OrderKey], &'a Direction),
-    Sort(&'a Function),
-}
-
-// Compare the order independently of the input edge's local row type.
-fn order<'a>(
-    plan: &'a ExecutablePlan,
-    query: &'a QueryDef,
-) -> impl Iterator<Item = OrderingRule<'a>> {
-    query.nodes.iter().filter_map(|node| match &node.operator {
-        Operator::Window { spec, .. } => Some(OrderingRule::Window(&spec.order, &spec.direction)),
-        Operator::Sort { compare, .. } => {
-            Some(OrderingRule::Sort(&plan.functions[compare.0 as usize]))
-        }
-        _ => None,
-    })
+// Compares the order independently of the input edge's local row type.
+fn same_order(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
+    fn rules(query: &QueryDef) -> Vec<&Operator> {
+        let operators = query.nodes.iter().map(|node| &node.operator);
+        operators
+            .filter(|rule| matches!(rule, Operator::Window { .. } | Operator::Sort { .. }))
+            .collect()
+    }
+    let (x, y) = (rules(a), rules(b));
+    x.len() == y.len()
+        && x.into_iter().zip(y).all(|pair| match pair {
+            (Operator::Window { spec: x, .. }, Operator::Window { spec: y, .. }) => {
+                x.order == y.order && x.direction == y.direction
+            }
+            (Operator::Sort { compare: x, .. }, Operator::Sort { compare: y, .. }) => {
+                order::same_function(old, *x, new, *y)
+            }
+            _ => false,
+        })
 }

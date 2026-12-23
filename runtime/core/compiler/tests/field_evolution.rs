@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, RelationId, TemplateNode, atom_kind,
-    decode_executable, executable_hash,
+    ExecutablePlan, ExportOutput, FieldId, LabelExpr, LineageId, PolicyClause, RelationId,
+    TemplateNode, Text, atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -767,4 +767,80 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     let replayed = version(&source, LockMode::Check, Some(&lock));
     assert_eq!(replayed.lock, lock);
     assert_eq!(replayed.plan, current.plan);
+}
+
+/// XSPACE-37. An instance reads a sorted list, and the pattern that exports it
+/// changes. The contract covers the order, not the numbers of the plan.
+#[test]
+fn an_upgrade_keeps_the_order_of_a_list_that_another_instance_reads() {
+    let source = |item: &str, before: &str, compare: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Item = {{title:string; at:number{item}}};
+const newest = (a:number,b:number)=>b-a;
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; limit:Default<number,2>}}>)=>({{
+    {before} list:s.items.toSorted({compare}).map(i=>i.title)
+}}));
+"#
+        )
+    };
+    let accepted = |old: &str, new: &str| {
+        let before = version(old, LockMode::Init, None);
+        let after = version(new, LockMode::Update, Some(&before.lock));
+        after.lock.check_extends(&before.lock).unwrap();
+        let bound = verify_plan(&before.plan).unwrap();
+        let next = verify_plan(&after.plan).unwrap();
+        let outputs = &before.plan.interface.outputs;
+        let columns = |(id, output): (&_, &ExportOutput)| {
+            let named = output.name.current == Text::from("list");
+            named.then(|| (*id, output.fields.keys().copied().collect()))
+        };
+        let views: BTreeMap<_, _> = outputs.iter().filter_map(columns).collect();
+        assert_eq!(views.len(), 1);
+        let contract = ConsumerContract {
+            consumer: LineageId([9; 32]),
+            bound: &bound,
+            verbs: Default::default(),
+            views,
+            read: Default::default(),
+            queries: Default::default(),
+        };
+        assert!(contract.accepts(&bound));
+        contract.accepts(&next)
+    };
+    let text = "(a,b)=>a.title<b.title?-1:1";
+    let late = "(a,b)=>(a.at>5?0:1)-(b.at>5?0:1)";
+    let called = "(a,b)=>newest(a.at,b.at)";
+    for compare in ["(a,b)=>b.at-a.at", text, late, called] {
+        let old = source("", "", compare);
+        for before in [
+            "about:'seven',",
+            "count:s.items.filter(i=>i.at>41).length,",
+            "ats:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),",
+            "both:s.limit*2,",
+        ] {
+            assert!(
+                accepted(&old, &source("", before, compare)),
+                "{before} {compare}"
+            );
+        }
+        // The comparator does not read the added field.
+        let item = "; note:Default<string,'none'>";
+        assert!(accepted(&old, &source(item, "", compare)), "{compare}");
+    }
+    for (old, new) in [
+        (text, "(a,b)=>a.title<b.title?1:-1"),
+        (late, "(a,b)=>(a.at>9?0:1)-(b.at>9?0:1)"),
+        ("(a,b)=>b.at-a.at", "(a,b)=>a.at-b.at"),
+        ("(a,b)=>b.at-a.at", text),
+        (called, "(a,b)=>newest(b.at,a.at)"),
+    ] {
+        assert!(
+            !accepted(&source("", "", old), &source("", "", new)),
+            "{new}"
+        );
+    }
+    let old = source("", "", called);
+    assert!(!accepted(&old, &old.replace("=>b-a;", "=>a-b;")));
 }
