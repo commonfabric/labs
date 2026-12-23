@@ -34,6 +34,8 @@ pub mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 mod page_policy;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod peer_protocol;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod peers;
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;

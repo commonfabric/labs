@@ -32,6 +32,7 @@ typedef struct {
     sqlite3_file file;
     const sqlite3_io_methods *methods;
     int is_wal;
+    int has_written;
 #if CF_TEST_IO
     int entries;
     unsigned dirty_pages;
@@ -262,19 +263,27 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
         return SQLITE_FULL;
     }
     sqlite3_file *inner = underlying(file);
-    if (observed->is_wal && offset == 0 && size == WAL_HEADER_SIZE) {
+    int starts_cycle = offset == 0 && size == WAL_HEADER_SIZE;
+    // A connection without a guard is checked only at its first write.
+    int starts_transaction = observed->wal_frame_size != 0
+        ? offset == observed->wal_first_frame : !observed->has_written;
+    if (observed->is_wal && (starts_cycle || starts_transaction)) {
         // A new header starts a cycle after SQLite has checkpointed the old
-        // one. Remove its frames before any offset can be partly overwritten.
+        // one. A transaction's first frame follows the last commit, and a
+        // transaction that failed can have left frames there. Remove the old
+        // frames before any offset can be partly overwritten. A commit mark
+        // above an old page would read as damage after a crash.
         sqlite3_int64 length = 0;
         int rc = observed->methods->xFileSize(inner, &length);
         if (rc != SQLITE_OK) return rc;
-        if (length != 0) {
-            rc = observed->methods->xTruncate(inner, 0);
+        if (length > offset) {
+            rc = observed->methods->xTruncate(inner, offset);
             if (rc != SQLITE_OK) return rc;
         }
     }
     int result = observed->methods->xWrite(inner, buffer, size, offset);
     if (result == SQLITE_OK) {
+        observed->has_written = 1;
         bytes_written += (uint64_t)size;
 #if defined(__APPLE__) || defined(__linux__)
         if (observed->is_wal) note_commit(observed, buffer, size, offset);

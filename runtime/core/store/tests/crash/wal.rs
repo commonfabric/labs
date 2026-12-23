@@ -11,13 +11,18 @@ use rusqlite::Connection;
 use crate::{
     binding::{Error, Store},
     log::read_batch,
-    park::lock::sidecar,
+    park::{fault, lock::sidecar},
     schema::Value,
 };
 
 use std::collections::BTreeMap;
 
-use super::fixture::{RELATION, admit, id, lifecycle, plan, submit, wake, wake_writer};
+use super::{
+    child_directory,
+    fixture::{RELATION, admit, id, lifecycle, plan, row, submit, wake, wake_writer},
+    io::{COMMIT_HEADER, Trace},
+    kill_test_at,
+};
 
 fn committed_files(directory: &Path) -> (PathBuf, Vec<u8>, usize) {
     let path = directory.join("source.sqlite");
@@ -323,6 +328,122 @@ fn torn_uncommitted_tail_and_zero_stop_marker_reopen_twice() {
             assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 4);
         }
     }
+}
+
+/// More bytes than the commits of these tests write.
+const REFUSED_BYTES: u64 = 512 * 4096;
+
+/// Commits row 1, then leaves the frames of a refused transaction in the WAL.
+/// The connection keeps SQLite from starting the WAL over.
+fn refuse_a_transaction(path: &Path) -> (Store, Connection) {
+    let mut store = Store::open(path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    store
+        .write(|writer| writer.upsert(RELATION, &row(1, 0)))
+        .unwrap();
+    let reader = Connection::open(path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
+        .unwrap();
+    let refused = store.write(|writer| {
+        for number in 1_000..13_000 {
+            writer.upsert(RELATION, &row(number, 0))?;
+        }
+        Ok(())
+    });
+    assert!(matches!(refused, Err(Error::WalBudgetExceeded)));
+    assert!(store.wal_bytes().unwrap() > REFUSED_BYTES);
+    (store, reader)
+}
+
+/// Opens a connection as the server does for its own records.
+fn other_connection(path: &Path) -> Connection {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let db = Connection::open_with_flags_and_vfs(path, flags, "cf_store_observed").unwrap();
+    // SQLite opens the WAL for the first read.
+    db.execute_batch("PRAGMA synchronous=FULL; SELECT count(*) FROM sqlite_schema;")
+        .unwrap();
+    db
+}
+
+#[test]
+fn a_commit_removes_the_frames_of_a_refused_transaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.sqlite");
+    let (mut store, _reader) = refuse_a_transaction(&path);
+    store
+        .write_batch(|writer| writer.upsert(RELATION, &row(2, 0)))
+        .unwrap();
+    assert!(store.wal_bytes().unwrap() < REFUSED_BYTES);
+
+    let path = directory.path().join("other.sqlite");
+    let (store, _reader) = refuse_a_transaction(&path);
+    other_connection(&path)
+        .execute_batch("CREATE TABLE other(value)")
+        .unwrap();
+    assert!(store.wal_bytes().unwrap() < REFUSED_BYTES);
+}
+
+#[test]
+fn a_space_opens_after_a_kill_that_follows_a_refused_transaction() {
+    let store = "crash_tests::wal::refused_transaction_child";
+    let other = "crash_tests::wal::refused_transaction_other_child";
+    for (child, point, old_frames, committed) in [
+        (store, "before batch commit", true, false),
+        (store, COMMIT_HEADER, false, false),
+        (store, "during WAL sync", false, true),
+        (other, COMMIT_HEADER, false, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        kill_test_at(child, directory.path(), point);
+        let point = format!("{child}, {point}");
+        let path = directory.path().join("space.sqlite");
+        let wal = fs::metadata(sidecar(&path, "-wal")).unwrap().len();
+        let mut store = Store::open(&path).unwrap_or_else(|error| panic!("{point}: {error}"));
+        assert_eq!(wal > REFUSED_BYTES, old_frames, "{point}");
+        assert!(store.wal_bytes().unwrap() < REFUSED_BYTES, "{point}");
+        let has = |store: &Store, number| {
+            let row = store.read(|snapshot| snapshot.get(RELATION, &id(number)));
+            row.unwrap().is_some()
+        };
+        assert!(has(&store, 1), "{point}");
+        assert_eq!(has(&store, 2), committed, "{point}");
+        assert!(!has(&store, 1_000), "{point}");
+        store
+            .write(|writer| writer.upsert(RELATION, &row(3, 0)))
+            .unwrap();
+        drop(store);
+        assert!(has(&Store::open(&path).unwrap(), 3), "{point}");
+    }
+}
+
+#[test]
+#[ignore = "child entry point for process-kill recovery"]
+fn refused_transaction_child() {
+    let Some(directory) = child_directory() else {
+        return;
+    };
+    let (mut store, _reader) = refuse_a_transaction(&directory.join("space.sqlite"));
+    fault::arm();
+    store
+        .write_batch(|writer| writer.upsert(RELATION, &row(2, 0)))
+        .unwrap();
+    panic!("The commit was not killed");
+}
+
+#[test]
+#[ignore = "child entry point for process-kill recovery"]
+fn refused_transaction_other_child() {
+    let Some(directory) = child_directory() else {
+        return;
+    };
+    let path = directory.join("space.sqlite");
+    let _refused = refuse_a_transaction(&path);
+    let other = other_connection(&path);
+    fault::arm();
+    let _io = Trace::writer(&other);
+    other.execute_batch("CREATE TABLE other(value)").unwrap();
+    panic!("The commit was not killed");
 }
 
 #[test]
