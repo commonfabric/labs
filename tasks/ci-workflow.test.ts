@@ -1880,18 +1880,22 @@ test("Watershed receives successful main publications", async () => {
 test("the Topics engine is timed on the machine that the charted report describes", async () => {
   const { jobs } = await parsedWorkflow("benchmarks.yml");
   const steps = jobs.benchmarks.steps!;
-  const measurement = steps.find((step) =>
-    step.run?.includes("topics-figures")
-  )!;
-  assertStringIncludes(measurement.run!, "cargo test --release --locked");
+  const measurement = steps.findIndex((step) =>
+    step.run?.includes("--test topics-figures -- --measure")
+  );
   assertStringIncludes(
-    measurement.run!,
+    steps[measurement].run!,
+    "cargo test --release --locked",
+  );
+  // Without a condition, a failed measurement uploads and charts nothing.
+  const [upload, report] = steps.slice(measurement + 1);
+  assertEquals([upload.if, report.if], [undefined, undefined]);
+  assertEquals(upload.with?.name, "compiled-row-bench-results");
+  assertStringIncludes(
+    report.run!,
     'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +
       "bench-results/results.json",
   );
-  const upload = steps.find((step) =>
-    step.with?.name === "compiled-row-bench-results"
-  )!;
   assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
   const deno = steps.find((step) => step.run?.includes("deno bench"))!;
   assert(

@@ -85,10 +85,23 @@ jobs:
       # failure here or below fails the run and leaves the report as it was.
       - name: 🏋️ Time the Topics engine
         timeout-minutes: 30
+        working-directory: runtime/core
         run: |
-          (cd runtime/core && cargo test --release --locked \
-            -p commonfabric-core-workloads --test topics-figures -- --measure) \
-            > "$RUNNER_TEMP/topics-figures.jsonl"
+          cargo test --release --locked -p commonfabric-core-workloads \
+            --test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"
+
+      # The charts take some of the timings. This file has all of them, with the
+      # rows, pages and syncs of each operation.
+      - name: 📤 Upload the Topics engine measurements
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: compiled-row-bench-results
+          path: ${{ runner.temp }}/topics-figures.jsonl
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: 📝 Add the Topics engine to the report
+        run: |
           deno run --allow-read --allow-write \
             tasks/add-topics-engine-benchmarks.ts \
             "$RUNNER_TEMP/topics-figures.jsonl" bench-results/results.json
@@ -120,16 +133,5 @@ jobs:
         with:
           name: bench-results
           path: bench-results/
-          retention-days: 90
-          if-no-files-found: ignore
-
-      # The charts take some of the timings. This file has all of them, with the
-      # rows, pages and syncs of each operation.
-      - name: 📤 Upload the Topics engine measurements
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: compiled-row-bench-results
-          path: ${{ runner.temp }}/topics-figures.jsonl
           retention-days: 90
           if-no-files-found: ignore
