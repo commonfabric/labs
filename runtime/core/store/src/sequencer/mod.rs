@@ -939,7 +939,9 @@ impl<'a> Sequencer<'a> {
                     crate::events::record_limit(writer, prepared.positions.batch, through)?;
                 }
                 if let Some(settle) = settlement.take() {
-                    settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                    commit::write_without_postings(writer, || {
+                        settle(writer, &mut prepared.events[0].0, &prepared.positions)
+                    })?;
                     if writer.space_changes.borrow().is_some() {
                         let bound = crate::log::meta(writer.db(), "ingress_bound")?;
                         writer.record_space_change(|| {

@@ -1989,7 +1989,7 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
-    /// Relations whose rows changed since the commit began to record them.
+    /// Relations whose rows changed during an administrative write.
     pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
     /// Whether this transaction changed rows without a batch record.
     unlogged: &'a Cell<bool>,

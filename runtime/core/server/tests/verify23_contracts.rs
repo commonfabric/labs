@@ -783,11 +783,13 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let (_, first) = search_view(&server, app, &upgraded).await;
     assert!(!shows_result(&first.rows));
     assert!(first.rows.windows(8).any(|s| s == b"b\0e\0t\0a\0"));
-    check_indexes(&db, &[1, 1], &[1, 1, 1]);
+    // `hits` still searches titles, so the upgrade kept its index in each
+    // layout.
+    check_indexes(&db, &[1, 1, 1], &[1, 1, 1]);
     let mut remove = add(app, &upgraded, 7);
     remove.handler = export(&upgraded, "remove");
     receipt(&invoke(&mut owner, remove).await);
-    check_indexes(&db, &[0, 0], &[0, 0, 0]);
+    check_indexes(&db, &[0, 0, 0], &[0, 0, 0]);
 }
 
 /// SEARCH-17. The first instance's searches publish the indexes before the

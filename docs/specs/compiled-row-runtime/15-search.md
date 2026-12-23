@@ -273,11 +273,11 @@ CREATE TABLE search_stats (
   release that writes the rows into another schema, after a change of the
   index's format, and where the index lacks a row. A search that runs
   without an index, because the store gave up maintaining it, still does so
-  after an upgrade that keeps its fields. A batch that changes rows and does not write their
-  entries unpublishes, in its own transaction, every text index over the
-  collections it changed. A recovery (LIFE-24) and a rewind (LIFE-87) are
-  such batches, because they write every row of the space. The creation of an
-  instance that has starting rows is one too. An unpublished
+  after an upgrade that keeps its fields. A batch that changes rows and does
+  not write their entries unpublishes, in its own transaction, every text
+  index over the collections it changed. A recovery (LIFE-24) and a rewind
+  (LIFE-87) are such batches, because they write every row of the space. The
+  creation of an instance that has starting rows is one too. An unpublished
   index is filled again like a new one.
 - **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
   the `delete` command of SEARCH-16 removes a row's entries from the

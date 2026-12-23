@@ -219,19 +219,14 @@ impl PreparedBatch {
             unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
         }
         writer.space_changes.replace(settlement);
-        writer.changed_relations.replace(Some(BTreeSet::new()));
-        match plane {
-            PlaneApplication::None => {}
+        write_without_postings(writer, || match plane {
+            PlaneApplication::None => Ok(()),
             PlaneApplication::All(slot) => {
                 let write = slot.take().expect("plane writer checked at preparation");
-                write(writer, &self.plane_records)?;
+                write(writer, &self.plane_records)
             }
-            PlaneApplication::Replay(write, records) => write(writer, &records)?,
-        }
-        // The creation of an instance writes its starting rows here, and a
-        // new binding can rewrite rows. Neither writes a posting.
-        let changed = writer.changed_relations.take().unwrap_or_default();
-        unpublish_searches(writer, changed)?;
+            PlaneApplication::Replay(write, records) => write(writer, &records),
+        })?;
 
         if !self.classes.is_empty() {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
@@ -410,6 +405,20 @@ pub(super) fn holds_head(
         && read("batch")? == positions.batch
         && read("generation")? == positions.generation
         && read("space_position")? == positions.space_position)
+}
+
+/// Runs an administrative write and unpublishes the text indexes over the
+/// relations whose rows it changes, because it writes no posting. The
+/// creation of an instance writes its starting rows this way.
+pub(super) fn write_without_postings<T>(
+    writer: &Writer<'_>,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    writer.changed_relations.replace(Some(BTreeSet::new()));
+    let result = write()?;
+    let changed = writer.changed_relations.take().unwrap_or_default();
+    unpublish_searches(writer, changed)?;
+    Ok(result)
 }
 
 /// Unpublishes the text indexes over relations whose rows changed without

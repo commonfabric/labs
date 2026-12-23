@@ -549,7 +549,12 @@ mod tests {
                 fields: [(0, text.clone()), (1, text)].into(),
                 field_labels: Default::default(),
                 reference_labels: Default::default(),
-                visibility: Default::default(),
+                visibility: store
+                    .indexes(relation)
+                    .unwrap()
+                    .into_iter()
+                    .map(|index| (index, 0))
+                    .collect(),
             };
             store.write(|w| w.upsert(relation, &row)).unwrap();
             save(&mut store, &next);
