@@ -314,16 +314,16 @@ struct Remote<'a> {
     cause: i64,
     /// The spaces whose turns this evaluation has.
     held: &'a BTreeSet<SpaceId>,
-    /// The other spaces that a rule has to read and that had no turn to give.
-    /// The rule has not run then.
+    /// The other spaces that the rules have to read and that had no turn to
+    /// give. The rules that need them have not run.
     busy: &'a mut BTreeSet<SpaceId>,
 }
 
 impl Live {
     /// VIEW-90 binds a space trigger to the causing session, including
     /// its live delegation chain and write bound. The caller has the turns
-    /// of `held`. A rule that has to read another space while that space has no
-    /// turn to give does not run, and the result names the space (VIEW-95).
+    /// of `held`. If a rule or its handler has to read another space that has no
+    /// turn to give, the rule waits, and the result names the space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &crate::directory::catalog::PendingRule,
@@ -406,16 +406,22 @@ impl Live {
         Ok((self, retry, busy))
     }
 
-    /// Keeps the spaces that this server holds or is about to open.
-    fn retain_local(&self, spaces: &mut BTreeSet<SpaceId>) {
+    /// Whether an evaluation has to wait for one of the `busy` spaces. A space
+    /// that this server does not hold stays unavailable for it.
+    fn waits(&self, remote: &mut Remote<'_>, busy: &BTreeSet<SpaceId>) -> bool {
         use crate::interconnect::GateRefusal;
-        let directory = self.application.directory.upgrade();
-        spaces.retain(|&space| {
-            directory.as_ref().is_some_and(|directory| {
-                let admitted = directory.admit_local(space);
-                !matches!(admitted, Err(GateRefusal::GateClosed { current: None }))
-            })
+        let Some(directory) = self.application.directory.upgrade() else {
+            return false;
+        };
+        let mut waits = busy.clone();
+        waits.retain(|&space| {
+            let admitted = directory.admit_local(space);
+            !remote.held.contains(&space)
+                && !matches!(admitted, Err(GateRefusal::GateClosed { current: None }))
         });
+        let waiting = !waits.is_empty();
+        remote.busy.append(&mut waits);
+        waiting
     }
 
     fn refuse_issues(
@@ -674,13 +680,10 @@ impl Live {
                     rows
                 })?;
                 let busy = self.application.busy_sources.replace(before);
-                if let Some(remote) = &mut remote {
-                    let mut waits = busy.difference(remote.held).copied().collect();
-                    self.retain_local(&mut waits);
-                    if !waits.is_empty() {
-                        remote.busy.append(&mut waits);
-                        continue;
-                    }
+                if let Some(remote) = &mut remote
+                    && self.waits(remote, &busy)
+                {
+                    continue;
                 }
                 self.application.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
@@ -890,6 +893,7 @@ impl Live {
                                         .any(|s| s.matches_export(installed.hash, verb))
                                 });
                         let mut observed = shape.clone();
+                        let before = self.application.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -910,6 +914,15 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
+                        let busy = self.application.busy_sources.replace(before);
+                        if let Some(remote) = &mut remote
+                            && self.waits(remote, &busy)
+                        {
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            break;
+                        }
+                        self.application.busy_sources.get_mut().extend(busy);
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
