@@ -37,6 +37,21 @@ impl<'a> Lower<'a, '_> {
             .then(|| cases[&VALUE])
     }
 
+    /// Lowers a declared default, which can be `null` where the type permits it.
+    pub(super) fn default_value(&self, ty: TypeId, value: &Ty) -> Result<Literal> {
+        let Some(other) = self.nullable_payload(ty) else {
+            return schema::default_literal(&self.plan.types[ty.0 as usize], value);
+        };
+        let (tag, payload) = match value {
+            Ty::Null => (NULL, Literal::Null),
+            _ => (VALUE, self.default_value(other, value)?),
+        };
+        Ok(Literal::Union {
+            tag,
+            payload: Box::new(payload),
+        })
+    }
+
     /// Reports whether `null` is one of the type's values.
     pub(super) fn admits_null(&self, ty: TypeId) -> bool {
         let ty = match self.plan.types[ty.0 as usize] {

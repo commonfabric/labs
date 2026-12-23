@@ -1062,7 +1062,7 @@ impl<'a> Checker<'a, '_> {
                                 if !field.attributes.is_empty()
                                     || !matches!(
                                         field.ty,
-                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null
                                     )
                                 {
                                     return Err(
@@ -1091,7 +1091,7 @@ impl<'a> Checker<'a, '_> {
                             }
                         }
                     } else {
-                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
+                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
                         let value = if let T::Writable(inner) = t { inner } else { t };

@@ -746,6 +746,7 @@ impl<'a> Schema<'a> {
     fn literal(&self, id: TypeId, literal: &Literal) -> Check {
         match (self.ty(id)?, literal) {
             (TypeDef::Unit, Literal::Unit)
+            | (TypeDef::Null, Literal::Null)
             | (TypeDef::Bool, Literal::Bool { .. })
             | (TypeDef::Int, Literal::Int { .. })
             | (TypeDef::Time, Literal::Time { .. })

@@ -499,6 +499,44 @@ export const items = test("items", t => {
 }
 
 #[test]
+fn a_field_can_have_null_as_its_default() {
+    let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { title: string; due: Default<string | null, null>; list: Default<string | null, "inbox"> }
+type State = { tasks: Default<Task[], []>; chosen: Default<string | null, null> };
+const add = handler<{ title: string }, State>(({ title }, s) => {
+    s.tasks.push({ title });
+});
+const choose = handler<{ title: string | null }, State>(({ title }, s) => {
+    s.chosen = title;
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    choose: choose(s),
+    tasks: s.tasks,
+    chosen: s.chosen,
+    label: s.chosen === null ? "nothing chosen" : s.chosen,
+}));"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const defaults = test("a missing value reads as null", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({});
+    return [
+        ada.sees(app.chosen, null),
+        ada.sees(app.label, "nothing chosen"),
+        ada.sends(app.add, { title: "a" }),
+        ada.sees(app.tasks, [{ title: "a", due: null, list: "inbox" }]),
+        ada.sends(app.choose, { title: "a" }),
+        ada.sees(app.label, "a"),
+        ada.sends(app.choose, { title: null }),
+        ada.sees(app.chosen, null),
+    ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_stored_field_keeps_absent_null_and_a_value_apart() {
     let main = r#"import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 interface Issue { title: string; closed_at?: string | null }
@@ -547,10 +585,16 @@ export const stored = test("three values stay apart", (t) => {
         issues: [],
         days: [{ name: "never" }, { name: "open", date: null }, { name: "Friday", date: "2026-01-02" }],
     });
-    const text = '[{"title":"a"},{"title":"b","closed_at":null},{"title":"c","closed_at":"2026-01-02"},{"title":"d","closed_at":null}]';
     return [
-        ada.sends(app.receive, { text }),
+        ada.sends(app.receive, { text: '[{"title":"a"},{"title":"b","closed_at":null},{"title":"c","closed_at":"2026-01-02"},{"title":"d","closed_at":null}]' }),
         ada.sees(app.seen, { absent: "a", empty: "b d", dated: "c", open: "a b d", distinct: 3 }),
+        ada.sees(app.issues, [
+            { title: "a", closed_at: undefined },
+            { title: "b", closed_at: null },
+            { title: "c", closed_at: "2026-01-02" },
+            { title: "d", closed_at: null },
+        ]),
+        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at === null).length === 2),
         ada.sees(app.joined, [
             { title: "a", day: "never" },
             { title: "b", day: "open" },
@@ -568,6 +612,29 @@ export const stored = test("three values stay apart", (t) => {
 });"##;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // An expectation tells the three apart too.
+    for (stated, stored, message) in [
+        ("undefined", "null", "stated undefined, read null"),
+        ("null", "undefined", "stated null, read undefined"),
+        (
+            "null",
+            r#""2026-01-02""#,
+            r#"stated null, read "2026-01-02""#,
+        ),
+    ] {
+        let tests = format!(
+            r##"import {{test}} from "@commonfabric/pattern-language/test";
+import {{App}} from "./main.tsx";
+export const wrong = test("a wrong expectation", (t) => {{
+    const ada = t.owner("Ada");
+    const app = App({{ issues: [{{ title: "a", closed_at: {stored} }}], days: [] }});
+    return [ada.sees(app.issues, [{{ title: "a", closed_at: {stated} }}])];
+}});"##
+        );
+        let report = list_test(main, &tests).to_string();
+        assert!(report.contains(message), "{report}");
+    }
 }
 
 #[test]

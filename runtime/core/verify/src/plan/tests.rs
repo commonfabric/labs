@@ -6861,4 +6861,21 @@ fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
         let value = Literal::Null;
         plan.constants.push(Constant::Value { ty: STRING, value })
     });
+    for (ty, value) in [
+        (null, Literal::Null),
+        (
+            nullable,
+            Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+        ),
+    ] {
+        plan.constants.push(Constant::Value { ty, value });
+    }
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidConstant, |plan| {
+        let value = Literal::Unit;
+        plan.constants.push(Constant::Value { ty: null, value })
+    });
 }

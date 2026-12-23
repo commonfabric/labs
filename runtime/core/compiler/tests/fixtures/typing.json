@@ -129,7 +129,7 @@
   ],
   "storage": [
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; interface Row { a:{note:string|null} }"
     ],
     [

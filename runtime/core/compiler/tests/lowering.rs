@@ -2835,7 +2835,7 @@ fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
 }
 
 #[test]
-fn a_scalar_conditional_with_null_is_not_an_empty_view() {
+fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
     let source = r#"
         import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
         export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
@@ -2849,8 +2849,7 @@ fn a_scalar_conditional_with_null_is_not_an_empty_view() {
             "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
         ),
     ] {
-        let shown = refused(&request(&source), "Type error").message;
-        assert!(shown.contains("Write what to show for `null`"), "{shown}");
+        accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
