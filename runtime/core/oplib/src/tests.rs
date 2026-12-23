@@ -10,14 +10,14 @@ use super::{
     text::Text,
 };
 
-fn cases(data: &str) -> Vec<Value> {
+pub(crate) fn cases(data: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(data).unwrap()["cases"]
         .as_array()
         .unwrap()
         .clone()
 }
 
-fn text(input: &Value) -> Text {
+pub(crate) fn text(input: &Value) -> Text {
     if let Some(input) = input.as_str() {
         Text::from(input)
     } else {
