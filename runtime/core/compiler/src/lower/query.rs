@@ -347,8 +347,10 @@ impl<'a> Lower<'a, '_> {
         if self.plan.inputs[&slot.input].wish.is_some() {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
-        // Reading a field by reference costs a lookup in the store.
-        let mut by_reference = false;
+        // Reading a field by reference costs a lookup in the store. A count
+        // reads every row and returns none, so it leaves out the columns that
+        // it does not need, which would use up the memory limit of the query.
+        let mut by_reference = reduction;
         // A stage holds one expression over its row, or over two for an order.
         // The function evaluator takes a callback with an index or with more
         // than one statement.

@@ -188,8 +188,9 @@ fn a_row_reads_the_length_and_the_elements_of_another_list() {
     let Value::Record(fields) = &*row.record.value else {
         panic!("{:?}", row.record)
     };
-    assert_eq!(*fields[&0].value, number(1.));
-    assert_eq!(*fields[&1].value, Value::Array(vec![title]));
+    let values = fields.values().map(|field| (*field.value).clone());
+    let expected = [number(1.), Value::Array(vec![title])];
+    assert_eq!(values.collect::<Vec<_>>(), expected);
 }
 
 /// The memory limit of a query must not depend on fields that a count leaves out.

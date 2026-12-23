@@ -301,8 +301,6 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(({text,pair:[first]})=>text+first)",
         "s.items.filter(i=>i.at>5).map(i=>i.text)",
         "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=>i.text)",
-        "s.items.filter(i=>i.at>5).length",
-        "s.items.some(i=>i.at>5)",
     ] {
         assert!(!by_reference(list), "{list}");
     }
@@ -310,6 +308,10 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(i=>line(i))",
         "s.items.toSorted((a,b)=>newer(a,b)).map(i=>i.text)",
         "s.items.filter(i=>line(i)!==\"\").length",
+        // Columns that a count does not read would use up its memory limit.
+        "s.items.filter(i=>i.at>5).length",
+        "s.items.some(i=>i.at>5)",
+        "s.items.every(i=>i.at>5)",
     ] {
         assert!(by_reference(list), "{list}");
     }
@@ -353,23 +355,6 @@ fn a_list_that_reads_a_whole_collection_says_so_at_the_list() {
         panic!("{indexed}")
     };
     assert_eq!(diagnostics, []);
-}
-
-#[test]
-fn a_bound_that_can_be_absent_is_accepted_beside_a_value() {
-    for list in [
-        "s.items.slice(0,s.current===\"a\"?3:undefined).length",
-        "s.items.filter(i=>i.done).slice(0,s.current===\"a\"?3:undefined).length",
-    ] {
-        let alone = operators(&plan("", list));
-        for statement in BESIDE {
-            assert_eq!(
-                operators(&plan(statement, list)),
-                alone,
-                "{statement} {list}"
-            );
-        }
-    }
 }
 
 #[test]

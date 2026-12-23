@@ -1911,7 +1911,7 @@ impl<'a> Lower<'a, '_> {
         let value = self.expr(&mut f, e)?;
         let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
         if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
-            return Ok(ComputedBound::Snapshot("use a numeric slice bound"));
+            return Err(f.fail("use a numeric slice bound"));
         }
         f.block.exit = Exit::Return {
             value: Some(value.id),
