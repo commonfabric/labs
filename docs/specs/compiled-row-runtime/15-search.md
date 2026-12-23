@@ -267,9 +267,10 @@ CREATE TABLE search_stats (
   searches the same stored fields of the same relation in the same order,
   and fills no index for it, because an index's entries depend on nothing
   else in the plan. A weight, an option of the search, and the site's place
-  in the plan are read at the search and may change. The store keeps only
-  the indexes of the plan the instance ran until the upgrade, because that
-  plan's commits wrote their entries. It fills an index again after a
+  in the plan are read at the search and may change. It keeps no index over a
+  derived relation, whose rows also depend on the query that derives them.
+  The store keeps only the indexes of the plan the instance ran until the
+  upgrade, because that plan's commits wrote their entries. It fills an index again after a
   release that writes the rows into another schema, after a change of the
   index's format, and where the index lacks a row. A search that runs
   without an index, because the store gave up maintaining it, still does so

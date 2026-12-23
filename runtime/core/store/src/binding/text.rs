@@ -1,6 +1,8 @@
 //! Passes published text indexes to the executable that replaces theirs.
 
-use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, PlanHash, QueryId, RelationId};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, FieldId, PlanHash, QueryId, RelationId, RelationSource,
+};
 
 use super::*;
 use crate::search::Layout;
@@ -17,12 +19,16 @@ struct Site {
     contents: Contents,
 }
 
+/// Lists the searches over stored rows. An upgrade can change the query
+/// behind a derived relation, and with it the relation's rows, so the index
+/// of such a relation passes to no successor.
 fn contents(plan: &ExecutablePlan) -> BTreeMap<QueryId, Contents> {
     plan.queries
         .iter()
         .filter_map(|(&id, query)| {
             let search = plan.stored_text_search(query)?;
-            Some((id, (search.relation, search.fields)))
+            let stored = plan.relations[&search.relation].source == RelationSource::Stored;
+            stored.then_some((id, (search.relation, search.fields)))
         })
         .collect()
 }
@@ -469,6 +475,20 @@ mod tests {
             save(&mut store, &first);
             assert!(!published(&store, idx, &first, 3), "{searches:?}");
         }
+    }
+
+    #[test]
+    fn no_search_keeps_the_index_of_a_derived_relation() {
+        let mut plan = plan(&[(3, 0, &[0]), (4, 1, &[0])]);
+        plan.relations.get_mut(&RelationId(0)).unwrap().source = RelationSource::Derived {
+            query: QueryId(4),
+            key: vec![],
+            kind: DerivedKind::PerRow,
+        };
+        assert_eq!(
+            contents(&plan),
+            [(QueryId(4), (RelationId(1), vec![FieldId(0)]))].into()
+        );
     }
 
     #[test]

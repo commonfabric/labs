@@ -276,9 +276,11 @@ cf read "$app/count"
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
-  same stored fields in the same order. After any other change to those
-  fields, the server builds the index again when someone next opens or
-  writes to the pattern, which takes longer for a large collection.
+  same stored fields of the same collection in the same order. The server
+  builds the index again when someone next opens or writes to the pattern if
+  the update changes those fields, if a release rewrites the rows into another
+  schema, or if the server's index format changed. That takes longer for a
+  large collection. SEARCH-17 lists every condition.
 - A successful update can replace the handlers and paired controls
   authorized to modify existing fields or collections. Look for
   `ReauthorizedWriters` in the `check` report. It shows the target and
