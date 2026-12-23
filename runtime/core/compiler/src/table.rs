@@ -202,6 +202,7 @@ pub fn language() -> Table {
         ("cfcAtom", "const", &[0][..]),
         ("cfcPattern", "const", &[0][..]),
         ("once", "function", &[1, 1][..]),
+        ("every", "function", &[1, 1][..]),
         ("agent", "function", &[1][..]),
         ("generateText", "function", &[0][..]),
         ("generateObject", "function", &[1][..]),

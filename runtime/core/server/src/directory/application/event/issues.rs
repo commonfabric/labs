@@ -575,6 +575,16 @@ impl Live {
         Some((projected, sent))
     }
 
+    /// The time by which events are due, in milliseconds since the start of
+    /// 1970.
+    fn issue_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(at) = self.application.issue_time {
+            return at as i64;
+        }
+        now() as i64
+    }
+
     /// The creator of `instance` and the server's own session for them, while
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
@@ -656,6 +666,16 @@ impl Live {
                 }) {
                     continue;
                 }
+                // The period of the time that has come, and what it was due at.
+                let mut period = None;
+                if matches!(rule.trigger, RuleTrigger::Schedule { .. }) {
+                    let time = self.issue_time();
+                    let place = (instance, id);
+                    (self, period) = self.period_due(place, rule, time, settings)?;
+                    if period.is_none() {
+                        continue;
+                    }
+                }
                 let Some(runner) = runner(&rule.principal, creator, person) else {
                     // The next commit finds the events of the instance again.
                     // Those of a person stay with the act that caused them.
@@ -668,7 +688,7 @@ impl Live {
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
                 // A retry owes the events that it was kept for.
-                let settled = if checking_withdrawal {
+                let settled = if checking_withdrawal || period.is_some() {
                     None
                 } else {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
@@ -717,6 +737,10 @@ impl Live {
                         "the rows could not be loaded without the person's own session"
                     };
                     failed(&mut self, &cause);
+                    if period.is_some() {
+                        let time = self.issue_time();
+                        self = self.next_period((instance, id), time, settings)?;
+                    }
                     continue;
                 };
                 let Sent {
@@ -724,6 +748,14 @@ impl Live {
                     failed: rows,
                 } = match sent {
                     Ok(sent) => sent,
+                    Err(failure) if period.is_some() => {
+                        if failure != Failure::Waiting {
+                            failed(&mut self, &failure);
+                        }
+                        let time = self.issue_time();
+                        self = self.next_period((instance, id), time, settings)?;
+                        continue;
+                    }
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
@@ -771,9 +803,7 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = now() as i64;
-                #[cfg(test)]
-                let time = self.application.issue_time.map_or(time, |at| at as i64);
+                let time = self.issue_time();
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
@@ -787,6 +817,8 @@ impl Live {
                 });
                 let failed = rows.iter().map(|(row, _)| *row.as_bytes()).collect();
                 let mut unmarked = Vec::new();
+                // Whether a later evaluation still has to send an event.
+                let mut left = false;
                 for event in events {
                     let marker = *event.marker.as_bytes();
                     let mut arg = event.value;
@@ -808,17 +840,17 @@ impl Live {
                             || !held && retained.failed.contains(&id.0);
                         // What the retry sent can change an event that waits.
                         if excluded && event.at.is_none() {
+                            left = true;
                             continue;
                         }
                         if !excluded {
                             scan.unseen.remove(&key);
                         }
                     }
-                    if self
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.get(relation, &marker))?
-                        .is_some()
+                    if period.is_none()
+                        && (self.reader.borrow_mut())
+                            .read(|s| s.get(relation, &marker))?
+                            .is_some()
                     {
                         continue;
                     }
@@ -839,22 +871,28 @@ impl Live {
                         shape,
                     });
                 }
-                let found = timed::Found {
-                    place: (instance, installed),
-                    rule: id,
-                    person: firing::personal(&rule.principal).then_some(actor),
-                    returned,
-                    failed,
-                    time,
-                };
-                let labels = &mut projected.labels;
-                (self, unmarked) = self.wait_for_time(found, unmarked, labels, settings)?;
+                if period.is_none() {
+                    let found = timed::Found {
+                        place: (instance, installed),
+                        rule: id,
+                        person: firing::personal(&rule.principal).then_some(actor),
+                        returned,
+                        failed,
+                        time,
+                    };
+                    let labels = &mut projected.labels;
+                    (self, unmarked) = self.wait_for_time(found, unmarked, labels, settings)?;
+                }
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    if period.is_some() {
+                        if !left {
+                            self = self.next_period((instance, id), time, settings)?;
+                        }
+                    } else if settles && !checking_withdrawal {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
@@ -877,10 +915,12 @@ impl Live {
                         ..
                     } = event;
                     if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                        left = true;
                         continue;
                     }
                     let depth = pinned.depth.max(1);
                     if passes.leaves(depth) {
+                        left = true;
                         // An event of an earlier pass can still withdraw it.
                         if let Some(scan) = local.as_mut()
                             && let Some(retained) = &scan.retained
@@ -892,6 +932,7 @@ impl Live {
                     }
                     let used = usage.entry(shape.clone()).or_default();
                     if !allowance.permits(*used) {
+                        left = true;
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
@@ -903,13 +944,15 @@ impl Live {
                     // the refusal, so the call reads as an error (LANG-136).
                     let mut refused = None;
                     let user = did(&actor.0);
+                    // Each time of a period admits an event once.
+                    let key = period.map_or(marker, |at| timed::retry_key(marker, at));
                     loop {
                         self = self.with_ingress()?;
                         let first = refused.is_none();
                         let entry = match self.application.reserved()?.admit(
                             actor,
                             target,
-                            first.then(|| marker.to_vec()),
+                            first.then(|| key.to_vec()),
                             time,
                             time,
                         )? {
@@ -929,7 +972,7 @@ impl Live {
                         if first {
                             *used += 1;
                         }
-                        let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
+                        let queued = entry.queue(installed.hash.0, vec![], None, time, key);
                         let reviewed =
                             plan.handlers[&rule.handler]
                                 .exported_verb
@@ -1092,6 +1135,9 @@ impl Live {
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
+                }
+                if period.is_some() && !left {
+                    self = self.next_period((instance, id), time, settings)?;
                 }
             }
             if !passes.advance() {

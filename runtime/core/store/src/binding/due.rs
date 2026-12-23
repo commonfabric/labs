@@ -16,6 +16,8 @@ pub struct DueEvent {
     pub rule: u32,
     /// In milliseconds since the start of 1970.
     pub at: i64,
+    /// The milliseconds to the next time, for an event that is sent again.
+    pub period: Option<i64>,
     /// The label class of the event, its key, and each time it has had.
     pub class: u32,
 }
@@ -32,6 +34,7 @@ impl DueEvent {
             user: row.get("user")?,
             rule: row.get("rule")?,
             at: row.get("at")?,
+            period: row.get("period")?,
             class: row.get("class")?,
         })
     }
@@ -50,7 +53,7 @@ impl Store {
             }
             for due in set {
                 db.execute(
-                    "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?,?)",
                     params![
                         due.target.encode(),
                         due.target.instance,
@@ -60,6 +63,7 @@ impl Store {
                         due.user,
                         due.rule,
                         due.at,
+                        due.period,
                         due.class
                     ],
                 )?;
@@ -103,17 +107,19 @@ impl Store {
 }
 
 /// The trigger removes a due time in the transaction that sends its event, so
-/// a restart neither loses nor repeats it.
+/// a restart neither loses nor repeats it. An event with a period has a retry
+/// key for each of its times, and the server moves its time after sending it.
 pub(super) const DUE_EVENTS: &str = "
       CREATE TABLE IF NOT EXISTS due_events(
         target BLOB PRIMARY KEY,instance BLOB NOT NULL,handler INTEGER NOT NULL,
         marker BLOB NOT NULL,owner BLOB,user BLOB,rule INTEGER NOT NULL,
-        at INTEGER NOT NULL,class INTEGER NOT NULL);
+        at INTEGER NOT NULL,period INTEGER,class INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS due_event_rules ON due_events(instance,rule);
       CREATE INDEX IF NOT EXISTS due_event_times ON due_events(at);
       CREATE TRIGGER IF NOT EXISTS consume_due_event AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN DELETE FROM due_events WHERE target=NEW.target; END;";
+      BEGIN DELETE FROM due_events
+        WHERE target=NEW.target AND period IS NULL; END;";
 
 #[cfg(test)]
 mod tests {
@@ -130,6 +136,7 @@ mod tests {
             user: None,
             rule: 3,
             at,
+            period: None,
             class: 0,
         }
     }

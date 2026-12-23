@@ -2,6 +2,30 @@
 //! consume a candidate and commit its marker with the target event.
 use super::*;
 
+/// Reads a period, written as a literal, in minutes (LANG-146).
+pub(super) fn period(f: &Frame, e: &Expression) -> Result<u64> {
+    let mut minutes = 0.;
+    for (unit, value) in search::options(f, e)? {
+        let scale = match unit.as_str() {
+            "hours" => 60.,
+            "minutes" => 1.,
+            _ => return Err(f.fail("LANG-146 requires a period of `hours` and `minutes`")),
+        };
+        let Expression::NumericLiteral(count) = value.get_inner_expression() else {
+            return Err(f.fail("LANG-146 requires a period of literal numbers"));
+        };
+        if count.value.fract() != 0. {
+            return Err(f.fail("LANG-146 requires a period of whole hours and minutes"));
+        }
+        minutes += count.value * scale;
+    }
+    // Hosts count the period in milliseconds.
+    if !(1.0..=1e10).contains(&minutes) {
+        return Err(f.fail("LANG-146 requires a period from 1 to 10,000,000,000 minutes"));
+    }
+    Ok(minutes as u64)
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn link_issues(&mut self) -> Result<()> {
         if self
@@ -166,6 +190,7 @@ impl<'a> Lower<'a, '_> {
         c: &'a CallExpression<'a>,
         args: &[&'a Expression<'a>],
         agent: bool,
+        trigger: RuleTrigger,
     ) -> Result<Value> {
         if !f.pure {
             return Err(f.fail("LANG-136 requires a derived position"));
@@ -324,7 +349,7 @@ impl<'a> Lower<'a, '_> {
                 RuleDef {
                     query: QueryId(0),
                     handler,
-                    trigger: RuleTrigger::Change,
+                    trigger,
                     principal: RulePrincipal::Writer {
                         site,
                         scope,

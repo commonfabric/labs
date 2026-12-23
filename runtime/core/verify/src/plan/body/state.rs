@@ -130,6 +130,12 @@ impl InstructionCheck<'_, '_, '_> {
                 let RulePrincipal::Writer { output, .. } = rule.principal else {
                     return Err(InvalidRule);
                 };
+                // An instance has one event of a period, whatever the key is.
+                require(
+                    !matches!(rule.trigger, RuleTrigger::Schedule { .. })
+                        || owner.is_none() && at.is_none(),
+                    InvalidRule,
+                )?;
                 self.exact_result(Some(output))?;
                 let arg = s.durable_handler(rule.handler)?.argument_row_type;
                 require(
