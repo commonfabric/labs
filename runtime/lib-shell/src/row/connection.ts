@@ -34,6 +34,7 @@ import {
   spaceDigest,
 } from "./device-identity.ts";
 import { type Deployment, deviceChannel } from "./reload.ts";
+import { invokeSettled, resolveSettled } from "./settle.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
@@ -666,8 +667,12 @@ export async function mintPersona(
         profileConn.socket.close();
       }
       profileAddress = `cf://${deployment.base.host}/${profileDid}/~root`;
-      const resolvedProfile = await homeConn.driver.resolve(profileAddress);
-      const resolvedHome = await homeConn.driver.resolve(
+      const resolvedProfile = await resolveSettled(
+        homeConn.driver,
+        profileAddress,
+      );
+      const resolvedHome = await resolveSettled(
+        homeConn.driver,
         `cf://${deployment.base.host}/${principal}/~root`,
       );
       if (
@@ -701,7 +706,8 @@ export async function mintPersona(
       w.u8(29);
       w.bytes(Uint8Array.fromHex(resolvedProfile.space));
       w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
-      const added = await homeConn.driver.invoke(
+      const added = await invokeSettled(
+        homeConn.driver,
         homeConn.driver.event(
           addProfile.id,
           w.finish(),
