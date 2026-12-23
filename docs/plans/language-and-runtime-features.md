@@ -221,8 +221,8 @@ result on every target
 18. [x] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
     in a function, a record, an event, an output and a stored field. Most JSON
     from services holds nulls, such as `"closed_at": null`. Filters, joins,
-    grouping and distinct values compare as LANG-98 states. A field that can be
-    null or absent is not a key of an index, so a search by it reads all rows.
+    grouping and distinct values compare as LANG-98 states. A field whose type
+    allows null is not a key of an index, so a search by it reads all rows.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.

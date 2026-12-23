@@ -8485,7 +8485,7 @@ export default pattern((s:PatternState<State>)=>({count:count(s)}));
 fn a_lookup_that_reads_every_row_gets_a_notice() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
-interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item; closed?:string|null }
 interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
 interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
@@ -8507,6 +8507,7 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
     let form = "An index serves only a test written as one expression over the row";
     let copy = "A variable or a parameter holds a copy of the rows.";
     let own_type = "An index serves only values of the field's own type.";
+    let nullable = "An index does not serve a field whose type allows `null`.";
     for (call, reason) in [
         ("s.items.find((r)=>r.name===e.name)", None),
         ("s.items.some((r)=>r.next===e.row)", None),
@@ -8549,6 +8550,12 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
+        ("s.items.find((r)=>r.closed===e.name)", Some(nullable)),
+        ("s.items.find((r)=>r.closed===null)", Some(nullable)),
+        (
+            "s.items.find((r)=>r.name===e.name&&r.closed===null)",
+            Some(others),
+        ),
         ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
         ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
         ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),

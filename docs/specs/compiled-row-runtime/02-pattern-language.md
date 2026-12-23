@@ -555,7 +555,8 @@ ends.
   a lookup by those values. The value can be a constant, the event or one
   of its fields, a variable, a destructured parameter, a field of a row,
   the caller's principal, or a reference to a row. The field can be
-  optional: a row without it does not match. The handler reads each value
+  optional: a row without it does not match. No index serves a field whose
+  type allows `null`. The handler reads each value
   once, before the lookup and also when the collection is empty. So a
   value that is read from a removed row fails the event, whatever the
   collection holds. The call is made on the collection itself, a field of

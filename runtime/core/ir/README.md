@@ -3,8 +3,8 @@
 The
 [compiler and plan specification](../../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
 defines what a plan represents. The `ir` codec enforces the canonical version 1
-wire format for PLAN-55. Whole-plan verification of cross-section references, instruction types,
-declared effects, and policy is the responsibility of
+wire format for PLAN-55. Whole-plan verification of cross-section references,
+instruction types, declared effects, and policy is the responsibility of
 [`runtime/core/verify`](../verify) under
 [M1.5](../../../docs/history/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
 The scalar `function` module provides the bootstrap function format used by the
