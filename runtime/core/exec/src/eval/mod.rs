@@ -71,6 +71,8 @@ pub struct EvalCounters {
     pub clearance_denied: bool,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
+    /// The query stopped at a bound, whether or not `limit` names it.
+    pub(crate) limited: bool,
 }
 
 impl EvalCounters {
@@ -84,14 +86,16 @@ impl EvalCounters {
     }
 
     /// Takes the reason why a view had no result, whatever ended its query,
-    /// with the label of everything the query observed until then.
+    /// with the label of everything the query observed until then. Only a
+    /// failed computation and a bound are errors. Anything else is a refusal,
+    /// which the view of another instance does not leave out (VIEW-83).
     pub fn take_refusal(&mut self) -> Option<Datum> {
         let label = self.query_fault_label.take();
         self.take_failure().or_else(|| {
-            let reason = if self.clearance_denied {
-                UnavailableReason::Refused
-            } else {
+            let reason = if self.limited {
                 UnavailableReason::Error
+            } else {
+                UnavailableReason::Refused
             };
             Some(Datum::new(Value::Reason(reason), label?))
         })

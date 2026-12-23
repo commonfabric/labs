@@ -349,5 +349,5 @@ impl<'p> Changes<'p> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

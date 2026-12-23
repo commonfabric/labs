@@ -234,6 +234,7 @@ pub(super) fn evaluate(
         outcome.label = read.observation.clone();
     }
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
+    read.counts.limited = matches!(result, Err(Refusal::Limit));
     let (mut rows, cursors) = result?;
     let row_type = evaluator.plan.queries[&query].output.row_type;
     for row in &mut rows {
@@ -508,7 +509,13 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
+            // Each expression that uses a failed value fails by itself. A
+            // value that is refused or not there yet stops the query, and so
+            // does a wish that nothing answers.
+            let failed = self.evaluator.isolated
+                && matches!(*value.value, Value::Reason(UnavailableReason::Error));
             if matches!(*value.value, Value::Reason(_))
+                && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
@@ -521,7 +528,6 @@ impl Read<'_, '_> {
                 continue;
             }
             let plan = self.evaluator.plan();
-            // Each expression that uses a failed value fails by itself.
             if self.evaluator.isolated
                 && matches!(*value.value, Value::Reason(_))
                 && !matches!(

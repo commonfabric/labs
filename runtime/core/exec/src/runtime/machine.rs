@@ -64,10 +64,11 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            // A refused value refuses the view, as a refused read does.
+            // A value that is refused or not there yet stops the view, as a
+            // refused read does.
             FailureKind::Unavailable(value) => value
                 .reason()
-                .filter(|reason| *reason != UnavailableReason::Refused),
+                .filter(|reason| *reason == UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -477,9 +478,9 @@ pub(crate) fn execute(
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy | FailureKind::Unavailable(_) => {
-                    return Err(crate::Refusal::Refused);
-                }
+                FailureKind::Policy => return Err(crate::Refusal::Refused),
+                // The refusal depends on everything that led to the value.
+                FailureKind::Unavailable(_) => (RunFault::ReadRefused, None),
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
                 }
@@ -631,6 +632,21 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(Failure::unavailable(value));
         }
         Ok(value)
+    }
+
+    /// Stops at a value of another instance that failed. A view goes on with
+    /// the parts that did not fail. Nothing else runs on a value of which a
+    /// part failed (VIEW-84), since a comparison would answer for that part.
+    fn whole(&mut self, value: &Datum) -> Step<()> {
+        if self.isolated {
+            return self.available(value.clone()).map(drop);
+        }
+        if value.reason().is_none() {
+            return Ok(());
+        }
+        let label = value.joined_label(self.labels)?;
+        self.use_read_label(&label)?;
+        Err(Failure::read_refused())
     }
 
     /// Reads both operands in instruction order before any control observation.

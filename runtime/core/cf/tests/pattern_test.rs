@@ -1756,6 +1756,7 @@ export const Middle = pattern((s: PatternState<{ card: InstanceRef<Priced> }>) =
 type Doubled = { title: string; twice: number };"#,
         r#"import { control, test } from "@commonfabric/pattern-language/test";
 import { Bread } from "./bread.tsx";
+import { Bare } from "./bare.tsx";
 import { Middle } from "./main.tsx";
 import { Rows } from "./rows.tsx";
 export const direct = test("a direct child", (t) => {
@@ -1768,6 +1769,14 @@ export const direct = test("a direct child", (t) => {
     a.sees(control("status", "Name", p).textContent, "Rye"), a.sees(p.title, "Rye"),
     a.sees(control("status", "Price", p).textContent, ""), a.sees(control("status", "Twice", p).textContent, ""),
     a.sees(control("status", "Guarded", p).textContent, "?"),
+  ];
+});
+export const bare = test("a child that nothing guards", (t) => {
+  const a = t.owner("Ada");
+  const card = Bread({ name: "Rye", loaves: -1 });
+  const p = Bare({ card });
+  return [
+    a.sees(control("status", "Name", p).textContent, "Rye"), a.sees(control("status", "Price", p).textContent, ""),
   ];
 });
 export const rows = test("a record", (t) => {
@@ -1804,7 +1813,57 @@ export const Rows = pattern((s: PatternState<{ orders: Default<Order[], []> }>) 
   </li>)}</ul> };
 });"#;
     fs::write(dir.path().join("rows.tsx"), rows).unwrap();
+    let bare = r#"import {pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Priced = { name: string; price: number };
+export const Bare = pattern((s: PatternState<{ card: InstanceRef<Priced> }>) => ({
+  [UI]: <main>
+    <p role="status" aria-label="Name">{s.card.name}</p>
+    <p role="status" aria-label="Price">{s.card.price}</p>
+  </main>,
+}));"#;
+    fs::write(dir.path().join("bare.tsx"), bare).unwrap();
     run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn a_rule_does_not_run_on_a_value_of_which_a_part_failed() {
+    let dir = scenario(
+        r#"import {handler, once, pattern, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = { row: { title: string; phase: "draft" | "sent" } };
+type State = { cards: { card: InstanceRef<Card> }[]; log: Default<{ by: string }[], []> };
+const note = handler<{ by: string }, State>(({ by }, s) => { s.log.push({ by }); });
+export default pattern((s: PatternState<State>) => {
+  const send = note(s);
+  return {
+    send, log: s.log.map((l) => l.by),
+    sent: s.cards.map((c) => once(send, c.card.row.phase !== "draft" ? { by: "rule" } : undefined)),
+  };
+});"#,
+        r#"import { test, wait } from "@commonfabric/pattern-language/test";
+import { Card } from "./card.tsx";
+import App from "./main.tsx";
+export const fine = test("fine", (t) => {
+  const a = t.owner("Ada"); const card = Card({ text: "old" }); const p = App({ cards: [{ card }] });
+  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["me", "rule"])];
+});
+export const failed = test("failed", (t) => {
+  const a = t.owner("Ada"); const card = Card({ text: "" }); const p = App({ cards: [{ card }] });
+  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["me"])];
+});"#,
+    );
+    let card = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+const good = (text: string): boolean => {
+  if (text === "") throw new Error("empty");
+  return text !== "new";
+};
+export const Card = pattern((s: PatternState<{ text: string }>) => ({
+  row: { title: "card", phase: good(s.text) ? "sent" as const : "draft" as const },
+}));"#;
+    fs::write(dir.path().join("card.tsx"), card).unwrap();
+    let report = run(dir.path(), &["main.test.ts"], 1);
+    assert!(report.contains("PASS fine"), "{report}");
+    let refused = "`once(send)` could not run because it was refused";
+    assert!(report.contains(refused), "{report}");
 }
 
 #[test]

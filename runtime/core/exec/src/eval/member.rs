@@ -466,6 +466,10 @@ impl QuerySource {
                 *remaining,
                 &mut counters,
             );
+            // The reader pays for a failed query too.
+            *remaining = remaining
+                .checked_sub(counters.fuel_used)
+                .ok_or(Refusal::Limit)?;
             let output = match output {
                 Err(error) if reader.isolated && error != Refusal::Limit => {
                     let mut failed = counters.take_refusal().ok_or(error)?;
@@ -476,9 +480,6 @@ impl QuerySource {
                 }
                 output => output?,
             };
-            *remaining = remaining
-                .checked_sub(counters.fuel_used)
-                .ok_or(Refusal::Limit)?;
             let answer = window_result(
                 &shape,
                 &output,
@@ -560,6 +561,104 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    #[test]
+    fn a_reader_pays_for_a_query_of_another_instance_that_fails() {
+        let verified = |source: &str| {
+            let CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } = compile_in_process(&CompileRequest {
+                entry: "main.ts".into(),
+                modules: [("main.ts".into(), source.into())].into(),
+                lock: None,
+                edits: Default::default(),
+                lock_mode: LockMode::Init,
+                limits: Default::default(),
+            })
+            else {
+                panic!("{source}")
+            };
+            let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+            let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
+            Rc::new(plan.unwrap())
+        };
+        let provider = verified(
+            r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+const count = (text: string): number => {
+  let n = 0;
+  for (const word of text.split(" ")) n += word.length;
+  return n;
+};
+const check = (n: number): void => { if (n > 6) throw new Error("long"); };
+export const Page = pattern((s: PatternState<{title: string}>) => ({
+  detail: (q: {text: string}) => { check(count(q.text)); return {text: q.text}; },
+}));"#,
+        );
+        let reader = verified(
+            r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = {detail: (q: {text: string}) => {text: string}};
+export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
+  shown: s.card.detail({text: "a b c d"}).text,
+}));"#,
+        );
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User("reader".into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            0,
+        );
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let source = QuerySource::new(
+            provider,
+            World::default(),
+            session.clone(),
+            None,
+            public.clone(),
+        );
+        let reader = reader.verified();
+        let contract = reader.interface.requires.values().next().unwrap();
+        let method = *contract.queries.keys().next().unwrap();
+        let world = World::default();
+        let (bindings, authority) = Default::default();
+        let mut call = |text: &str| {
+            let text = Datum::new(Value::Text(text.into()), public.clone());
+            let args = [Datum::new(
+                Value::Record([(0, text)].into()),
+                public.clone(),
+            )];
+            let mut fuel = 1_000_000;
+            let evaluator = Evaluator {
+                isolated: true,
+                ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
+            };
+            let (value, _) = source
+                .call(
+                    &evaluator,
+                    contract,
+                    Member::Method(method),
+                    &args,
+                    &mut labels,
+                    &mut fuel,
+                )
+                .unwrap();
+            (value.reason().is_some(), 1_000_000 - fuel)
+        };
+        let (failed, answered) = call("a b c d");
+        assert!(!failed);
+        // It throws after the same work on one word more.
+        let (failed, spent) = call("aa bb cc dd");
+        assert!(failed);
+        assert!(spent * 2 > answered, "{spent} of {answered}");
     }
 
     #[test]

@@ -172,8 +172,13 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            // A failed property leaves the others available (VIEW-79).
-            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
+            // A failed property leaves the others available (VIEW-79). A
+            // refused one stops the view.
+            let value = self.datum(frame.slot(entry.value)?)?;
+            if !matches!(*value.value, Value::Reason(UnavailableReason::Error)) {
+                self.available(value.clone())?;
+            }
+            fields.push((entry.field, value));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -640,10 +645,7 @@ impl Machine<'_, '_, '_> {
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
-                            if matches!(*value.value, Value::Reason(_)) {
-                                self.available(value)?;
-                                return Err(Failure::read_refused());
-                            }
+                            self.whole(&value)?;
                             return self.select(&arguments[0], &value);
                         }
                     }
@@ -681,10 +683,7 @@ impl Machine<'_, '_, '_> {
                         return Err(Failure::read_refused());
                     };
                     self.use_read_label(&value.label)?;
-                    if matches!(*value.value, Value::Reason(_)) {
-                        self.available(value)?;
-                        return Err(Failure::read_refused());
-                    }
+                    self.whole(&value)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
                             .plan
