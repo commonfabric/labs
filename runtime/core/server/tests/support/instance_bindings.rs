@@ -2399,3 +2399,72 @@ async fn a_path_back_into_the_consumers_space_is_unavailable_at_once() {
     }
     server.stop().await;
 }
+
+// Handlers create notes from the page's own bundle. The page imports their plan
+// as a library, and each note also runs it as an instance.
+const NOTES: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Card { title:string }
+export const Note = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, [UI]:<b>{s.title}</b>
+}));
+const Frame = pattern((s:PatternState<{size:number}>)=>({[UI]:<i>{s.size}</i>}));
+interface State { notes:Default<{note:InstanceRef<Card>}[],[]> }
+const add = handler<void,State>((_,s)=>{
+    const note:InstanceRef<Card> = Note({title:"pinned"});
+    s.notes.push({note});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    [UI]:<div>{s.notes.map(row=><p>{row.note}<Frame size={s.notes.length}/></p>)}</div>
+}));
+"#;
+
+/// Returns how many of the page's children hold `title`.
+fn children_with(reply: ServerMessage, title: &str) -> usize {
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    let table = &first.dictionaries.identifiers;
+    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+    mounts
+        .windows
+        .into_iter()
+        .filter(|window| contains_value(&table[window.clone()], text(title)))
+        .count()
+}
+
+/// Adds notes to `app` and checks that its page shows each of them.
+async fn check_own_notes(server: &Server, owner: &mut Socket, app: Space, lock: &PlanLock, n: u8) {
+    for count in 1..=3 {
+        invoke_unit(owner, app, "add", n + count).await;
+        let page = open(server, 1, app, lock).await;
+        assert_eq!(children_with(page, "pinned"), usize::from(count));
+    }
+}
+
+#[tokio::test]
+async fn a_page_shows_instances_of_its_own_pattern_beside_a_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTES, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    check_own_notes(&server, &mut owner, app, &lock, 2).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_shows_instances_of_its_own_pattern_when_the_root_runs_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_, lock, space) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", NOTES)], |_| {
+            Default::default()
+        })
+        .await;
+    let mut owner = server.connect(1).await;
+    let app = instance(&mut owner, space, &lock, 6, &[]).await;
+    check_own_notes(&server, &mut owner, app, &lock, 6).await;
+    server.stop().await;
+}
