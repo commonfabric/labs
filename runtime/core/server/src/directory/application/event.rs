@@ -4121,7 +4121,7 @@ impl Live {
             spare = Some(dispatcher.resume_writer(store, bound)?);
             dispatcher
         } else {
-            OutboxDispatcher::open(store, registry.specs().clone())?
+            OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();

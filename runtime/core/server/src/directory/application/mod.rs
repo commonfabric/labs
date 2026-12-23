@@ -1307,8 +1307,26 @@ impl Execution<'_> {
                 inputs::readable(binding, &store, &clearance)?;
             }
         }
-        if !configured && inputs::uses_roles(plan) {
-            let roles = inputs::roles_with_references(plan, &bindings, &references)?;
+        let uses_roles = !configured && inputs::uses_roles(plan);
+        let roles = if uses_roles {
+            inputs::roles_with_references(plan, &bindings, &references)?
+        } else {
+            BTreeMap::new()
+        };
+        if matches!(self.capture, Some(Capture::Provider))
+            && installed.branch.is_none()
+            && historical.is_none()
+        {
+            // A remote read can precede the actor's first direct subscription.
+            // Resolve the same policy classes on this read snapshot alone.
+            // The provider cache takes portable labels before the snapshot drops.
+            let principal = did(&actor.0);
+            for definition in plan.policies.values() {
+                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
+                store.stage_class(&shape.try_into().ok()?).ok()?;
+            }
+        }
+        if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
@@ -2075,22 +2093,8 @@ fn bind_columns(
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
                 policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic
