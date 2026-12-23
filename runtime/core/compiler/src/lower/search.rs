@@ -694,7 +694,14 @@ impl<'a> Lower<'a, '_> {
                     ));
                 }
             };
-            self.derived_request(f, c.span, &sink, &text, interval, None)?;
+            self.derived_request(
+                f,
+                c.span,
+                &sink,
+                &text,
+                interval,
+                effects::Response::Embedding,
+            )?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {

@@ -467,6 +467,44 @@ A space that is unknown, deleted or closed to the viewer gets the same bytes in
 reply. So does an instance. The gate comes before the viewer's access, as it
 does for a router, so `Ended` can show that a space exists here. A consumer
 server must not show its viewer which of the two it got. A plan is sent only
-after an image on the stream has named it. A stream holds at most 64 watches.
-The source refuses a watch with arguments, because it does not select from
-parameterized exports.
+after an image on the stream has named it, or as an import of a plan sent for a
+current watch. A stream holds at most 64 watches. The source refuses a watch
+with arguments, because it does not select from parameterized exports.
+
+### Showing exports of other servers
+
+`peer_protocol::consumer::RemoteExports` is the reading side. Give it to
+`Auth::with_remote_view`. The directory needs a gate, which says which spaces
+this server has. The embedding server implements `PeerConnector`, which says
+where a space is served, opens a stream to that server and asks for a parked
+space to be opened. The connector authenticates the servers to each other.
+
+> **Security:** Whoever `connect` reaches receives the viewers' evidence. Return
+> a stream only to an authenticated server of the same deployment.
+
+A view reads a remote export from memory and shows it as syncing while it is
+absent. An event that names a remote instance is set aside until its image
+arrives. One task for each viewer, space and path fetches the images and keeps
+them current, so no space turn, lock or permit waits for the network. A handler
+never reads a remote value.
+
+A consumer renews every 5 seconds. It shows an image for at most 15 seconds
+after it sent the renewal that confirmed the image, however late the answer
+came. A refusal removes the image at once. A lost stream is opened again with a
+growing delay, and its images stay until they lapse. An image goes unwanted when
+no open view reads its space and no turn has read it for 10 seconds. `Limits`
+bounds the images and bytes held in total, and the images held for one viewer.
+
+The consumer forwards evidence only while the session that brought it is open.
+Only a session that a router opened over the interconnect brings evidence. An
+image belongs to a viewer and an authority, not to a session. A direct WebSocket
+session can therefore show the images of a routed session with the same viewer
+and authority, and finds other remote exports unavailable. `Route::Unknown`
+refuses the viewer at once, as a server that has the space does. A connector
+whose routes can trail the deployment must therefore yield no route until they
+have caught up.
+
+A source evaluates only its own spaces, so an export that itself needs a third
+server stays pending. An export that takes arguments is unavailable. When an
+instance inherits some of the watched exports from another plan, only those of
+one plan are available.
