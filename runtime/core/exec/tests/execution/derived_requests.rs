@@ -490,7 +490,7 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
         );
         if bound {
             for (name, field) in [("path", path), ("clicks", clicks)] {
-                let input = lock.exports.active[&format!("state:entry#default.{name}")];
+                let input = lock.exports.active[&format!("input:entry#default.{name}")];
                 world.inputs.insert(InputId(input), (key.clone(), field));
             }
         }
