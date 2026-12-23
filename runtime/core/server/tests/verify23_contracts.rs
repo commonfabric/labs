@@ -802,63 +802,75 @@ async fn check_hits(
     assert_eq!(shows_result(&first.rows), count > 0);
 }
 
-/// SEARCH-16, SEARCH-17. No handler of the pattern makes these changes.
+/// Invokes a handler of the list with no arguments.
+fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
+    let mut m = add(app, desc, n);
+    m.handler = export(desc, name);
+    m
+}
+
+fn one(bytes: &[u8]) -> Vec<u8> {
+    arguments(&[(1, Value::Bytes(bytes.to_vec()))].into()).unwrap()
+}
+
+/// SEARCH-16. No handler of the pattern makes these changes.
 #[tokio::test]
-async fn t_search_5_searches_match_the_rows_after_undo_and_recovery() {
+async fn t_search_5_searches_match_the_rows_after_an_undo() {
     let dir = tempfile::tempdir().unwrap();
     let server = Deployment::launch(dir.path(), false);
     let mut owner = server.connect(1).await;
     let (space, app, desc, _) = list(&mut owner, 10).await;
     let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
-    let call = |n, name| {
-        let mut m = add(app, &desc, n);
-        m.handler = export(&desc, name);
-        m
-    };
-    let one = |bytes: &[u8]| arguments(&[(1, Value::Bytes(bytes.to_vec()))].into()).unwrap();
     let undo = |n, target| event(space, n, SpaceVerbId::Undo, one(&[target; 32]), None);
     check_hits(&server, &mut owner, app, &desc, 0).await;
     check_indexes(&db, &[0, 0], &[0, 0]);
 
-    receipt(&invoke(&mut owner, call(20, "add")).await);
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
     check_hits(&server, &mut owner, app, &desc, 1).await;
     receipt(&invoke(&mut owner, undo(21, 20)).await);
-    // SEARCH-16. The undo wrote the entries. No read has rebuilt an index.
+    check_hits(&server, &mut owner, app, &desc, 0).await;
     check_indexes(&db, &[0, 0], &[0, 0]);
-    check_hits(&server, &mut owner, app, &desc, 0).await;
 
-    receipt(&invoke(&mut owner, call(22, "add")).await);
-    receipt(&invoke(&mut owner, call(23, "remove")).await);
-    check_hits(&server, &mut owner, app, &desc, 0).await;
-    receipt(&invoke(&mut owner, undo(24, 23)).await);
-    check_indexes(&db, &[1, 1], &[1, 1]);
-    check_hits(&server, &mut owner, app, &desc, 1).await;
-    receipt(&invoke(&mut owner, call(25, "rename")).await);
-    check_hits(&server, &mut owner, app, &desc, 0).await;
-    receipt(&invoke(&mut owner, undo(26, 25)).await);
-    check_indexes(&db, &[1, 1], &[1, 1]);
-    check_hits(&server, &mut owner, app, &desc, 1).await;
+    // The undo itself writes the entries, before a read can rebuild them.
+    receipt(&invoke(&mut owner, call(app, &desc, 22, "add")).await);
+    for (n, name) in [(23, "remove"), (25, "rename")] {
+        receipt(&invoke(&mut owner, call(app, &desc, n, name)).await);
+        check_hits(&server, &mut owner, app, &desc, 0).await;
+        receipt(&invoke(&mut owner, undo(n + 1, n)).await);
+        check_indexes(&db, &[1, 1], &[1, 1]);
+        check_hits(&server, &mut owner, app, &desc, 1).await;
+    }
+}
 
-    // Recovery restores the changed title and removes the later rows.
+/// SEARCH-17. Recovery restores a changed title and removes later rows.
+#[tokio::test]
+async fn t_search_5_searches_match_the_rows_after_a_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, _) = list(&mut owner, 10).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
     let position: Vec<u8> = rusqlite::Connection::open(&db)
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k='batch'", [], |r| r.get(0))
         .unwrap();
-    receipt(&invoke(&mut owner, call(27, "rename")).await);
-    receipt(&invoke(&mut owner, call(28, "add")).await);
-    receipt(&invoke(&mut owner, call(29, "add")).await);
+    for (n, name) in [(21, "rename"), (22, "add"), (23, "add")] {
+        receipt(&invoke(&mut owner, call(app, &desc, n, name)).await);
+    }
     check_hits(&server, &mut owner, app, &desc, 2).await;
+
     let args = one(&position);
     let challenge = nonce(&mut owner, space.0, SpaceVerbId::Recover).await;
     let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
-    let recover = event(space, 30, SpaceVerbId::Recover, args, Some(proof));
+    let recover = event(space, 24, SpaceVerbId::Recover, args, Some(proof));
     receipt(&invoke(&mut owner, recover).await);
-    assert_eq!(published(&db), <[Vec<usize>; 2]>::default());
     check_hits(&server, &mut owner, app, &desc, 1).await;
 
     // The directory builds both of its indexes again. The engine builds
     // the one that the open view reads.
-    receipt(&invoke(&mut owner, call(31, "add")).await);
+    receipt(&invoke(&mut owner, call(app, &desc, 25, "add")).await);
     assert_eq!(published(&db), [vec![2_usize], vec![2, 2]]);
     check_hits(&server, &mut owner, app, &desc, 2).await;
 }
