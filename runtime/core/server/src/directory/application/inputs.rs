@@ -1195,6 +1195,24 @@ pub(in crate::directory) fn rebind(
         return Ok(result);
     };
     let relation = RelationId(relation);
+    let Some(column) = plan
+        .relations
+        .get(&relation)
+        .and_then(|r| r.fields.get(&FieldId(field)))
+    else {
+        return Ok(result);
+    };
+    let value = match &binding.source {
+        // A row stores the canonical form of a value. It differs from the
+        // argument for a principal, which arrives as text.
+        Source::Value(_) => {
+            let ty = column.ty.ty;
+            client::decode_field(plan, ty, value, &LabelDictionary::new().public())
+                .and_then(|value| client::encode_field(plan, ty, &value))
+                .map_err(|_| invalid())?
+        }
+        _ => value,
+    };
     let key = RelationKey {
         lineage: plan.header.lineage,
         relation,

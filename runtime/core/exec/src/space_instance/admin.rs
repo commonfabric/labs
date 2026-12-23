@@ -12,7 +12,8 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
-        SiteId, SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
+        SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
+        executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
@@ -1898,15 +1899,15 @@ pub fn binding_principal(value: &Value) -> Option<MlDsa65Did> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-fn compatible_value(
-    types: &[TypeDef],
-    ty: commonfabric_core_ir::plan::TypeId,
-    value: &Value,
-) -> bool {
+fn compatible_value(types: &[TypeDef], ty: TypeId, value: &Value) -> bool {
     let mut ty = &types[ty.0 as usize];
     if let TypeDef::Optional { value } = ty {
         ty = &types[value.0 as usize];
     }
+    let member = |ty: TypeId, value: Option<&Value>| match value {
+        Some(value) => compatible_value(types, ty, value),
+        None => matches!(types[ty.0 as usize], TypeDef::Optional { .. }),
+    };
     match (ty, value) {
         (TypeDef::Principal, value) => binding_principal(value).is_some(),
         (TypeDef::Unit, Value::Unit)
@@ -1916,14 +1917,30 @@ fn compatible_value(
         | (TypeDef::String, Value::Text(_))
         | (TypeDef::Opaque, Value::Opaque(_))
         | (TypeDef::Blob, Value::Blob(_))
-        | (TypeDef::Bytes, Value::Bytes(_))
-        | (TypeDef::Record { .. }, Value::Record(_))
-        | (TypeDef::Union { .. }, Value::Union(..))
-        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
-        (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
-            Some(item) => compatible_value(types, *element, item),
-            None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
-        }),
+        | (TypeDef::Bytes, Value::Bytes(_)) => true,
+        (TypeDef::Record { fields }, Value::Record(values)) => {
+            values.keys().all(|id| fields.contains_key(id))
+                && fields.iter().all(|(id, field)| match values.get(id) {
+                    None if field.optional => true,
+                    value => member(field.ty, value),
+                })
+        }
+        (TypeDef::Union { cases }, Value::Union(tag, payload)) => cases
+            .get(tag)
+            .is_some_and(|&ty| member(ty, payload.as_deref())),
+        // A caller supplies numbers. Another origin needs the effect that
+        // produced the vector.
+        (
+            TypeDef::Vector {
+                source: VectorSource::Numbers,
+            },
+            Value::Vector(components),
+        ) => components
+            .iter()
+            .all(|&bits| f32::from_bits(bits).is_finite()),
+        (TypeDef::Array { element }, Value::Array(items)) => {
+            items.iter().all(|item| member(*element, item.as_ref()))
+        }
         (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
         (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
         _ => false,
@@ -2331,13 +2348,18 @@ impl SpaceInstance {
         let plan = self.plan(current.plan)?;
         let slot = plan.inputs.get(&input).ok_or(ReasonClass::Invalid)?;
         let handle = instance_binding(&plan, current.plan, input, slot, binding);
-        if !handle && !compatible(&plan, slot, binding) {
+        if !handle && !compatible(&plan, slot, binding)
+            || matches!(&binding.source, Source::Instance(edge) if edge.instance == *id.as_bytes())
+        {
             return Err(ReasonClass::Invalid.into());
         }
         let prior = self.store.read(|s| Ok(s.bindings(id)?.remove(&input)))?;
-        if prior.is_none()
-            && !(handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }))
-        {
+        // An input keeps the kind of source that it was created with.
+        let replaceable = match &prior {
+            Some(prior) => handle == matches!(prior.source, Source::Instance(_) | Source::Verb(_)),
+            None => handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }),
+        };
+        if !replaceable {
             return Err(ReasonClass::Invalid.into());
         }
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
@@ -3140,7 +3162,6 @@ impl ReplaySave<'_> {
 
 #[test]
 fn principal_rosters_validate_each_text_and_opaque_binding() {
-    use commonfabric_core_ir::plan::TypeId;
     let types = [TypeDef::Principal, TypeDef::Array { element: TypeId(0) }];
     let accepts = |items: Vec<Value>| {
         compatible_value(

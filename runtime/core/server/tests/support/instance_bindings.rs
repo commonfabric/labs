@@ -3416,3 +3416,432 @@ export const List = pattern((s:PatternState<State>)=>{
     };
     timeout(LIMIT, sent).await.expect("the rule sent its event");
 }
+
+/// Declares an input for each kind of content that a caller can bind.
+const SHAPES: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Principal,type Vector,UI} from "@commonfabric/pattern-language";
+interface Titled { title:string }
+type Choice = {kind:"count";n:number} | {kind:"words";words:string};
+type State = {
+  title:string; detail:{note:string;more?:string}; choice:Choice; place:Vector<"numbers">;
+  owner:Principal; tags:string[]; peer?:InstanceRef<Titled>
+};
+const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="renamed";});
+export const Page = pattern((s:PatternState<State>,{viewer})=>({
+  title:s.title, note:s.detail.note, kind:s.choice.kind, tags:s.tags.length, mine:viewer===s.owner, place:s.place,
+  peer:s.peer===undefined ? "none" : s.peer.title, rename:rename(s), [UI]:<p>{s.title}</p>
+}));
+"#;
+
+/// Compiles the saved source again to read the numbers of its types.
+fn compiled(source: &str, lock: &PlanLock) -> commonfabric_core_ir::plan::ExecutablePlan {
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(lock.clone()),
+        lock_mode: commonfabric_core_compiler::LockMode::Update,
+        limits: Default::default(),
+        edits: Default::default(),
+    };
+    let result = compile_in_process(&request);
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap()
+}
+
+/// Builds a value that a type accepts.
+fn sample(
+    types: &[commonfabric_core_ir::plan::TypeDef],
+    ty: commonfabric_core_ir::plan::TypeId,
+) -> Value {
+    use commonfabric_core_ir::plan::TypeDef;
+    match &types[ty.0 as usize] {
+        TypeDef::String => text("kept"),
+        TypeDef::Number => Value::Number(1f64.to_bits()),
+        TypeDef::Principal => principal(1),
+        TypeDef::Enum { cases } => Value::Enum(*cases.keys().next().unwrap()),
+        TypeDef::Record { fields } => Value::Record(
+            fields
+                .iter()
+                .filter(|(_, field)| !field.optional)
+                .map(|(&id, field)| (id, sample(types, field.ty)))
+                .collect(),
+        ),
+        TypeDef::Union { cases } => {
+            let (&tag, &ty) = cases.iter().next().unwrap();
+            Value::Union(tag, Some(Box::new(sample(types, ty))))
+        }
+        TypeDef::Array { element } => Value::Array(vec![Some(sample(types, *element))]),
+        TypeDef::Vector { .. } => Value::Vector(vec![1f32.to_bits()]),
+        ty => panic!("{ty:?}"),
+    }
+}
+
+/// An instance of `SHAPES` that has stored state, and another beside it.
+struct Shaped {
+    lock: PlanLock,
+    plan: commonfabric_core_ir::plan::ExecutablePlan,
+    target: Space,
+    app: Space,
+    other: Space,
+    inputs: std::collections::BTreeMap<u32, Value>,
+}
+
+impl Shaped {
+    async fn new(owner: &mut Socket, target: Space) -> Self {
+        commit(owner, target, 10, SpaceVerb::Grant(person(2), Role::Reader)).await;
+        let lock = pattern(owner, target, SHAPES, 11).await;
+        let plan = compiled(SHAPES, &lock);
+        let good = ["title", "detail", "choice", "place", "owner", "tags"].map(|name| {
+            let input = lock.exports.active[&format!("input:entry#Page.{name}")];
+            let slot = &plan.inputs[&commonfabric_core_ir::plan::InputId(input)];
+            (name, sample(&plan.types, slot.ty))
+        });
+        let app = instance(owner, target, &lock, 12, &good).await;
+        let other = instance(owner, target, &lock, 13, &good).await;
+        invoke_unit(owner, app, "rename", 14).await;
+        let mut shaped = Self {
+            lock,
+            plan,
+            target,
+            app,
+            other,
+            inputs: Default::default(),
+        };
+        shaped.inputs = good.map(|(name, value)| (shaped.input(name), value)).into();
+        shaped
+    }
+
+    fn input(&self, name: &str) -> u32 {
+        self.lock.exports.active[&format!("input:entry#Page.{name}")]
+    }
+
+    fn ty(&self, name: &str) -> &commonfabric_core_ir::plan::TypeDef {
+        let input = commonfabric_core_ir::plan::InputId(self.input(name));
+        &self.plan.types[self.plan.inputs[&input].ty.0 as usize]
+    }
+
+    fn view(&self, name: &str) -> u32 {
+        self.lock.views.active[&format!("entry#Page.{name}")]
+    }
+
+    /// Binds an input of the instance that has stored state.
+    fn bind(&self, n: u8, name: &str, value: Value) -> EventMessage {
+        rebind(self.target, self.app, self.input(name), n, value)
+    }
+
+    /// Creates an instance that differs from the others in one input.
+    fn create(&self, n: u8, name: &str, value: Value) -> EventMessage {
+        let mut inputs = self.inputs.clone();
+        inputs.insert(self.input(name), value);
+        let mut request = instantiate(self.target, &self.lock, inputs);
+        request.client_event_id = vec![n; 32];
+        request
+    }
+}
+
+fn rebind(target: Space, app: Space, input: u32, n: u8, value: Value) -> EventMessage {
+    let args = [
+        (1, Value::Bytes(app.1.to_vec())),
+        (2, Value::Int(input.into())),
+        (3, value),
+    ];
+    event(
+        target,
+        n,
+        SpaceVerbId::Bind,
+        arguments(&args.into()).unwrap(),
+        None,
+    )
+}
+
+/// Names a field of a stored row, as a caller writes it.
+fn row_link(app: Space, row: [u8; 32], relation: u32, field: u32, map: &[(u32, u32)]) -> Value {
+    let map = map.iter().map(|&(a, b)| (a, Value::Int(b.into())));
+    Value::Record(
+        [
+            (1, Value::Ref(row)),
+            (2, Value::Int(0)),
+            (3, Value::Bytes(app.1.to_vec())),
+            (4, Value::Int(relation.into())),
+            (5, Value::Int(field.into())),
+            (6, Value::Record(map.collect())),
+        ]
+        .into(),
+    )
+}
+
+/// Reads the number of batches that a stopped space holds.
+fn batches(dir: &Path, space: Space) -> u64 {
+    let data = sharded_path(&dir.join("directory/data"), space.0);
+    let store = Store::open(data.join("space.sqlite")).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|s| s.image_positions())
+        .unwrap()
+        .batch
+}
+
+/// Sends each call and expects the reason. Another member reads the page
+/// after every call, and none of the calls writes a batch.
+async fn expect_refusals(
+    dir: &Path,
+    server: Server,
+    shaped: &Shaped,
+    calls: Vec<(String, EventMessage, ReasonClass)>,
+) -> Server {
+    server.stop().await;
+    let before = batches(dir, shaped.target);
+    let server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    for (name, call, expected) in calls {
+        let reply = invoke(&mut owner, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == expected),
+            "{name}: {reply:?}"
+        );
+        shows(open(&server, 2, shaped.app, &shaped.lock).await, "renamed");
+    }
+    drop(owner);
+    server.stop().await;
+    assert_eq!(batches(dir, shaped.target), before);
+    Server::start(dir, 99).await
+}
+
+#[tokio::test]
+async fn a_bound_value_must_have_the_content_that_its_input_declares() {
+    use commonfabric_core_ir::plan::TypeDef;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    let TypeDef::Record { fields } = shaped.ty("detail") else {
+        panic!()
+    };
+    let member = |optional| {
+        *fields
+            .iter()
+            .find(|(_, f)| f.optional == optional)
+            .unwrap()
+            .0
+    };
+    let (note, more) = (member(false), member(true));
+    let TypeDef::Union { cases } = shaped.ty("choice") else {
+        panic!()
+    };
+    let case = *cases.keys().next().unwrap();
+    let record = |fields: &[(u32, Value)]| Value::Record(fields.iter().cloned().collect());
+    let union = |tag, payload: Option<Value>| Value::Union(tag, payload.map(Box::new));
+    let mut calls = Vec::new();
+    for (i, (kind, name, value)) in [
+        ("a record without a required member", "detail", record(&[])),
+        (
+            "a record with an unknown member",
+            "detail",
+            record(&[(note, text("a")), (99, text("b"))]),
+        ),
+        (
+            "a record with a member of another type",
+            "detail",
+            record(&[(note, Value::Unit)]),
+        ),
+        (
+            "a record with an optional member of another type",
+            "detail",
+            record(&[(note, text("a")), (more, Value::Unit)]),
+        ),
+        ("an unknown case", "choice", union(99, None)),
+        ("a case without its content", "choice", union(case, None)),
+        (
+            "a case with other content",
+            "choice",
+            union(case, Some(record(&[]))),
+        ),
+        (
+            "a vector with a component that is no number",
+            "place",
+            Value::Vector(vec![f32::NAN.to_bits()]),
+        ),
+        ("an array with a gap", "tags", Value::Array(vec![None])),
+        ("a name that is no identity", "owner", text("nobody")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 20 + 2 * i as u8;
+        for (verb, call) in [
+            ("bind", shaped.bind(n, name, value.clone())),
+            ("create", shaped.create(n + 1, name, value)),
+        ] {
+            calls.push((format!("{verb}: {kind}"), call, ReasonClass::Invalid));
+        }
+    }
+    expect_refusals(dir.path(), server, &shaped, calls)
+        .await
+        .stop()
+        .await;
+}
+
+#[tokio::test]
+async fn a_row_link_must_name_a_declared_relation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    let title = shaped.view("title");
+    let row = ids(&rows(&mut owner, shaped.app, title, None).await)[0];
+    let relation = shaped.lock.relations.active["entry#Page/PerSpace"];
+    let field = shaped.lock.fields[&relation].active["title"];
+    let mut calls = Vec::new();
+    for (i, (kind, link)) in [
+        ("relation", row_link(shaped.app, row, 99, field, &[])),
+        ("row", row_link(shaped.app, [9; 32], relation, field, &[])),
+        ("field", row_link(shaped.app, row, relation, 99, &[])),
+        (
+            "column",
+            row_link(shaped.app, row, relation, field, &[(1, 99)]),
+        ),
+        (
+            "instance",
+            row_link((target.0, [9; 32]), row, relation, field, &[]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 20 + 2 * i as u8;
+        for (verb, call) in [
+            ("bind", shaped.bind(n, "title", link.clone())),
+            ("create", shaped.create(n + 1, "title", link)),
+        ] {
+            calls.push((
+                format!("{verb}: unknown {kind}"),
+                call,
+                ReasonClass::NotFound,
+            ));
+        }
+    }
+    expect_refusals(dir.path(), server, &shaped, calls)
+        .await
+        .stop()
+        .await;
+}
+
+#[tokio::test]
+async fn an_instance_input_keeps_to_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    let address = |instance| {
+        text(&format!(
+            "cf://{}/{}/{}",
+            server.addr,
+            did(&target.0),
+            commonfabric_core_ir::identity::Id::from_bytes(instance)
+        ))
+    };
+    // A list that shows the rows of another list cannot change to one field.
+    let list = pattern(&mut owner, target, LIST, 15).await;
+    let source = instance(
+        &mut owner,
+        target,
+        &list,
+        16,
+        &[("items", items(&list, "first"))],
+    )
+    .await;
+    let borrower = instance(
+        &mut owner,
+        target,
+        &list,
+        17,
+        &[("items", Value::Ref(source.1))],
+    )
+    .await;
+    let row = ids(&rows(
+        &mut owner,
+        source,
+        list.views.active["entry#Page.items"],
+        None,
+    )
+    .await)[0];
+    let relation = list.relations.active["entry#Page.items"];
+    let field = list.fields[&relation].active["title"];
+    let link = row_link(source, row, relation, field, &[(field, field)]);
+    let input = list.exports.active["input:entry#Page.items"];
+    let reply = invoke(&mut owner, rebind(target, borrower, input, 18, link)).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Invalid),
+        "{reply:?}"
+    );
+    let own = address(shaped.app.1);
+    let calls = vec![
+        (
+            "its own reference".into(),
+            shaped.bind(20, "peer", Value::Ref(shaped.app.1)),
+            ReasonClass::Invalid,
+        ),
+        (
+            "its own address".into(),
+            shaped.bind(21, "peer", own),
+            ReasonClass::Invalid,
+        ),
+        (
+            "an unknown instance".into(),
+            shaped.bind(22, "peer", Value::Ref([9; 32])),
+            ReasonClass::NotFound,
+        ),
+    ];
+    let server = expect_refusals(dir.path(), server, &shaped, calls).await;
+    shows(open(&server, 2, borrower, &list).await, "first");
+    let mut owner = server.connect(1).await;
+    result(
+        &invoke(
+            &mut owner,
+            shaped.bind(24, "peer", Value::Ref(shaped.other.1)),
+        )
+        .await,
+    );
+    let peer = rows(&mut owner, shaped.app, shaped.view("peer"), None).await;
+    assert_value(&peer, text("kept"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_bound_value_replaces_stored_state_of_every_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let shaped = Shaped::new(&mut owner, target).await;
+    let mine = shaped.view("mine");
+    let mut reader = server.connect(2).await;
+    assert_value(
+        &rows(&mut reader, shaped.app, mine, None).await,
+        Value::Bool(false),
+    );
+    let mut next = shaped.inputs.clone();
+    next.insert(shaped.input("title"), text("bound"));
+    next.insert(shaped.input("owner"), principal(2));
+    for (i, (&input, value)) in next.iter().enumerate() {
+        let call = rebind(target, shaped.app, input, 20 + i as u8, value.clone());
+        assert_eq!(result(&invoke(&mut owner, call).await), &Value::Unit);
+    }
+    drop((owner, reader));
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    shows(open(&server, 2, shaped.app, &shaped.lock).await, "bound");
+    let mut reader = server.connect(2).await;
+    assert_value(
+        &rows(&mut reader, shaped.app, mine, None).await,
+        Value::Bool(true),
+    );
+    server.stop().await;
+}

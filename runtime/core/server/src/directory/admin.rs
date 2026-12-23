@@ -109,6 +109,9 @@ impl Live {
                         lineage: installed.plan.header.lineage,
                         relation: commonfabric_core_ir::plan::RelationId(relation),
                     };
+                    if !installed.plan.relations.contains_key(&key.relation) {
+                        return Err(ReasonClass::NotFound.into());
+                    }
                     let stored = self
                         .reader
                         .borrow_mut()
