@@ -501,6 +501,9 @@ impl Live {
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
+        if let Some(requests) = &projected.requests {
+            requests.read_for_rule();
+        }
         let sent = issues::trigger(
             verified,
             &mut projected.world,
@@ -620,9 +623,6 @@ impl Live {
                     continue;
                 };
                 let requests = projected.requests.take();
-                if let Some(requests) = &requests {
-                    requests.read_for_rule();
-                }
                 let Sent {
                     events,
                     failed: rows,
