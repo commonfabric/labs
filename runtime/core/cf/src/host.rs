@@ -549,7 +549,9 @@ mod tests {
         let held = || Link::decode(&fs::read(local.join("agent.link")).unwrap()).unwrap();
         agent(&mut client, local, &key, &ready).await.unwrap();
         let first = held();
-        assert_eq!(first.expires, Some(first.not_before + LIMIT));
+        // The link is signed after its end is chosen, so it can be shorter.
+        let lifetime = first.expires.unwrap() - first.not_before;
+        assert!((LIMIT / 2..=LIMIT).contains(&lifetime), "{lifetime}");
         agent(&mut client, local, &key, &ready).await.unwrap();
         let second = held();
         let mut links = listed(&mut client, &key).await;
