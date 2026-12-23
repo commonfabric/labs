@@ -31,6 +31,7 @@ use crate::queue::journal;
 use crate::{
     HostResult,
     auth::did,
+    connectors::OutboxDispatcher,
     exec_core::{ExecSpaceCore, Receipts},
     lifecycle::now,
     protocol::Positions,
@@ -55,7 +56,12 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 pub(super) use event::Setter;
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 pub(super) use subscription::Subscription;
 pub(crate) use subscription::delivered_file;
 pub(super) use subscription::{Fanout, Preview, Released};
@@ -75,6 +81,9 @@ pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
+    /// When to look for old requests in the restore journal again.
+    next_sweep: Option<Instant>,
+
     pub space: RefCell<Option<ExecSpaceCore>>,
     pub(super) pages: RefCell<Arc<cursor::Pages>>,
     pub(super) writer: std::sync::Weak<Peer>,
@@ -364,6 +373,25 @@ impl Worker {
         Ok(())
     }
 
+    /// Removes old requests from the restore journal (SERVER-48): when the space
+    /// opens with a connector, and once a day while it sends requests. While more
+    /// are left, each turn that sends requests removes some.
+    pub(super) fn sweep_journal(&mut self, dispatcher: &OutboxDispatcher, policy: &CreationPolicy) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        if self.next_sweep.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let retention = policy
+            .journal_retention_ms
+            .unwrap_or(30 * DAY.as_millis() as u64);
+        let before = (now() as i64).saturating_sub_unsigned(retention);
+        let more = dispatcher.sweep_journal(before).unwrap_or_else(|error| {
+            crate::auth::log_error("Cannot remove old entries of the restore journal", error);
+            false
+        });
+        self.next_sweep = (!more).then(|| Instant::now() + DAY);
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -419,6 +447,7 @@ impl Worker {
         reservations(store)?;
         Ok(Self {
             journal: None,
+            next_sweep: None,
             space_id: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
