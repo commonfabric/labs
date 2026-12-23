@@ -1194,9 +1194,18 @@ sent every delivery, which costs nothing, and what is not current is read when a
 reader looks at one again. When the relay falls silent for two minutes, or is
 connected again, open pages are told. The organization's self-hosted and larger
 runners are read when a page opens, at most twice a minute, and on the server's
-tick every five minutes while a page is open, since no delivery says when a
-runner comes, goes, or loses its connection. A list that cannot be read is kept
-as it was, and counts as a failed request. The larger runners are read group by
+tick every five minutes while a page is open, since GitHub makes no delivery
+when a runner comes, goes, loses its connection, or has its labels changed. A
+tool that changes the runners, such as one that takes a machine's labels away
+to take it out of service, says so with an empty `POST` to `/runners/changed`,
+which the server answers at once with 202. A request that names an origin, as
+every request a web page makes does, is refused with 403, so that another site
+a reader visits cannot have the server read GitHub again and again. While a
+reader can see a page, the server reads the runners again once any read that
+started before the request has ended, and sends every page what it read. While
+none can, the next page a reader sees has them read again, however recently
+they were read. A list that cannot be read is kept as
+it was, and counts as a failed request. The larger runners are read group by
 group, so listing both takes one permission: a GitHub App or a fine-grained
 token needs read-only access to the organization's "Self-hosted runners", and a
 classic token needs `admin:org`. Without it, the jobs' runners are pooled by

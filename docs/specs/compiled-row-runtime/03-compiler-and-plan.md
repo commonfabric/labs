@@ -861,7 +861,8 @@ know about a plan without reading its body.
 ### Diagnostics
 
 A diagnostic is an error or a notice. An error stops the build. A notice
-reports a cost or a possible flow refusal and allows the build to proceed.
+reports a cost, a possible flow refusal, or an event that waits for the server,
+and allows the build to proceed.
 
 | Class | Reported when | Kind |
 | --- | --- | --- |
@@ -888,6 +889,7 @@ reports a cost or a possible flow refusal and allows the build to proceed.
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
+| Event without a prediction | The client cannot predict the handler of an event binding ([CLIENT-50](09-client-and-rendering.md)) | Notice |
 
 - **PLAN-61.** Every path through the compiler's lowering ends in an emitted
   node or in an error with a location. No path returns a placeholder: not
@@ -902,10 +904,11 @@ reports a cost or a possible flow refusal and allows the build to proceed.
   column, and where one exists gives the typed rewrite that is in the
   language.
 - **PLAN-64.** The plan's interface records cost notices as counts of
-  work. Flow notices appear in the compiler response and the corresponding
-  plan's debug section (PLAN-60). The compiler manifest records their
-  bundle count in `flowNotices` when nonzero. A replayed installation
-  receipt need not reproduce compiler notices.
+  work. Every notice of a build appears once in the compiler response and in
+  the corresponding plan's debug section (PLAN-60), in the order of their
+  places in the source. The compiler manifest records the bundle's count of
+  flow notices in `flowNotices` when nonzero. A replayed installation receipt
+  need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than
   a click, and a handler with a block body are each lowered completely or
