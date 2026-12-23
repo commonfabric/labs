@@ -105,11 +105,16 @@ results for 90 days.
   measurements.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell.
+  and reloading the board use the demo client, not the web shell, so they leave
+  out the time to load the shell's files. The benchmark starts the server anew
+  for each sample. "Open the board in the demo client" is the first visit to that
+  server and includes its first read of the board. The timing marked "server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.

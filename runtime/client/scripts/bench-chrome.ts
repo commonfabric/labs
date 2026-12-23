@@ -728,12 +728,10 @@ export async function browserSample(
           tab.locator(selector).filter({
             hasText: new RegExp("^#" + number + " "),
           });
-        const [first, second] = switches(
-          demo.topics,
-          (await page.locator(sidebar).allTextContents()).map((label) =>
-            Number(label.trim().match(/^#(\d+) /)?.[1])
-          ),
+        const recent = (await page.locator(sidebar).allTextContents()).map(
+          (label) => Number(label.trim().match(/^#(\d+) /)?.[1]),
         );
+        const [first, second] = switches(demo.topics, recent);
         const read = (topic: typeof first) => ({
           selector: "article h2",
           expected: "#" + topic.numericId + " ",
@@ -778,12 +776,19 @@ export async function browserSample(
           () => input(page, "Search").fill(demo.term),
           "beforeinput",
         );
+        await go(
+          page,
+          { selector: sidebar, listing: recent },
+          () => input(page, "Search").fill(""),
+        );
         await mode(page, "Activity");
-        await input(page, "Search").fill("");
 
-        stage = "comment setup";
+        // The first opening includes the server's first read of the board. By
+        // now the server holds it, as a long-running server does.
+        stage = "second viewer navigation";
         bob = await open(1);
-        await bob.open();
+        samples[prefix + "openWarm"] = await bob.open();
+        stage = "comment setup";
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
