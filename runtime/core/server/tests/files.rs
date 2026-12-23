@@ -760,10 +760,7 @@ const pass=handler<void,State>((_,s)=>{const file=s.picture;const shelf=s.shelf;
 const tell=handler<void,State>((_,s)=>{const shelf=s.shelf;if(shelf!==undefined)shelf.note();});
 export const Relay=pattern((s:PatternState<State>)=>({
  shared:s.picture!==undefined, link:link(s), give:give(s), pass:pass(s), tell:tell(s),
- [UI]:<div>
-  <button onClick={pass(s)}>Pass</button><button onClick={tell(s)}>Tell</button>
-  <p>{s.picture===undefined?"":"available"}</p>
- </div>,
+ [UI]:<p>{s.picture===undefined?"":"available"}</p>,
 }));
 "#;
 
@@ -790,27 +787,70 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     // The shelf stores a file of its own space.
     let (_own, _) = add_picture(&site, 1, "give").await;
-    let handlers = &relay.updated_lock.handlers.active;
-    for mounted in [false, true] {
-        for name in ["tell", "pass", "tell"] {
-            let outcome = if mounted {
-                let handler = handlers[&format!("entry#{name}")];
-                site.send(&mut owner, handler, Some(site.hash.0), None)
-                    .await
-            } else {
-                site.send(&mut owner, site.verbs[name], None, None).await
-            };
-            match outcome {
-                Outcome::Committed { .. } if name == "tell" => {}
-                Outcome::Refused { reason } if name == "pass" => {
-                    assert_eq!(reason.class(), ReasonClass::Policy, "mounted: {mounted}");
-                }
-                outcome => panic!("{name}, mounted: {mounted}: {outcome:?}"),
+    for name in ["tell", "pass", "tell"] {
+        let outcome = site.send(&mut owner, site.verbs[name], None, None).await;
+        match outcome {
+            Outcome::Committed { .. } if name == "tell" => {}
+            Outcome::Refused { reason } if name == "pass" => {
+                assert_eq!(reason.class(), ReasonClass::Policy);
             }
+            outcome => panic!("{name}: {outcome:?}"),
         }
     }
     site.stop.send(()).unwrap();
     site.task.await.unwrap().unwrap();
+}
+
+/// Passes files and calls on to the shelves that its space lists.
+const SHELVES: &str = r#"
+import { type BlobRef, type Default, handler, type InstanceRef, type Members, pattern, type PatternState, UI, type Verb, type Wish } from "@commonfabric/pattern-language";
+type Kept={ files:Default<{file:BlobRef}[],[]>; notes:Default<{text:string}[],[]> };
+const keep=handler<{file:BlobRef},Kept>(({file},s)=>{s.files.push({file});});
+const note=handler<void,Kept>((_,s)=>{s.notes.push({text:"called"});});
+export const Board=pattern((s:PatternState<Kept>)=>({
+ title:"Shelf", keep:keep(s), note:note(s), [UI]:<ul>{s.notes.map(row=><li>{row.text}</li>)}</ul>,
+}));
+interface Shelf { title:string; keep:Verb<{file:BlobRef}>; note:Verb<void> }
+const Adapter=pattern((s:PatternState<{item:InstanceRef<Shelf>}>)=>({[UI]:<div>{s.item}</div>}));
+export const Gallery=pattern((_:PatternState<{}>)=>{const board=Board({});return {[UI]:<Adapter item={board}/>};});
+type State={ picture?:Wish<BlobRef,"home","picture">; items:Members<Shelf>; cards:Default<{name:string}[],[]> };
+const pass=handler<{item:InstanceRef<Shelf>},Pick<State,"picture">>(({item},s)=>{const file=s.picture;if(file!==undefined)item.keep({file});});
+const tell=handler<{item:InstanceRef<Shelf>},{}>(({item})=>{item.note();});
+export default pattern((s:PatternState<State>)=>{
+ const passOn=pass(s);
+ const tellOn=tell(s);
+ return {[UI]:<div>
+  <p>{s.picture===undefined?"":"available"}</p>
+  {s.cards.map(card=><i>{card.name}</i>)}
+  {s.items.map(item=><div>
+   <button type="button" onClick={()=>passOn({item})}>Pass</button><button type="button" onClick={()=>tellOn({item})}>Tell</button>
+  </div>)}
+ </div>};
+});
+"#;
+
+#[tokio::test]
+async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = gesture::compile(HOME);
+    seed(dir.path(), 1, &home);
+    let mut home = Page::new(dir.path(), ([127, 0, 0, 1], 0).into(), 1, &home);
+    let shelves = gesture::compile(SHELVES);
+    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None).await;
+    home.addr = app.addr;
+    let (_picture, _) = add_picture(&home, 1, "choose").await;
+    app.shows(0, "available").await;
+    // The same page and shelf accept a call that carries no file.
+    for name in ["Tell", "Pass", "Tell"] {
+        match app.fire(0, gesture::click(name)).await.outcome {
+            Some(Outcome::Committed { .. }) if name == "Tell" => {}
+            Some(Outcome::Refused { reason }) if name == "Pass" => {
+                assert_eq!(reason.class(), ReasonClass::Policy);
+            }
+            outcome => panic!("{name}: {outcome:?}"),
+        }
+    }
+    app.shutdown().await;
 }
 
 fn restrict(path: &std::path::Path, readers: &[u8]) {

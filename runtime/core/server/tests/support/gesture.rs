@@ -408,6 +408,16 @@ impl Harness {
 
     /// Installs two independent roots under the reader's ordered member input.
     pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
+        Self::members_in(tempfile::tempdir().unwrap(), plan, signers, note_reader).await
+    }
+
+    /// Does the same in a folder that can already hold other spaces.
+    pub async fn members_in(
+        dir: tempfile::TempDir,
+        plan: CompiledPlan,
+        signers: &[u8],
+        note_reader: Option<u8>,
+    ) -> Self {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
             plan::*,
@@ -421,7 +431,6 @@ impl Harness {
             instances::{InterfaceCell, InterfaceRow, Labeled},
             schema::{Value as Stored, key::Kind},
         };
-        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
@@ -606,6 +615,15 @@ impl Harness {
 
     pub fn view(&self, index: usize) -> &View {
         &self.viewers[index].view
+    }
+
+    /// Waits until an element of the page shows `text`.
+    #[allow(dead_code)]
+    pub async fn shows(&mut self, index: usize, text: &str) {
+        let viewer = &mut self.viewers[index];
+        while !viewer.view.elements.iter().any(|el| el.text == text) {
+            viewer.frame().await;
+        }
     }
 
     /// Stage a gesture separately to model two users acting on the same baseline.
