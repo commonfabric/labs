@@ -349,10 +349,8 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             sub_key: None,
         };
         if let Some(window) = sorted_window_for(lookup, id, &[])
-            && QueryArgument::shared_function(arguments).is_none_or(|shared| {
-                let shared = &plan.functions[shared.0 as usize];
-                shared.effects.reads == ReadSummary::default()
-            })
+            && QueryArgument::shared_function(arguments)
+                .is_none_or(|shared| plan.reads_nothing(shared))
         {
             windows.insert(id, window);
         }
