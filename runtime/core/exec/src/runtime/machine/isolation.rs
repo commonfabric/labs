@@ -170,9 +170,12 @@ impl Guards<'_> {
         if self.calls.len() >= MAX_CALLS || self.steps > MAX_STEPS {
             return true;
         }
+        // The call itself refuses a function that the plan does not have.
+        let Some(function) = self.plan.functions.get(id.0 as usize) else {
+            return true;
+        };
         self.calls.push(id);
-        let body = &self.plan.functions[id.0 as usize].body;
-        let found = self.block(body, held);
+        let found = self.block(&function.body, held);
         self.calls.pop();
         found
     }
@@ -256,10 +259,12 @@ impl<'p> Changes<'p> {
         if self.calls.len() >= MAX_CALLS || self.calls.contains(&id) {
             return true;
         }
+        let Some(function) = self.plan.functions.get(id.0 as usize) else {
+            return true;
+        };
         self.calls.push(id);
         let blocks = std::mem::take(&mut self.blocks);
-        let body = &self.plan.functions[id.0 as usize].body;
-        let changed = self.block(body, held, None);
+        let changed = self.block(&function.body, held, None);
         self.blocks = blocks;
         self.calls.pop();
         changed
