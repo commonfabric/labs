@@ -151,15 +151,10 @@ const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 const READERS: usize = 4096;
 
 impl Live {
-    /// Whether an event of `person` starts the events that it makes due. That of
-    /// somebody who may not write starts none. The next event of a person who may
-    /// write finds them.
-    pub(super) fn starts_issues(&self, (person, peer): Person<'_>) -> bool {
-        let role = match peer {
-            Some(peer) => peer.access(self),
-            None => self.core.role(person),
-        };
-        role.is_some_and(Role::can_write)
+    /// Whether an act of `peer` starts the events that it makes due. That of
+    /// somebody who may not write starts none. A later evaluation finds them.
+    pub(super) fn starts_issues(&self, peer: &Peer) -> bool {
+        peer.access(self).is_some_and(Role::can_write)
     }
 
     pub(super) fn stage_issues(

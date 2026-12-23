@@ -948,13 +948,14 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the creator of the instance, whoever changed the row. Where
-that person may only send events to the space, the call waits for the next
-change of somebody who may write. It reads what the creator may read, and its
-result has the readers of what it read. It is not a gesture of the creator, so
-it cannot call a verb that needs one. To run a call as each person instead,
-write `once<PerUser<Result>>(send, event)`. A person's own change or first look
-then sends that person's event, and the event may read fields in `PerUser`.
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one. To run a call
+as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
+own change or first look then sends that person's event, and the event may read
+fields in `PerUser`.
 
 A creator who can no longer write to the space, or read the instance, stops
 these calls for everyone. An event that becomes due then is not sent. Its call

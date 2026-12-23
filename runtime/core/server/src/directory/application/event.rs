@@ -1349,7 +1349,7 @@ impl Live {
                             destination = self.progress_marker(id, &overlay.0, &mut overlay.2)?;
                         }
                         let person = (actor, Some(peer));
-                        if self.starts_issues(person) {
+                        if self.starts_issues(peer) {
                             staged_issues = self.stage_issues(
                                 &queued,
                                 person,
@@ -4263,8 +4263,6 @@ impl Live {
                 |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
             let person = reply.causes.iter().find(writes).or(reply.causes.first());
             let person = person.copied().unwrap_or(reply.request.principal);
-            // A person who waited could write when their change began the chain.
-            let starts = !reply.causes.is_empty() || self.starts_issues((person, None));
             self.application.response_writer = Some(RuleWriter::new(person, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
@@ -4293,14 +4291,13 @@ impl Live {
                 let requests = commonfabric_core_exec::outbox::DerivedRequests::new(site, binding);
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                let staged = starts
-                    && self.stage_issues(
-                        &reply.queued,
-                        (person, None),
-                        reply.target.instance,
-                        installed,
-                        &mut overlay,
-                    )?;
+                let staged = self.stage_issues(
+                    &reply.queued,
+                    (person, None),
+                    reply.target.instance,
+                    installed,
+                    &mut overlay,
+                )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
                 let report = requests.receive_with_firings(
                     &mut outbox,
@@ -4348,7 +4345,7 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            if let Some(plan) = installed.as_ref().filter(|_| starts) {
+            if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
                     (person, None),
@@ -4359,7 +4356,6 @@ impl Live {
             }
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
-                && starts
             {
                 staged |= self.stage_issues(
                     &reply.queued,
