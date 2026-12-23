@@ -1,0 +1,724 @@
+//! A view in one space calls a verb of an instance in another space.
+
+use super::*;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{Number, PlanHash, Text},
+};
+use commonfabric_core_protocol::{
+    argument::{Argument, encode_arguments},
+    describe::{Export, Type},
+};
+use commonfabric_core_store::instances::ExternalInstance;
+use std::collections::BTreeMap;
+
+const BOARD: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Principal,type RequiresOwner,UI}
+    from "@commonfabric/pattern-language";
+type State = {n:Default<number,0>;last?:Principal};
+const add = handler<{by:number},State>(({by},s,{issuer})=>{
+    if (by===13) throw new Error("Thirteen is not allowed.");
+    s.n=s.n+by;
+    s.last=issuer;
+});
+const reset = handler<RequiresOwner<{}>,State>((_,s)=>{s.n=100;});
+export const Board = pattern((s:PatternState<State>)=>({
+    n:s.n,last:s.last,add:add(s),reset:reset(s),[UI]:<p>{s.n}</p>
+}));
+"#;
+
+const VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;add:Verb<{by:number}>;reset:Verb<{}>}>;
+type State = {board?:Board; saved:Default<number,5>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const addOne = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:1});
+});
+const addTyped = handler<{by:number},State>(({by},{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by});
+});
+const addSame = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:board.n});
+});
+const addSaved = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.add({by:s.saved});
+});
+const addTwice = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:1});
+    board.add({by:1});
+});
+const addAndSave = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.add({by:1});
+    s.saved=6;
+});
+const reset = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.reset({});
+});
+export const View = pattern((s:PatternState<State>)=>{
+    const {board}=s;
+    return {
+        connect:connect(s), addOne:addOne(s), addTyped:addTyped(s), addSame:addSame(s),
+        addSaved:addSaved(s), addTwice:addTwice(s), addAndSave:addAndSave(s),
+        reset:reset(s), seen:board?.n, saved:s.saved,
+        [UI]:<div>
+            <button onClick={addOne(s)}>Handler</button>
+            {board!==undefined && <button onClick={()=>board.add({by:1})}>Direct</button>}
+        </div>
+    };
+});
+"#;
+
+/// The same button, with a value stored in the space of the view.
+const SAVED_VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;add:Verb<{by:number}>}>;
+type State = {board?:Board; saved:Default<number,5>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+export const View = pattern((s:PatternState<State>)=>{
+    const {board}=s;
+    return {
+        connect:connect(s),
+        [UI]:<div>
+            {board!==undefined && <button onClick={()=>board.add({by:s.saved})}>Direct</button>}
+        </div>
+    };
+});
+"#;
+
+const HOME: &str = r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Home = pattern((s:PatternState<{note:Default<string,"">}>)=>({
+    note:s.note,alias:"person"
+}));
+"#;
+
+/// A Home that names a board for the person's views.
+const NAMING_HOME: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;add:Verb<{by:number}>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+export const Home = pattern((s:PatternState<State>)=>({connect:connect(s),board:s.board}));
+"#;
+
+async fn installed(server: &Server, number: u8, source: &str) -> (Space, Space, PlanLock) {
+    let (frame, lock, space) = install_instance(
+        server,
+        number,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let instance = (space.0, instance.as_slice().try_into().unwrap());
+    (space, instance, lock)
+}
+
+async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
+    let describe = Describe {
+        request_id: 1,
+        space,
+        instance,
+    };
+    let bytes = describe.encode().unwrap();
+    Described::decode(&exchange(socket, bytes).await).unwrap()
+}
+
+fn export<'a>(description: &'a Described, name: &str) -> &'a Export {
+    let mut exports = description.exports.iter();
+    exports.find(|export| export.name == name).unwrap()
+}
+
+/// A board in space 10 and a view of it in space 11. Person 1 owns both, and
+/// person 2 writes in both.
+struct Spaces {
+    dir: tempfile::TempDir,
+    server: Option<Server>,
+    owner: Socket,
+    tab: Socket,
+    home: Space,
+    board: Space,
+    view: Space,
+    board_shape: Described,
+    view_shape: Described,
+    view_lock: PlanLock,
+    nonce: u8,
+}
+
+impl Spaces {
+    async fn new(source: &str) -> Self {
+        Self::with(BOARD, source).await
+    }
+
+    async fn with(board: &str, source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (home, board, _) = installed(&server, 10, board).await;
+        let (_, view, view_lock) = installed(&server, 11, source).await;
+        let mut owner = server.connect(1).await;
+        let mut tab = server.connect(2).await;
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&board.0),
+            hex::encode(board.1)
+        );
+        for socket in [&mut owner, &mut tab] {
+            assert!(matches!(
+                lookup_address(socket, address.clone()).await,
+                Resolved::Found { .. }
+            ));
+        }
+        let board_shape = described(&mut tab, board).await;
+        let view_shape = described(&mut tab, view).await;
+        let mut spaces = Self {
+            dir,
+            server: Some(server),
+            owner,
+            tab,
+            home,
+            board,
+            view,
+            board_shape,
+            view_shape,
+            view_lock,
+            nonce: 20,
+        };
+        let receiver = spaces.receiver();
+        let connected = spaces.verb("connect", [receiver]).await;
+        assert!(matches!(connected, Outcome::Receipt(_)), "{connected:?}");
+        spaces
+    }
+
+    fn receiver(&self) -> Argument {
+        Argument::ExternalInstance {
+            space: self.board.0,
+            instance: self.board.1,
+        }
+    }
+
+    fn next(&mut self) -> u8 {
+        self.nonce += 1;
+        self.nonce
+    }
+
+    fn event(
+        &mut self,
+        target: Space,
+        plan: PlanHash,
+        handler: u32,
+        arguments: BTreeMap<u32, Argument>,
+    ) -> EventMessage {
+        let arguments = encode_arguments(&arguments).unwrap();
+        let mut event = event(target, self.next(), SpaceVerbId::Leave, arguments, None);
+        event.plan = Some(plan.0);
+        event.handler = handler;
+        event
+    }
+
+    fn call(&mut self, on_board: bool, name: &str, arguments: Vec<Argument>) -> EventMessage {
+        let (target, shape) = if on_board {
+            (self.board, &self.board_shape)
+        } else {
+            (self.view, &self.view_shape)
+        };
+        let verb = export(shape, name);
+        let fields = match &verb.event {
+            Some(Type::Record(fields)) => fields.iter().map(|field| field.id).collect(),
+            _ => vec![],
+        };
+        assert_eq!(fields.len(), arguments.len(), "{verb:?}");
+        let arguments = fields.into_iter().zip(arguments).collect();
+        let (plan, handler) = (shape.plan_hash, verb.id);
+        self.event(target, plan, handler, arguments)
+    }
+
+    /// The event of an exported verb of the view.
+    fn exported<const N: usize>(&mut self, name: &str, arguments: [Argument; N]) -> EventMessage {
+        self.call(false, name, arguments.into())
+    }
+
+    async fn verb<const N: usize>(&mut self, name: &str, arguments: [Argument; N]) -> Outcome {
+        let event = self.exported(name, arguments);
+        reply(&mut self.tab, event).await
+    }
+
+    /// The event of a button that calls the board's `add` itself.
+    fn button(&mut self, by: f64) -> EventMessage {
+        let handlers = &self.view_lock.handlers.active;
+        let mut found = handlers
+            .iter()
+            .filter(|(name, _)| name.starts_with("interface:") && name.ends_with(".add"));
+        let (Some((_, &handler)), None) = (found.next(), found.next()) else {
+            panic!("{handlers:?}")
+        };
+        // A page names the board by the handle that the view shows it.
+        let (space, instance) = self.board;
+        let instance = Id::from_bytes(instance);
+        let board = ExternalInstance { space, instance }.handle();
+        let board = Argument::Handle(*board.as_bytes());
+        let arguments = [Argument::Number(Number::new(by)), board];
+        let arguments = (0..).zip(arguments).collect();
+        self.event(self.view, self.view_shape.plan_hash, handler, arguments)
+    }
+
+    /// A call of the board's own verb, without the view.
+    async fn direct(&mut self, name: &str, arguments: Vec<Argument>) -> Outcome {
+        let event = self.call(true, name, arguments);
+        reply(&mut self.tab, event).await
+    }
+
+    /// A page that shows the view to a person.
+    async fn page(&self, viewer: u8) -> Socket {
+        let url = format!("ws://{}/ws", self.server.as_ref().unwrap().addr);
+        let socket = socket::authenticate_url(url, viewer).await;
+        let view = self.view_lock.views.active["entry#View.[UI]"];
+        let (space, instance) = self.view;
+        socket::subscription(socket, space.to_vec(), instance.to_vec(), false, view)
+            .await
+            .0
+    }
+
+    async fn role(&mut self, role: Option<Role>) {
+        let nonce = self.next();
+        let revoke = SpaceVerb::Revoke(person(2));
+        commit(&mut self.owner, self.home, nonce, revoke).await;
+        if let Some(role) = role {
+            let nonce = self.next();
+            let grant = SpaceVerb::Grant(person(2), role);
+            commit(&mut self.owner, self.home, nonce, grant).await;
+        }
+    }
+
+    async fn board_shows(&mut self, view: &str, value: Value) {
+        let view = export(&self.board_shape, view).id;
+        let shown = rows(&mut self.owner, self.board, view, None).await;
+        assert_value(&shown, value);
+    }
+
+    async fn count(&mut self, n: f64) {
+        self.board_shows("n", Value::Number(n.to_bits())).await;
+    }
+
+    /// Opens a stopped space's database.
+    fn database(&self, space: Space) -> rusqlite::Connection {
+        let data = sharded_path(&self.dir.path().join("directory/data"), space.0);
+        rusqlite::Connection::open(data.join("space.sqlite")).unwrap()
+    }
+
+    /// Stops the server, changes its files, and starts it again.
+    async fn restart(&mut self, change: impl FnOnce(&Self)) {
+        self.stop().await;
+        change(self);
+        let server = Server::start(self.dir.path(), 99).await;
+        self.owner = server.connect(1).await;
+        self.tab = server.connect(2).await;
+        self.server = Some(server);
+    }
+
+    async fn stop(&mut self) {
+        self.server.take().unwrap().stop().await;
+    }
+}
+
+async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
+    // A call can still hold the other space for a moment. The server says when
+    // to send the event again.
+    loop {
+        let frame = invoke(socket, event.clone()).await;
+        let reply = frame.replies.into_iter().next();
+        let outcome = reply.map_or_else(|| frame.outcomes[0].kind.clone(), |r| r.kind);
+        let Outcome::Busy { retry_after_ms } = outcome else {
+            return outcome;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    }
+}
+
+/// The class of a refusal, or `None` for a call that committed.
+fn refused(outcome: &Outcome) -> Option<ReasonClass> {
+    match outcome {
+        Outcome::Refused { reason } | Outcome::Rejected { reason } => Some(reason.class()),
+        Outcome::Committed { .. } => None,
+        Outcome::Receipt(receipt) => match &receipt.disposition {
+            Disposition::Committed { .. } => None,
+            Disposition::Refused { reason } => Some(reason.class()),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_view_calls_a_board_in_another_space() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(
+        refused(&called),
+        None,
+        "a handler on a row session: {called:?}"
+    );
+    spaces.count(1.0).await;
+
+    let mut page = spaces.page(2).await;
+    let press = spaces.exported("addOne", []);
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "a handler on a page: {called:?}");
+    spaces.count(2.0).await;
+
+    let press = spaces.button(3.0);
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "a button: {called:?}");
+    spaces.count(5.0).await;
+    let person = Text::from(did(&id(2)).as_str());
+    let issuer = Value::Opaque(person.index_key().to_vec());
+    spaces.board_shows("last", issuer).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_carries_typed_input_and_the_boards_own_data() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let by = Argument::Number(Number::new(4.0));
+    let called = spaces.verb("addTyped", [by]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(4.0).await;
+    let called = spaces.verb("addSame", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(8.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_needs_the_persons_own_access_to_the_board() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let mut page = spaces.page(2).await;
+    for role in [Some(Role::Reader), None] {
+        spaces.role(role).await;
+        let direct = refused(
+            &spaces
+                .direct("add", vec![Argument::Number(Number::new(1.0))])
+                .await,
+        );
+        assert!(direct.is_some(), "{role:?} may not call the board");
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), direct, "{role:?} calls with a handler");
+        let press = spaces.button(1.0);
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), direct, "{role:?} calls with a button");
+        spaces.count(0.0).await;
+    }
+    spaces.role(Some(Role::Writer)).await;
+    let direct = refused(&spaces.direct("reset", vec![]).await);
+    assert_eq!(direct, Some(ReasonClass::Policy));
+    assert_eq!(refused(&spaces.verb("reset", []).await), direct);
+    spaces.count(0.0).await;
+    spaces.role(Some(Role::Owner)).await;
+    assert_eq!(refused(&spaces.verb("reset", []).await), None);
+    spaces.count(100.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_reads_the_home_of_the_caller() {
+    let alias = r#"last?:Principal;alias?:Wish<string,"home","alias">}"#;
+    let board = BOARD
+        .replace("type Principal,", "type Principal,type Wish,")
+        .replace("last?:Principal}", alias)
+        .replace("by===13", "s.alias===undefined");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+
+    let server = spaces.server.as_ref().unwrap();
+    let modules = [("main.tsx", HOME)];
+    install_instance(
+        server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    // No request has loaded the Home when the call arrives.
+    spaces.restart(|_| ()).await;
+    let event = spaces.exported("addOne", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_view_calls_a_board_that_the_persons_home_names() {
+    let view = SAVED_VIEW
+        .replace("type Default,", "type Default,type Wish,")
+        .replace(
+            "board?:Board;",
+            r#"board?:Board; wished?:Wish<Board,"home","board">;"#,
+        )
+        .replace("const {board}=s;", "const board=s.wished;")
+        .replace("{by:s.saved}", "{by:1}")
+        .replace(
+            "export const View",
+            r#"const addOne = handler<void,State>((_,{wished})=>{
+                if (wished===undefined) throw new Error("Not connected.");
+                wished.add({by:1});
+            });
+            export const View"#,
+        )
+        .replace(
+            "connect:connect(s),",
+            "connect:connect(s),addOne:addOne(s),",
+        );
+    let mut spaces = Spaces::new(&view).await;
+    let server = spaces.server.as_ref().unwrap();
+    let modules = [("main.tsx", NAMING_HOME)];
+    let (frame, _, home) = install_instance(
+        server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home = (home.0, instance.as_slice().try_into().unwrap());
+    let shape = described(&mut spaces.owner, home).await;
+    let connect = export(&shape, "connect");
+    let Some(Type::Record(fields)) = &connect.event else {
+        panic!("{connect:?}")
+    };
+    let arguments = [(fields[0].id, spaces.receiver())].into();
+    let event = spaces.event(home, shape.plan_hash, connect.id, arguments);
+    let connected = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&connected), None, "{connected:?}");
+
+    let event = spaces.exported("addOne", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "a handler: {called:?}");
+    let mut page = spaces.page(1).await;
+    let press = spaces.exported("addOne", []);
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "a handler on a page: {called:?}");
+    let press = spaces.button(1.0);
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "a button: {called:?}");
+    spaces.count(3.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_refusal_by_the_board_reaches_the_caller_without_its_text() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let by = Argument::Number(Number::new(13.0));
+    let called = spaces.verb("addTyped", [by]).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+    assert!(!format!("{called:?}").contains("Thirteen"), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_does_not_carry_data_stored_beside_the_view() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let called = spaces.verb("addSaved", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.stop().await;
+
+    // Two buttons that send the same event, one from a constant.
+    let constant = SAVED_VIEW.replace("{by:s.saved}", "{by:5}");
+    let saved = Some(ReasonClass::Policy);
+    for (source, refusal, count) in [(constant.as_str(), None, 5.0), (SAVED_VIEW, saved, 0.0)] {
+        let mut spaces = Spaces::new(source).await;
+        let mut page = spaces.page(2).await;
+        let press = spaces.button(5.0);
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), refusal, "{called:?}");
+        spaces.count(count).await;
+        spaces.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_does_not_show_that_the_person_wrote_its_values() {
+    let board = BOARD
+        .replace(
+            "type Principal,",
+            "type Principal,type AuthoredByCurrentUser,",
+        )
+        .replace(
+            "n:Default<number,0>",
+            "n:AuthoredByCurrentUser<Default<number,0>>",
+        )
+        .replace("s.n=s.n+by", "s.n=by")
+        .replace("s.n=100", "s.last=undefined");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let by = || Argument::Number(Number::new(2.0));
+    // The view could have chosen the value, so its board cannot rely on it.
+    let called = spaces.verb("addTyped", [by()]).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.count(0.0).await;
+    let direct = spaces.direct("add", vec![by()]).await;
+    assert_eq!(refused(&direct), None, "{direct:?}");
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_handler_that_calls_another_space_does_nothing_else() {
+    let mut spaces = Spaces::new(VIEW).await;
+    for name in ["addTwice", "addAndSave"] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    }
+    spaces.count(0.0).await;
+    let saved = export(&spaces.view_shape, "saved").id;
+    let shown = rows(&mut spaces.owner, spaces.view, saved, None).await;
+    assert_value(&shown, Value::Number(5f64.to_bits()));
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_into_a_deleted_space_is_refused() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let nonce = spaces.next();
+    let delete = SpaceVerb::Delete(spaces.home.0);
+    commit(&mut spaces.owner, spaces.home, nonce, delete).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_repeated_call_runs_once() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let event = spaces.exported("addOne", []);
+    let first = reply(&mut spaces.tab, event.clone()).await;
+    assert_eq!(refused(&first), None, "{first:?}");
+    assert_eq!(reply(&mut spaces.tab, event.clone()).await, first);
+    spaces.restart(|_| ()).await;
+    assert_eq!(reply(&mut spaces.tab, event).await, first);
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// Asks what became of an event.
+async fn settled(spaces: &mut Spaces, event: &EventMessage) -> SettledState {
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: spaces.view.0,
+        target: event.outcome_target().unwrap(),
+        client_event_id: event.client_event_id.as_slice().try_into().unwrap(),
+    };
+    let query = query.encode().unwrap();
+    Settled::decode(&exchange(&mut spaces.tab, query).await)
+        .unwrap()
+        .state
+}
+
+/// Sends an event whose outcome does not arrive before the server stops.
+async fn send(spaces: &mut Spaces, event: &EventMessage) {
+    let bytes = ClientMessage::Event(event.clone()).encode().unwrap();
+    spaces
+        .tab
+        .send(Message::Binary(bytes.into()))
+        .await
+        .unwrap();
+}
+
+/// Makes a table of a stopped space refuse a change, as a failing disk would.
+fn interrupt(database: &rusqlite::Connection, change: &str) {
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER interrupted BEFORE {change}
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+        ))
+        .unwrap();
+}
+
+fn repair(database: &rusqlite::Connection) {
+    database.execute_batch("DROP TRIGGER interrupted").unwrap();
+}
+
+#[tokio::test]
+async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    let repaired = |s: &Spaces| repair(&s.database(s.board));
+    spaces.restart(repaired).await;
+    let called = reply(&mut spaces.tab, event.clone()).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let state = settled(&mut spaces, &event).await;
+    assert!(matches!(state, SettledState::Found(_)), "{state:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_runs_once_when_recording_its_outcome_fails() {
+    let mut spaces = Spaces::new(VIEW).await;
+    assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+    let broken = |s: &Spaces| interrupt(&s.database(s.view), "DELETE ON outgoing_calls");
+    spaces.restart(broken).await;
+    let count = export(&spaces.board_shape, "n").id;
+    let mut watcher = spaces.server.as_ref().unwrap().connect(1).await;
+    subscribe(&mut watcher, spaces.board, count).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    receive(&mut watcher).await;
+    spaces.count(2.0).await;
+    let repaired = |s: &Spaces| repair(&s.database(s.view));
+    spaces.restart(repaired).await;
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_waiting_call_needs_access_when_it_runs() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    let revoked = |s: &Spaces| {
+        repair(&s.database(s.board));
+        let data = sharded_path(&s.dir.path().join("directory/data"), s.board.0);
+        let mut store =
+            commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+        store.set_member(person(2), None).unwrap();
+    };
+    spaces.restart(revoked).await;
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}

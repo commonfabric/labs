@@ -13,6 +13,8 @@ use crate::{
 mod read;
 #[cfg(not(target_arch = "wasm32"))]
 pub use read::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod supply;
 
 /// Resolves DATA-34 once. A strict export can satisfy an optional reader.
 pub fn bind(reader: &Shape, source: &Shape) -> Result<FieldMap, Refusal> {

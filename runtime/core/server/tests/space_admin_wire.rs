@@ -5891,6 +5891,9 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/cross_space_verbs.rs"]
+mod cross_space_verbs;
+
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 

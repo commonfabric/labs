@@ -184,7 +184,7 @@ impl Live {
     fn park(self) -> HostResult<bool> {
         // A deployment can reopen a space with its connectors disabled.
         // Keep the recovery mark until an enabled dispatcher has settled it.
-        let dirty = self.application.pending
+        let dirty = self.application.undelivered()
             || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
@@ -321,7 +321,7 @@ impl SpaceSlot {
         if let Some(live) = &mut self.live
             && self.last_activity.elapsed() >= idle_after
             && self.delivering.is_none()
-            && !live.application.pending
+            && !live.application.undelivered()
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
@@ -895,6 +895,8 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// The deliveries of calls between spaces that have not finished.
+    pub(super) calling: Mutex<BTreeMap<super::calls::Pair, super::calls::Progress>>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1186,6 +1188,7 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            calling: Default::default(),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1357,7 +1360,7 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
-                let pending = live.application.pending;
+                let pending = live.application.undelivered();
                 let dirty = live.park()?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
@@ -1546,6 +1549,7 @@ impl SpaceSlot {
                     .is_empty();
             store = dispatcher.into_store();
         }
+        application.restore_calls(&mut reader)?;
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         if core.space_id() != id {
@@ -2008,7 +2012,7 @@ impl Shared {
                     return Ok(());
                 }
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
-                Err(reason) => return Err(format!("Home writer: {reason}").into()),
+                Err(reason) => return Err(reason.into()),
             };
             turn.slot.discover(self, id)?;
             if turn.slot.home(id) {
@@ -2308,6 +2312,7 @@ impl Shared {
         match self.recover_fenced(&mut turn) {
             Ok(deliver) => {
                 turn.slot.faults.reopened(&id);
+                self.resume_calls(id);
                 if deliver {
                     self.deliver(turn);
                 }
@@ -2332,7 +2337,7 @@ impl Shared {
         let Some(live) = &turn.slot.live else {
             return Ok(false);
         };
-        let pending = live.application.pending;
+        let pending = live.application.undelivered();
         // A failure between a commit and its publication left the space's
         // consumers on the earlier cut, which opening the space has replaced.
         if let Some(cut) = published {

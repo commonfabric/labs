@@ -844,8 +844,9 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
-/// Selects the authenticated engine writer for reviewed actions and row
-/// verbs. A mounted browser uses its handler namespace for ordinary input.
+/// Selects the authenticated engine writer for reviewed actions, row verbs
+/// and calls into another space. A mounted browser uses its handler namespace
+/// for ordinary input.
 pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
@@ -922,7 +923,8 @@ pub(super) fn invocation(
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
-        || installed.plan.interface.opened_handlers.contains(&handler))
+        || installed.plan.interface.opened_handlers.contains(&handler)
+        || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
 }
 

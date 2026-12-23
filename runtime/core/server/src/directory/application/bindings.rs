@@ -217,7 +217,7 @@ pub(super) fn local_rows(
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(crate) type Controls = BTreeMap<FieldUse, views::Field>;
-type State = Arc<Mutex<Controls>>;
+pub(super) type State = Arc<Mutex<Controls>>;
 
 pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)

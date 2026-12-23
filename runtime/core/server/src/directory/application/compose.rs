@@ -490,7 +490,10 @@ impl Live {
         Some(turn)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
+    pub(super) fn acquire_source(
+        &self,
+        space: Space,
+    ) -> Option<(super::super::create::Turn, bool)> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -1773,6 +1776,12 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// A call into another space, which is the event's only change.
+    pub call: Option<super::event::calls::Outgoing>,
+    /// The call whose outcome this event's batch records.
+    pub settles: Option<super::event::calls::Settled>,
+    /// Whether the event is a call from another space.
+    pub received: bool,
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
@@ -1805,6 +1814,7 @@ impl Effects {
             && self.edits == other.edits
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.call == other.call
             && destination(self) == destination(other)
     }
 

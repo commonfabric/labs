@@ -341,6 +341,65 @@ notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
+## Call an instance in another space
+
+A view can show a board from another space and call its verbs. Declare the
+board as an `InstanceRef` with the exports and verbs you use, and call a verb
+as in one space:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+type Board = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type State = { board?: Board };
+
+const addTwo = handler<void, State>((_, { board }) => {
+  if (board === undefined) throw new Error("Choose a board first.");
+  board.add({ by: 2 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const { board } = s;
+  return {
+    [UI]: (
+      <div>
+        <button type="button" onClick={addTwo(s)}>Add two</button>
+        {board !== undefined && (
+          <button type="button" onClick={() => board.add({ by: 1 })}>
+            Add one
+          </button>
+        )}
+      </div>
+    ),
+  };
+});
+```
+
+The person who presses needs their own access to the board. The board's space
+checks it as for a call made there. If it refuses, the person sees the kind of
+refusal. The text of an error thrown by the board stays in its space, so check
+what you can in your own view.
+
+A call carries what the person did. Its argument can use constants, text the
+person typed and, if the reference is optional as above, the board's own
+exports. The server refuses a call as `policy` if its argument, or a condition
+in its handler, uses data saved beside your view. That includes whether another
+reference is set. The condition that shows a button does not count. A handler
+that calls another space makes that one call and can change `PerSession`
+state, such as clearing a draft. It writes nothing else.
+
+[XSPACE-66 to XSPACE-69](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+list what is refused, including verbs that need a reviewed gesture and spaces
+on another server.
+
 ## Show a pending action
 
 A browser may have enough information to show a proposed value even when a

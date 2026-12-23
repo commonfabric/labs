@@ -1,0 +1,244 @@
+//! What a pattern's own source lets a call into another space carry.
+#![cfg(not(target_arch = "wasm32"))]
+
+use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_exec::across::supply::{Carried, carried};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_verify::InstalledPlan;
+
+const DECLARATIONS: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
+    type PerSession,type Wish,isRefused,isUnavailable,UI} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;title:string;add:Verb<{by:number}>;post:Verb<{text:string}>}>;
+type State = {
+    board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
+    note:Default<string,"">; items:Default<number[],[]>;
+    draft:PerSession<Default<string,"">>;
+};
+"#;
+
+/// Compiles a view with the given handlers and markup, and returns what its
+/// only handler that calls another instance can carry.
+fn call(handlers: &str, markup: &str) -> Carried {
+    call_with("", handlers, markup)
+}
+
+/// The same with more fields in the view's state.
+fn call_with(state: &str, handlers: &str, markup: &str) -> Carried {
+    let declarations = DECLARATIONS.replace("board?:Board;", &format!("board?:Board; {state}"));
+    let source = format!(
+        "{declarations}{handlers}
+export const View = pattern((s:PatternState<State>)=>{{
+    const {{board,other}}=s;
+    return {{[UI]:<div>{markup}</div>}};
+}});"
+    );
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let installed =
+        InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
+    let plan = installed.verified().executable();
+    let callers: Vec<_> = plan
+        .handlers
+        .iter()
+        .filter(|(_, def)| {
+            let sends = &def.effects.sends;
+            sends
+                .iter()
+                .any(|s| matches!(s, EventTarget::Member { .. }))
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    let [caller] = callers.as_slice() else {
+        panic!("expected one calling handler, found {callers:?}")
+    };
+    carried(plan, *caller)
+}
+
+fn button(argument: &str) -> Carried {
+    call(
+        "",
+        &format!("{{board!==undefined && <button onClick={{()=>board.{argument}}}>Go</button>}}"),
+    )
+}
+
+/// A handler on a button, with the statement that makes the call.
+fn handler(statement: &str) -> Carried {
+    call(
+        &format!(
+            r#"const go = handler<void,State>((_,s)=>{{
+                if (s.board===undefined) throw new Error("Not connected.");
+                {statement}
+            }});"#
+        ),
+        "<button onClick={go(s)}>Go</button>",
+    )
+}
+
+const EDIT: &str = "const edit = handler<{value:string},State>(({value},s)=>{s.draft=value;});";
+const SEND: &str = r#"const send = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.post({text:s.draft});
+    s.draft="";
+});"#;
+
+#[test]
+fn a_button_carries_constants_and_the_called_instances_exports() {
+    assert_eq!(button("add({by:1})"), Carried::Nothing);
+    assert_eq!(button("add({by:board.n})"), Carried::Nothing);
+    assert_eq!(button("add({by:board.n+1})"), Carried::Nothing);
+}
+
+#[test]
+fn a_button_does_not_carry_stored_data() {
+    assert_eq!(button("add({by:s.saved})"), Carried::Saved);
+    assert_eq!(button("add({by:s.open?1:2})"), Carried::Saved);
+    assert_eq!(button("add({by:s.items.length})"), Carried::Saved);
+    assert_eq!(button("post({text:s.note})"), Carried::Saved);
+    assert_eq!(button("add({by:board.n+s.saved})"), Carried::Saved);
+}
+
+#[test]
+fn a_button_does_not_carry_the_exports_of_another_instance() {
+    assert_eq!(
+        call(
+            "",
+            "{board!==undefined && other!==undefined &&
+                <button onClick={()=>board.add({by:other.n})}>Go</button>}",
+        ),
+        Carried::Saved
+    );
+}
+
+#[test]
+fn a_condition_that_only_shows_the_button_is_not_carried() {
+    for condition in ["board!==undefined && s.open", "s.open && board!==undefined"] {
+        let markup =
+            format!("{{{condition} && <button onClick={{()=>board.add({{by:1}})}}>Go</button>}}");
+        assert_eq!(call("", &markup), Carried::Nothing, "{condition}");
+    }
+}
+
+#[test]
+fn one_button_with_stored_data_refuses_every_button_for_the_same_verb() {
+    assert_eq!(
+        call(
+            "",
+            "{board!==undefined && <button onClick={()=>board.add({by:1})}>One</button>}
+             {board!==undefined && <button onClick={()=>board.add({by:s.saved})}>Saved</button>}",
+        ),
+        Carried::Saved
+    );
+}
+
+#[test]
+fn a_handler_carries_constants_and_reports_exports() {
+    assert_eq!(handler("s.board.add({by:1});"), Carried::Nothing);
+    assert_eq!(handler("s.board.add({by:s.board.n});"), Carried::Exports);
+}
+
+#[test]
+fn a_handler_does_not_carry_stored_data() {
+    assert_eq!(handler("s.board.add({by:s.saved});"), Carried::Saved);
+    assert_eq!(handler("if (s.open) s.board.add({by:1});"), Carried::Saved);
+    assert_eq!(handler("s.board.post({text:s.note});"), Carried::Saved);
+}
+
+#[test]
+fn a_handler_does_not_carry_which_other_references_are_stored() {
+    for argument in [
+        "s.other===undefined?1:2",
+        "s.board===s.other?1:2",
+        "s.other!==undefined?s.other.n:1",
+    ] {
+        let statement = format!("s.board.add({{by:{argument}}});");
+        assert_eq!(handler(&statement), Carried::Saved, "{argument}");
+    }
+    assert_eq!(
+        handler("if (s.other===undefined) s.board.add({by:1});"),
+        Carried::Saved
+    );
+    let replaced = "const main=s.board; if (s.other!==undefined) s.other=main; main.add({by:1});";
+    assert_eq!(handler(replaced), Carried::Saved);
+}
+
+#[test]
+fn an_event_does_not_carry_which_references_are_stored() {
+    let go = r#"const go = handler<{other?:Board},State>((e,s)=>{
+        if (s.board===undefined) throw new Error("Not connected.");
+        s.board.add({by:e.other===undefined?1:2});
+    });"#;
+    let markup = "<button onClick={()=>go(s)({other})}>Go</button>";
+    assert_eq!(call(go, markup), Carried::Saved);
+}
+
+#[test]
+fn a_handler_does_not_carry_required_state() {
+    let go = |argument: &str| {
+        let go =
+            format!("const go = handler<void,State>((_,s)=>{{s.main.add({{by:{argument}}});}});");
+        let state = "main:Board; second:Board; size:number; home:Wish<number,'space','size'>;";
+        call_with(state, &go, "<button onClick={go(s)}>Go</button>")
+    };
+    assert_eq!(go("1"), Carried::Nothing);
+    for argument in [
+        "s.second.n",
+        "s.main.n",
+        "s.size",
+        "isUnavailable(s.home)?1:s.home",
+        "isRefused(s.home)?1:2",
+    ] {
+        assert_eq!(go(argument), Carried::Saved, "{argument}");
+    }
+}
+
+#[test]
+fn a_draft_does_not_carry_which_references_are_stored() {
+    let mark = r#"const mark = handler<void,State>((_,s)=>{
+        s.draft=s.other===undefined?"":"set";
+    });"#;
+    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+        <button onClick={mark(s)}>Mark</button>
+        <button onClick={send(s)}>Send</button>";
+    assert_eq!(call(&format!("{EDIT}{SEND}{mark}"), markup), Carried::Saved);
+}
+
+#[test]
+fn a_typed_draft_is_supplied() {
+    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+        <button onClick={send(s)}>Send</button>";
+    assert_eq!(call(&format!("{EDIT}{SEND}"), markup), Carried::Nothing);
+}
+
+#[test]
+fn a_draft_that_can_hold_stored_data_is_not_supplied() {
+    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.note;});";
+    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+        <button onClick={copy(s)}>Copy</button>
+        <button onClick={send(s)}>Send</button>";
+    assert_eq!(
+        call(&format!("{EDIT}{SEND}{copy}"), markup),
+        Carried::Saved,
+        "another handler copies stored data into the draft"
+    );
+    let markup = "<cf-input value={s.note} oncf-input={edit(s)}/>
+        <button onClick={send(s)}>Send</button>";
+    assert_eq!(
+        call(&format!("{EDIT}{SEND}"), markup),
+        Carried::Saved,
+        "the control starts with stored data"
+    );
+}

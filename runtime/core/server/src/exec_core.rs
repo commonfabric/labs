@@ -4136,10 +4136,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         Box::new(move |actor, event| {
             let input = prepare(actor, event)?;
             if let Some(key) = Retry::from_message(actor.principal, event) {
-                pending
-                    .lock()
-                    .expect("outcome admissions")
-                    .insert(key, actor.id);
+                pending.lock().expect("outcome admissions").insert(key);
             }
             Ok(input)
         })
@@ -4524,7 +4521,7 @@ pub struct OutcomePolicy {
 
 /// Each worker shares its pending keys with readers on all attached sessions.
 /// The writer removes the key after sync, before releasing the reply.
-type Admissions = Arc<std::sync::Mutex<BTreeMap<Retry, SessionId>>>;
+type Admissions = Arc<std::sync::Mutex<BTreeSet<Retry>>>;
 
 /// The writer closes the shared reader before parking, even when sockets
 /// still hold a handle during shutdown.
@@ -4605,6 +4602,28 @@ impl Receipts {
         store.read(|s| Ok(self.query_snapshot(s, key, authority)))?
     }
 
+    /// Reports the event as admitted until [`Self::settled`] or a restart.
+    pub(crate) fn wait(&self, key: Retry) {
+        self.pending.lock().expect("outcome admissions").insert(key);
+    }
+
+    pub(crate) fn settled(&self, key: &Retry) {
+        self.pending.lock().expect("outcome admissions").remove(key);
+    }
+
+    /// Finds an event's receipt for the host, before any delivery check.
+    pub(crate) fn recorded(
+        &mut self,
+        store: &Store,
+        key: Retry,
+    ) -> HostResult<Option<call::Outcome>> {
+        let event = store.read(|s| Ok(self.index.lookup(s, self.generation, key)))??;
+        Ok(match event.map(|event| event.outcome) {
+            Some(EventOutcome::Invocation { receipt, .. }) => Some(*receipt),
+            _ => None,
+        })
+    }
+
     /// Shares live authority and admissions with an independent history cursor.
     pub(crate) fn for_reader(&self) -> Self {
         Self {
@@ -4629,7 +4648,7 @@ impl Receipts {
             .pending
             .lock()
             .expect("outcome admissions")
-            .contains_key(&key);
+            .contains(&key);
         if let Some(event) = self.index.lookup(s, self.generation, key)? {
             let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
                 return Err(binding::Error::Format("Missing invocation receipt").into());
@@ -4656,7 +4675,7 @@ impl Receipts {
             .pending
             .lock()
             .expect("outcome admissions")
-            .contains_key(&key)
+            .contains(&key)
             || self.index.lookup(s, self.generation, key)?.is_some()
         {
             return Ok(None);
@@ -4703,7 +4722,7 @@ impl Receipts {
         check_delivery(
             s,
             &self.roles,
-            authority,
+            (authority.access_principal(), Some(authority)),
             *instance,
             target,
             &self.policies,
@@ -4728,7 +4747,7 @@ impl Receipts {
                 Ok(check_delivery(
                     s,
                     &self.roles,
-                    authority,
+                    (authority.access_principal(), Some(authority)),
                     instance,
                     target,
                     &self.policies,
@@ -4753,12 +4772,37 @@ impl Receipts {
                 Ok(check_delivery(
                     s,
                     &self.roles,
-                    authority,
+                    (authority.access_principal(), Some(authority)),
                     instance,
                     target,
                     &self.policies,
                     receipt,
                     assets,
+                ))
+            })?
+            .map(|_| ())
+    }
+
+    /// Filters a receipt for a person whose event ran without their session.
+    pub(crate) fn deliver_to(
+        &self,
+        store: &Store,
+        actor: PrincipalId,
+        instance: [u8; 32],
+        target: [u8; 32],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        store
+            .read(|s| {
+                Ok(check_delivery(
+                    s,
+                    &self.roles,
+                    (actor, None),
+                    instance,
+                    target,
+                    &self.policies,
+                    receipt,
+                    None,
                 ))
             })?
             .map(|_| ())
@@ -4937,7 +4981,7 @@ impl RowAccess<'_> {
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
-    authority: &crate::lifecycle::chain::Verified,
+    (actor, authority): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
     instance: [u8; 32],
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
@@ -4945,7 +4989,6 @@ fn check_delivery(
     assets: Option<&crate::http::RetainedPlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
-    let actor = authority.access_principal();
     let mut labels = LabelStore::load(snapshot)?;
     let now = crate::lifecycle::now() / 1000;
     // A branch lookup can wait for the writer after this snapshot closes.
@@ -4989,9 +5032,11 @@ fn check_delivery(
             }
         }
         viewer.allows(label)
-            && authority.admits_label(&Label {
-                confidentiality: label.confidentiality().to_vec(),
-                integrity: label.integrity().to_vec(),
+            && authority.is_none_or(|authority| {
+                authority.admits_label(&Label {
+                    confidentiality: label.confidentiality().to_vec(),
+                    integrity: label.integrity().to_vec(),
+                })
             })
     };
     let permits = |part: Observation| {
@@ -5048,11 +5093,13 @@ fn check_delivery(
     let show_detail = permits(requirements.detail)
         && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
             allows(&shape)
-                || (authority.admits_label(&label)
-                    && authority.admits_read_label(&label)
-                    && authority.read_home().is_some_and(|person| {
-                        crate::describe::clearance(person, &labels).allows(&shape)
-                    }))
+                || authority.is_some_and(|authority| {
+                    authority.admits_label(&label)
+                        && authority.admits_read_label(&label)
+                        && authority.read_home().is_some_and(|person| {
+                            crate::describe::clearance(person, &labels).allows(&shape)
+                        })
+                })
         });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
         for key in snapshot.relations() {
@@ -5078,7 +5125,7 @@ fn check_delivery(
             let access = RowAccess {
                 actor,
                 role: viewer_role,
-                authority: Some(authority),
+                authority,
             };
             return Ok(access
                 .effective(snapshot, &mut labels, key, &row, &plan, None)
@@ -5116,7 +5163,9 @@ fn check_delivery(
         }
         _ => {}
     }
-    authority.bind_observation(receipt, label);
+    if let Some(authority) = authority {
+        authority.bind_observation(receipt, label);
+    }
     Ok(now..=through.get())
 }
 

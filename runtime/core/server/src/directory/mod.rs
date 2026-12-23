@@ -319,6 +319,7 @@ fn compact(schedule: &mut ParkSchedule) {
 
 pub(crate) mod application;
 pub use application::Child;
+mod calls;
 pub mod catalog;
 pub mod catchup;
 #[path = "../config.rs"]

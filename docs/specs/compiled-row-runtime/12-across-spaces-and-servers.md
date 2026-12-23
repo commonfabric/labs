@@ -318,10 +318,54 @@ over authenticated peer connections as follows:
   space, the source generation (STORE-70), the source position, and an
   ordinal, so a redelivery within the same generation returns the recorded
   outcome while a space restored to a higher generation delivers a fresh
-  action. The source records the outcome when it arrives.
+  action. A call that already waits when its space is restored keeps the
+  generation it was recorded in, so it is still the same action. The source
+  records the outcome when it arrives.
 - **XSPACE-11.** A rule for who may write is implemented once, in the
   kernel, and every path calls it. What an empty list of writers means is
   stated by the specification and not by a caller.
+- **XSPACE-66.** A handler or a control calls a verb of an instance in
+  another space as it calls one in its own space. The view holds a
+  reference to the instance and an interface that names the verb. The call
+  is the only thing the event stages, apart from changes to the person's own
+  session state: no write, effect, or second call goes with it.
+  1. The event passes the checks of the calling space. Its record holds the
+     call and no outcome, so the client sees the event as admitted (CALL-18).
+  2. The called space finds the verb through the caller's interface, as a
+     reference in one space does, and checks the acting person's current role
+     and access. The person who made the pattern gives the call no authority.
+  3. The calling space records the outcome in the batch that removes the
+     call, and answers the sessions that wait for it.
+- **XSPACE-67.** A call carries what the person did and nothing that is
+  stored beside the view. Its argument can hold constants, text the person
+  typed, their identity, the event's time, and values that the called
+  instance itself exports to the view through an optional reference. A call is
+  refused as `policy` if its argument, or a condition in its handler, can
+  depend on other data of the calling space. Whether a second reference is
+  set, and which instance it names, is such data. The runtime decides this
+  from the plan, so the refusal does not depend on the data. A button's own
+  visibility is not such a condition. Confidentiality does not cross with a
+  call, because the checks above have admitted it. Integrity crosses with
+  each field (XSPACE-42), with two exceptions: a certificate that the
+  caller's plan issued, and the evidence that the person wrote the value,
+  because the view can have chosen it.
+- **XSPACE-68.** The called space learns who acted, with which session key,
+  when, which verb, and the argument. Its retry key is a digest that includes
+  a random value, so it does not name the calling space or its position. The
+  caller learns whether the call committed, or the class of the refusal. The
+  called space's refusal text stays there. The called space keeps its retry
+  record for the retry window (STORE-17) and refuses a call that arrives later
+  as `expired`. The class then says that the outcome is not known, because an
+  earlier delivery can have run.
+- **XSPACE-69.** These calls are refused with a class the person is shown: a
+  call from a rule, a response, a branch, a delegated session, or a replayed
+  event; an argument that holds a reference, a file, or reviewed text; a verb
+  that needs a reviewed gesture, or that calls another instance or reads its
+  exports; any verb of a pattern that declares an effect, of a system pattern,
+  or of an instance that an agent works on; and a space that this server does
+  not hold. A call waits without an outcome while the called space cannot run
+  it, or if that space leaves this server after the call is recorded. A person
+  can have 32 calls without an outcome in one space.
 
 ### Two commits
 
@@ -624,8 +668,10 @@ Label identifiers are local to a space
 - **T-XSPACE-6. One commit path.** A cross-space event is refused when the same
   write sent by a session in the target space would be refused. After a
   kill between the source's commit and delivery, the event is delivered
-  once and has one outcome. A cycle of rules between two spaces stops at
-  the hop bound with an outcome.
+  once and has one outcome. The same holds for a call that a person's button
+  makes, and for a failure in either space at each step. A call whose
+  argument or condition can hold data stored beside the view is refused. A
+  cycle of rules between two spaces stops at the hop bound with an outcome.
 - **T-XSPACE-7. Leases.** A lease request by a server for a principal other
   than the grant's grantee, for an export the grant does not name, and with
   a ceiling wider than the grant's, are each refused, and the reading server
