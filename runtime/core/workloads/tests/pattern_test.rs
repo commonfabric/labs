@@ -125,8 +125,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     on:s.on,
     [UI]: <div>
         {first(s.text)==="a" ? <i>a</i> : <i>b</i>}
-        <p style={s.shown}>c</p>
-        {first(s.text)==="a" ? <b>d</b> : <b>e</b>}
+        {s.on ? <p style={s.shown}>c</p> : <p>d</p>}
+        {first(s.text)==="a" ? <b>e</b> : <b>f</b>}
     </div>
 }));"#;
     let report = |shown: &str| {
