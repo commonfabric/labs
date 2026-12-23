@@ -529,15 +529,18 @@ impl Peer {
         }
     }
 
-    /// Returns the next image in which `name` waits for no other space. While
-    /// that space is busy, the stream can first send an image without the field.
+    /// The next image in which `name` is not [`Pending::Waiting`]. The stream
+    /// sends an image without the field while the space it comes from is busy.
     async fn settled(&mut self, name: &str) -> Image {
-        loop {
-            let image = self.image().await;
-            if image.pending.get(name) != Some(&Pending::Waiting) {
-                return image;
+        let settled = async {
+            loop {
+                let image = self.image().await;
+                if image.pending.get(name) != Some(&Pending::Waiting) {
+                    return image;
+                }
             }
-        }
+        };
+        timeout(LIMIT, settled).await.unwrap()
     }
 
     async fn watch<const N: usize>(&mut self, watch_id: u64, on: &Installed, of: [&str; N]) {
