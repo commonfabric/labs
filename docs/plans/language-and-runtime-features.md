@@ -285,7 +285,8 @@ gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
 these steps together, and CORE-17 does not allow a raise for a single change.
 Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
 Every step keeps code that only the server runs out of the browser build,
-measures what it adds, and states both sizes in its pull request.
+measures what it adds, and states the size before and after in its pull
+request.
 
 ## After the cutover
 

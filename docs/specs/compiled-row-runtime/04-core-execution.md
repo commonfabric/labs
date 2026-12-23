@@ -155,8 +155,8 @@ browser (D1). Both builds are held to one result for one input.
   WebAssembly or the total is over its limit. It fails when WebAssembly
   exceeds **655,360 gzip bytes** (`runtime/core/wasm-size-ceiling.txt`).
   That ceiling is an exception to the 250,000-byte limit, which stays the
-  target. The owner sets it for all planned work together (2026-12-22). A
-  ceiling is not raised to make a change pass.
+  target. The owner set it for the planned language and runtime steps
+  together (2026-12-22). A ceiling is not raised to make a change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
   from a pinned toolchain, and fails when the two differ in any byte.
   A deployment fixes the build it serves in one of three ways. It uses

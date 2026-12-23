@@ -1712,9 +1712,10 @@ run in a native application in place of a browser.
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
-  build's compressed size or its time to first entry exceeds its budget, or
-  when the JavaScript loaded before the first screen exceeds either ceiling.
-  It also fails when their combined gzip size exceeds the CLIENT-12 total.
+  build's compressed size exceeds the ceiling of CORE-17, when its time to
+  first entry exceeds its budget, or when the JavaScript loaded before the
+  first screen exceeds either ceiling. It warns when the WebAssembly build
+  exceeds its limit in CLIENT-12, or their combined gzip size the total.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
