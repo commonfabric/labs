@@ -14664,7 +14664,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             space.submit(shared, &mut turn, n, &sender, "add")?;
             let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), n.into());
+            assert_eq!(actors.len(), usize::from(n));
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
             assert!(actors.contains(&creator), "{n}");
             assert!(sent(&turn, true)?.is_empty(), "{n}");
