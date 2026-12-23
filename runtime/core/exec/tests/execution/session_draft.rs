@@ -128,7 +128,7 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
     }
 }
 
-/// CLIENT-49, CLIENT-52: the handler runs in the browser, either alone or
+/// CLIENT-48: the handler runs in the browser, either alone or
 /// before the server, and refuses the gesture there.
 #[test]
 fn a_handler_that_throws_in_the_browser_shows_its_message() {
