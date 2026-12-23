@@ -1,7 +1,6 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
-use commonfabric_core_ir::plan::FunctionType;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -156,9 +155,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Principal => "Principal".into(),
             TypeDef::Time => "Time".into(),
             TypeDef::Date => "Date".into(),
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null,
-            } => "null".into(),
+            TypeDef::Null => "null".into(),
             TypeDef::Opaque => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
@@ -291,9 +288,14 @@ impl<'a> Lower<'a, '_> {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
                 return Ok(f.union(ty, tag, v));
             }
-            // A guard can narrow an optional field to one scalar case.
+            // A guard can show that an optional field has one of the cases.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
-                && cases.values().any(|&payload| payload == value)
+                && (cases.values().any(|&payload| payload == value)
+                    || match self.plan.types[value.0 as usize] {
+                        TypeDef::Enum { .. } => true,
+                        TypeDef::Union { .. } => !self.variants.contains_key(&value),
+                        _ => false,
+                    })
             {
                 let present = self.present(f, v)?;
                 return self.convert_value(f, present, ty);
@@ -715,7 +717,27 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+    /// The name in a call `headers.get(name)`, which reads that field.
+    pub(super) fn header_name(&self, f: &Frame, call: &CallExpression) -> Option<String> {
+        let Ok(Ty::Method(owner, _)) = self.graph.operation(&f.file, call) else {
+            return None;
+        };
+        let name = call.arguments.first()?.as_expression()?;
+        match self.graph.checked(&f.file, name.span()) {
+            Ok(Ty::Literal(name)) if matches!(**owner, Ty::Headers(_)) && !call.optional => {
+                Some(String::from_utf16_lossy(&name.to_utf16()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the fields of an optional chain. `last` replaces the last name.
+    pub(super) fn chain(
+        &mut self,
+        f: &mut Frame,
+        m: &'a MemberExpression<'a>,
+        last: Option<&str>,
+    ) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
         if self.is_row(&value) {
@@ -725,6 +747,7 @@ impl<'a> Lower<'a, '_> {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
             // `?.` on a null gives undefined, as in JavaScript.
             if link.optional() && self.admits_null(value.ty) {
                 value = self.absent_if_null(f, value)?;
@@ -1256,6 +1279,7 @@ impl<'a> Lower<'a, '_> {
                 yes.trace = v.trace;
                 Ok(yes)
             }
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("unsupported truth value")),
         }
     }

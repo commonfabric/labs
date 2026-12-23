@@ -228,6 +228,49 @@ fn a_list_matches_a_column_that_holds_the_array() {
 }
 
 #[test]
+fn a_case_matches_the_case_with_the_same_tag() {
+    fn union(plan: &mut ExecutablePlan, cases: &[TypeId]) -> TypeId {
+        add(
+            plan,
+            TypeDef::Union {
+                cases: (0..).zip(cases.iter().copied()).collect(),
+            },
+        )
+    }
+    fn items(plan: &mut ExecutablePlan, cases: &[TypeId]) -> TypeId {
+        let element = union(plan, cases);
+        array(plan, element)
+    }
+    let mut reader = fixture();
+    let nothing = add(&mut reader, TypeDef::Null);
+    let title = named(&mut reader, &[("title", STRING)]);
+    let count = named(&mut reader, &[("count", NUMBER)]);
+    let texts = items(&mut reader, &[nothing, STRING]);
+    let records = items(&mut reader, &[nothing, title]);
+    let several = items(&mut reader, &[title, count]);
+
+    let mut provider = fixture();
+    let nothing = add(&mut provider, TypeDef::Null);
+    let title = named(&mut provider, &[("count", NUMBER), ("title", STRING)]);
+    let count = named(&mut provider, &[("count", NUMBER)]);
+    for (cases, [text, record]) in [
+        (vec![nothing, STRING], [true, false]),
+        (vec![nothing, title], [false, true]),
+        (vec![STRING, nothing], [false, false]),
+        (vec![nothing, STRING, NUMBER], [false, false]),
+        (vec![title, count], [false, false]),
+    ] {
+        let mut provider = provider.clone();
+        let supplied = items(&mut provider, &cases);
+        provide(&mut provider, "items", &[("items", field(supplied))]);
+        let found = [texts, records].map(|ty| resolve(&reader, ty, &provider).is_some());
+        assert_eq!(found, [text, record], "{cases:?}");
+        // Both cases fit, but nothing says which record belongs to which.
+        assert_eq!(resolve(&reader, several, &provider), None, "{cases:?}");
+    }
+}
+
+#[test]
 fn a_list_matches_the_rows_of_a_sequence() {
     let mut reader = fixture();
     let titles = named(&mut reader, &[("title", STRING)]);
@@ -312,6 +355,9 @@ fn a_list_needs_a_single_output_without_a_caller() {
 fn only_an_unchanged_value_is_a_direct_copy() {
     let copy = || Box::new(Translation::Copy);
     assert!(Translation::Array(copy()).direct());
+    let union = |case| Translation::Union([(0, Translation::Copy), (1, case)].into());
+    assert!(union(Translation::Copy).direct());
+    assert!(!union(Translation::Record(vec![])).direct());
     for changed in [
         Translation::Optional(copy()),
         Translation::OptionalColumn(copy()),

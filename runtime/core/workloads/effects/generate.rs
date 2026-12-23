@@ -2,7 +2,10 @@
 //! exposes this template through embed. DerivedRequests::demand supplies the
 //! evaluated ModelRequest bytes directly to the installed rule.
 
-use std::{fs, path::Path, process::Command};
+#[path = "../../exec/tests/support/compiler.rs"]
+mod compiler;
+
+use std::path::Path;
 
 use commonfabric_core_exec::{
     demand::Consumer,
@@ -27,40 +30,16 @@ pub fn input() -> Value {
     .unwrap()
 }
 
-fn plan(root: &Path) -> ExecutablePlan {
-    let source = root.join("title.ts");
-    fs::write(
-        &source,
+fn plan() -> ExecutablePlan {
+    let compiled = compiler::compile(
         r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
         interface Input { payload: PerSpace<string> }
         export const Title = pattern<Input, { waiting: boolean }>(s => {
             const r = embed({sink:"assistant",text:s.payload,freshness_interval_ms:60000});
             return {waiting:r.pending};
         });"#,
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            "commonfabric-core-compiler",
-            "--",
-            "--compile",
-        ])
-        .arg(source)
-        .arg("--out-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
     );
-    decode_executable(&fs::read(root.join("root.plan")).unwrap()).unwrap()
+    decode_executable(&compiled.plan_bytes).unwrap()
 }
 
 fn reader(session: u64) -> Demand {
@@ -98,7 +77,7 @@ impl Title {
 }
 
 pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec<String>) -> Value {
-    let plan = plan(root);
+    let plan = plan();
     let verified = verify_plan(&plan).unwrap();
     let site = Site::from_plan(
         &verified,

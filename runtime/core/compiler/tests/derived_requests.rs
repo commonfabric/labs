@@ -237,6 +237,133 @@ export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
     }
 }
 
+#[test]
+fn a_request_names_the_response_headers_it_reads() {
+    let page = |request: &str, read: &str| {
+        format!(
+            r#"import {{ pattern, fetch, fetchText }} from "@commonfabric/pattern-language";
+export const App = pattern<{{}}, {{ out: string }}>(() => {{
+    const page = {request};
+    return {{ out: {read} }};
+}});"#
+        )
+    };
+    let listed = r#"fetch({ url: "/", responseHeaders: ["Link", "ETag"] })"#;
+    let link = r#"page.result?.headers.get("Link") ?? """#;
+    accepted(&page(listed, link));
+    accepted(&page(
+        r#"fetch({ url: "/" })"#,
+        r#"page.result?.text ?? """#,
+    ));
+    accepted(&page(
+        listed,
+        r#"page.result === undefined ? "" : page.result.headers.get("Link") ?? """#,
+    ));
+    accepted(&page(listed, r#"page.result?.headers?.get("Link") ?? """#));
+    accepted(&page(
+        r#"fetch({ url: "/", responseHeaders: [] })"#,
+        "page.error ?? \"\"",
+    ));
+    accepted(
+        &page(listed, link)
+            .replace("\n    return", "\n    const NAME = \"Link\";\n    return")
+            .replace("get(\"Link\")", "get(NAME)"),
+    );
+    for (request, read, message) in [
+        (
+            listed,
+            "page.result?.text.trim() ?? \"\"",
+            "narrow the receiver before reading this field",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a b"] })"#,
+            "page.error ?? \"\"",
+            "`a b`. This is not the name of a header",
+        ),
+        (
+            listed,
+            r#"page.result?.headers.get("link") ?? """#,
+            r#"lists "ETag", "Link""#,
+        ),
+        (r#"fetch({ url: "/" })"#, link, "This request lists none"),
+        (
+            listed,
+            r#"page.result?.headers.get?.("Link") ?? """#,
+            "unsupported optional call",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Set-Cookie"] })"#,
+            "page.error ?? \"\"",
+            "Cookies and authentication headers stay with the server",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Link", "link"] })"#,
+            "page.error ?? \"\"",
+            "`link` is listed twice",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a" + "b"] })"#,
+            "page.error ?? \"\"",
+            "literal name",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: "Link" })"#,
+            "page.error ?? \"\"",
+            "List the response headers in the request",
+        ),
+        (
+            &format!(
+                r#"fetch({{ url: "/", responseHeaders: [{}] }})"#,
+                r#""Link","#.repeat(33)
+            ),
+            "page.error ?? \"\"",
+            "at most 32 response headers",
+        ),
+        (
+            r#"fetchText({ url: "/", responseHeaders: ["Link"] })"#,
+            "page.error ?? \"\"",
+            "responseHeaders",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = compile(&page(request, read)) else {
+            panic!("{request} {read}")
+        };
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+    // A handler sends its request and does not wait for the answer.
+    let CompileResponse::Rejected(errors) = compile(
+        r#"import { fetch, handler, pattern, UI, type PatternState } from "@commonfabric/pattern-language";
+const load = handler<void, { n: number }>(() => { fetch({ url: "/", responseHeaders: ["Link"] }); });
+export const App = pattern((s: PatternState<{ n: number }>) => ({ [UI]: <button onClick={load(s)}>Load</button> }));"#,
+    ) else {
+        panic!("a handler read a response header")
+    };
+    assert!(errors[0].message.contains("responseHeaders"), "{errors:?}");
+    // The headers are not a value of their own that a row or an export holds.
+    let source = page(listed, "page.result?.headers")
+        .replace("fetchText }", "fetchText, type PatternState }")
+        .replace(
+            "pattern<{}, { out: string }>(()",
+            "pattern((_: PatternState<{}>)",
+        );
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("{source}")
+    };
+    assert!(
+        errors[0].message.contains("response headers are not data"),
+        "{errors:?}"
+    );
+}
+
+/// The example in `docs/common/patterns/compiled.md`.
+#[test]
+fn a_view_shows_a_response_by_its_status() {
+    let guide = include_str!("../../../../docs/common/patterns/compiled.md");
+    let section = guide.split("## Read a response and its headers").nth(1);
+    let example = section.unwrap().split("```tsx").nth(1).unwrap();
+    accepted(example.split("```").next().unwrap());
+}
+
 const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
 interface Task { text:string; ready:boolean; version:number }
 interface State { tasks:Task[]; stamp:PerUser<string> }

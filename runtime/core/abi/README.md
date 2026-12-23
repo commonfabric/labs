@@ -178,6 +178,12 @@ one it opens. The decoder checks plan and argument bytes against their digests.
 The server in this repository refuses a signed read proof and a watch with
 arguments. Both have an encoding only.
 
+An image writes a field as the [browser wire contract](browser-wire.md) does. A
+byte is 1 if the value is inside an optional field and 0 if it is not, and the
+value follows. The byte is 2 for a value that failed, and the reason follows.
+Then come the labels, of which a failed value has exactly one, and the
+references.
+
 A pending export has a reason: 0 while a deeper source has not supplied its
 value, 1 when it is unavailable, and 2 when the instance inherits it from
 another plan and needs a watch of its own. The reasons in `Ended` are 0 moving,

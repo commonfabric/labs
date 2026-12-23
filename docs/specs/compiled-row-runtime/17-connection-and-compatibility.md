@@ -476,7 +476,8 @@ struct Welcome {
 
 - **CONN-19.** An engine client's core runs a plan only when the core
   supports the plan's format and execution profile, because a prediction
-  made under another profile differs from the server's result. A server
+  made under another profile differs from the server's result. A difference
+  in data versions alone refuses no client (CORE-113). A server
   does not send a plan to a session whose `open` did not list the plan's
   format and profile. Where a subscription needs such a plan, the server
   sends `closing` with the reason `features`.

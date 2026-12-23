@@ -46,8 +46,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 const SPACE: u8 = 1;
 
-/// The seconds from the start of a server to the end of the period, for each
-/// attempt of a test. A test that waits for the next day would not end, so the
+/// The seconds from the installation of a plan to the end of the period, for
+/// each attempt of a test. A test that waits for the next day would not end, so the
 /// plan reads a time bucket in place of the date. The bucket starts at time zero
 /// and ends within the test. A slow host can reach the end before the page is
 /// open. The next attempt has more time.
@@ -72,7 +72,8 @@ export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
 }));
 "#;
 
-/// A page that reads no period itself, with two child patterns that show one.
+/// A page that reads no period itself, with two child patterns that show one
+/// each.
 const PARENT: &str = r#"
 import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 import {Day} from "./day.tsx";
@@ -219,15 +220,22 @@ async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Optio
 }
 
 async fn receive(socket: &mut Socket) -> ServerMessage {
-    timeout(Duration::from_secs(30), socket::receive(socket))
+    receive_after(socket, now()).await
+}
+
+/// Receives the next message. It can arrive up to 30 seconds after `time`.
+async fn receive_after(socket: &mut Socket, time: u64) -> ServerMessage {
+    let wait = Duration::from_secs((time + 30).saturating_sub(now()));
+    timeout(wait, socket::receive(socket))
         .await
         .expect("a message with no write")
 }
 
-/// Waits for the update that shows the period that starts at `start`.
-async fn next_period(socket: &mut Socket, start: u64) {
-    loop {
-        let ServerMessage::Frame(frame) = receive(socket).await else {
+/// Waits until updates have shown each of the periods that start at `starts`. A
+/// slow host can show several in one update.
+async fn next_periods(socket: &mut Socket, mut starts: Vec<u64>) {
+    while let Some(&last) = starts.last() {
+        let ServerMessage::Frame(frame) = receive_after(socket, last).await else {
             panic!("Expected an update")
         };
         // A view that does not read the clock has nothing to send.
@@ -235,9 +243,7 @@ async fn next_period(socket: &mut Socket, start: u64) {
             panic!("{:?}", frame.deltas)
         };
         assert_eq!(delta.sub_id, 1);
-        if shows(start, &delta.delta, &frame.dictionaries.identifiers) {
-            break;
-        }
+        starts.retain(|&start| !shows(start, &delta.delta, &frame.dictionaries.identifiers));
     }
 }
 
@@ -292,9 +298,7 @@ async fn follows_the_clock(
                     return None;
                 }
             }
-            for end in ends {
-                next_period(&mut socket, end).await;
-            }
+            next_periods(&mut socket, ends).await;
             socket.close(None).await.unwrap();
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
@@ -339,7 +343,7 @@ export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
         if now() >= ends[0] {
             return None;
         }
-        let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+        let ServerMessage::Frame(frame) = receive_after(&mut socket, ends[0]).await else {
             panic!("Expected an update")
         };
         let title = "Water the ferns".encode_utf16();
@@ -424,7 +428,7 @@ async fn reconnect(seconds: u64) -> Option<(ServerMessage, u64)> {
         return None;
     }
     if seconds != LONG {
-        next_period(&mut writer, ends[0]).await;
+        next_periods(&mut writer, vec![ends[0]]).await;
     }
     // The first write leaves the positions of the closed page as they are. The
     // second moves the space past them.

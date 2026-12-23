@@ -549,7 +549,7 @@ impl<'a> Checker<'a, '_> {
                 while let Some(t) = pending.pop() {
                     self.budget.charge(&self.file, 1)?;
                     match t {
-                        T::Optional(t) | T::Nullable(t) => pending.push(t),
+                        T::Optional(t) => pending.push(t),
                         T::Record(fields) | T::Row(_, fields) => {
                             pending.extend(fields.values().map(|f| &f.ty))
                         }
@@ -565,15 +565,14 @@ impl<'a> Checker<'a, '_> {
                         | T::Literal(_)
                         | T::Numeric(_)
                         | T::Boolean(_)
-                        | T::Undefined
-                        | T::Null => {}
+                        | T::Undefined => {}
                         _ => {
                             return Err(Diagnostic::at(
                                 &self.file,
                                 self.source().program.source_text,
                                 p.span.start as usize,
                                 "PLAN-80",
-                                "Presence requires a scalar, a literal union or a record of those values",
+                                "Presence requires a scalar, a literal union or a record of those values, without `null`",
                             ));
                         }
                     }
@@ -661,6 +660,17 @@ impl<'a> Checker<'a, '_> {
                 }
                 _ => items.push(t),
             }
+        }
+        if items.contains(&T::Opaque) {
+            // Every value of parsed JSON has this type, also `null`.
+            if null || items.iter().any(|item| *item != T::Opaque) {
+                return Err(self.error(
+                    s,
+                    "`unknown` covers every value of parsed JSON, also `null`. Write it alone, \
+                     and do not mix such values with others in a list or a choice.",
+                ));
+            }
+            items.truncate(1);
         }
         let mut t = if items.len() == 1 {
             items.remove(0)
@@ -1064,7 +1074,7 @@ impl<'a> Checker<'a, '_> {
                                 if !field.attributes.is_empty()
                                     || !matches!(
                                         field.ty,
-                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null
                                     )
                                 {
                                     return Err(
@@ -1093,7 +1103,7 @@ impl<'a> Checker<'a, '_> {
                             }
                         }
                     } else {
-                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
+                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
                         let value = if let T::Writable(inner) = t { inner } else { t };
@@ -1262,12 +1272,13 @@ impl<'a> Checker<'a, '_> {
     fn stored_at(&mut self, t: &Ty, s: Span, name: &str, input: bool) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Null | T::Nullable(_) => {
+                T::Opaque => {
                     return Err(c.error(
                         s,
                         &format!(
-                            "`null` in {name} is not supported yet. A stored field, an event \
-                             and an output use `| undefined`"
+                            "`unknown` in {name} cannot be stored, sent or shown. {UNKNOWN} \
+                             Declare the type of a parsed text with `type`, because an \
+                             `interface` declares a stored row."
                         ),
                     ));
                 }
@@ -1280,9 +1291,12 @@ impl<'a> Checker<'a, '_> {
                     }
                     c.stored(x, s, name)?
                 }
-                T::Writable(x) | T::Available(x) | T::Optional(x) | T::Instance(x) | T::Verb(x) => {
-                    c.stored(x, s, name)?
-                }
+                T::Writable(x)
+                | T::Available(x)
+                | T::Optional(x)
+                | T::Nullable(x)
+                | T::Instance(x)
+                | T::Verb(x) => c.stored(x, s, name)?,
                 T::Function(ps, ret, _) => {
                     for p in ps.iter() {
                         c.stored(p, s, "query parameter")?
@@ -1296,6 +1310,12 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Map(..) | T::Set(_) => {
                     return Err(c.error(s, "Map and Set are local to a function"));
+                }
+                T::Headers(_) => {
+                    return Err(c.error(
+                        s,
+                        "response headers are not data to store or pass on. Read each one with `headers.get(name)`",
+                    ));
                 }
                 T::Row(_, fs) | T::Record(fs) => {
                     for (k, f) in fs.iter() {

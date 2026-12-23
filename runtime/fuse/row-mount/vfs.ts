@@ -745,7 +745,11 @@ export class RowMountVfs {
     );
     const labels = Object.fromEntries(
       entries.map(
-        (c) => [c.field.name, { declared: c.field.label, classes: c.labels }],
+        (c) => [c.field.name, {
+          declared: c.field.label,
+          classes: c.labels,
+          ...(c.unavailable && { unavailable: c.unavailable }),
+        }],
       ),
     );
     return {

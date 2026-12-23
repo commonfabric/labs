@@ -3,6 +3,9 @@
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #![forbid(unsafe_code)]
 
+#[path = "support/compiler.rs"]
+mod compiler;
+
 use commonfabric_core_exec::{Datum, Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{
@@ -1583,38 +1586,13 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         outbox::Outbox,
     };
     let dir = Directory::new();
-    let source = dir.0.join("main.ts");
-    fs::write(
-        &source,
+    let compiled = compiler::compile(
         r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
     export const Lookup=pattern<{ text: PerSpace<string> },{ pending:boolean }>(state=>({
       pending:embed({sink:"encoder",text:state.text,freshness_interval_ms:60000}).pending
     }));"#,
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "run",
-            "--quiet",
-            "--locked",
-            "-p",
-            "commonfabric-core-compiler",
-            "--",
-            "--compile",
-        ])
-        .arg(source)
-        .arg("--out-dir")
-        .arg(&dir.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
     );
-    let (plan, hash) =
-        decode_hashed_executable(&fs::read(dir.0.join("root.plan")).unwrap()).unwrap();
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let site = Site::from_plan(
         &verify_plan(&plan).unwrap(),
         id(5),
