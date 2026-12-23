@@ -7991,6 +7991,7 @@ type State = {{
   notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
   done: Confidential<Default<boolean, false>, {readers}>;
   marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
+  people: Confidential<Default<{{ displayName: string; principal: Principal }}[], []>, {readers}>;
   rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
   links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
 }};
@@ -8035,7 +8036,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         for part in ["cf-copy-button text", "public data only", "note"] {
             assert!(error.message.contains(part), "{error:?}");
         }
-        assert_eq!(error.line, 19);
+        assert_eq!(error.line, 20);
     }
     for (value, jsx) in [
         ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
@@ -8103,6 +8104,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
             "<cf-copy-button text={s.open} feedbackDuration={value} />",
         ),
         ("s.marks", "<cf-code-editor highlights={value} />"),
+        ("s.people", "<cf-code-editor profiles={value} />"),
         ("s.note", "<cf-pattern-install patternTitle={value} />"),
         (
             "{ open: s.open, note: s.note }",
