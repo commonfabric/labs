@@ -166,6 +166,11 @@ impl Sequencer<'_> {
             .retry_key
             .as_ref()
             .ok_or(Error::Format("Missing client event identifier"))?;
+        options.coarse_time_ms = options
+            .coarse_time_ms
+            .max(self.coarse_time_ms())
+            .max(event.now_ms);
+        let batch_time_ms = options.coarse_time_ms;
         let input = QueuedEvent {
             ingress: admission.ingress(),
             principal: admission.principal().0,
@@ -176,7 +181,7 @@ impl Sequencer<'_> {
                 label: 0,
             }],
             plan_hash: [0; 32],
-            admitted_at_ms: event.now_ms,
+            admitted_at_ms: batch_time_ms,
             random_seed: [0; 32],
             evidence: event.review.map(|review| {
                 let mut bytes = vec![review.evidence.surface as u8];
@@ -184,11 +189,6 @@ impl Sequencer<'_> {
                 bytes
             }),
         };
-        options.coarse_time_ms = options
-            .coarse_time_ms
-            .max(self.coarse_time_ms())
-            .max(event.now_ms);
-        let batch_time_ms = options.coarse_time_ms;
         attach_provenance(&mut options, admission.ingress(), event.provenance.cloned());
         self.submit_one(
             input,

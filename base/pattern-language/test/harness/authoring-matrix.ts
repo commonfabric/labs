@@ -171,11 +171,12 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports:
-      "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
+      "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser AuthoredForCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
     test: typed(`
       import {
         type Confidential, type Integrity, type AddIntegrity, type RequiresIntegrity,
-        type MaxConfidentiality, type AuthoredByCurrentUser, type RepresentsCurrentUser,
+        type MaxConfidentiality, type AuthoredByCurrentUser, type AuthoredForCurrentUser,
+        type RepresentsCurrentUser,
         type ExactCopy, type CurrentPrincipal, type WriteAuthorizedBy,
         cfcAtom, handler, pattern,
       } from "@commonfabric/pattern-language";
@@ -191,6 +192,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         admitted: RequiresIntegrity<string, typeof evidence>;
         ceiling: MaxConfidentiality<string, typeof evidence>;
         author: AuthoredByCurrentUser<string>;
+        delegated: AuthoredForCurrentUser<string>;
         profile: RepresentsCurrentUser<string>;
         copied: ExactCopy<string, readonly ["text"]>;
       }
@@ -234,6 +236,15 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 /** Adds the exports whose fixtures the native agreement check leaves out. */
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
+  {
+    exports: "sha256",
+    test: typed(`
+      import { sha256 } from "@commonfabric/pattern-language";
+      export function probe(file: { content: Uint8Array }): Uint8Array {
+        return sha256(file.content);
+      }
+    `),
+  },
   {
     exports: "htmlToMarkdown",
     test: typed(`
