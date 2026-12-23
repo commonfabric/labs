@@ -2643,13 +2643,18 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
     let mut strict = plan.clone();
     strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
     let strict = verify_plan(&strict).unwrap();
+    let elsewhere = RowKey {
+        relation: source,
+        ..key(&identity, 3)
+    };
     for (withheld, plan, query, admitted) in [
-        (3, &verified, QUERY, true),
-        (3, &verified, lookup, true),
-        (3, &strict, QUERY, false),
-        (1, &verified, lookup, false),
+        (key(&identity, 3), &verified, QUERY, true),
+        (key(&identity, 3), &verified, lookup, true),
+        (key(&identity, 3), &strict, QUERY, false),
+        (elsewhere, &strict, QUERY, true),
+        (key(&identity, 1), &verified, lookup, false),
     ] {
-        world.withheld = [(key(&identity, withheld), secret.clone())].into();
+        *world.withheld = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
             query,
             &[],
@@ -2663,7 +2668,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         } else {
             Err(commonfabric_core_exec::Refusal::Refused)
         };
-        assert_eq!(result, expected, "row {withheld}, {query:?}");
+        assert_eq!(result, expected, "{withheld:?}, {query:?}");
     }
 }
 

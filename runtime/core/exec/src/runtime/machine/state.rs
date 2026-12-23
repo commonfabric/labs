@@ -72,13 +72,20 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
+    /// Resolves the existence label shared by a present and an absent row.
+    pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
+        if self.environment.world.withheld.contains_key(key) {
+            return Err(Failure::read_refused());
+        }
         crate::cfc::row_membership(self.environment.world, key, self.labels)
             .map_err(|_| Failure::policy_unavailable())
     }
 
-    /// Resolves the existence label shared by present and absent observations.
+    /// Resolves the existence label of a read of the whole collection.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        if self.environment.world.withholds_any(relation) {
+            return Err(Failure::read_refused());
+        }
         crate::cfc::membership(self.environment.world, relation, self.labels)
             .map_err(|_| Failure::policy_unavailable())
     }

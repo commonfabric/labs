@@ -67,10 +67,11 @@ fn input_heap_bytes(input: &Input) -> usize {
     }
 }
 
-fn versions(world: &crate::World) -> [Rc<()>; 7] {
+fn versions(world: &crate::World) -> [Rc<()>; 8] {
     [
         world.positions.version(),
         world.tombstones.version(),
+        world.withheld.version(),
         world.field_labels.version(),
         world.existence.version(),
         world.policies.version(),
@@ -82,7 +83,7 @@ fn versions(world: &crate::World) -> [Rc<()>; 7] {
 /// A position identifies a source row in the exact order of the scan.
 /// Reverse postings also cover missing targets of optional resolutions.
 struct Index {
-    metadata: [Rc<()>; 7],
+    metadata: [Rc<()>; 8],
     version: Rc<()>,
     sort_cost: u64,
     ids: Vec<Id>,

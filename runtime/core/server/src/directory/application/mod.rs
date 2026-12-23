@@ -1255,7 +1255,7 @@ impl Execution<'_> {
                         relation: row.relation,
                         id: Id::from_bytes(row.row.id),
                     };
-                    withheld.push((key, row.row.labels.existence));
+                    withheld.push((key, ()));
                 }
             }
             rows = visible;
@@ -1737,17 +1737,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
-            let mut interned = BTreeMap::new();
-            for (key, class) in withheld {
-                let label = match interned.entry(class) {
-                    std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        let shape = cursor::resolved_class(&store, class)?.clone();
-                        slot.insert(labels.intern(shape).ok()?)
-                    }
-                };
-                world.withheld.insert(key, label.clone());
-            }
+            *world.withheld = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {

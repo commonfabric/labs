@@ -166,7 +166,9 @@ impl<'a> Walk<'a, '_> {
     }
 
     fn read(&mut self, key: &RowKey) -> Option<Option<&'a crate::Row>> {
-        if self.plan.relations.get(&key.relation)?.scope != Scope::PerSpace {
+        if self.plan.relations.get(&key.relation)?.scope != Scope::PerSpace
+            || self.world.withheld.contains_key(key)
+        {
             return None;
         }
         let row = if key == self.source.0 {
@@ -180,9 +182,6 @@ impl<'a> Walk<'a, '_> {
         self.trace
             .labels
             .push(self.world.tombstones.get(key).cloned());
-        self.trace
-            .labels
-            .push(self.world.withheld.get(key).cloned());
         Some(row)
     }
 
