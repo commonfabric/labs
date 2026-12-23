@@ -3961,8 +3961,8 @@ impl Live {
                     actor,
                     target,
                     Some(key.as_bytes().to_vec()),
-                    time,
-                    time,
+                    now() as i64,
+                    now() as i64,
                 )?
                 else {
                     continue;
@@ -4778,7 +4778,7 @@ impl super::Worker {
             .admission
             .as_mut()
             .ok_or(binding::Error::Format("Missing replay admission"))?
-            .admit(actor, target, Some(key.clone()), time, time)?
+            .admit(actor, target, Some(key.clone()), now() as i64, now() as i64)?
         {
             Some(Admission::New(entry)) => entry,
             Some(Admission::Redelivery { outcome, .. }) => {

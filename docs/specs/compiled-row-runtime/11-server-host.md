@@ -120,9 +120,8 @@ whole life.
   event is admitted, coarsened to one second. Within a space an event's time
   is never earlier than its predecessor's. No constant and no time of
   construction stands in for the clock. After the clock is set back, events
-  keep the time of the last commit until the clock reaches it again. An
-  event that only starts or stores a fetch for a view runs no handler and
-  keeps the clock's time, which decides whether the value is fresh.
+  keep the time of the last commit until the clock reaches it again. The
+  clock itself decides whether a fetched value is still fresh.
 - **SERVER-17.** A session's state is its principal, its subscriptions, the
   position each subscription was last sent, and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.
