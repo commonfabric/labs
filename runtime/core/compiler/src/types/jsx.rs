@@ -311,6 +311,26 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if !tag.contains('-') {
+                for attr in &open.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    let JSXAttributeName::Identifier(id) = &a.name else {
+                        continue;
+                    };
+                    let name = id.name.as_str();
+                    if name == "aria-hidden" && focusable(tag) {
+                        return Err(c.error(
+                            a.span,
+                            &format!("`aria-hidden` cannot hide `{tag}`, which can take focus"),
+                        ));
+                    }
+                    if let Some(ty) = accessibility_type(tag, name) {
+                        props.insert(name.into(), Field::new(ty.optional()));
+                    }
+                }
+            }
             for key in [
                 "data-ui-pattern",
                 "data-ui-event-integrity",
@@ -629,6 +649,77 @@ impl<'a> Checker<'a, '_> {
         c.children(&x.children)?;
         Ok(T::View)
     }
+}
+
+/// Reports whether the browser lets a person move the focus to this element.
+fn focusable(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "audio" | "button" | "input" | "select" | "summary" | "textarea" | "video"
+    )
+}
+
+/// Types the language, direction and ARIA attributes of a native element. An
+/// attribute that moves the focus or the reading order to another element
+/// (`aria-activedescendant`, `aria-flowto` and `aria-owns`) has no type,
+/// because its target can be outside the view.
+fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
+    let words = |text: &str| -> Vec<Ty> { text.split('|').map(|w| T::Literal(w.into())).collect() };
+    let flag = |others: &[&str]| {
+        let mut types = vec![T::Bool];
+        types.extend(words("true|false"));
+        types.extend(others.iter().map(|&w| T::Literal(w.into())));
+        T::Union(types.into())
+    };
+    if matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g") && name != "aria-hidden" {
+        return None;
+    }
+    Some(match name {
+        "lang"
+        | "aria-colindextext"
+        | "aria-controls"
+        | "aria-describedby"
+        | "aria-description"
+        | "aria-details"
+        | "aria-errormessage"
+        | "aria-keyshortcuts"
+        | "aria-labelledby"
+        | "aria-placeholder"
+        | "aria-roledescription"
+        | "aria-rowindextext"
+        | "aria-valuetext" => T::String,
+        "aria-colcount" | "aria-colindex" | "aria-colspan" | "aria-level" | "aria-posinset"
+        | "aria-rowcount" | "aria-rowindex" | "aria-rowspan" | "aria-setsize" | "aria-valuemax"
+        | "aria-valuemin" | "aria-valuenow" => T::Number,
+        "aria-atomic"
+        | "aria-busy"
+        | "aria-disabled"
+        | "aria-expanded"
+        | "aria-hidden"
+        | "aria-modal"
+        | "aria-multiline"
+        | "aria-multiselectable"
+        | "aria-readonly"
+        | "aria-required"
+        | "aria-selected" => flag(&[]),
+        "aria-checked" | "aria-pressed" => flag(&["mixed"]),
+        "aria-current" => flag(&["page", "step", "location", "date", "time"]),
+        "aria-haspopup" => flag(&["menu", "listbox", "tree", "grid", "dialog"]),
+        "aria-invalid" => flag(&["grammar", "spelling"]),
+        "dir" => T::Union(words("ltr|rtl|auto").into()),
+        "aria-autocomplete" => T::Union(words("none|inline|list|both").into()),
+        "aria-live" => T::Union(words("off|assertive|polite").into()),
+        "aria-orientation" => T::Union(words("horizontal|vertical").into()),
+        "aria-relevant" => T::Union(
+            words(
+                "additions|additions removals|additions text|all|removals|removals additions\
+                 |removals text|text|text additions|text removals",
+            )
+            .into(),
+        ),
+        "aria-sort" => T::Union(words("none|ascending|descending|other").into()),
+        _ => return None,
+    })
 }
 
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler

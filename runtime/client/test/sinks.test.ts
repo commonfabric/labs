@@ -524,6 +524,37 @@ describe("sinks", () => {
     expect(path.getAttribute("d")).toBe("M0 1L2 3Z");
   });
 
+  it("names or hides an SVG for assistive technology", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("div", [
+        element("svg", [], [
+          ["role", { kind: "Constant", value: 0 }],
+          ["aria-label", { kind: "Constant", value: 1 }],
+        ]),
+        element("svg", [], [["aria-hidden", { kind: "Constant", value: 2 }]]),
+      ])),
+      new Map<number, unknown>([[0, "img"], [1, "Full moon"], [2, true]]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [named, hidden] = root.descendants("svg");
+    expect(named.getAttribute("role")).toBe("img");
+    expect(named.getAttribute("aria-label")).toBe("Full moon");
+    expect(hidden.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("rejects an interactive role on an SVG", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("svg", [], [["role", { kind: "Constant", value: 0 }]])),
+      new Map([[0, "button"]]),
+    );
+    expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");
+    expect(root.childNodes).toEqual([]);
+  });
+
   it("rejects nonstatic, executable and resource-bearing SVG nodes", () => {
     for (
       const child of [

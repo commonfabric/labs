@@ -1312,9 +1312,14 @@ impl Schema<'_> {
                     let Constant::Value { value, .. } = self.constant(*value)? else {
                         return Err(InvalidTemplate);
                     };
+                    if name.index_key() == b"aria-hidden" && matches!(value, Literal::Bool { .. }) {
+                        continue;
+                    }
                     let text = literal_text(value).ok_or(InvalidTemplate)?;
                     let valid = match name.index_key() {
                         b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
+                        b"aria-label" => true,
+                        b"role" => matches!(text.as_str(), "img" | "none" | "presentation"),
                         b"fill" | b"stroke" => {
                             !text.is_empty()
                                 && (text.bytes().all(|b| b.is_ascii_alphabetic())

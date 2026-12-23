@@ -426,6 +426,30 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Describe a view to a screen reader
+
+A native element takes `lang`, `dir` and the ARIA attributes that the JSX types
+declare, with a literal or a computed value. State the language of text that is
+not in the language of the page around it, so that a screen reader pronounces it
+correctly:
+
+```tsx
+<section lang="pl" aria-label="Pralnia">
+  <h1>Dzień dobry</h1>
+  <span aria-hidden="true">🧺</span>
+</section>;
+```
+
+A component such as `cf-text` takes only `role`, `aria-label` and `aria-pressed`.
+Put `lang` on a native element around it.
+
+The compiler refuses `aria-hidden` on an element that can take focus, such as a
+button. Do not put such an element inside a hidden one either: a person could
+reach it with the keyboard and hear nothing. `cf test` finds no control there.
+`aria-owns`, `aria-flowto` and `aria-activedescendant` are not accepted. In
+`cf test`, a control's name comes from `aria-label` or its text and not from
+`aria-labelledby`.
+
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
@@ -435,6 +459,11 @@ For example, a dot can be drawn with
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
 a native button with an accessible name. Keep handlers and changing values
 outside the SVG.
+
+Give a drawing that carries information a name, as in
+`<svg role="img" aria-label="Full moon" viewBox="0 0 12 12">`. Put
+`aria-hidden="true"` on one that repeats the text beside it. Both take literals
+only.
 
 ## Guest frames
 

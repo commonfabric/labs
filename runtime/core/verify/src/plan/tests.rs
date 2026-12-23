@@ -6001,6 +6001,34 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
     }
+    for (name, ty, value, valid) in [
+        ("role", STRING, "img".into(), true),
+        ("role", STRING, "presentation".into(), true),
+        ("role", STRING, "button".into(), false),
+        ("aria-label", STRING, "Full moon".into(), true),
+        ("aria-hidden", STRING, "true".into(), true),
+        ("aria-hidden", STRING, "yes".into(), false),
+        ("aria-expanded", STRING, "true".into(), false),
+    ]
+    .map(|(name, ty, value, valid): (_, _, Text, _)| (name, ty, Literal::String { value }, valid))
+    .into_iter()
+    .chain([
+        ("aria-hidden", BOOL, Literal::Bool { value: true }, true),
+        ("fill", BOOL, Literal::Bool { value: true }, false),
+    ]) {
+        plan.constants.truncate(constant.0 as usize);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: value.clone(),
+        });
+        let mut svg = element("svg", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut svg else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {value:?}");
+    }
 }
 
 #[test]

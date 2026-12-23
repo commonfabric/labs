@@ -1461,6 +1461,8 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        // The verifier accepts only constants in static vector graphics.
+        let vector = matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g");
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1538,7 +1540,9 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
-                    } else if component && let Some((ty, value)) = scalar(e) {
+                    } else if (component || vector && key == "aria-hidden")
+                        && let Some((ty, value)) = scalar(e)
+                    {
                         // A literal is part of the template, so the conditions
                         // around the element add no label to it.
                         let ty = self.ty(ty);
