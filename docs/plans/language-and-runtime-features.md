@@ -169,13 +169,11 @@ bytes from outside keep the label they arrived with.
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
     limit.
-13. [ ] **A response with its status and headers.** An author's `fetch` gives
-    the text of the response alone. The connector keeps six headers that never
-    reach the pattern, and drops the rest, among them `Link` and `Retry-After`.
-    Give the author the status and headers, following the standard `Response`
-    where it fits. The sink's binding lists the headers it may return, and a
-    request chooses among them. `Set-Cookie` and authentication headers cannot
-    be listed.
+13. [x] **A response with its status and headers.** An author's `fetch` gives
+    the status, the text and the headers of the response, following the standard
+    `Response` where it fits. The sink's binding lists the headers it may
+    return, and a request chooses among them. `Set-Cookie` and authentication
+    headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
 14. [ ] **Dates and time zones.** Parse the common written forms, convert
@@ -244,12 +242,15 @@ result on every target
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. Functions, local records and JSON can
-    hold a `null`. The compiler refuses a nullable field in an event, an output
-    or stored state, and the verifier refuses a stored null. Most JSON from
-    services holds nulls, such as `"closed_at": null`. Accept null in stored
-    fields, with the comparisons of LANG-98 in filters, joins, grouping,
-    distinct keys and indexes.
+    in a function, a record, an event, an output and a stored field. Most JSON
+    from services holds nulls, such as `"closed_at": null`. Filters, joins,
+    grouping and distinct values compare as LANG-98 states, and an index serves
+    a lookup by such a field in a handler (LANG-126). Three parts are left. The
+    keys of the query operators that group rows and remove duplicates do not
+    carry `null` yet (CORE-91), so a pattern does this in a function. The filter
+    of a view does not use an index for a field that can be `null` or absent,
+    which goes with step 17. A text above 512 bytes in a field that can be `null`
+    is also stored in its row and in each index, and not once as STORE-76 says.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
@@ -357,6 +358,18 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with

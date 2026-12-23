@@ -43,7 +43,6 @@ pub enum RunFault {
     DivisionByZero,
     IntegerOverflow,
     MissingRow,
-    NullInStoredValue,
     FailedAssertion(Text),
     ReadRefused,
     WriteRefused(InstructionSite),

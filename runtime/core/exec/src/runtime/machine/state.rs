@@ -477,6 +477,7 @@ impl Machine<'_, '_, '_> {
                 let member = world
                     .member_values
                     .get(&member)
+                    .filter(|member| member.reason().is_none())
                     .ok_or_else(Failure::read_refused)?;
                 self.use_read_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;
@@ -1477,7 +1478,6 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
-                Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
                     return Err(Failure::invalid_value());
                 }

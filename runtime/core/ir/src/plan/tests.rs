@@ -1549,7 +1549,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
     }
 
     let mut bytes = encode_plan(&plan).unwrap();
-    bytes[72] = 24; // The retired null type tag inside the optional field type.
+    bytes[72] = 24; // A tag that no type has, inside the optional field type.
     assert_eq!(
         decode_plan(&bytes),
         Err(CodecError::UnknownTag(codec::detail(24)))
@@ -1557,166 +1557,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
 }
 
 #[test]
-fn rejects_function_local_null_in_stored_schemas() {
-    type SchemaCase = (&'static str, fn(&mut ExecutablePlan, TypeId));
-    let cases: [SchemaCase; 8] = [
-        ("row field", |plan, ty| {
-            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-                panic!("expected a row type");
-            };
-            fields.get_mut(&FIELD).unwrap().ty = ty;
-        }),
-        ("stored field", |plan, ty| {
-            plan.relations
-                .get_mut(&RELATION)
-                .unwrap()
-                .fields
-                .get_mut(&FIELD)
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("relation default", |plan, ty| {
-            let Constant::Value {
-                ty: default_type, ..
-            } = &mut plan.constants[0]
-            else {
-                panic!("expected a default constant");
-            };
-            *default_type = ty;
-        }),
-        ("input", |plan, ty| {
-            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ty;
-        }),
-        ("query parameter", |plan, ty| {
-            plan.queries.get_mut(&QUERY).unwrap().parameters[0].ty = ty;
-        }),
-        ("output", |plan, ty| {
-            plan.interface
-                .outputs
-                .get_mut(&VIEW)
-                .unwrap()
-                .fields
-                .get_mut(&ExportFieldId(0))
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("event", |plan, ty| {
-            plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = ty;
-        }),
-        ("template event", |plan, ty| {
-            let TemplateNode::Element { events, .. } =
-                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
-            else {
-                panic!("expected an element with a binding");
-            };
-            events.values_mut().next().unwrap().argument_row_type = ty;
-        }),
-    ];
-
-    for (name, declare_type) in cases {
-        let mut plan = generated_plan(1);
-        let optional = TypeId(plan.executable.types.len() as u32);
-        let union = TypeId(optional.0 + 1);
-        let leaf = TypeId(1);
-        plan.executable.types.extend([
-            TypeDef::Optional { value: union },
-            TypeDef::Union {
-                cases: PlanTable::from([(0, TypeId(3)), (1, leaf)]),
-            },
-        ]);
-        declare_type(&mut plan.executable, optional);
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-#[test]
-fn rejects_function_local_null_on_internal_query_edges() {
-    let mut plan = generated_plan(1);
-    let leaf = TypeId(1);
-    let optional = TypeId(plan.executable.types.len() as u32);
-    let nested = TypeId(optional.0 + 1);
-    plan.executable.types.extend([
-        TypeDef::Optional { value: leaf },
-        TypeDef::Array { element: optional },
-    ]);
-    let invalid = QueryEdge {
-        row_type: nested,
-        ..edge(1)
-    };
-    let join = |left, right| Operator::Join {
-        left,
-        right,
-        on: vec![],
-        kind: JoinKind::Inner,
-        site: SITE,
-    };
-
-    for (name, operator) in [
-        (
-            "window input",
-            Operator::Window {
-                from: QueryEdge {
-                    row_type: optional,
-                    ..edge(1)
-                },
-                spec: window(),
-            },
-        ),
-        (
-            "join left input",
-            join(
-                QueryEdge {
-                    row_type: nested,
-                    ..edge(0)
-                },
-                edge(1),
-            ),
-        ),
-        ("join right input", join(edge(0), invalid.clone())),
-        (
-            "union second input",
-            Operator::Union {
-                sources: vec![edge(0), invalid.clone()],
-            },
-        ),
-        (
-            "apply second input",
-            Operator::Apply {
-                sources: vec![edge(0), invalid],
-                function: FunctionId(0),
-            },
-        ),
-    ] {
-        let mut plan = plan.clone();
-        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
-fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
-    let mut bytes = encode_plan(&plan).unwrap();
-    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
-
-    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    };
-    let error = CodecError::FunctionLocalType(codec::detail(leaf));
-    assert_eq!(encode_plan(&plan), Err(error), "{name}");
-    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
-
-    // Replace the encoded Bool leaf with the function-local type.
-    assert_eq!(bytes[73], 1);
-    bytes.splice(73..74, [25, 0]);
-    executable_bytes.splice(73..74, [25, 0]);
-    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
-    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
-}
-
-#[test]
-fn function_local_null_and_undefined_round_trip_as_distinct_values() {
+fn null_and_undefined_round_trip_as_distinct_values() {
     let mut plan = empty_plan();
     let null = TypeId(0);
     let string = TypeId(1);
@@ -1724,9 +1565,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
     let nullable = TypeId(3);
     let signature = TypeId(4);
     plan.executable.types = vec![
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
+        TypeDef::Null,
         TypeDef::String,
         TypeDef::Optional { value: string },
         TypeDef::Union {
@@ -1765,7 +1604,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
 
     let bytes = encode_plan(&plan).unwrap();
     assert_eq!(decode_plan(&bytes).unwrap(), plan);
-    assert_eq!(&bytes[71..74], &[5, 25, 0]); // Function-local null type.
+    assert_eq!(&bytes[71..74], &[5, 25, 5]); // Five types, `null`, `string`.
     assert!(bytes.windows(6).any(|bytes| bytes == [1, 0, 94, 1, 2, 17]));
 }
 
@@ -2887,6 +2726,127 @@ fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
     ] {
         assert_eq!(relation.scope_name(), name, "{relation:?}");
         assert_eq!(relation.session_local(&policies), local, "{relation:?}");
+    }
+}
+
+/// Nests `inner` in one instruction of each kind that has blocks.
+fn enclosed(inner: &Block) -> [Operation; 5] {
+    let arm = |body: &Block| {
+        let (arguments, body) = (vec![], body.clone());
+        Box::new(Arm { arguments, body })
+    };
+    let empty = ends(Exit::Yield { value: None });
+    let arms = |body: &Block| [(0, *arm(body))].into();
+    [
+        Operation::Block { arm: arm(inner) },
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(&empty),
+            no: arm(inner),
+        },
+        Operation::Loop {
+            initial: vec![],
+            body: Box::new(inner.clone()),
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(inner),
+            default: None,
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(&empty),
+            default: Some(arm(inner)),
+        },
+    ]
+}
+
+fn ends(exit: Exit) -> Block {
+    Block {
+        parameters: vec![],
+        result: None,
+        instructions: vec![],
+        exit,
+    }
+}
+
+fn holds(operation: Operation) -> Block {
+    Block {
+        instructions: vec![Instruction {
+            result: None,
+            operation,
+        }],
+        ..ends(Exit::Yield { value: None })
+    }
+}
+
+/// A branch counts its target from the innermost block that encloses it, so
+/// the same branch leaves an instruction or stays in it depending on how many
+/// blocks of the instruction are around the branch.
+#[test]
+fn an_instruction_reports_how_its_blocks_can_end() {
+    let branch = |depth| Branch {
+        depth,
+        kind: BranchKind::Leave,
+        arguments: vec![],
+    };
+    let to = |depth| Exit::Branch {
+        target: branch(depth),
+    };
+    let either = |yes, no| Exit::BranchIf {
+        condition: ValueId(0),
+        yes: branch(yes),
+        no: branch(no),
+    };
+    let reason = ValueId(0);
+    // For one enclosing block and for two: whether the exit leaves the
+    // instruction.
+    for (exit, leaves, throws) in [
+        (Exit::Yield { value: None }, [false, false], false),
+        (Exit::InvalidValue, [false, false], false),
+        (Exit::Fault { reason }, [false, false], true),
+        (Exit::Return { value: None }, [true, true], false),
+        (to(0), [false, false], false),
+        (to(1), [true, false], false),
+        (to(2), [true, true], false),
+        (either(0, 0), [false, false], false),
+        (either(1, 0), [true, false], false),
+        (either(0, 2), [true, true], false),
+    ] {
+        for outer in enclosed(&ends(exit.clone())) {
+            assert_eq!(outer.may_leave_block(), leaves[0], "{outer:?}");
+            assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            assert!(outer.assigned_locals().is_empty());
+            for outer in enclosed(&holds(outer)) {
+                assert_eq!(outer.may_leave_block(), leaves[1], "{outer:?}");
+                assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            }
+        }
+    }
+    let not = Operation::Not { value: reason };
+    assert!(!not.may_leave_block() && !not.may_throw());
+}
+
+#[test]
+fn an_instruction_reports_the_variables_that_its_blocks_assign() {
+    let set = |id| Operation::LocalSet {
+        local: LocalId(id),
+        value: ValueId(0),
+    };
+    // The instruction that assigns has no block that does.
+    assert!(set(1).assigned_locals().is_empty());
+    for outer in enclosed(&holds(set(1))) {
+        assert_eq!(outer.assigned_locals(), [LocalId(1)]);
+        let mut both = holds(outer);
+        both.instructions.push(Instruction {
+            result: None,
+            operation: set(2),
+        });
+        for outer in enclosed(&both) {
+            let mut locals = outer.assigned_locals();
+            locals.sort();
+            assert_eq!(locals, [LocalId(1), LocalId(2)]);
+        }
     }
 }
 

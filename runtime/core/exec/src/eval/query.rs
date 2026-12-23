@@ -236,8 +236,20 @@ pub(super) fn evaluate(
         outcome.label = read.observation.clone();
     }
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
+    read.counts.limited = matches!(result, Err(Refusal::Limit));
     let (mut rows, cursors) = result?;
+    let row_type = evaluator.plan.queries[&query].output.row_type;
     for row in &mut rows {
+        // A failure outside the fields of a row belongs to all of them, and
+        // not to another row (CORE-58).
+        if evaluator.isolated
+            && row.record.failed()
+            && let TypeDef::Row { fields } = &evaluator.plan.types[row_type.0 as usize]
+        {
+            let failed = &row.record;
+            let fields = crate::map_vec(fields.keys(), |id| (id.0, failed.clone()));
+            row.record = Datum::new(Value::Record(crate::table(fields)), failed.label.clone());
+        }
         row.record.label = cfc::join(read.labels, &read.shared, &row.record.label)?;
     }
     read.counts.rows_returned += rows.len() as u64;
@@ -470,6 +482,7 @@ impl Read<'_, '_> {
             self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
+        self.complete(value)?;
         self.observe(&value.label)
     }
 
@@ -499,7 +512,12 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
+            // Each expression that uses a failed value fails by itself. A
+            // value that is refused or not there yet stops the query, and so
+            // does a wish that nothing answers.
+            let failed = self.evaluator.isolated && value.failed();
             if matches!(*value.value, Value::Reason(_))
+                && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
@@ -511,7 +529,19 @@ impl Read<'_, '_> {
                 params.push((parameter.id, (parameter, value)));
                 continue;
             }
-            super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
+            let plan = self.evaluator.plan();
+            if failed
+                && !matches!(
+                    plan.types[parameter.ty.0 as usize],
+                    TypeDef::Available { .. }
+                )
+            {
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
+            // A list can hold a record of which one field failed.
+            let isolated = self.evaluator.isolated;
+            super::types::check_bound(plan, parameter.ty, &value, None, isolated)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
                     return Err(Refusal::Refused);
@@ -1457,6 +1487,7 @@ impl Read<'_, '_> {
                         ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
+                    self.known(array)?;
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
                         return Err(Refusal::Refused);
@@ -1520,12 +1551,12 @@ impl Read<'_, '_> {
                 reference,
             } => {
                 let key = self.argument(reference, params)?;
+                self.value(&key)?;
                 if let CollectionSource::Relation { relation } = collection {
                     let id = row_key(&key)?.id;
                     let row = self.lookup(&key, Some(*relation))?;
                     return Ok(self.point(id, row));
                 }
-                self.value(&key)?;
                 self.counts.lookups += 1;
                 let id = row_key(&key)?.id;
                 let collection = match collection {
@@ -1784,8 +1815,9 @@ impl Read<'_, '_> {
                 function, sub_key, ..
             } => {
                 let (record, _) =
-                    self.call_observed(*function, vec![row.record.clone()], &[], inputs.clone())?;
+                    self.call_row(*function, vec![row.record.clone()], &[], inputs.clone())?;
                 if let Some(key) = sub_key {
+                    self.known(&record)?;
                     let items = self.array_items(&record)?;
                     for (index, item) in items.iter().enumerate() {
                         let value = self.unary(key.key, item)?;
@@ -1839,8 +1871,9 @@ impl Read<'_, '_> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
-        let (result, _) = self.call_observed(function, bound, guarded, inputs)?;
+        let (result, _) = self.call_row(function, bound, guarded, inputs)?;
         let record = if filter {
+            self.known(&result)?;
             self.observe(&result.label)?;
             match *result.value {
                 Value::Bool(false) => return Ok(None),
@@ -1926,6 +1959,7 @@ impl Read<'_, '_> {
                         element,
                         &row.record,
                         Some(self.evaluator.world),
+                        false,
                     )?;
                     Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
                 })?;
@@ -2335,8 +2369,9 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let failed = self.evaluator.isolated && value.failed();
         if self.evaluator.world.reasons.contains_key(&id)
-            || !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
+            || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
             return Err(Refusal::Refused);
         }
@@ -2511,6 +2546,41 @@ impl Read<'_, '_> {
         id: FunctionId,
         args: Vec<Datum>,
         guarded: &[usize],
+        inputs: QueryInputs,
+    ) -> Result<(Datum, Option<FunctionId>), Refusal> {
+        let result = self.call_row(id, args, guarded, inputs)?;
+        self.known(&result.0)?;
+        Ok(result)
+    }
+
+    /// Refuses the query where it cannot go on without this value. A record
+    /// can hold a failed field that the query does not need.
+    fn known(&mut self, value: &Datum) -> Result<(), Refusal> {
+        if value.failed() {
+            return self.complete(value);
+        }
+        Ok(())
+    }
+
+    /// Refuses a query that needs every part of this value, as a key.
+    fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
+        if self.evaluator.isolated && value.has_failure() {
+            let label = value.joined_label(self.labels);
+            self.counts.unavailable = Some(crate::availability::Unavailable {
+                reason: UnavailableReason::Error.into(),
+                label: label.map_err(|_| Refusal::Refused)?,
+            });
+            return Err(Refusal::Refused);
+        }
+        Ok(())
+    }
+
+    /// Calls a function whose result can be the unavailable value of a row.
+    fn call_row(
+        &mut self,
+        id: FunctionId,
+        args: Vec<Datum>,
+        guarded: &[usize],
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
@@ -2553,7 +2623,13 @@ impl Read<'_, '_> {
                 }
             }
             for reason in scoped.reasons.values() {
-                self.value(reason)?;
+                if !cfc::readable(reason, self.evaluator.session.clearance(), self.labels)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    self.counts.clearance_denied = true;
+                    return Err(cfc::Cause::Clearance.refused());
+                }
+                self.observe(&reason.label)?;
             }
             Some(Evaluator {
                 world: &scoped,
@@ -2690,6 +2766,7 @@ impl Read<'_, '_> {
                     Some(_) if rows.len() == 1 => WindowKey::Numeric(Some(0.0)),
                     Some((field, _)) => {
                         this.observe(&row.record.label)?;
+                        this.known(&row.record)?;
                         WindowKey::Numeric(numeric_key(row, *field, |key| this.value(key))?)
                     }
                     None => WindowKey::Ordered(this.window_order(
@@ -2784,6 +2861,7 @@ impl Read<'_, '_> {
         missing: f64,
     ) -> Result<f64, Refusal> {
         let bound = self.argument(argument, params)?;
+        self.known(&bound)?;
         self.observe(&bound.label)?;
         let value = match &*bound.value {
             Value::Undefined => return Ok(missing),

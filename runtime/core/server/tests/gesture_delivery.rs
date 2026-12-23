@@ -966,6 +966,45 @@ interface State"#)
 }
 
 #[tokio::test]
+async fn a_press_does_not_need_the_failed_value_beside_it() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Size = { width: number };
+type Order = { name: string; loaves: number; size: Size };
+type State = { orders: Default<Order[], []>; picked: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: -1, size: { width: 7 } }); });
+const pick = handler<{ size: Size }, State>(({ size }, s) => { s.picked = size.width; });
+export default pattern((s: PatternState<State>) => {
+  const choose = pick(s);
+  return { [UI]: <main style={{ width: `${priced(s.picked - 5)}px` }}>
+    <button onClick={add(s)}>Add</button>
+    <span>{s.picked}</span>
+    {s.orders.map((o) => <p><i>{priced(o.loaves)}</i>
+      {o.name !== "" ? <button onClick={() => choose({ size: o.size })}>Pick</button> : null}</p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    // Both the style of the page and the price in the row have failed.
+    for viewer in 0..2 {
+        assert!(!app.view(viewer).refused);
+        assert_eq!(app.view(viewer).one("i").text, "");
+        assert_eq!(app.view(viewer).one("span").text, "0");
+    }
+    let picked = app.fire(0, click("Pick")).await;
+    assert!(
+        matches!(picked.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        picked.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(app.view(viewer).one("span").text, "7");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
     for name in ["Add A", "Add B"] {
@@ -2214,33 +2253,94 @@ async fn exercise_generation(source: &str) {
 
 #[tokio::test]
 async fn compiled_fetch_subscribes_to_the_author_output() {
-    use commonfabric_core_server::{launch, protocol::ServerMessage};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
  const page=fetchText({url:s.path,maxRequests:1});
  return {answer:page.result ?? "waiting", [UI]:<p>{page.pending ? "pending" : page.result ?? "idle"}</p>};
 });"#;
+    let dir = tempfile::tempdir().unwrap();
+    subscribed_answer(
+        dir.path(),
+        source,
+        json!({"http":{"methods":["GET"]}}),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        "hello",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_pattern_receives_a_listed_response_header_and_no_other() {
+    use commonfabric_core_server::launch;
+
+    let source = r#"import {pattern,fetch,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
+ const page=fetch({url:s.path,maxRequests:1,responseHeaders:["Link"]});
+ const response=page.result;
+ const answer=response === undefined ? "waiting" : `${response.status} ${response.text} ${response.headers.get("Link") ?? "last"}`;
+ return {answer, [UI]:<p>{page.pending ? "pending" : answer}</p>};
+});"#;
+    let dir = tempfile::tempdir().unwrap();
+    subscribed_answer(
+        dir.path(),
+        source,
+        json!({"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}),
+        b"HTTP/1.1 404 Not Found\r\nLink: </next>\r\nRetry-After: unasked\r\nX-Other: unlisted\r\nSet-Cookie: private\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        "404 hello </next>",
+    )
+    .await;
+
+    // The store holds the response with the one header.
+    let space = installed::path(dir.path(), 7);
+    let stored: Vec<u8> = std::fs::read_dir(space.parent().unwrap())
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.is_file())
+        .flat_map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let holds = |text: &str| {
+        stored
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    assert!(holds(r#"{"headers":{"link":"</next>"},"status":404}"#));
+    for absent in ["unasked", "unlisted", "private"] {
+        assert!(!holds(absent), "{absent}");
+    }
+
+    // The server does not start if the list names a cookie.
+    let path = dir.path().join("server.json");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace("Retry-After", "Set-Cookie")).unwrap();
+    let options = launch::Options {
+        base: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let error = launch::serve(path, options, None).await.unwrap_err();
+    assert!(error.to_string().contains("\"Set-Cookie\""), "{error}");
+}
+
+async fn subscribed_answer(
+    root: &std::path::Path,
+    source: &str,
+    connector: serde_json::Value,
+    peer_response: &[u8],
+    expected: &str,
+) {
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let compiled = compile(source);
     let views = &compiled.updated_lock.views.active;
     let answer = views[&format!("{}.answer", compiled.root)];
     let ui = views[&format!("{}.[UI]", compiled.root)];
-    let dir = tempfile::tempdir().unwrap();
     let DemandServer {
         ready,
         task,
         service,
         instance,
         ..
-    } = serve_demand(
-        dir.path(),
-        source,
-        &compiled,
-        "http",
-        json!({"http":{"methods":["GET"]}}),
-    )
-    .await;
+    } = serve_demand(root, source, &compiled, "http", connector).await;
     let launch::Ready {
         address: addr,
         stop,
@@ -2285,10 +2385,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         let hash = commonfabric_core_ir::plan::PlanHash(compiled.plan_hash);
         let (mut browser, mounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert!(has_text(&mounted.rows, "pending"));
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
-            .await
-            .unwrap();
+        stream.write_all(peer_response).await.unwrap();
         drop(stream);
         let mut position = first.positions.space;
         while position < first.positions.space + 2 {
@@ -2300,14 +2397,14 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             assert_eq!(delta.sub_id, 1);
             position = delta.positions.space;
             if position == first.positions.space + 2 {
-                assert!(has_text(&delta.delta, "hello"));
+                assert!(has_text(&delta.delta, expected));
             }
         }
         assert_eq!(position, first.positions.space + 2);
         let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
             panic!("expected the browser's response")
         };
-        assert!(has_text(&frame.deltas[0].delta, "hello"));
+        assert!(has_text(&frame.deltas[0].delta, expected));
 
         // A new subscriber reads the settled value even if this interval
         // has no request budget left.
@@ -2322,10 +2419,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             panic!("expected the cached response")
         };
         assert_eq!(cached.positions.space, position);
-        assert!(has_text(&cached.rows, "hello"));
+        assert!(has_text(&cached.rows, expected));
         let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert_eq!(remounted.positions.space, position);
-        assert!(has_text(&remounted.rows, "hello"));
+        assert!(has_text(&remounted.rows, expected));
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -2717,11 +2814,11 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             let frame = state
                 .snapshot(&decl, &actor(viewer), 0, Default::default(), &mut labels)
                 .unwrap();
-            let result = frame.query(
+            let result = frame.read_view(
                 &decl,
                 &identity,
                 &mut labels,
-                plan.views[&decl.output("content").unwrap()].query,
+                decl.output("content").unwrap(),
                 &mut Default::default(),
             );
             assert_eq!(
