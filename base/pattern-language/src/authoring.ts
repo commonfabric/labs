@@ -642,12 +642,10 @@ interface IssueOptions {
 
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
- * runs as the person whose act caused it, but it is not their own writing: an
+ * runs as the creator of the instance, or as each person with
+ * `once<PerUser<Result>>`. It is not their own writing: an
  * `AuthoredByCurrentUser` field keeps the author that a value already has when
  * the handler stores the value unchanged, and otherwise has none.
- *
- * With `at`, the event runs as the person who last changed the event or its
- * time. A change of a row that the event only refers to is neither.
  */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },

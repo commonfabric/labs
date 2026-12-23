@@ -829,45 +829,27 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   firing past a stated limit is refused and recorded.
 - **VIEW-71.** A rule comes due at a time in one of two ways: its issue names
   one ([LANG-145](02-pattern-language.md)), or it has a period (LANG-146). The
-  space's store holds a row for each due time: the rule, the key, the time,
-  its label, and the record that fixes the principal (VIEW-96). The evaluation
-  that a commit asks for writes these rows before the request for it is
-  settled, so a restart evaluates again and loses none. At the time, the
-  trigger query is evaluated as that principal. An event that still has a
-  value, and whose time has passed, is sent. A later time replaces the row's,
-  and where the event or the time has no value the row is removed. An
-  evaluation removes only the row of an event that its principal could have
-  seen: in the user scope an event of that user, and in the space scope one
-  whose label the principal may read. A query leaves out what its reader may
-  not see, so a commit by another person does not withdraw an event. The row
-  of an issue is removed in the transaction that writes the marker, and the
-  row of a period is moved to its next time in the transaction that records
-  the run, so a restart repeats nothing. Where the query fails, the row stays
-  and is tried again after the next commit in the space or the next time it
-  opens (VIEW-95). When its space parks, that time and the spaces its trigger
-  watches are written to the directory of parked spaces (STORE-60), so the
-  rule fires in a space that has nothing in memory.
-- **VIEW-96.** A firing at a time has the principal that a record fixes
-  ([LABEL-99](08-labels-and-policy.md#the-acting-principal-and-evidence)). For
-  an issue in the space scope the record is that of the latest event whose
-  commit changed the time or the event of the call. A row that the event refers
-  to is not part of the event. The handler reads it as it is when the firing
-  runs, and each value in it keeps the integrity of whoever wrote it
-  (LABEL-108). In the user scope the principal is the user it fires for. For a
-  period it is the record of the instance's creation. The check of VIEW-67 is
-  made for that principal when the firing runs. No session of theirs has to be
-  open. The chain of that event's session is recorded with the time, and the
-  scope of each of its links bounds the firing (IDENT-14). A firing is refused
-  where a delegation of the chain has been revoked by the time it runs. An
-  expiry refuses it only where the chain has an `acts-for` link (VIEW-90). In
-  any other chain the person set the time (IDENT-9), and an expiry ends the
-  device's sessions and not what the person asked for. An issue that is refused
-  because its chain no longer holds reads as an error of its call, and its row
-  stays, marked as refused. A later change of the time or the event replaces
-  the row and its record, as any such change does, and the event is then sent
-  at its time. An issue that is refused for another reason reads as an error of
-  its call and is not sent again. A period that is refused records the refusal
-  and comes due again at its next time.
+  space's store holds a row for each due time: the rule, the key, the time, its
+  label, and in the user scope the user. The evaluation that a commit asks for
+  writes these rows before the request for it is settled, so a restart
+  evaluates again and loses none. At the time, the trigger query is evaluated
+  as the principal of VIEW-90. An event that still has a value, and whose time
+  has passed, is sent. A later time replaces the row's, and where the event or
+  the time has no value the row is removed. Only an evaluation as the event's
+  own principal removes the row, because a query leaves out what its reader may
+  not see. No session of the principal has to be open, and which session or
+  device set the time has no effect: the check of VIEW-67 is made for the
+  principal alone. A row that the event refers to is not part of the event. The
+  handler reads it as it is when the firing runs, and each value in it keeps
+  the integrity of whoever wrote it (LABEL-108). The row of an issue is removed
+  in the transaction that writes the marker, and the row of a period is moved
+  to its next time in the transaction that records the run, so a restart
+  repeats nothing. Where the query fails, or the principal may not write to the
+  space at the time, the row stays. It is tried again after the next commit in
+  the space, which refuses the event of a creator without access (VIEW-90), or
+  the next time the space opens (VIEW-95). When its space parks, that time and
+  the spaces its trigger watches are written to the directory of parked spaces
+  (STORE-60), so the rule fires in a space that has nothing in memory.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 
@@ -1035,15 +1017,13 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   firing's commit, and each time the event is sent exactly once. A time that is
   changed twice sends one event, at the last time, and a removed one sends
   none. A period runs at each of its times, and once for three it missed. The
-  firing runs as the last person who changed the time or the event, with their
-  session closed. Where an owner set the time and a writer then changes a value
-  that the event holds, a handler that only an owner may run is refused. Where
-  the writer changes the same value in a row the event refers to, the handler
-  runs as the owner and reads the writer's value without the owner's
-  integrity. An event whose time was set on a device is sent after the device's
-  delegation has expired, and refused after it was revoked. Once the person
-  changes the time on another device, it is sent. An event whose time was set
-  by an agent whose delegation has expired is refused. A
+  firing runs as the creator of the instance, with no session of theirs open,
+  whoever set the time. Where another writer changes a value in a row that the
+  event refers to, the handler reads it without the creator's integrity. Where
+  the creator lost access before the time, nothing is sent at the time, and the
+  next commit gives a refusal that is recorded. Where another writer changed
+  the time while the creator had no access, and the creator then has access
+  again, the event is sent at the changed time. A
   trigger query past its fuel fires nothing, and the record of the
   evaluation says that it failed. Two such commits give one report, which
   names the bound, and another rule of the same plan still fires.

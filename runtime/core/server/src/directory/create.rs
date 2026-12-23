@@ -354,7 +354,9 @@ const MIN_FENCED_RETRY_MS: u32 = 50;
 /// The milliseconds since the start of 1970.
 fn millis(time: SystemTime) -> i64 {
     let since = time.duration_since(SystemTime::UNIX_EPOCH);
-    since.map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+    since.map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
 }
 
 /// How long events that are due wait after a failure of the space.
@@ -906,8 +908,6 @@ pub(crate) struct Shared {
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
-    /// Decides whether a delegation still holds when no session is open.
-    pub(super) delegations: std::sync::OnceLock<crate::lifecycle::chain::Policy>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
@@ -1220,7 +1220,6 @@ impl Directory {
             commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
-            delegations: Default::default(),
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
@@ -1288,7 +1287,6 @@ impl Directory {
             .shared
             .catalog
             .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
-        let _ = self.shared.delegations.set(policy.clone());
         Ok(())
     }
 
@@ -2015,8 +2013,7 @@ impl Shared {
         let sent = {
             let _use = self.authority.read().expect("authority turn");
             turn.slot.update(|live| {
-                let (mut live, at) =
-                    live.send_due_events(now, self.delegations.get(), &self.policy)?;
+                let (mut live, at) = live.send_due_events(now, &self.policy)?;
                 next = at;
                 self.finish_sources(&mut live)?;
                 Ok(live)

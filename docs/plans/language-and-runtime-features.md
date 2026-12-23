@@ -62,16 +62,13 @@ the same pull request.
    missed while the server was down fires once. A firing by the clock is an
    event of the rule's principal (VIEW-63). The time and the event stay live, so
    a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   person who created the instance, checked when it fires, and so has a
+   repeating run. Write these rules into the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
-   run has the authority of the last person who changed the time or the event, a
-   person who lost access after that change causes no run, and a restart neither
-   loses nor repeats one. _Needs_ steps 1 and 2.
+   run has the authority of the instance's creator, a creator who lost access
+   causes no run, and a restart neither loses nor repeats one. _Needs_ steps 1
+   and 2.
 4. [ ] **Settle time, stated by the author.** Let `once` and `agent` wait for
    further changes before they run, written `settle: { minutes: 5 }` in the
    options. That extends LANG-136, by which a later change under the same key
@@ -80,8 +77,8 @@ the same pull request.
    covers the call and its row, even when the key changes. Changes with
    different label classes are combined separately, so that a private change
    never delays a run that others can see. A run uses the last value of its
-   label class, has the authority of the last person who changed it, and carries
-   the label of the changes it combines (VIEW-68). A longest wait, ten times the
+   label class, has the authority of the instance's creator, and carries the
+   label of the changes it combines (VIEW-68). A longest wait, ten times the
    settle time by default, keeps constant editing from postponing the run
    without end. Write these rules into the specification first.
    _Done when_ fifty changes within the settle time cause one run with the last

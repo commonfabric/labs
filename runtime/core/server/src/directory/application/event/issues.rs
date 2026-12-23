@@ -26,7 +26,13 @@ pub(in crate::directory::application) use settled::{RuleKey, Settled};
 /// The identity, row, time, argument and label of each event, and the rows that failed,
 /// in a form that does not depend on the dictionary that numbered the labels.
 type Comparable = (
-    Vec<(Id, Option<Id>, Option<i64>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(
+        Id,
+        Option<Id>,
+        Option<i64>,
+        Option<Stored>,
+        Option<FactoredLabel>,
+    )>,
     Vec<(Id, Failure)>,
 );
 
@@ -764,7 +770,13 @@ impl Live {
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
-                let returned = events.iter().map(|event| *event.marker.as_bytes()).collect();
+                // Another person's evaluation may miss events of the creator.
+                let returned = (!runner.stopped).then(|| {
+                    events
+                        .iter()
+                        .map(|event| *event.marker.as_bytes())
+                        .collect()
+                });
                 let failed = rows.iter().map(|(row, _)| *row.as_bytes()).collect();
                 let mut unmarked = Vec::new();
                 for event in events {
@@ -819,26 +831,23 @@ impl Live {
                         shape,
                     });
                 }
-                if runner.stopped {
-                    unmarked.retain(|event| event.at.is_none_or(|at| at <= time));
-                } else {
-                    let found = timed::Found {
-                        place: (instance, installed),
-                        rule: id,
-                        person: firing::personal(&rule.principal).then_some(actor),
-                        returned,
-                        failed,
-                        time,
-                    };
-                    let labels = &mut projected.labels;
-                    (self, unmarked) = self.wait_for_time(found, unmarked, labels, settings)?;
-                }
+                let found = timed::Found {
+                    place: (instance, installed),
+                    rule: id,
+                    person: firing::personal(&rule.principal).then_some(actor),
+                    returned,
+                    failed,
+                    time,
+                };
+                let labels = &mut projected.labels;
+                (self, unmarked) = self.wait_for_time(found, unmarked, labels, settings)?;
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    // The creator may find events that this person cannot.
+                    if settles && !checking_withdrawal && !runner.stopped {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }

@@ -1,4 +1,4 @@
-//! Events that are sent at a time (LANG-145, VIEW-71, VIEW-96).
+//! Events that are sent at a time (LANG-145, VIEW-71).
 
 use super::*;
 use commonfabric_core_store::{members::Subject, schema::Value};
@@ -158,9 +158,8 @@ async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is()
     assert_eq!(r.directory().open_spaces(), 0);
     r.wake(AT)?;
     assert_eq!(r.told()?, ["home b"]);
-    // A change of the row that the event refers to is not one of the event.
     let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?[0].0, first);
+    assert_eq!(r.sent_by()?, [(first, false)]);
     assert_eq!(r.earliest()?, None);
     r.wake(AT + 1)?;
     r.call(&r.second, "rename").await?;
@@ -169,7 +168,7 @@ async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is()
 }
 
 #[tokio::test]
-async fn the_last_person_who_changed_the_time_or_the_event_sends_it() -> HostResult<()> {
+async fn a_changed_event_is_sent_as_the_creator_whoever_changed_it() -> HostResult<()> {
     for (verb, at, text) in [("later", AT + 1_000, "home a"), ("move", AT, "work a")] {
         let r = Reminders::new().await?;
         r.call(&r.first, "add").await?;
@@ -178,8 +177,8 @@ async fn the_last_person_who_changed_the_time_or_the_event_sends_it() -> HostRes
         assert!(r.told()?.is_empty(), "{verb}");
         r.wake(at)?;
         assert_eq!(r.told()?, [text]);
-        let second = r.second.session.principal.0.to_vec();
-        assert_eq!(r.sent_by()?[0].0, second, "{verb}");
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first, false)], "{verb}");
     }
     Ok(())
 }
@@ -217,17 +216,28 @@ async fn an_event_missed_while_no_server_ran_is_sent_once() -> HostResult<()> {
 }
 
 #[tokio::test]
-async fn a_person_who_lost_access_sends_nothing() -> HostResult<()> {
+async fn a_creator_who_lost_access_sends_nothing() -> HostResult<()> {
     let r = Reminders::new().await?;
+    r.set_role(&r.second, Some(Role::Owner))?;
     r.call(&r.second, "add").await?;
-    r.set_role(&r.second, None)?;
+    r.set_role(&r.first, None)?;
     r.wake(AT)?;
     assert!(r.told()?.is_empty());
-    let second = r.second.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(second, true)]);
-    // Nobody else sends it later.
-    r.call(&r.first, "rename").await?;
-    r.wake(AT + 1)?;
+    assert_eq!(r.sent_by()?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_time_that_changed_while_the_creator_had_no_access_is_kept() -> HostResult<()> {
+    let r = Reminders::new().await?;
+    r.set_role(&r.second, Some(Role::Owner))?;
+    r.call(&r.first, "add").await?;
+    r.set_role(&r.first, None)?;
+    r.call(&r.second, "later").await?;
+    r.set_role(&r.first, Some(Role::Writer))?;
+    r.wake(AT)?;
     assert!(r.told()?.is_empty());
+    r.wake(AT + 1_000)?;
+    assert_eq!(r.told()?, ["home a"]);
     Ok(())
 }

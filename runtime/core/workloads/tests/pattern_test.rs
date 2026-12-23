@@ -1735,10 +1735,9 @@ fn an_event_with_a_time_is_sent_once_at_that_time() {
 }
 
 #[test]
-fn an_event_with_a_time_runs_as_the_person_who_last_changed_it() {
+fn an_event_with_a_time_runs_as_the_creator_whoever_changed_it() {
     let (row, value) = ("remindTask, { task }", "nameTask, { who: task.who }");
     let ada = |who| format!(r#"wait(60_000), ada.sees(app.told, "{who}"), ben.sees(app.told, "")"#);
-    let ben = |who| format!(r#"wait(60_000), ben.sees(app.told, "{who}"), ada.sees(app.told, "")"#);
     let assign = r#"ben.sends(app.assign, { who: "Di" })"#;
     let note = r#"ben.sends(app.note, { text: "hot" })"#;
     let (away, back) = (
@@ -1746,17 +1745,15 @@ fn an_event_with_a_time_runs_as_the_person_who_last_changed_it() {
         "ben.sends(app.move, { due: start + 60_000 })",
     );
     for (event, change, runs) in [
-        // Another person's commit changes neither the event nor its time.
         (row, note.to_string(), ada("Cy")),
         (
             row,
             "ben.sends(app.move, { due: start + 30_000 })".into(),
-            ben("Cy"),
+            ada("Cy"),
         ),
-        (row, format!("{away}, {back}"), ben("Cy")),
-        // The event refers to the task, and what the task holds is not part of it.
+        (row, format!("{away}, {back}"), ada("Cy")),
         (row, assign.into(), ada("Di")),
-        (value, assign.into(), ben("Di")),
+        (value, assign.into(), ada("Di")),
     ] {
         task_test(event, &format!("{change}, {runs}"));
     }

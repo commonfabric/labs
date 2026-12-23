@@ -24,8 +24,9 @@ pub(super) struct Found<'a> {
     pub rule: RuleId,
     /// The person whose events these are, where they belong to one.
     pub person: Option<PrincipalId>,
-    /// The markers of all events, including those that were sent.
-    pub returned: BTreeSet<[u8; 32]>,
+    /// The markers of all events, including those that were sent. None where
+    /// the evaluation may have missed some, so that it withdraws nothing.
+    pub returned: Option<BTreeSet<[u8; 32]>>,
     /// The rows that failed, which say nothing about their events.
     pub failed: BTreeSet<[u8; 32]>,
     pub time: i64,
@@ -61,7 +62,9 @@ impl Live {
                 event.shape = labels.resolve(&event.arg.label)?.clone();
             }
             match event.at {
-                Some(at) if at > found.time => {
+                // A wake follows for an event that this evaluation leaves out
+                // after its time was moved into the past.
+                Some(at) if at > found.time || event.excluded && due.is_some() => {
                     if due.is_none_or(|due| due.at != at) {
                         let due = DueEvent {
                             target: event.target,
@@ -80,7 +83,8 @@ impl Live {
         }
         let gone: Vec<_> = recorded
             .iter()
-            .filter(|due| due.user == user && !found.returned.contains(&marker(due)))
+            .filter(|due| due.user == user)
+            .filter(|due| (found.returned.as_ref()).is_some_and(|r| !r.contains(&marker(due))))
             .filter(|due| due.owner.is_none_or(|row| !found.failed.contains(&row)))
             .map(|due| due.target)
             .collect();

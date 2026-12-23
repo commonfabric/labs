@@ -490,9 +490,7 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. The one use
-  after an expiry is a firing at a time that a person set
-  ([VIEW-96](07-queries-views-and-rules.md#rules)). A
+  the expiry, or after a revocation the server holds, is refused. A
   session whose chain no longer holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with

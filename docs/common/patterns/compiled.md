@@ -624,20 +624,10 @@ export default pattern((s: PatternState<State>) => {
   title that the task has at that time.
 - **A call sends one event for each key.** With `key: task.due`, a new due date
   after the reminder sends another one.
-- **It runs as the person who last changed the event or its time.** If that
-  person may no longer write in the space, the event is not sent, and the call
-  reads as an error.
-- **A row that the event refers to is not part of the event.** Suppose Ada sets
-  the due date and Ben then changes the title. The reminder still runs as Ada,
-  and shows Ben's title. That matters where the handler acts on such a field,
-  for example by giving `task.assignee` access. Then do one of three things:
-  limit who may write the field, put the value in the event, as
-  `{ who: task.assignee }`, so that Ben's change makes it Ben's event, or check
-  in the handler who wrote it.
-- **The handler reads only its own instance.** No session of the person is open
-  at that time, so a handler that reads a member of another instance, such as
-  `s.board.count`, is refused. Store the value in the state of this instance
-  earlier.
+- **It runs as the creator of the instance**, as a call without a time does,
+  whoever set the time. If the creator may no longer write in the space, the
+  event is not sent, and after the next change in the space the call reads as
+  the error `creator-lost-access`.
 - **A call that reads the date starts with the next change.** A call whose event
   depends on today's date is evaluated after a change in the space, and not at
   midnight.
