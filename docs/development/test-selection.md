@@ -82,8 +82,9 @@ debug profile; the Deno tests use prebuilt binaries instead where
 shipped one is, and `browser` or `webkit` for the tests that drive one. In a
 lane, the `cargo` capability fetches the runtime's dependencies, which some of
 its tests build without the network, and points the Cargo builds of every
-suite that needs it at one target directory with one profile, so that their
-builds share what they can.
+suite that needs it at one target directory. It leaves the profile alone, so on
+a developer machine the suites build as `bin/cf` and Cargo run by hand do, and
+share what they compile.
 
 A change reaches each of these as it reaches the Deno counterpart. A Deno test
 or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
