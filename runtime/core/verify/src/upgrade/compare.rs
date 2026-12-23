@@ -170,6 +170,8 @@ pub fn differences(old: &ExecutablePlan, new: &ExecutablePlan) -> BTreeSet<Diffe
         policies,
         queries,
         templates,
+        labels,
+        interface,
         types: _,
         relations: _,
         inputs: _,
@@ -178,13 +180,13 @@ pub fn differences(old: &ExecutablePlan, new: &ExecutablePlan) -> BTreeSet<Diffe
         rules: _,
         effects: _,
         sub_plans: _,
-        labels: _,
-        interface: _,
     } = &old;
     let same_functions = *functions == new.functions && *constants == new.constants;
     for (part, same) in [
         ("header", *header == new.header),
         ("functions", same_functions),
+        ("interface", *interface == new.interface),
+        ("labels", *labels == new.labels),
         ("policies", *policies == new.policies),
         ("queries", *queries == new.queries),
         ("page", *templates == new.templates),
@@ -221,6 +223,7 @@ fn zip<'a, K: Clone + Ord + 'a, V: 'a>(
 }
 
 type Seen = BTreeSet<(TypeId, TypeId)>;
+type Checks = BTreeMap<Option<PolicyId>, usize>;
 
 impl<'a> Pair<'a> {
     fn note(&mut self, kind: Kind, part: &'static str, at: Option<u32>) {
@@ -395,23 +398,19 @@ impl<'a> Pair<'a> {
         self.note(kind, "scope", Some(at));
     }
 
-    // Compares the policies that values are checked against. `None` stands for
-    // a check that refuses the value.
-    fn required(
-        &mut self,
-        part: &'static str,
-        at: u32,
-        old: &BTreeSet<Option<PolicyId>>,
-        new: &BTreeSet<Option<PolicyId>>,
-    ) {
-        if !old.is_subset(new) {
-            self.note(Kind::IntegrityRelaxed, part, Some(at));
-        }
-        if !new.is_subset(old) {
-            self.note(Kind::IntegrityTightened, part, Some(at));
-        }
-        for &id in old.intersection(new) {
-            self.policies(part, at, id, id);
+    // Compares how often values are checked against each policy. `None` stands
+    // for a check that refuses the value.
+    fn required(&mut self, part: &'static str, at: u32, old: &Checks, new: &Checks) {
+        for (id, (old, new)) in zip(old, new) {
+            if old > new {
+                self.note(Kind::IntegrityRelaxed, part, Some(at));
+            }
+            if new > old {
+                self.note(Kind::IntegrityTightened, part, Some(at));
+            }
+            if old.is_some() && new.is_some() {
+                self.policies(part, at, id, id);
+            }
         }
     }
 
@@ -475,14 +474,13 @@ impl<'a> Pair<'a> {
             })
         };
         match (a, b) {
-            (Record { fields: x }, Record { fields: y }) => {
-                x.keys().eq(y.keys()) && self.fields(part, at, x.values().zip(y.values()), seen)
-            }
-            (Row { fields: x }, Row { fields: y }) => {
-                x.keys().eq(y.keys()) && self.fields(part, at, x.values().zip(y.values()), seen)
-            }
+            (Record { fields: x }, Record { fields: y }) => self.fields(part, at, x, y, seen),
+            (Row { fields: x }, Row { fields: y }) => self.fields(part, at, x, y, seen),
             (Union { cases: x }, Union { cases: y }) => {
-                x.keys().eq(y.keys()) && all(&mut x.values().copied().zip(y.values().copied()))
+                let mut both = zip(x, y)
+                    .into_values()
+                    .filter_map(|(x, y)| Some((*x?, *y?)));
+                all(&mut both) && x.keys().eq(y.keys())
             }
             (Array { element: x }, Array { element: y })
             | (Set { element: x }, Set { element: y })
@@ -503,33 +501,33 @@ impl<'a> Pair<'a> {
                     result: y,
                 },
             ) => {
-                p.len() == q.len()
-                    && all(&mut p.iter().copied().zip(q.iter().copied()).chain([(*x, *y)]))
+                let both = p.iter().copied().zip(q.iter().copied());
+                all(&mut both.chain([(*x, *y)])) && p.len() == q.len()
             }
             (Reference { kind: x }, Reference { kind: y }) => {
                 let (x, inner) = reference(x);
                 let (y, other) = reference(y);
-                x == y
-                    && match (inner, other) {
-                        (Some(x), Some(y)) => all(&mut std::iter::once((x, y))),
-                        _ => true,
-                    }
+                all(&mut inner.zip(other).into_iter()) && x == y
             }
             _ => a == b,
         }
     }
 
-    fn fields<'b>(
+    fn fields<K: Clone + Ord>(
         &mut self,
         part: &'static str,
         at: u32,
-        pairs: impl Iterator<Item = (&'b FieldType, &'b FieldType)>,
+        old: &PlanTable<K, FieldType>,
+        new: &PlanTable<K, FieldType>,
         seen: &mut Seen,
     ) -> bool {
-        // Every pair is visited here too.
-        pairs.fold(true, |same, (x, y)| {
-            self.field(part, at, x, y, seen) && same
-        })
+        // Here too, also where one side has another field.
+        zip(old, new)
+            .into_values()
+            .fold(true, |same, pair| match pair {
+                (Some(x), Some(y)) => self.field(part, at, x, y, seen) && same,
+                _ => false,
+            })
     }
 
     fn field(
@@ -695,14 +693,21 @@ impl<'a> Pair<'a> {
         }
     }
 
+    // What a query captures has no order. What a caller passes has one.
     fn parameters(&mut self, at: u32, old: &[Parameter], new: &[Parameter]) -> bool {
-        old.len() == new.len()
-            && old.iter().zip(new).fold(true, |same, (x, y)| {
-                self.same_type("parameter", at, x.ty, y.ty)
-                    && x.id == y.id
-                    && x.source == y.source
-                    && same
-            })
+        let passed = |all: &[Parameter]| -> Vec<TypeId> {
+            let all = all.iter().filter(|p| p.source == ParameterSource::Caller);
+            all.map(|p| p.ty).collect()
+        };
+        let captured = |all: &[Parameter]| -> BTreeSet<String> {
+            all.iter().map(|p| format!("{:?}", p.source)).collect()
+        };
+        let (x, y) = (passed(old), passed(new));
+        let both = x.iter().zip(&y);
+        let same = both.fold(true, |same, (&x, &y)| {
+            self.same_type("parameter", at, x, y) && same
+        });
+        same && x.len() == y.len() && captured(old) == captured(new)
     }
 
     fn handlers(&mut self) {
@@ -722,6 +727,16 @@ impl<'a> Pair<'a> {
             self.types(Kind::Interface, "result", at, *result, b.result);
             self.same(Kind::Interface, "verb", at, exported_verb, &b.exported_verb);
             self.same(Kind::Interface, "bound to the page", at, *bound, b.bound);
+            for (old, new) in [
+                (exported_verb.is_some(), b.exported_verb.is_some()),
+                (*bound, b.bound),
+            ] {
+                match (old, new) {
+                    (false, true) => self.note(Kind::IntegrityRelaxed, "callers", Some(at)),
+                    (true, false) => self.note(Kind::IntegrityTightened, "callers", Some(at)),
+                    _ => {}
+                }
+            }
             let checked = checks(self.new, vec![b.function]);
             self.required(
                 "checked value",
@@ -763,9 +778,23 @@ impl<'a> Pair<'a> {
         }
         for (id, (x, y)) in zip(a.member_requirements.iter(), b.member_requirements.iter()) {
             let none = PlanMap::new();
-            for (_, pair) in zip(x.unwrap_or(&none).iter(), y.unwrap_or(&none).iter()) {
-                let (x, y) = (pair.0.map(|r| r.policy), pair.1.map(|r| r.policy));
-                self.policies("referenced data", id.0, x, y);
+            for (_, (x, y)) in zip(x.unwrap_or(&none).iter(), y.unwrap_or(&none).iter()) {
+                let part = "referenced data";
+                self.policies(part, id.0, x.map(|r| r.policy), y.map(|r| r.policy));
+                let place = |requirement: &MemberRequirement| {
+                    let MemberRequirement {
+                        via,
+                        interface,
+                        export,
+                        policy: _,
+                    } = *requirement;
+                    (via, interface, export)
+                };
+                // The check is on another field.
+                if x.zip(y).is_some_and(|(x, y)| place(x) != place(y)) {
+                    self.note(Kind::IntegrityRelaxed, part, Some(id.0));
+                    self.note(Kind::IntegrityTightened, part, Some(id.0));
+                }
             }
         }
         let stricter = [Kind::IntegrityTightened, Kind::IntegrityRelaxed];
@@ -944,11 +973,8 @@ impl<'a> Pair<'a> {
                 evaluation: _,
                 guards: _,
             } = a;
-            let sources = |parameters: &'a [Parameter]| -> Vec<&'a ParameterSource> {
-                parameters.iter().map(|p| &p.source).collect()
-            };
             let ((x, p), (y, q)) = (reads(self.old, a), reads(self.new, b));
-            if *inputs != b.inputs || sources(parameters) != sources(&b.parameters) || x != y {
+            if !self.parameters(at, parameters, &b.parameters) || *inputs != b.inputs || x != y {
                 self.note(Kind::Reads, "query", Some(at));
             }
             self.required("checked value", at, &p, &q);
@@ -1260,7 +1286,27 @@ impl<'a> Pair<'a> {
             let at = id.0;
             let (x, y) = (Page::new(self.old, a), Page::new(self.new, b));
             self.same(Kind::Sends, "page sink", at, &x.sinks, &y.sinks);
-            self.required("page sink", at, &x.trusted, &y.trusted);
+            for (id, (old, new)) in zip(&x.boundaries, &y.boundaries) {
+                // A value shown inside a boundary has to fit under its policy.
+                let part = "boundary";
+                if old > new {
+                    self.note(Kind::ConfidentialityRelaxed, part, Some(at));
+                }
+                if new > old {
+                    self.note(Kind::ConfidentialityTightened, part, Some(at));
+                }
+                if old.is_some() && new.is_some() {
+                    let (p, q) = (&self.old.policies[&id], &self.new.policies[&id]);
+                    self.ceiling(part, at, &p.confidentiality, &q.confidentiality);
+                    self.integrity(part, at, Some(p), Some(q));
+                }
+            }
+            if x.claims > y.claims {
+                self.note(Kind::IntegrityRelaxed, "required text", Some(at));
+            }
+            if y.claims > x.claims {
+                self.note(Kind::IntegrityTightened, "required text", Some(at));
+            }
             self.same(Kind::Sends, "page event", at, &x.events, &y.events);
             if !x.reviewed.is_subset(&y.reviewed) {
                 self.note(Kind::IntegrityRelaxed, "reviewed event", Some(at));
@@ -1287,9 +1333,9 @@ impl<'a> Pair<'a> {
     }
 }
 
-// The policies that a function, or one that it calls, checks a value against.
-fn checks(plan: &ExecutablePlan, mut pending: Vec<FunctionId>) -> BTreeSet<Option<PolicyId>> {
-    let (mut seen, mut found) = (BTreeSet::new(), BTreeSet::new());
+// Counts the checks against each policy in a function and in those it calls.
+fn checks(plan: &ExecutablePlan, mut pending: Vec<FunctionId>) -> Checks {
+    let (mut seen, mut found) = (BTreeSet::new(), Checks::new());
     while let Some(id) = pending.pop() {
         let Some(function) = plan.functions.get(id.0 as usize) else {
             continue;
@@ -1299,11 +1345,12 @@ fn checks(plan: &ExecutablePlan, mut pending: Vec<FunctionId>) -> BTreeSet<Optio
         }
         pending.extend(function.calls.iter().copied());
         function.body.operations(&mut |op| {
-            found.extend(match op {
-                Operation::LabelMeets { requirement, .. } => Some(Some(*requirement)),
-                Operation::RequireIntegrity { .. } => Some(None),
-                _ => None,
-            });
+            let policy = match op {
+                Operation::LabelMeets { requirement, .. } => Some(*requirement),
+                Operation::RequireIntegrity { .. } => None,
+                _ => return,
+            };
+            *found.entry(policy).or_default() += 1;
         });
     }
     found
@@ -1314,7 +1361,7 @@ type Reads = (BTreeSet<FieldUse>, BTreeSet<RelationId>, BTreeSet<InputId>);
 // What the functions of a query read, and the policies they check values
 // against. The nodes name columns by position, so this is what shows that a
 // view returns another field.
-fn reads(plan: &ExecutablePlan, query: &QueryDef) -> (Reads, BTreeSet<Option<PolicyId>>) {
+fn reads(plan: &ExecutablePlan, query: &QueryDef) -> (Reads, Checks) {
     let Dependencies {
         presence,
         functions,
@@ -1430,8 +1477,8 @@ fn bindings<'a, K: Copy + Ord + 'a>(
     table.map(|(&at, value)| (at, binding(value))).collect()
 }
 
-// An event of the page without the positions in it. The values it carries count
-// as code.
+// An event of the page without the positions in it. Which column, literal or
+// function supplies a value counts as code. What the person enters does not.
 fn event(event: &EventBinding) -> EventBinding {
     let mut event = event.clone();
     match &mut event.target {
@@ -1447,7 +1494,17 @@ fn event(event: &EventBinding) -> EventBinding {
         }
     }
     event.argument_row_type = TypeId(0);
-    event.arguments = Default::default();
+    for argument in event.arguments.values_mut() {
+        match argument {
+            EventArgument::Column { .. }
+            | EventArgument::Compute { .. }
+            | EventArgument::Constant { .. } => {
+                *argument = EventArgument::Column { field: FieldId(0) };
+            }
+            EventArgument::GuestRow { collection, .. } => *collection = FieldId(0),
+            EventArgument::Handle { .. } | EventArgument::Payload { .. } => {}
+        }
+    }
     for lookup in &mut event.lookups {
         lookup.parameters = Default::default();
     }
@@ -1489,11 +1546,15 @@ fn effects(handler: &HandlerDef) -> EffectSummary {
 /// What a template can load, open, style, run or trigger.
 #[derive(Default)]
 struct Page<'a> {
-    /// A count for each class of sink that shows more than text.
+    /// A count for each class of sink that shows more than text, and for each
+    /// property of a component.
     sinks: BTreeMap<String, usize>,
 
-    /// What the values of the other sinks are checked against.
-    trusted: BTreeSet<Option<PolicyId>>,
+    /// A count of the values under each policy of a boundary.
+    boundaries: BTreeMap<PolicyId, usize>,
+
+    /// How many components ask for the evidence of a text's author.
+    claims: usize,
 
     /// Each event by its name and what `event` leaves of it, in order.
     events: Vec<String>,
@@ -1518,7 +1579,7 @@ impl<'a> Page<'a> {
                 | SinkClass::Title
                 | SinkClass::ComponentProperty { .. } => {}
                 SinkClass::Trusted { policy } => {
-                    page.trusted.insert(Some(*policy));
+                    *page.boundaries.entry(*policy).or_default() += 1;
                 }
                 sink @ (SinkClass::Url
                 | SinkClass::Style
@@ -1539,10 +1600,23 @@ impl<'a> Page<'a> {
             let events = match node {
                 TemplateNode::Element {
                     children, events, ..
-                }
-                | TemplateNode::Component {
-                    children, events, ..
                 } => {
+                    pending.extend(children);
+                    events
+                }
+                TemplateNode::Component {
+                    component,
+                    properties,
+                    children,
+                    events,
+                } => {
+                    for name in properties.keys() {
+                        let property = format!("{component:?} {name:?}");
+                        *page.sinks.entry(property).or_default() += 1;
+                        if name.index_key() == b"requiredTextIntegrity" {
+                            page.claims += 1;
+                        }
+                    }
                     pending.extend(children);
                     events
                 }

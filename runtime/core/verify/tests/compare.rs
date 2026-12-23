@@ -511,7 +511,128 @@ fn positions_of_types_constants_and_functions_are_no_difference() {
     renumber(&mut new);
     let parts = differences(&old, &new).into_iter();
     let parts: Vec<_> = parts.map(|d| (d.kind, d.part)).collect();
-    assert_eq!(parts, [(Code, "functions"), (Code, "page")]);
+    let page = [(Code, "functions"), (Code, "interface"), (Code, "page")];
+    assert_eq!(parts, page);
+}
+
+#[test]
+fn positions_in_an_event_and_the_order_of_captured_parameters_are_no_difference() {
+    let click = |change: &dyn Fn(&mut EventBinding)| {
+        let mut plan = plan();
+        let TemplateNode::Element { events, .. } = &mut template(&mut plan).root else {
+            unreachable!()
+        };
+        events.values_mut().for_each(change);
+        plan
+    };
+    let event = |position: u32| {
+        click(&|event| {
+            let hole = || [HoleId(position)].into_iter().collect::<PlanKeys<_>>();
+            let field = FieldId(position);
+            event.target = EventBindingTarget::Reviewed {
+                handler: HANDLER,
+                node: position,
+                discloses: hole(),
+            };
+            event.argument_row_type = TypeId(position);
+            event.arguments = [(FIELD, EventArgument::Column { field })].into();
+            event.lookups = vec![EventLookup {
+                query: QUERY,
+                parameters: [(ParameterId(position), EventArgument::Column { field })].into(),
+            }];
+            event.prediction = Prediction::Predict { holes: hole() };
+        })
+    };
+    assert_eq!(between(&event(0), &event(1)), []);
+    assert_ne!(event(0), event(1));
+
+    // What the event does and what the person enters are no positions.
+    let changed = [(Sends, "page event", Some(11))];
+    let with = |argument: EventArgument| {
+        click(&|event| event.arguments = [(FIELD, argument.clone())].into())
+    };
+    let field = FieldId(0);
+    let entered = |name: &str| EventArgument::Payload { name: name.into() };
+    let column = with(EventArgument::Column { field });
+    assert_eq!(between(&column, &with(entered("value"))), changed);
+    assert_eq!(
+        between(&with(entered("value")), &with(entered("checked"))),
+        changed
+    );
+    let confirmed = click(&|event| event.prediction = Prediction::SessionLocal);
+    assert_eq!(between(&plan(), &confirmed), changed);
+
+    let captured = |inputs: [u32; 2]| {
+        let mut plan = plan();
+        let parameters: Vec<_> = (0..)
+            .map(ParameterId)
+            .zip(inputs)
+            .map(|(id, input)| Parameter {
+                id,
+                ty: INT,
+                source: ParameterSource::Input {
+                    input: InputId(input),
+                },
+            })
+            .collect();
+        query(&mut plan).parameters = parameters.clone();
+        let shown = ExportQuery {
+            name: name("rows"),
+            query: QUERY,
+            parameters,
+            row_type: ROW,
+            work: work(),
+        };
+        plan.interface.queries = [(ExportQueryId(7), shown)].into_iter().collect();
+        plan
+    };
+    assert_eq!(between(&captured([4, 20]), &captured([20, 4])), []);
+    assert_eq!(
+        between(&captured([4, 20]), &captured([4, 21])),
+        [
+            (Interface, "exported query", Some(7)),
+            (Reads, "query", Some(8))
+        ]
+    );
+    // What a caller passes has an order.
+    let passed = |types: [TypeId; 2]| {
+        let mut plan = captured([0, 0]);
+        let shown = plan.interface.queries.get(&ExportQueryId(7)).unwrap();
+        let mut shown = shown.clone();
+        for (parameter, ty) in shown.parameters.iter_mut().zip(types) {
+            parameter.source = ParameterSource::Caller;
+            parameter.ty = ty;
+        }
+        plan.interface.queries = [(ExportQueryId(7), shown)].into_iter().collect();
+        plan
+    };
+    assert_eq!(
+        between(&passed([INT, TEXT]), &passed([TEXT, INT])),
+        [(Interface, "exported query", Some(7))]
+    );
+}
+
+#[test]
+fn a_reviewer_looks_first_at_what_weakens_a_protection_or_loses_data() {
+    let urgent = [
+        ConfidentialityRelaxed,
+        IntegrityRelaxed,
+        Writers,
+        IdentifierRetired,
+        Unpaired,
+    ];
+    let rest = [
+        ConfidentialityTightened,
+        IntegrityTightened,
+        Sends,
+        Stored,
+        Interface,
+        Reads,
+        IdentifierAdded,
+        Code,
+    ];
+    assert!(urgent.iter().all(|kind| kind.urgent()));
+    assert!(!rest.iter().any(|kind| kind.urgent()));
 }
 
 /// An exported function that a policy names, at a position in the plan.
@@ -572,6 +693,17 @@ fn a_part_that_is_not_compared_is_listed_beside_the_rest() {
         plan.policies.insert(PolicyId(30), readers(&[]));
     };
     assert_eq!(parts(&unused), [(Code, "policies")]);
+    let stated = |plan: &mut ExecutablePlan| {
+        let function = FunctionId(0);
+        let target = LabelTarget::FunctionResult { function };
+        plan.labels.insert(target, LabelExpr::Dynamic);
+    };
+    assert_eq!(parts(&stated), [(Code, "labels")]);
+    let costs = |plan: &mut ExecutablePlan| {
+        let work = [(RELATION, work())];
+        plan.interface.relation_work = work.into_iter().collect();
+    };
+    assert_eq!(parts(&costs), [(Code, "interface")]);
     let unread = |plan: &mut ExecutablePlan| plan.types.push(TypeDef::Bool);
     assert_eq!(parts(&unread), [(Code, "plan")]);
 }
@@ -828,6 +960,26 @@ fn every_protection_is_listed_as_relaxed_and_as_tightened() {
         let fields = [(FIELD, requirement)].into_iter().collect();
         plan.interface.member_requirements = [(HANDLER, fields)].into_iter().collect();
     });
+    // The requirement is on another field of the referenced data.
+    let [old, new] = [2, 3].map(|export| {
+        let mut plan = plan();
+        let requirement = MemberRequirement {
+            via: FIELD,
+            interface: InterfaceId(14),
+            export: ExportFieldId(export),
+            policy: OTHER,
+        };
+        let fields = [(FIELD, requirement)].into_iter().collect();
+        plan.interface.member_requirements = [(HANDLER, fields)].into_iter().collect();
+        plan
+    });
+    assert_eq!(
+        between(&old, &new),
+        [
+            (IntegrityRelaxed, "referenced data", Some(5)),
+            (IntegrityTightened, "referenced data", Some(5))
+        ]
+    );
     for (part, at) in [
         ("authorship", 1),
         ("represented principal", 1),
@@ -855,6 +1007,21 @@ fn every_protection_is_listed_as_relaxed_and_as_tightened() {
             let (value, meets) = (ValueId(0), ValueId(1));
             operation(plan, Operation::RequireIntegrity { value, meets });
         });
+        // One of two checks is gone.
+        let twice = |plan: &mut ExecutablePlan, count| {
+            for _ in 0..count {
+                let (value, meets) = (ValueId(0), ValueId(1));
+                operation(plan, checked(OTHER));
+                operation(plan, Operation::RequireIntegrity { value, meets });
+            }
+        };
+        let [old, new] = [2, 1].map(|count| {
+            let mut plan = plan();
+            twice(&mut plan, count);
+            plan
+        });
+        let lost = (IntegrityRelaxed, "checked value", Some(at));
+        assert!(between(&old, &new).contains(&lost));
         // The check is in a function that the first one calls.
         relaxes(MORE_EVIDENCE, "checked value", at, |plan| {
             plan.functions.push(function());
@@ -883,8 +1050,64 @@ fn every_protection_is_listed_as_relaxed_and_as_tightened() {
             template(plan).holes.get_mut(&HoleId(0)).unwrap().sink = sink;
         }
     };
-    let trusted = sink(SinkClass::Trusted { policy: OTHER });
-    relaxes(MORE_EVIDENCE, "page sink", 11, trusted);
+    let boundary = |policy| sink(SinkClass::Trusted { policy });
+    relaxes(tightens, "boundary", 11, boundary(POLICY));
+    // More readers under a ceiling let fewer values pass.
+    let [low, high] = [readers(&["ada", "bo", "di"]), readers(&["ada"])].map(|policy| {
+        let mut plan = plan();
+        plan.policies.insert(PolicyId(30), policy);
+        boundary(PolicyId(30))(&mut plan);
+        plan
+    });
+    assert_eq!(
+        between(&low, &high),
+        [(ConfidentialityRelaxed, "boundary", Some(11))]
+    );
+    assert_eq!(
+        between(&high, &low),
+        [(ConfidentialityTightened, "boundary", Some(11))]
+    );
+    // One of two values leaves the boundary.
+    let [two, one_left] = [SinkClass::Trusted { policy: POLICY }, SinkClass::Text].map(|other| {
+        let mut plan = plan();
+        boundary(POLICY)(&mut plan);
+        let hole = template(&mut plan).holes[&HoleId(0)].clone();
+        let hole = Hole {
+            sink: other,
+            ..hole
+        };
+        template(&mut plan).holes.insert(HoleId(1), hole);
+        plan
+    });
+    assert_eq!(
+        between(&two, &one_left),
+        [(ConfidentialityRelaxed, "boundary", Some(11))]
+    );
+    let component = |property: &str| {
+        let mut plan = plan();
+        let value = ConstantId(0);
+        template(&mut plan).root = TemplateNode::Component {
+            component: "cf-cfc-authorship".into(),
+            properties: [(property.into(), Attribute::Constant { value })].into(),
+            events: Default::default(),
+            children: vec![],
+        };
+        plan
+    };
+    let found = between(&component("requiredTextIntegrity"), &component("author"));
+    assert_eq!(
+        found,
+        [
+            (IntegrityRelaxed, "required text", Some(11)),
+            (Sends, "page sink", Some(11))
+        ]
+    );
+    relaxes(MORE_EVIDENCE, "callers", 5, |plan| {
+        handler(plan).bound = false;
+    });
+    relaxes(MORE_EVIDENCE, "callers", 5, |plan| {
+        handler(plan).exported_verb = None;
+    });
     let reviewed = |plan: &mut ExecutablePlan, pattern: &str| {
         plan.constants.truncate(1);
         let mut attributes = Vec::new();
@@ -1233,6 +1456,193 @@ fn a_requirement_inside_a_type_is_found_behind_an_equal_shape() {
         at: Some(5),
     };
     assert_eq!(found, [expected].into());
+}
+
+#[test]
+fn a_requirement_that_is_gone_is_found_beside_another_change_of_its_type() {
+    let result = |ty: TypeDef| {
+        let mut plan = plan();
+        plan.types.push(TypeDef::Row {
+            fields: [(FIELD, typed(INT))].into(),
+        });
+        plan.types.push(ty);
+        handler(&mut plan).result = TypeId(5);
+        plan
+    };
+    let field = |requires_integrity| FieldType {
+        requires_integrity,
+        ..typed(INT)
+    };
+    let record = |requirement, more: &[u32]| {
+        let more = more.iter().map(|&id| (id, typed(TEXT)));
+        let fields = [(0, field(requirement))].into_iter().chain(more);
+        TypeDef::Record {
+            fields: fields.collect(),
+        }
+    };
+    let expected = [
+        (IntegrityRelaxed, "result", Some(5)),
+        (Interface, "result", Some(5)),
+    ];
+    let (old, new) = (record(Some(OTHER), &[]), record(None, &[1]));
+    assert_eq!(between(&result(old), &result(new)), expected);
+
+    // Behind a case, a parameter and a reference that changed as well.
+    let wrap = |requirement, wrapped: TypeDef| {
+        let mut plan = result(wrapped);
+        plan.types[4] = TypeDef::Row {
+            fields: [(FIELD, field(requirement))].into(),
+        };
+        plan
+    };
+    let inner = TypeId(4);
+    let union = |cases: &[(u32, TypeId)]| TypeDef::Union {
+        cases: cases.iter().copied().collect(),
+    };
+    let signature = |parameters: Vec<TypeId>| TypeDef::Signature {
+        parameters,
+        result: INT,
+    };
+    let reference = |field| TypeDef::Reference {
+        kind: RefKind::FieldRef {
+            row_type: inner,
+            field: FieldId(field),
+        },
+    };
+    for (old, new) in [
+        (union(&[(0, inner)]), union(&[(0, inner), (1, TEXT)])),
+        (signature(vec![inner]), signature(vec![inner, TEXT])),
+        (reference(2), reference(3)),
+    ] {
+        let found = between(&wrap(Some(OTHER), old), &wrap(None, new));
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn the_exports_and_embedded_parts_of_a_plan_are_listed() {
+    let interface =
+        |change: &dyn Fn(&mut InterfaceDef)| changed(|plan| change(&mut plan.interface));
+    let embedded = |kind| [(kind, "embedded pattern", Some(13))];
+    assert_eq!(
+        interface(&|all| all.ref_outputs = [(CHILD, ExportFieldId(2))].into_iter().collect()),
+        embedded(Reads)
+    );
+    assert_eq!(
+        interface(&|all| {
+            let binding = Binding::Input { input: INPUT };
+            all.ref_sites = [(CHILD, binding)].into_iter().collect();
+        }),
+        embedded(Reads)
+    );
+    assert_eq!(
+        interface(&|all| all.ref_inputs = [(ExportFieldId(13), INPUT)].into_iter().collect()),
+        embedded(Reads)
+    );
+    assert_eq!(
+        interface(&|all| {
+            let (instance, export) = (INPUT, ExportFieldId(2));
+            let input = MemberInput { instance, export };
+            all.member_inputs = [(InputId(13), input)].into_iter().collect();
+        }),
+        embedded(Reads)
+    );
+    assert_eq!(
+        interface(&|all| {
+            let (input, rows) = (INPUT, vec![]);
+            let rows = CollectionDefault { input, rows };
+            all.collection_defaults = [(RELATION, rows)].into_iter().collect();
+        }),
+        [(Stored, "first rows", Some(1))]
+    );
+    assert_eq!(
+        interface(&|all| all.opened_handlers = [HANDLER].into_iter().collect()),
+        [(Interface, "result", Some(5))]
+    );
+    assert_eq!(
+        interface(&|all| all.delegate = Some(INPUT)),
+        [(Interface, "exports", None)]
+    );
+    assert_eq!(
+        interface(&|all| all.sequences = [VIEW].into_iter().collect()),
+        [(Interface, "sequence", Some(7))]
+    );
+
+    let setter = |field| {
+        let mut plan = plan();
+        let setter = MemberSetter {
+            field: ExportFieldId(field),
+            verb: ContractVerb {
+                name: name("set"),
+                argument_row_type: ROW,
+                result: INT,
+                caller_requirements: None,
+            },
+        };
+        let setters = [(VERB, setter)].into_iter().collect();
+        plan.interface.member_setters = [(InterfaceId(14), setters)].into_iter().collect();
+        plan
+    };
+    let writes = [(Writers, "setter", Some(14))];
+    assert_eq!(between(&setter(2), &setter(3)), writes);
+    assert_eq!(between(&setter(2), &plan()), writes);
+
+    let provided = |ty| {
+        let mut plan = plan();
+        let field = ContractField {
+            name: name("count"),
+            ty: typed(ty),
+        };
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: [(ExportFieldId(2), field)].into(),
+            queries: [(
+                ExportQueryId(7),
+                ContractQuery {
+                    name: name("rows"),
+                    parameters: vec![],
+                    row_type: ROW,
+                },
+            )]
+            .into(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        plan.interface.provides = [(InterfaceId(14), contract)].into();
+        plan
+    };
+    assert_eq!(
+        between(&provided(INT), &provided(TEXT)),
+        [(Interface, "provided interface", Some(14))]
+    );
+
+    let guest = |grants: Vec<Text>| {
+        let mut plan = plan();
+        let file = |path: &str| GuestFile {
+            specifier: path.into(),
+            path: path.into(),
+            hash: [0; 32],
+            size: 0,
+            media_type: "text/plain".into(),
+        };
+        let frame = GuestFrame {
+            version: 1,
+            document: file("index.html"),
+            script: file("guest.js"),
+            assets: vec![],
+            grants,
+            bindings: vec![],
+        };
+        template(&mut plan).root = TemplateNode::Guest {
+            frame: Box::new(frame),
+            events: Default::default(),
+        };
+        plan
+    };
+    assert_eq!(
+        between(&guest(vec![]), &guest(vec!["downloads".into()])),
+        [(Sends, "guest", Some(11))]
+    );
 }
 
 #[test]

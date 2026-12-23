@@ -157,10 +157,10 @@ export async function compareRowPlans(
       Array.from({ length: workers }, worker),
     );
     for (const end of ended) if (end.status === "rejected") throw end.reason;
-    const [first] = compared;
-    if (compared.every(({ uncompared }) => uncompared !== undefined)) {
+    const refusals = compared.map(({ uncompared }) => uncompared);
+    if (entries.length > 0 && !refusals.includes(undefined)) {
       throw new Error(
-        `The base compiler refuses every pattern\n${first?.uncompared}`,
+        `The base compiler refuses every pattern\n${refusals[0]}`,
       );
     }
     return compared.sort((a, b) => a.file < b.file ? -1 : 1);
