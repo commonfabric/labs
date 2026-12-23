@@ -375,6 +375,10 @@ impl Frame<'_> {
                         {
                             return Err(Refusal::Refused);
                         }
+                        if reference.reason().is_some() {
+                            self.clear(&address, old);
+                            return Ok(());
+                        }
                         let reference = match &*reference.value {
                             Value::Some(inner) => inner,
                             Value::Undefined => {
@@ -734,18 +738,12 @@ impl Evaluator<'_> {
             );
         }
         // A failed field of the row matters only to an input that reads it.
-        let (mut run, _) = self
+        let (run, _) = self
             .as_view()
             .function_in(function, args, &[], ExecutionOrigin::Pure, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;
-        if let Err(fault) = &run.result
-            && fault.fault.is_computation()
-        {
-            let reason = Value::Reason(UnavailableReason::Error);
-            run.result = Ok(Datum::new(reason, fault.label.clone()));
-        }
         cfc::event_admitted(&run, self.session.clearance(), labels)?;
         let value = run.result.map_err(|_| Refusal::Refused)?;
         if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {

@@ -75,8 +75,14 @@ impl Declaration<'_> {
             else {
                 continue;
             };
-            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
+            let slot = (id, interface, Some(export));
+            if let Some(value) = world.member_values.get(&slot) {
                 arguments.insert(InputId(argument), value.clone());
+            } else if let Some(status) = world.member_unavailable.get(&slot)
+                && *status.value == Value::Bool(true)
+            {
+                let reason = Value::Reason(UnavailableReason::Refused);
+                arguments.insert(InputId(argument), Datum::new(reason, status.label.clone()));
             } else {
                 missing.insert(InputId(argument));
             }
@@ -349,12 +355,12 @@ impl Frame {
         counters: &mut EvalCounters,
     ) -> HostResult<Projection> {
         let view = decl.output(name)?;
-        counters.take_failure();
+        counters.take_refusal();
         let output = match self.read_view(decl, identity, labels, view, counters) {
             Ok(output) => output,
             Err(error) => {
                 // The label says what the failure of the whole view depends on.
-                let mut datum = counters.take_failure().ok_or(error)?;
+                let mut datum = counters.take_refusal().ok_or(error)?;
                 if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
                     let floor = self.world.policies.get(&policy);
                     let floor = floor.ok_or("Missing export policy")?;
@@ -523,7 +529,6 @@ impl Frame {
         let availability = labels.join_ids(&row.existence, &source.label)?;
         let value = Some(&projected.datum).filter(|_| readable);
         let status = unavailable(value, &availability, labels)?;
-        let available = *status.value == Value::Bool(false);
         self.world.member_unavailable.insert(slot, status);
         if readable {
             self.world
@@ -532,7 +537,7 @@ impl Frame {
         } else {
             self.world.member_values.remove(&slot);
         }
-        Ok(available)
+        Ok(readable)
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
@@ -595,7 +600,9 @@ impl Frame {
             let (provider, projected) = resolve(id)?;
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
             let mut sufficient = true;
-            for policy in &policies {
+            // A row shows that its value failed. No other value has evidence.
+            let failed = projected.datum.reason().is_some();
+            for policy in policies.iter().filter(|_| !failed) {
                 let floor = self
                     .world
                     .integrity

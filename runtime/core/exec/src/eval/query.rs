@@ -177,7 +177,18 @@ pub(super) fn evaluate(
         row_bytes: 0,
         unavailable: Vec::new(),
     };
-    let result = read.query(query, arguments);
+    let mut result = read.query(query, arguments);
+    // A record that failed as a whole has no fields to deliver.
+    if let Ok((rows, _)) = &result
+        && let Some(definition) = evaluator.plan.queries.get(&query)
+        && matches!(
+            evaluator.plan.types[definition.output.row_type.0 as usize],
+            TypeDef::Row { .. } | TypeDef::Record { .. }
+        )
+        && let Err(refusal) = rows.iter().try_for_each(|row| read.known(&row.record))
+    {
+        result = Err(refusal);
+    }
     // VIEW-8 includes the first refusal and its observation. Check headroom
     // after the final projection, whose cost depends on the returned rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -387,6 +398,7 @@ impl Read<'_, '_> {
             self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
+        self.complete(value)?;
         self.observe(&value.label)
     }
 
@@ -428,7 +440,19 @@ impl Read<'_, '_> {
                 params.push((parameter.id, (parameter, value)));
                 continue;
             }
-            super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
+            let plan = self.evaluator.plan();
+            // Each expression that uses a failed value fails by itself.
+            if self.evaluator.isolated
+                && matches!(*value.value, Value::Reason(_))
+                && !matches!(
+                    plan.types[parameter.ty.0 as usize],
+                    TypeDef::Available { .. }
+                )
+            {
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
+            super::types::check(plan, parameter.ty, &value)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
                     return Err(Refusal::Refused);
@@ -1400,12 +1424,12 @@ impl Read<'_, '_> {
                 reference,
             } => {
                 let key = self.argument(reference, params)?;
+                self.value(&key)?;
                 if let CollectionSource::Relation { relation } = collection {
                     let id = row_key(&key)?.id;
                     let row = self.lookup(&key, Some(*relation))?;
                     return Ok(self.point(id, row));
                 }
-                self.value(&key)?;
                 self.counts.lookups += 1;
                 let id = row_key(&key)?.id;
                 let collection = match collection {
@@ -2102,8 +2126,9 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let failed = self.evaluator.isolated && matches!(*value.value, Value::Reason(_));
         if self.evaluator.world.reasons.contains_key(&id)
-            || !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
+            || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
             return Err(Refusal::Refused);
         }
@@ -2285,13 +2310,25 @@ impl Read<'_, '_> {
         Ok(result)
     }
 
-    /// Refuses the query where it cannot place a row, or tell whether it has
-    /// one, without this value.
+    /// Refuses the query where it cannot go on without this value. A record
+    /// can hold a failed field that the query does not need.
     fn known(&mut self, value: &Datum) -> Result<(), Refusal> {
+        match *value.value {
+            Value::Reason(_) => self.complete(value),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses a query that needs every part of this value, as a key.
+    fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
         if self.evaluator.isolated
-            && let Some(outcome) = crate::availability::Unavailable::from_datum(value)
+            && let Some(reason) = value.reason()
         {
-            self.counts.unavailable = Some(outcome);
+            let label = value.joined_label(self.labels);
+            self.counts.unavailable = Some(crate::availability::Unavailable {
+                reason: reason.into(),
+                label: label.map_err(|_| Refusal::Refused)?,
+            });
             return Err(Refusal::Refused);
         }
         Ok(())
@@ -2346,7 +2383,13 @@ impl Read<'_, '_> {
                 }
             }
             for reason in scoped.reasons.values() {
-                self.value(reason)?;
+                if !cfc::readable(reason, self.evaluator.session.clearance(), self.labels)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    self.counts.clearance_denied = true;
+                    return Err(cfc::Cause::Clearance.refused());
+                }
+                self.observe(&reason.label)?;
             }
             Some(Evaluator {
                 world: &scoped,
@@ -2376,18 +2419,7 @@ impl Read<'_, '_> {
         if let Some((limit, value)) = run.bound {
             self.bound(limit, value);
         }
-        let value = run.result.map_err(|fault| {
-            if self.evaluator.isolated && fault.fault.is_computation() {
-                self.counts.unavailable = Some(crate::availability::Unavailable {
-                    label: fault.label,
-                    reason: crate::availability::Reason::Error {
-                        kind: "computation".into(),
-                        message: String::new(),
-                    },
-                });
-            }
-            cfc::query_fault(fault.fault)
-        })?;
+        let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
         Ok((value, shared))
     }
 
@@ -2588,6 +2620,7 @@ impl Read<'_, '_> {
         missing: f64,
     ) -> Result<f64, Refusal> {
         let bound = self.argument(argument, params)?;
+        self.known(&bound)?;
         self.observe(&bound.label)?;
         let value = match &*bound.value {
             Value::Undefined => return Ok(missing),

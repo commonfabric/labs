@@ -198,7 +198,7 @@ pub(crate) fn collect<'a>(
                     view,
                 } => {
                     let value = row.field(def.holes[member].field).ok()?;
-                    if *value.value == Value::Undefined {
+                    if *value.value == Value::Undefined || value.reason().is_some() {
                         continue;
                     }
                     let id = projected::member(value)?;

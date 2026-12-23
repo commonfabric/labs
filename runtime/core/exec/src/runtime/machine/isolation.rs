@@ -57,16 +57,12 @@ impl Machine<'_, '_, '_> {
                 Err(next) => failure = next,
             }
         }
-        let reason = match &*failure.0 {
-            FailureKind::Unavailable(datum) => (*datum.value).clone(),
-            FailureKind::Run(fault) if fault.is_computation() => {
-                Value::Reason(UnavailableReason::Error)
-            }
-            _ => return Err(failure),
+        let Some(reason) = failure.reason() else {
+            return Err(failure);
         };
         // What follows in this function depends on where the work stopped.
         self.branch_on()?;
-        let result = self.result(reason, false)?;
+        let result = self.result(Value::Reason(reason), false)?;
         let mut checked = false;
         while let Some(frame) = stack.last_mut() {
             let failed = frame
@@ -234,7 +230,8 @@ impl<'p> Changes<'p> {
         if !held.contains(&true) {
             return false;
         }
-        if self.calls.contains(&id) {
+        // A view cannot nest calls deeper than this when it runs.
+        if self.calls.len() >= MAX_CALLS || self.calls.contains(&id) {
             return true;
         }
         self.calls.push(id);
@@ -288,7 +285,8 @@ impl<'p> Changes<'p> {
         use Operation::*;
         let new = matches!(
             operation,
-            ArrayNew { .. }
+            Copy { .. }
+                | ArrayNew { .. }
                 | ArrayConcat { .. }
                 | ArraySlice { .. }
                 | MapNew { .. }

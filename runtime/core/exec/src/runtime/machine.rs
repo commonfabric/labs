@@ -61,6 +61,15 @@ impl From<PolicyError> for Failure {
 }
 
 impl Failure {
+    /// The reason that a view gives where this failure ends an expression.
+    fn reason(&self) -> Option<UnavailableReason> {
+        match &*self.0 {
+            FailureKind::Unavailable(value) => value.reason(),
+            FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn policy_unavailable() -> Self {
         RunFault::PolicyUnavailable.into()
@@ -447,6 +456,13 @@ pub(crate) fn execute(
     let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
+        // Nothing in the function could go on without the failed value.
+        Err(failure) if vm.isolated && failure.reason().is_some() => {
+            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
+            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            let reason = failure.reason().ok_or(crate::Refusal::Refused)?;
+            Ok(Datum::new(Value::Reason(reason), label))
+        }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
                 FailureKind::Policy | FailureKind::Unavailable(_) => {

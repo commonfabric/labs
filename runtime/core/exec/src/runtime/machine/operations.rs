@@ -184,6 +184,23 @@ impl Machine<'_, '_, '_> {
         Ok(Value::Record(crate::table(fields)))
     }
 
+    fn inspected_args(
+        &mut self,
+        frame: &Frame<'_>,
+        op: LibraryOpId,
+        ids: &[ValueId],
+    ) -> Step<Vec<Datum>> {
+        let arguments = self.frozen_args(frame, ids)?;
+        self.branch_on()?;
+        if let (LibraryOpId::JSON_PARSE, [text]) = (op, arguments.as_slice()) {
+            self.parses(text);
+        }
+        for argument in &arguments {
+            self.inspect(argument, false)?;
+        }
+        Ok(arguments)
+    }
+
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
         let data = self.frozen_arg(frame, source)?;
         self.inspect(&data, false)?;
@@ -539,7 +556,7 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
                 }
-                let arguments = match self.frozen_args(frame, arguments) {
+                let arguments = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
                             && matches!(*kind, FailureKind::Unavailable(_)) =>
@@ -549,13 +566,6 @@ impl Machine<'_, '_, '_> {
                     }
                     arguments => arguments?,
                 };
-                self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
-                    self.parses(text);
-                }
-                for argument in &arguments {
-                    self.inspect(argument, false)?;
-                }
                 if *op == LibraryOpId::UNAVAILABLE {
                     return self.immutable_result(Value::Bool(false));
                 }

@@ -82,6 +82,20 @@ impl EvalCounters {
             outcome.label,
         ))
     }
+
+    /// Takes the reason why a view had no result, whatever ended its query,
+    /// with the label of everything the query observed until then.
+    pub fn take_refusal(&mut self) -> Option<Datum> {
+        let label = self.query_fault_label.take();
+        self.take_failure().or_else(|| {
+            let reason = if self.clearance_denied {
+                UnavailableReason::Refused
+            } else {
+                UnavailableReason::Error
+            };
+            Some(Datum::new(Value::Reason(reason), label?))
+        })
+    }
 }
 
 /// One row's version and the label of the writes that advanced it.
