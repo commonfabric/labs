@@ -6823,3 +6823,87 @@ fn decimal_operations_state_the_scale_of_their_result() {
         plan.functions[last].body.instructions[3].result = Some(mills);
     });
 }
+
+#[test]
+fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
+    let mut base = fixture();
+    let mut ty = |def| {
+        base.types.push(def);
+        TypeId(base.types.len() as u32 - 1)
+    };
+    let blob = ty(TypeDef::Blob);
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let maybe = ty(TypeDef::Optional { value: NUMBER });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, NUMBER), (1, STRING)]),
+    });
+    let (left, right) = (ValueId(0), ValueId(1));
+    let convert = |loss| Operation::Convert {
+        from: NumericType::Number,
+        to: NumericType::Decimal { scale: 2 },
+        value: left,
+        loss,
+    };
+    let round = || ConversionLoss::Round {
+        rounding: Rounding::HalfEven,
+    };
+    // Puts one operation in a function with two parameters of one type.
+    let plan = |operand, result, operation: &Operation| {
+        let mut plan = base.clone();
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![operand, operand],
+            result: UNIT,
+        });
+        let mut body = function(signature, vec![operand, operand], FunctionKind::Pure);
+        body.body.instructions = vec![instruction(Some(result), operation.clone())];
+        plan.functions.push(body);
+        verify_plan(&plan).map(|_| ())
+    };
+    for (operand, result, operation) in [
+        (BOOL, BOOL, Operation::Not { value: left }),
+        (BOOL, BOOL, Operation::BoolEq { left, right }),
+        (NUMBER, NUMBER, Operation::NumberNegate { value: left }),
+        (
+            NUMBER,
+            NUMBER,
+            Operation::NumberArithmetic {
+                op: Arithmetic::Power,
+                left,
+                right,
+            },
+        ),
+        (
+            NUMBER,
+            BOOL,
+            Operation::NumberCompare {
+                op: Comparison::Less,
+                left,
+                right,
+            },
+        ),
+        (INT, INT, Operation::IntNegate { value: left }),
+        (maybe, BOOL, Operation::OptionalIsSome { value: left }),
+        (either, INT, Operation::UnionTag { value: left }),
+        (blob, STRING, Operation::BlobType { value: left }),
+        (blob, NUMBER, Operation::BlobSize { value: left }),
+        (blob, BOOL, Operation::BlobEq { left, right }),
+        (NUMBER, cents, convert(round())),
+    ] {
+        assert_eq!(plan(operand, result, &operation), Ok(()), "{operation:?}");
+        // No operation reads a time of day or gives one here.
+        for (operand, result) in [(TIME, result), (operand, TIME)] {
+            assert!(
+                matches!(
+                    plan(operand, result, &operation),
+                    Err(OperandType | ResultType)
+                ),
+                "{operation:?}"
+            );
+        }
+    }
+    assert_eq!(
+        plan(NUMBER, cents, &convert(ConversionLoss::Saturate)),
+        Err(InvalidNumericOperation)
+    );
+}
