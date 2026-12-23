@@ -1203,6 +1203,7 @@ impl EnginePublication {
                 .unwrap()
                 .insert(id, (cut.generation, cut.position));
             drop(waves);
+            directory.commits.committed(id);
             directory.push_watches(id);
             directory
                 .cold
@@ -2425,6 +2426,8 @@ impl Shared {
             );
         }
         drop(waves);
+        // A deletion publishes no cut, and peer streams have to see it.
+        self.commits.committed(home);
         if cut.is_some() {
             self.push_watches(home);
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
