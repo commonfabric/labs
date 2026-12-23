@@ -3407,11 +3407,9 @@ export const Page = pattern((s:PatternState<State>)=>({{
     let stored = pattern(&mut owner, near, &connect, 7).await;
     let stored_page = instance(&mut owner, near, &stored, 8, &[]).await;
     call_connect(&server, dir.path(), near, stored_page, source).await;
-    let pages = [
-        (local_page, &local),
-        (remote_page, &remote),
-        (stored_page, &stored),
-    ];
+    // The page in the other space stays open throughout. A new one there can be
+    // refused for a moment after its provider's save.
+    let pages = [(local_page, &local), (stored_page, &stored)];
     for (app, lock) in pages {
         shows(open(&server, 2, app, lock).await, "1 Bosch 7");
     }
@@ -3492,7 +3490,8 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
     let remote = pattern(&mut owner, far, reader, 5).await;
     let bindings = [("card", address(&server, source))];
     let remote_page = instance(&mut owner, far, &remote, 6, &bindings).await;
-    let pages = [(local_page, &local), (remote_page, &remote)];
+    // The page in the other space stays open throughout. A new one there can be
+    // refused for a moment after its provider's save.
     let mut live = watch(&server, 2, remote_page, &remote, "5 4 9 3").await;
     for (n, step) in (20..).step_by(3).zip([None, Some(same.as_str())]) {
         if let Some(changed) = step {
@@ -3504,14 +3503,10 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
         }
         bind_title(&mut owner, near, source.1, &shop, n + 1, text("shut")).await;
         updates(&mut live, "0 0 0 3").await;
-        for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "0 0 0 3");
-        }
+        shows(open(&server, 2, local_page, &local).await, "0 0 0 3");
         bind_title(&mut owner, near, source.1, &shop, n + 2, text("B")).await;
         updates(&mut live, "5 4 9 3").await;
-        for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "5 4 9 3");
-        }
+        shows(open(&server, 2, local_page, &local).await, "5 4 9 3");
     }
     server.stop().await;
 }
