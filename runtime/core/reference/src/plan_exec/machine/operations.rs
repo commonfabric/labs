@@ -76,7 +76,12 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(!value)
             }
             BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
-                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+                let left = self.arg(frame, *left)?.value;
+                let right = self.arg(frame, *right)?.value;
+                if matches!(*left, Value::Reason(_)) || matches!(*right, Value::Reason(_)) {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                Value::Bool(left == right)
             }
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;

@@ -3378,31 +3378,71 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{shown:string}>}>)=>
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    // A role that is refused is not a failure. A page shows nothing for it, and
-    // a comparison with it is false.
-    for (body, shown) in [
-        ("{myRole(s.card)}", "open"),
-        (r#"{myRole(s.card)==="owner"?"mine":"other"}"#, "other"),
+    server.stop().await;
+}
+
+// VIEW-79. A comparison with the role of a viewer who has none gives no answer.
+// The rest of the page stays, and `isRefused` shows something in its place.
+#[tokio::test]
+async fn a_comparison_with_a_refused_role_shows_nothing() {
+    let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    // The second person may open the page, and not the card that it names.
+    commit(&mut owner, far, 230, SpaceVerb::Revoke(person(2))).await;
+    let lock = pattern(&mut owner, far, CARD, next()).await;
+    let card = instance(&mut owner, far, &lock, next(), &[("title", text("Tea"))]).await;
+    let card = address(&server, card);
+    let mut wrong = vec![];
+    // Each expression with what it shows to the owner and to the second person.
+    for (body, expected) in [
+        (
+            r#"myRole(s.card)==="owner" ? "yes" : "no""#,
+            ["yes", "nothing"],
+        ),
+        (
+            r#"myRole(s.card)!=="owner" ? "yes" : "no""#,
+            ["no", "nothing"],
+        ),
+        (
+            r#"isRefused(myRole(s.card)) || myRole(s.card)==="sender" ? "yes" : "no""#,
+            ["no", "yes"],
+        ),
+        // A role is shown as its number. This proves that the page opens.
+        ("myRole(s.card)", ["nothing", "nothing"]),
     ] {
         let page = r#"
-import {myRole,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
-    [UI]:<div><b>open</b><p>BODY</p></div>
+import {isRefused,myRole,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>;note:string}>)=>({
+    [UI]:<div><p>{BODY}</p><i>{s.note}</i></div>
 }));
 "#
         .replace("BODY", body);
         let page = pattern(&mut owner, near, &page, next()).await;
-        let app = instance(&mut owner, near, &page, next(), &[("card", card.clone())]).await;
-        let ServerMessage::First(first) = open(&server, 2, app, &page).await else {
-            panic!("{body}")
-        };
-        let shows = |shown| {
-            contains_value(&first.rows, text(shown))
-                || contains_value(&first.dictionaries.identifiers, text(shown))
-        };
-        assert!(shows(shown) || shown == "open", "{body}");
-        assert!(!shows("owner") && !shows("mine"), "{body}");
+        let inputs = [("card", card.clone()), ("note", text("here"))];
+        let app = instance(&mut owner, near, &page, next(), &inputs).await;
+        let mut found = vec![];
+        for reader in [1, 2] {
+            found.push(match open(&server, reader, app, &page).await {
+                ServerMessage::First(first) => {
+                    let table = [first.rows, first.dictionaries.identifiers].concat();
+                    assert!(contains_value(&table, text("here")), "{body}");
+                    ["yes", "no"]
+                        .into_iter()
+                        .find(|shown| contains_value(&table, text(shown)))
+                        .unwrap_or("nothing")
+                }
+                _ => "refused",
+            });
+        }
+        if found != expected {
+            wrong.push((body, found));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
 
