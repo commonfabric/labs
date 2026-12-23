@@ -18,7 +18,8 @@ pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
 
 /// Reads the version of a source record as a number. Returns `None` where it
 /// names no version of this compiler, as for a plan that came with a release.
-/// Compare two with [`is_older`], because `None` sorts below every number.
+/// Compare two versions with [`is_older`] and not with `<`, which would call
+/// `None` lower than every number.
 pub fn recorded_version(version: &str) -> Option<u32> {
     match version {
         // Written by every compiler from before the list.
@@ -28,6 +29,7 @@ pub fn recorded_version(version: &str) -> Option<u32> {
 }
 
 /// Returns true if both name a version and the first is from an older compiler.
+/// A record without a version is neither older nor newer than another.
 pub fn is_older(version: &str, than: &str) -> bool {
     recorded_version(version)
         .zip(recorded_version(than))
