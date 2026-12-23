@@ -2863,7 +2863,7 @@ pub(super) fn model_registry(
             [7; 32]
         }
         fn accepts(&self, bytes: &[u8]) -> bool {
-            bytes == br#"{"prompt":"Note"}"#
+            bytes.starts_with(br#"{"prompt":"Note"#)
         }
         fn send(&mut self, _: Delivery<'_>) -> Reply {
             self.0 += 1;
