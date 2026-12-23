@@ -216,6 +216,7 @@ pub fn language() -> Table {
         ("handler", "function", &[2][..]),
         ("decode", "function", &[1][..]),
         ("hasError", "function", &[0][..]),
+        ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
         ("members", "function", &[0][..]),

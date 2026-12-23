@@ -331,7 +331,8 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Verb(event))
             }
             (T::Pattern(input, output), [x]) => {
-                self.checked(x, &self.creation(&input, s)?)?;
+                let arguments = self.instance_arguments(x, &input, s)?;
+                self.checked(x, &arguments)?;
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {
@@ -411,6 +412,60 @@ impl<'a> Checker<'a, '_> {
             }
         }
         Ok(T::Record(fs.into()))
+    }
+
+    /// The arguments of a new instance. A list input takes a stored
+    /// collection of the same row type, or the first rows as plain records,
+    /// which can leave out columns with a default (LANG-59, DATA-32).
+    fn instance_arguments(
+        &mut self,
+        argument: &'a Expression<'a>,
+        input: &Ty,
+        s: Span,
+    ) -> Result<Ty> {
+        let mut input = self.creation(input, s)?;
+        let (Expression::ObjectExpression(object), T::Record(fields)) =
+            (argument.get_inner_expression(), &mut input)
+        else {
+            return Ok(input);
+        };
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                continue;
+            };
+            let name = self.property_key(&property.key)?;
+            let Some(T::Array(item, _)) = fields.get(&name).map(|field| field.ty.present()) else {
+                continue;
+            };
+            // Type arguments of `pattern` name the plain record of a row.
+            if !matches!(&*item, T::Row(..) | T::Record(_)) {
+                continue;
+            }
+            let stored = self.path(&property.value).is_some()
+                && matches!(self.expr(&property.value, None)?.present(),
+                    T::Array(item, _) if matches!(&*item, T::Row(..) | T::Ref(_)));
+            if !stored {
+                // The declarations of the columns stay with the collection.
+                let mut row = self.creation(&item, s)?;
+                if let T::Record(columns) = &mut row {
+                    for field in Rc::make_mut(columns).values_mut() {
+                        *field = Field::new(field.ty.clone());
+                    }
+                }
+                if let Expression::ArrayExpression(list) = property.value.get_inner_expression() {
+                    for row_value in list.elements.iter().filter_map(|e| e.as_expression()) {
+                        self.check_creation(row_value, &row)?;
+                    }
+                }
+                let rows = T::Array(row.into(), Mode::Readonly);
+                let field = Rc::make_mut(fields).get_mut(&name).unwrap();
+                field.ty = match field.ty {
+                    T::Optional(_) => rows.optional(),
+                    _ => rows,
+                };
+            }
+        }
+        Ok(input)
     }
 
     /// Checks the exact set of writable columns and locates errors on the row
@@ -617,11 +672,28 @@ impl<'a> Checker<'a, '_> {
                  assignment to a function at module scope that returns the result.",
             )
         };
-        let Some((call, target, _)) =
-            self.facts
-                .calls
-                .get(&(self.file.clone(), site.start, site.end))
-        else {
+        let call = self
+            .facts
+            .calls
+            .get(&(self.file.clone(), site.start, site.end));
+        if effect.has(Effect::SERVER) && !effect.has(Effect::STATE) {
+            return match call {
+                Some((_, T::Author(name), _)) => self.error(
+                    site,
+                    &format!(
+                        "{name} runs only on the server. Call it in a handler, and store what \
+                         the view shows."
+                    ),
+                ),
+                _ => self.error(
+                    site,
+                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
+                     which runs only on the server. Move the call to a handler, and store the \
+                     result.",
+                ),
+            };
+        }
+        let Some((call, target, _)) = call else {
             if !effect.has(Effect::STATE) {
                 return local();
             }
@@ -861,6 +933,11 @@ impl<'a> Checker<'a, '_> {
             ("anchorsOf", [], [x]) => {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
+            }
+            ("htmlToMarkdown", [], [x]) => {
+                self.checked(x, &T::String)?;
+                self.change(Effect::SERVER, s);
+                T::String
             }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;

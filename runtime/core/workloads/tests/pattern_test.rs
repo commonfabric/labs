@@ -556,6 +556,227 @@ export const created=test("reads a created card",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// Runs a shop whose handler opens a bakery with the given arguments, and
+/// states what the shop then shows.
+fn bakery_test(edit: impl Fn(String) -> String, arguments: &str, steps: &str) -> String {
+    let main = r#"import {pattern,handler,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+interface Review {stars:Default<number,3>;by?:string;text:string;at?:{place:string};tags?:string[]}
+type BakeryState={name:string;reviews:Default<Review[],[]>};
+export const Bakery=pattern((s:PatternState<BakeryState>)=>({
+    line:`${s.name} ${s.reviews.length}: ${s.reviews.map(r=>`${r.text} ${r.stars} ${r.by??"-"}`).join(", ")}`,
+    [UI]:<p>{s.name}</p>,
+}));
+type Ref=InstanceRef<{line:string}>;
+interface Visit {note:string;score:number}
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={bakeries:Default<{bakery:Ref}[],[]>;visits:Default<Visit[],[]>;shared:Review[];secret:PerUser<Confidential<Default<string,"">,Own>>};
+const open=handler<{text:string},State>(({text},s)=>{
+    const bakery:Ref=Bakery({ARGUMENTS});
+    s.bakeries.push({bakery});
+});
+const visit=handler<{note:string},State>(({note},s)=>{s.visits.push({note,score:4});});
+const share=handler<{text:string},State>(({text},s)=>{s.shared.push({text});});
+export const Main=pattern((s:PatternState<State>)=>({
+    open:open(s),visit:visit(s),share:share(s),
+    lines:s.bakeries.map(b=>b.bakery.line),
+}));
+"#
+    .replace("ARGUMENTS", arguments);
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Main} from "./main.tsx";
+export const opened=test("opens a bakery",t=>{
+    const ada=t.owner("Ada");
+    const main=Main({shared:[]});
+    return [STEPS];
+});"#
+        .replace("STEPS", steps);
+    list_test(&edit(main), &tests).to_string()
+}
+
+// DATA-32. A list that a creating handler writes out holds the first rows of
+// the new instance.
+#[test]
+fn a_handler_writes_out_the_first_rows_of_a_new_instance() {
+    for (arguments, line) in [
+        (r#"name:"Rye""#, "Rye 0: "),
+        (r#"name:"Rye",reviews:[]"#, "Rye 0: "),
+        (r#"name:"Rye",reviews:[{text}]"#, "Rye 1: Good 3 -"),
+        (
+            r#"name:"Rye",reviews:[{text,stars:5,by:"Bo"},{by:text===""?"Cy":undefined,text:"Fair"}]"#,
+            "Rye 2: Good 5 Bo, Fair 3 -",
+        ),
+        (
+            r#"name:"Rye",reviews:text===""?[]:[{text},{text:"Fair",stars:1}]"#,
+            "Rye 2: Good 3 -, Fair 1 -",
+        ),
+        (
+            r#"name:"Rye",reviews:text===""?undefined:[{text}]"#,
+            "Rye 1: Good 3 -",
+        ),
+        (
+            r#"name:"Rye",reviews:s.visits.map(v=>({text:v.note,stars:v.score}))"#,
+            "Rye 2: Early 4 -, Late 4 -",
+        ),
+        (
+            r#"name:"Rye",reviews:[{text},...s.visits.filter(v=>v.note!=="Early").map(v=>({text:v.note}))]"#,
+            "Rye 2: Good 3 -, Late 3 -",
+        ),
+    ] {
+        let report = bakery_test(
+            |main| main,
+            arguments,
+            &format!(
+                r#"ada.sends(main.visit,{{note:"Early"}}),ada.sends(main.visit,{{note:"Late"}}),
+ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}"]),
+ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}","{line}"])"#
+            ),
+        );
+        assert!(report.contains("PASS"), "{arguments}: {report}");
+    }
+}
+
+// A `null` stays apart from a value and from a missing one.
+#[test]
+fn the_first_rows_and_inputs_of_a_new_instance_can_hold_null() {
+    for (arguments, line) in [
+        (
+            r#"name:null,reviews:[{text:null},{text},{text,by:null}]"#,
+            "null 3: null none Bo?, Good none Bo?, Good none null",
+        ),
+        (
+            r#"name:text===""?null:text,reviews:[{text:text===""?text:null,at:{place:null}}]"#,
+            "Good 1: null null Bo?",
+        ),
+        (
+            r#"name:null,reviews:s.visits.map(v=>({text:v.score===4?null:v.note}))"#,
+            "null 1: null none Bo?",
+        ),
+    ] {
+        let report = bakery_test(
+            |main| {
+                main.replace("{name:string;", "{name:string|null;")
+                    .replace(r#"by?:string;text:string;at?:{place:string}"#, r#"by:Default<string|null,"Bo?">;text:string|null;at?:{place:string|null}"#)
+                    .replace("${s.name}", "${s.name===null?\"null\":s.name}")
+                    .replace(
+                        r#"`${r.text} ${r.stars} ${r.by??"-"}`"#,
+                        r#"`${r.text===null?"null":r.text} ${r.at===undefined?"none":r.at.place===null?"null":r.at.place} ${r.by===null?"null":r.by}`"#,
+                    )
+                    .replace("<p>{s.name}</p>", "<p/>")
+                    .replace("s.shared.push({text})", "s.shared.push({text,by:null})")
+            },
+            arguments,
+            &format!(
+                r#"ada.sends(main.visit,{{note:"Early"}}),ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}"])"#
+            ),
+        );
+        assert!(report.contains("PASS"), "{arguments}: {report}");
+    }
+}
+
+// Two lists of one row type stay apart, and a list needs no default to take
+// its first rows.
+#[test]
+fn a_new_instance_keeps_its_lists_apart() {
+    let report = bakery_test(
+        |main| {
+            main.replace(
+                "reviews:Default<Review[],[]>};",
+                "reviews:Default<Review[],[]>;old:Review[]};",
+            )
+            .replace(
+                "    line:`",
+                "    line:`${s.old.map(r=>r.text).join(\"+\")} then ",
+            )
+        },
+        r#"name:"Rye",old:[{text:"Fair"},{text:"Poor"}],reviews:[{text}]"#,
+        r#"ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Fair+Poor then Rye 1: Good 3 -"])"#,
+    );
+    assert!(report.contains("PASS"), "{report}");
+}
+
+// LANG-59. Passing a collection of the creating pattern shares it.
+#[test]
+fn a_handler_shares_its_own_collection_with_a_new_instance() {
+    let report = bakery_test(
+        |main| main.replace("reviews:Default<Review[],[]>", "reviews:Review[]"),
+        r#"name:"Rye",reviews:s.shared"#,
+        r#"ada.sends(main.share,{text:"Before"}),ada.sends(main.open,{text:""}),
+ada.sees(main.lines,["Rye 1: Before 3 -"]),
+ada.sends(main.share,{text:"After"}),ada.sees(main.lines,["Rye 2: Before 3 -, After 3 -"])"#,
+    );
+    assert!(report.contains("PASS"), "{report}");
+}
+
+// Every row costs its event the work of a `push`, so a creation cannot write
+// more rows than one event may.
+#[test]
+fn the_limits_of_one_event_count_the_first_rows() {
+    for (words, accepted) in [(500, true), (20_000, false)] {
+        let text = "a ".repeat(words);
+        let outcome = if accepted {
+            ""
+        } else {
+            r#".refused("budget")"#
+        };
+        let shown = if accepted { "[500]" } else { "[]" };
+        let report = bakery_test(
+            |main| {
+                main.replace("line:string}>", "line:string;total:number}>")
+                    .replace("    line:`", "    total:s.reviews.length,\n    line:`")
+                    .replace("b=>b.bakery.line", "b=>b.bakery.total")
+            },
+            r#"name:"Rye",reviews:text.trim().split(" ").map(text=>({text}))"#,
+            &format!(
+                r#"ada.sends(main.open,{{text:"{text}"}}){outcome},ada.sees(main.lines,{shown})"#
+            ),
+        );
+        assert!(
+            report.contains("PASS"),
+            "{words}: {}",
+            &report[..report.len().min(2000)]
+        );
+    }
+}
+
+// The runner keeps a new instance as values and runs none of its events. A
+// failure that follows from this names the reason.
+#[test]
+fn a_failure_names_the_events_that_a_new_instance_did_not_send() {
+    let report = bakery_test(
+        |main| {
+            main.replace("import {pattern,", "import {once,pattern,")
+                .replace("reviews:Default<Review[],[]>};", "reviews:Default<Review[],[]>;seen:Default<number,0>};\nconst look=handler<{by:number},{seen:number}>(({by},s)=>{s.seen+=by;});")
+                .replace("(s:PatternState<BakeryState>)=>({", "(s:PatternState<BakeryState>)=>{const send=look(s);const sent=once(send,{by:1});return {send,")
+                .replace("    line:`${s.name} ", "    line:`${s.seen}${sent.pending} ")
+                .replace("[UI]:<p>{s.name}</p>,\n}));", "[UI]:<p>{s.name}</p>,\n};});")
+        },
+        r#"name:"Rye""#,
+        r#"ada.sends(main.open,{text:""}),ada.sees(main.lines,["1false 0: "])"#,
+    );
+    let note = "`cf test` runs no event of an instance that a handler created";
+    assert!(report.contains("FAIL") && report.contains(note), "{report}");
+}
+
+// A new instance has no label of its own, so a private value has no place in
+// its first rows. Nothing is written.
+#[test]
+fn private_values_refuse_the_first_rows() {
+    for arguments in [
+        r#"name:"Rye",reviews:[{text:s.secret}]"#,
+        r#"name:"Rye",reviews:[{text,by:s.secret===""?"Bo":"Cy"}]"#,
+        r#"name:"Rye",reviews:s.secret===""?[]:[{text}]"#,
+        r#"name:"Rye",reviews:[{text,at:{place:s.secret}}]"#,
+        r#"name:"Rye",reviews:[{text,tags:[text,s.secret]}]"#,
+    ] {
+        let report = bakery_test(
+            |main| main,
+            arguments,
+            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        );
+        assert!(report.contains("PASS"), "{arguments}: {report}");
+    }
+}
+
 #[test]
 fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -654,6 +875,42 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
         seen,
         [(key, interface, public), (value, interface, private)]
     );
+}
+
+#[test]
+fn a_handler_stores_html_as_markdown_and_a_view_shows_it() {
+    let main = r##"import {type Default, handler, htmlToMarkdown, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; all: Default<string, ""> };
+const save = handler<{ html: string }, State>(({ html }, s) => {
+  s.text = htmlToMarkdown(html);
+});
+const join = (pages: string[]): string => pages.map((html) => htmlToMarkdown(html)).join("|");
+const saveAll = handler<{ pages: string[] }, State>(({ pages }, s) => {
+  s.all = join(pages);
+});
+export const App = pattern((s: PatternState<State>) => ({
+  text: s.text,
+  all: s.all,
+  save: save(s),
+  saveAll: saveAll(s),
+  [UI]: <div role="group" aria-label="Text">{s.text}</div>,
+}));"##;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const converts = test("converts", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.text, ""),
+    ada.sends(app.save, { html: "<script>x()</script><h1>Plan</h1><p>See <a href='/a'>this</a>." }),
+    ada.sees(app.text, "# Plan\n\nSee [this](/a)."),
+    ada.sees(control("group", "Text").textContent, "# Plan\n\nSee [this](/a)."),
+    ada.sends(app.saveAll, { pages: ["<b>a</b>", "<i>b</i>"] }),
+    ada.sees(app.all, "**a**|*b*"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]
@@ -2724,4 +2981,35 @@ fn a_period_without_an_event_sends_nothing_and_keeps_its_times() {
     wait({ minutes: 29 }), ada.sees(app.runs, 0),
     wait({ minutes: 1 }), ada.sees(app.runs, 1)"#,
     );
+}
+
+/// An import stores each page as it arrives and converts it in the event of a
+/// rule.
+#[test]
+fn a_rule_converts_a_stored_page_through_its_handler() {
+    let source = r#"import {handler, htmlToMarkdown, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { pages: Default<{ html: string }[], []>; texts: Default<{ text: string }[], []> };
+const receive = handler<{ html: string }, State>(({ html }, s) => { s.pages.push({ html }); });
+const convert = handler<{ html: string }, State>(({ html }, s) => { s.texts.push({ text: htmlToMarkdown(html) }); });
+export default pattern((s: PatternState<State>) => {
+  const convertPage = convert(s);
+  return {
+    receive: receive(s), convertPage, texts: s.texts,
+    converted: s.pages.map(page => once(convertPage, { html: page.html })),
+  };
+});"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import Pages from "./main.tsx";
+export const pages = test("converts each page once", t => {
+  const ada = t.owner("Ada");
+  const app = Pages({});
+  return [
+    ada.sends(app.receive, { html: "<h1>Plan</h1><p>A <b>bold</b> step<script>x()</script>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }]),
+    ada.sends(app.receive, { html: "<ul><li>one<li>two</ul>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }, { text: "- one\n- two" }]),
+  ];
+});"##;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

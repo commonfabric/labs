@@ -178,7 +178,7 @@ fn commit(
     mut overlay: EventOverlay,
     policy: Option<policy::Policy>,
 ) -> Result<u64> {
-    let event = QueuedEvent {
+    let mut event = QueuedEvent {
         ingress: input.ingress,
         principal: input.actor.0,
         target: operation.to_vec(),
@@ -197,8 +197,9 @@ fn commit(
     }
     let mut writes = Some(overlay);
     let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
+    event.admitted_at_ms = event.admitted_at_ms.max(sequencer.coarse_time_ms());
     let options = BatchOptions {
-        coarse_time_ms: input.now_ms.max(sequencer.coarse_time_ms()),
+        coarse_time_ms: event.admitted_at_ms,
         write_plane: Some(Box::new(move |writer, _| {
             writer.note_restored()?;
             policy.map_or(Ok(()), |policy| policy.persist(writer))

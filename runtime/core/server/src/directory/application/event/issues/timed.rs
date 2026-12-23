@@ -231,7 +231,7 @@ impl Live {
         Ok((self, send))
     }
 
-    /// Opens the space again after `write` changed the due times.
+    /// Changes the store outside an event, and opens the space again.
     pub(super) fn change_store(
         mut self,
         settings: &CreationPolicy,
