@@ -13064,6 +13064,16 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::ExhaustFuel).await
     }
 
+    #[tokio::test]
+    async fn a_deferred_key_whose_row_failed_can_fire_after_the_row_is_mended() -> HostResult<()> {
+        check_local_retry(LocalRetry::FailHeld).await
+    }
+
+    #[tokio::test]
+    async fn a_deferred_key_is_withdrawn_beside_a_row_that_fails() -> HostResult<()> {
+        check_local_retry(LocalRetry::FailBesideWithdrawn).await
+    }
+
     /// A sink's grant names one writer, and the commit checks it.
     #[tokio::test]
     async fn an_agent_request_refused_at_commit_reads_as_an_error() -> HostResult<()> {
@@ -13659,6 +13669,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     enum LocalRetry {
         Ended,
         ExhaustFuel,
+        FailBesideWithdrawn,
+        FailHeld,
         Refused,
         Revoke,
         Live,
@@ -13667,6 +13679,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Legacy,
         Withdraw,
     }
+
+    /// A bound that a trigger query passes with `COPIES` rows and not with the
+    /// few rows that a test adds itself. The callbacks that these tests use it
+    /// for read the index, so that all rows of the list share the bound.
+    const QUERY_FUEL: u64 = 2048;
+    const COPIES: u64 = 256;
 
     /// One instance of a compiled pattern whose rules fire in its commits.
     struct RuleSpace {
@@ -13867,9 +13885,8 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
  return {add:add(s),send,
  offered:once(send,{text:s.offer}).pending,
  marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending})),
- tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+ tasks:s.tasks.map((task,index)=>({pending:once(send,{text:index<0?"":task.text}).pending}))};
 });"#;
-        const QUERY_FUEL: u64 = 256;
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             for rule in plan.rules.values_mut() {
                 rule.budget.fuel = QUERY_FUEL;
@@ -13912,7 +13929,7 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         assert!(outcomes()?.iter().all(|o| o == b"delivered"));
 
         let tasks = space.relation("text");
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, true)?;
         space.submit(shared, &mut turn, 2, &first, "add")?;
         let after = markers(&turn)?;
         assert_eq!(after.iter().sum::<usize>(), 3, "{after:?}");
@@ -13923,18 +13940,91 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         };
         let (site, plan) = ("Tasks/request/", crate::auth::hex(&space.hash));
         assert!(line.contains(site) && line.contains(&plan), "{line}");
-        assert!(line.ends_with("it passed the fuel bound of 256"), "{line}");
+        assert!(line.ends_with("it passed the fuel bound of 2048"), "{line}");
 
         space.submit(shared, &mut turn, 3, &first, "add")?;
         assert_eq!(outcomes()?.last().unwrap(), b"failed");
         assert_eq!(reported(), Vec::<String>::new(), "The cause is the same");
 
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, false)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, false)?;
         space.submit(shared, &mut turn, 4, &first, "add")?;
         assert_eq!(outcomes()?.last().unwrap(), b"delivered");
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, true)?;
         space.submit(shared, &mut turn, 5, &first, "add")?;
         assert_eq!(reported().len(), 1, "The query succeeded in between");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_row_is_reported_once_and_the_other_rows_still_fire() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const addFailing=handler<void,State>((_,s)=>{s.tasks.push({text:"fails"});});
+const addLong=handler<void,State>((_,s)=>{s.tasks.push({text:"long"});});
+const other=handler<void,State>((_,s)=>{s.saved.push({note:"other"});});
+const mend=handler<void,State>((_,s)=>{for(const task of s.tasks) task.text="task";});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),addFailing:addFailing(s),addLong:addLong(s),other:other(s),mend:mend(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:
+  task.text==="fails"?"x".repeat(-1):task.text==="long"?"x".repeat(4000):task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.fuel = QUERY_FUEL;
+            }
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        // The rows that a write loads when the rule has nothing left to do.
+        let mut settled = None;
+        for (n, (name, sent, reports)) in (1..).zip([
+            ("add", 1, 0),
+            ("other", 1, 0),
+            ("addLong", 1, 1),
+            ("other", 1, 0),
+            ("mend", 2, 0),
+            ("addFailing", 2, 1),
+            ("add", 3, 0),
+            ("other", 3, 0),
+            // The change of one row sends the event that it lacked.
+            ("mend", 4, 0),
+            ("addFailing", 4, 1),
+        ]) {
+            crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+            let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, name))?;
+            if name == "other" && !crate::exec_core::cursor::check_loads() {
+                // A row over its bound waits for a change to the list. Another
+                // failure can end without one, so the list is read again.
+                let settled = *settled.get_or_insert(rows);
+                assert_eq!(rows > settled, sent == 3, "{n} {rows} {settled}");
+            }
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let markers = core.store().read(|s| s.scan_relation(marker))?;
+            assert_eq!(markers.len(), sent, "{n} {name}");
+            let mut lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            lines.retain(|line| line.starts_with("Rule "));
+            assert_eq!(lines.len(), reports, "{n} {name} {lines:?}");
+            let report = |line: &String| {
+                line.starts_with("Rule left out rows of its list for a writer in ")
+                    && line.contains(" failed: for some rows, it ")
+            };
+            assert!(lines.iter().all(report), "{lines:?}");
+        }
         Ok(())
     }
 
@@ -13958,9 +14048,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),send,
  marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending})),
- tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+ tasks:s.tasks.map((task,index)=>({pending:once(send,{text:index<0?"":task.text}).pending}))};
 });"#;
-        const QUERY_FUEL: u64 = 256;
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             for rule in plan.rules.values_mut() {
                 rule.budget.fuel = QUERY_FUEL;
@@ -13974,9 +14063,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
         space.submit(shared, &mut turn, 1, &first, "add")?;
         let tasks = space.relation("text");
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, true)?;
         space.submit(shared, &mut turn, 2, &first, "add")?;
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, false)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, false)?;
 
         let live = turn.slot.live.as_ref().unwrap();
         let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
@@ -14190,9 +14279,8 @@ const save=handler<{text:string},State>(({text},s)=>{s.unread.push({note:text});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),other:other(s),send,
- tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+ tasks:s.tasks.map((task,index)=>({pending:once(send,{text:index<0?"":task.text}).pending}))};
 });"#;
-        const QUERY_FUEL: u64 = 256;
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -14235,20 +14323,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
         space.submit(shared, &mut turn, 1, &first, "add")?;
         assert_eq!(sent(&turn)?, 1);
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, true)?;
         space.submit(shared, &mut turn, 2, &first, "add")?;
         assert_eq!((reported(), scan()?), (1, b"failed".to_vec()));
         // Each writer whose commit asks for the rule learns that it fails.
         for (n, peer, lines) in [(3, &first, 0), (4, &second, 1), (5, &second, 0)] {
             let rows = rows_loaded(|| space.submit(shared, &mut turn, n, peer, "other"))?;
             if !crate::exec_core::cursor::check_loads() {
-                assert!(rows < QUERY_FUEL as usize, "{rows}");
+                assert!(rows < COPIES as usize, "{rows}");
             }
             assert_eq!((reported(), scan()?), (lines, b"failed".to_vec()));
         }
         assert_eq!(sent(&turn)?, 1);
 
-        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, false)?;
+        space.copies(shared, &mut turn, tasks, 0..COPIES, false)?;
         space.submit(shared, &mut turn, 6, &first, "other")?;
         assert_eq!((reported(), scan()?), (0, b"delivered".to_vec()));
         assert_eq!(sent(&turn)?, 2);
@@ -14390,16 +14478,32 @@ const hide=handler<void,State>((_,s)=>{
 const show=handler<void,State>((_,s)=>{
  for(const task of s.tasks) if(task.text==="withdrawn") task.text="X";
 });
+const breakX=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="X") task.text="fails";
+});
+const mendX=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="fails") task.text="X";
+});
+const breakSeed=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="seed") task.text="fails";
+});
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),send,
+ return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),breakX:breakX(s),mendX:mendX(s),breakSeed:breakSeed(s),send,
  tasks:s.tasks.map(task=>{
- const saved=once(send,{text:task.text},task.text);
+ const saved=once(send,{text:task.text},task.text==="fails"?"x".repeat(-1):task.text);
  return {pending:saved.pending};
  })};
 });"#;
-        const QUERY_FUEL: u64 = 256;
+        // One call takes the rows together (see `QUERY_FUEL`).
+        let together = code
+            .replace("s.tasks.map(task=>", "s.tasks.map((task,index)=>")
+            .replace("{text:task.text}", r#"{text:index<0?"":task.text}"#);
+        let code = match case {
+            LocalRetry::ExhaustFuel => &together[..],
+            _ => code,
+        };
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
             if matches!(case, LocalRetry::ExhaustFuel) {
@@ -14437,7 +14541,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let key = scan.targets.first().unwrap();
             // Expand the input beyond the query budget only during A's retry.
             let resize = |turn: &mut Turn, expand: bool| {
-                space.copies(shared, turn, tasks, 0..QUERY_FUEL, expand)
+                space.copies(shared, turn, tasks, 0..COPIES, expand)
             };
             if matches!(case, LocalRetry::ExhaustFuel) {
                 resize(&mut turn, true)?;
@@ -14478,7 +14582,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert_eq!((*instance, rule.0), (target, markers.relation.0));
                 assert_eq!(*writer, first.session.principal);
                 assert!(
-                    cause.ends_with("it passed the fuel bound of 256"),
+                    cause.ends_with("it passed the fuel bound of 2048"),
                     "{cause}"
                 );
                 resize(&mut turn, false)?;
@@ -14609,14 +14713,24 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_eq!(label.confidentiality(), [vec![user]]);
             return Ok(());
         }
-        if matches!(case, LocalRetry::Withdraw) {
+        if matches!(
+            case,
+            LocalRetry::Withdraw | LocalRetry::FailBesideWithdrawn | LocalRetry::FailHeld
+        ) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             let key = scan.targets.first().unwrap();
             // The marker includes the owning row. Withdraw the candidate
             // through a normal write and restore that same occurrence.
-            submit(&mut turn, 3, &first, "hide")?;
+            match case {
+                LocalRetry::FailBesideWithdrawn => {
+                    submit(&mut turn, 5, &first, "breakSeed")?;
+                    submit(&mut turn, 3, &first, "hide")?;
+                }
+                LocalRetry::FailHeld => submit(&mut turn, 3, &first, "breakX")?,
+                _ => submit(&mut turn, 3, &first, "hide")?,
+            }
             turn.slot.update(|mut live| {
                 live.application.issue_time = Some(at);
                 Ok(live
@@ -14638,7 +14752,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     .read(|s| s.get(markers, key[36..].try_into().unwrap()))?
                     .is_none()
             );
-            submit(&mut turn, 4, &first, "show")?;
+            let restore = match case {
+                LocalRetry::FailHeld => "mendX",
+                _ => "show",
+            };
+            submit(&mut turn, 4, &first, restore)?;
             let live = turn.slot.live.as_ref().unwrap();
             let row = live
                 .core
