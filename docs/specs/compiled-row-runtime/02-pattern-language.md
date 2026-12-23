@@ -1323,7 +1323,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   changing the key. A later change of `event` under the same key sends
   nothing. In the space scope the event runs as the creator of the instance,
   whoever's change made it due, and it reads what the creator may read. What a
-  person who may not write makes due waits for the next change of one who may. An
+  person who may not write makes due waits, at the latest until the next change of
+  one who may. An
   author who wants the event to run as a person puts the call into the user
   scope, where it runs as that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as

@@ -328,11 +328,6 @@ impl Runner<'_> {
     /// Runs the rules after a commit of `actor`, or the user-scope rules that
     /// `view` reads when `actor` reads it.
     pub(super) fn fire(&mut self, actor: usize, index: usize, view: Option<ViewId>) -> Result<()> {
-        // A change of somebody who may not write starts nothing. The next one of a
-        // person who may finds what is due.
-        if view.is_none() && !self.role(actor).is_some_and(space::Role::can_write) {
-            return Ok(());
-        }
         let plan = self.instances[index].plan.verified();
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
@@ -493,8 +488,8 @@ impl Runner<'_> {
     ) -> Result<()> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
-        // A sender's act starts no event of theirs and refuses none of the
-        // creator. A writer's later act does.
+        // An answer can be for a reader whose first look asked for it. It starts
+        // no event of theirs and refuses none of the creator.
         let writes = view.is_some() || self.role(cause).is_some_and(space::Role::can_write);
         let runner = self.runner(cause, index, principal);
         let Some(actor) = runner
