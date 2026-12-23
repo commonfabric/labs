@@ -2,9 +2,18 @@
 
 use std::cell::Cell;
 
-use super::{reasons::*, *};
+use super::{facts::Facts, reasons::*, *};
 
 pub(super) type Fields = PlanTable<FieldId, FieldType>;
+
+/// The units that the checks of one plan can use (CORE-30).
+const BUDGET: usize = 1_048_576;
+
+/// Returns the units for comparing that many entries of a table, or for
+/// reading that many bytes of text.
+pub(super) const fn scan_work(entries: usize) -> usize {
+    entries / 32
+}
 
 /// Retains the ABI limit signal even if schema construction fails.
 #[derive(Default)]
@@ -18,7 +27,7 @@ impl Budget {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn charge(&self, entries: usize) -> Check {
         let used = self.used.get();
-        self.limit(entries <= 1_048_576 - used)?;
+        self.limit(entries <= BUDGET - used)?;
         self.used.set(used + entries);
         Ok(())
     }
@@ -30,6 +39,11 @@ impl Budget {
             return Err(SizeLimit);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn used(&self) -> usize {
+        self.used.get()
     }
 
     /// Preserves a limit refusal when the section checks omit rule details.
@@ -68,6 +82,31 @@ pub(super) struct Schema<'a> {
     nested_fields: PlanMap<(TypeId, FieldId), &'a FieldType>,
     grouped: PlanSet<QueryId>,
     states: Vec<Vec<&'a PlanTable<ParameterId, InputId>>>,
+    /// The number of fields that a value of each record or row type must have.
+    required_fields: Vec<usize>,
+    pub facts: Facts<'a>,
+}
+
+/// The fields of a record or row type.
+pub(super) enum RecordFields<'a> {
+    Record(&'a PlanTable<u32, FieldType>),
+    Row(&'a Fields),
+}
+
+impl RecordFields<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Record(fields) => fields.len(),
+            Self::Row(fields) => fields.len(),
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<&FieldType> {
+        match self {
+            Self::Record(fields) => fields.get(&id),
+            Self::Row(fields) => fields.get(&FieldId(id)),
+        }
+    }
 }
 
 impl<'a> Schema<'a> {
@@ -96,6 +135,7 @@ impl<'a> Schema<'a> {
         plan: &'a ExecutablePlan,
         imports: Vec<(PlanHash, &'a ExecutablePlan)>,
         budget: &'a Budget,
+        predecessor: bool,
     ) -> Check<Self> {
         // Relation order says nothing about row type order. Build the index
         // in bulk, then check every declaration against its selected type.
@@ -108,7 +148,7 @@ impl<'a> Schema<'a> {
             }
         }
         let mut schema = Self {
-            predecessor: false,
+            predecessor,
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
             member_reads: vec![false; plan.functions.len()],
@@ -125,6 +165,8 @@ impl<'a> Schema<'a> {
             nested_fields: PlanMap::from_entries(nested_fields),
             grouped: PlanSet::new(),
             states: vec![Vec::new(); plan.functions.len()],
+            required_fields: vec![0; plan.types.len()],
+            facts: Facts::new(plan, budget, predecessor)?,
         };
         let mut grouped = Vec::new();
         for (&id, relation) in &plan.relations {
@@ -166,17 +208,14 @@ impl<'a> Schema<'a> {
         let mut ordered = Vec::with_capacity(plan.types.len());
         for (index, ty) in plan.types.iter().enumerate() {
             schema.type_height(TypeId(index as u32), 0, &mut heights, &mut ordered)?;
+            let mut required = 0;
+            let mut field_type = |field: &FieldType| {
+                required += usize::from(!field.optional);
+                schema.field_type(field)
+            };
             match ty {
-                TypeDef::Record { fields } => {
-                    for field in fields.values() {
-                        schema.field_type(field)?;
-                    }
-                }
-                TypeDef::Row { fields } => {
-                    for field in fields.values() {
-                        schema.field_type(field)?;
-                    }
-                }
+                TypeDef::Record { fields } => fields.values().try_for_each(&mut field_type)?,
+                TypeDef::Row { fields } => fields.values().try_for_each(&mut field_type)?,
                 TypeDef::Reference { kind } => schema.reference_kind(kind)?,
                 TypeDef::Vector {
                     source: VectorSource::Effect { sink },
@@ -190,11 +229,13 @@ impl<'a> Schema<'a> {
                         *repeatable && !sink.is_empty() && sink != "numbers",
                         InvalidBinding,
                     )?;
-                    schema.charge(plan.effects.len())?;
+                    let text = 1 + scan_work(sink.len());
+                    schema.charge(plan.effects.len().saturating_mul(text))?;
+                    let sink = Text::from(sink.as_str());
                     require(
-                        plan.effects.values().all(|effect| {
-                            effect.sink != Text::from(sink.as_str()) || effect.repeatable
-                        }),
+                        plan.effects
+                            .values()
+                            .all(|effect| effect.sink != sink || effect.repeatable),
                         InvalidBinding,
                     )?;
                 }
@@ -209,6 +250,7 @@ impl<'a> Schema<'a> {
                 }
                 _ => {}
             }
+            schema.required_fields[index] = required;
         }
         // Resolve optional and union keys once per type in dependency order.
         let mut scalar_keys = vec![false; plan.types.len()];
@@ -372,9 +414,14 @@ impl<'a> Schema<'a> {
 
     /// Only client projections and session-local events can consume room snapshots.
     pub fn durable_query(&self, id: QueryId) -> Check<&'a QueryDef> {
-        let query = self.query(id)?;
-        require(query.presence_fields(self.plan).is_empty(), InvalidBinding)?;
-        Ok(query)
+        require(!self.reads_room(id)?, InvalidBinding)?;
+        self.query(id)
+    }
+
+    /// Charges for comparing each entry of a table, or for reading that many
+    /// bytes of text.
+    pub fn charge_scan(&self, entries: usize) -> Check {
+        self.charge(1 + scan_work(entries))
     }
 
     fn durable_reads(&self, effects: &EffectSummary) -> Check {
@@ -399,10 +446,23 @@ impl<'a> Schema<'a> {
         self.plan.relations.get(&id).ok_or(UnknownRelation(id))
     }
 
-    pub fn relations_for(&self, row: TypeId) -> &[RelationId] {
-        self.relations_by_row
+    /// Lists the relations of a row type. Each caller follows all of them, so
+    /// the lookup charges for that.
+    pub fn relations_for(&self, row: TypeId) -> Check<&[RelationId]> {
+        let relations = self
+            .relations_by_row
             .get(row.0 as usize)
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[][..], Vec::as_slice);
+        self.charge(relations.len())?;
+        Ok(relations)
+    }
+
+    /// Returns the number of fields that a value of the type must have.
+    pub fn required_fields(&self, ty: TypeId) -> usize {
+        self.required_fields
+            .get(ty.0 as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn field_use(&self, field: &FieldUse) -> Check<&'a FieldType> {
@@ -468,17 +528,9 @@ impl<'a> Schema<'a> {
             .ok_or(UnknownVerb(verb))
     }
 
-    pub fn policy(&self, id: PolicyId) -> Check {
-        require(self.plan.policies.contains_key(&id), UnknownPolicy(id))
-    }
-
     pub fn optional_policy(&self, id: Option<PolicyId>) -> Check {
         if let Some(id) = id {
-            self.policy(id)?;
-            require(
-                !self.plan.policies[&id].has_write_conditions(),
-                InvalidPolicy,
-            )?;
+            require(!self.policy(id)?.write_conditions, InvalidPolicy)?;
         }
         Ok(())
     }
@@ -702,25 +754,12 @@ impl<'a> Schema<'a> {
             (TypeDef::Enum { cases }, Literal::Enum { tag }) => {
                 require(cases.contains_key(tag), InvalidConstant)
             }
-            (TypeDef::Record { fields }, Literal::Record { fields: entries }) => self
-                .literal_fields(
-                    entries,
-                    fields.len(),
-                    |slot| fields.get(&slot),
-                    fields
-                        .iter()
-                        .filter(|(_, ty)| !ty.optional)
-                        .map(|(slot, _)| *slot),
-                ),
-            (TypeDef::Row { fields }, Literal::Record { fields: entries }) => self.literal_fields(
-                entries,
-                fields.len(),
-                |slot| fields.get(&FieldId(slot)),
-                fields
-                    .iter()
-                    .filter(|(_, ty)| !ty.optional)
-                    .map(|(id, _)| id.0),
-            ),
+            (TypeDef::Record { fields }, Literal::Record { fields: entries }) => {
+                self.literal_fields(id, entries, RecordFields::Record(fields))
+            }
+            (TypeDef::Row { fields }, Literal::Record { fields: entries }) => {
+                self.literal_fields(id, entries, RecordFields::Row(fields))
+            }
             (TypeDef::Union { cases }, Literal::Union { tag, payload }) => {
                 self.literal(*cases.get(tag).ok_or(InvalidConstant)?, payload)
             }
@@ -748,23 +787,25 @@ impl<'a> Schema<'a> {
         }
     }
 
-    fn literal_fields<'f>(
+    fn literal_fields(
         &self,
+        ty: TypeId,
         entries: &[LiteralField],
-        count: usize,
-        field: impl Fn(u32) -> Option<&'f FieldType>,
-        required: impl Iterator<Item = u32>,
+        fields: RecordFields<'_>,
     ) -> Check {
-        require(entries.len() <= count, InvalidConstant)?;
+        require(entries.len() <= fields.len(), InvalidConstant)?;
+        let mut supplied = Vec::new();
         for entry in entries {
-            let field = field(entry.field).ok_or(UnknownField(FieldId(entry.field)))?;
+            let field = fields
+                .get(entry.field)
+                .ok_or(UnknownField(FieldId(entry.field)))?;
             self.literal(field.ty, &entry.value)?;
+            if !field.optional {
+                supplied.push(entry.field);
+            }
         }
-        let seen: PlanKeys<_> = entries.iter().map(|entry| entry.field).collect();
-        require(
-            required.into_iter().all(|slot| seen.contains(&slot)),
-            InvalidConstant,
-        )
+        let supplied: PlanKeys<_> = supplied.into_iter().collect();
+        require(supplied.len() == self.required_fields(ty), InvalidConstant)
     }
 
     pub fn relations_and_inputs(&self) -> Check {
@@ -1119,13 +1160,7 @@ impl<'a> Schema<'a> {
             self.optional_policy(policy)?;
         }
         if let Some(id) = p.authorized_writers {
-            self.policy(id)?;
-            require(
-                self.plan.policies[&id]
-                    .condition(atom_kind::ADD_INTEGRITY)
-                    .is_none(),
-                InvalidPolicy,
-            )?;
+            require(!self.policy(id)?.adds_integrity, InvalidPolicy)?;
         }
         match &relation.source {
             RelationSource::Stored => {}

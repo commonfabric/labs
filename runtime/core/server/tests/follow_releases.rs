@@ -589,6 +589,7 @@ fn merge_release(delegated: bool) {
         let link = Delegation::issue(
             &owner,
             key.did().clone(),
+            Some(SigningKey::from_seed(&[9; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now,

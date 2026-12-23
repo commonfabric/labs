@@ -1030,6 +1030,7 @@ fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
     let link = Delegation::issue(
         &key(1),
         signer.did().clone(),
+        Some(key(99).did().clone()),
         DelegationKind::Represents,
         SessionScope {
             reads: Some(vec![]),
