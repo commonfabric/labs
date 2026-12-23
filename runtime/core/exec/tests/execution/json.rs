@@ -29,16 +29,16 @@ const JSON_PAGE: &str = r#"
 "#;
 
 /// One instance of a compiled pattern whose state fields all hold text.
-struct App {
+pub(super) struct App {
     compiled: Box<CompiledPlan>,
     installed: InstalledPlan,
-    labels: LabelDictionary,
-    world: World,
-    row: RowKey,
+    pub(super) labels: LabelDictionary,
+    pub(super) world: World,
+    pub(super) row: RowKey,
 }
 
 impl App {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let compiled = compile_pattern(source);
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
@@ -85,7 +85,7 @@ impl App {
         }
     }
 
-    fn field(&self, name: &str) -> FieldId {
+    pub(super) fn field(&self, name: &str) -> FieldId {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
 
@@ -95,7 +95,12 @@ impl App {
 
     /// Runs a handler as Alice. Returns the run, and the refusal that `viewer`
     /// receives.
-    fn send(&mut self, handler: &str, event: Value, viewer: &str) -> (Run, Option<Disposition>) {
+    pub(super) fn send(
+        &mut self,
+        handler: &str,
+        event: Value,
+        viewer: &str,
+    ) -> (Run, Option<Disposition>) {
         let handler = self.handler(handler);
         let verified = self.installed.verified();
         let sender = session(&self.labels, "alice", 0);
@@ -128,22 +133,78 @@ impl App {
         (run, outcome)
     }
 
-    fn load(&mut self, source: &str) -> Run {
+    pub(super) fn load(&mut self, source: &str) -> Run {
         let event = Datum::new(text(source), self.labels.public());
         self.send("load", Value::Record([(0, event)].into()), "alice")
             .0
     }
 
+    /// Runs each function from text to text on a private text in both
+    /// executors, which give one result, label and use of fuel. Returns the
+    /// number of functions.
+    pub(super) fn compare_executors(&mut self, source: &str) -> usize {
+        let verified = self.installed.verified();
+        let plan = verified.executable();
+        let is_text = |ty: TypeId| plan.types[ty.0 as usize] == TypeDef::String;
+        let functions: Vec<_> = (0..plan.functions.len() as u32)
+            .map(FunctionId)
+            .filter(|id| {
+                let signature = plan.functions[id.0 as usize].signature;
+                matches!(
+                    &plan.types[signature.0 as usize],
+                    TypeDef::Signature { parameters, result }
+                        if matches!(parameters.as_slice(), [ty] if is_text(*ty)) && is_text(*result)
+                )
+            })
+            .collect();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let private = self.labels.intern(private).unwrap();
+        let viewer = session(&self.labels, "alice", 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &viewer,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        for &id in &functions {
+            let args = vec![Datum::new(text(source), private.clone())];
+            let expected = oracle_run(&evaluator, id, &args, &mut self.labels);
+            let actual = evaluator
+                .function(id, args, &mut self.labels, 1_000_000)
+                .unwrap();
+            assert_eq!(
+                format!("{:?}", actual.result),
+                format!("{:?}", expected.result),
+                "{source}"
+            );
+            assert_eq!(actual.fuel_used, expected.fuel_used);
+            assert_eq!(actual.fuel_label, expected.fuel_label);
+        }
+        functions.len()
+    }
+
     /// The text that a run wrote to a field.
-    fn written(&self, run: &Run, name: &str) -> Value {
+    pub(super) fn written(&self, run: &Run, name: &str) -> Value {
+        (*self.stored(run, name).value).clone()
+    }
+
+    /// The value that a run wrote to a field, with its label.
+    pub(super) fn stored(&self, run: &Run, name: &str) -> Datum {
         let field = self.field(name);
         run.changes
             .iter()
             .find_map(|staged| match &staged.change {
-                Edit::Set(_, id, value) if *id == field => Some((*value.value).clone()),
+                Edit::Set(_, id, value) if *id == field => Some(value.clone()),
                 _ => None,
             })
-            .unwrap()
+            .unwrap_or_else(|| panic!("nothing was written: {:?}", run.result))
     }
 }
 
@@ -281,6 +342,85 @@ fn json_text_leaves_out_an_absent_field_and_keeps_the_place_of_an_element() {
         ),
     ] {
         assert_eq!(stringified(body, ""), text(written), "{body}");
+    }
+}
+
+#[test]
+fn json_keeps_null_apart_from_a_missing_field() {
+    let body = r#"
+        const order: { closed: string | null; note?: string | null; tag?: string } = JSON.parse(text);
+        const show = (x: string | null | undefined): string =>
+            x === undefined ? "absent " : x === null ? "null " : "<" + x + "> ";
+        s.out = show(order.closed) + show(order.note) + show(order.tag) + JSON.stringify(order);
+    "#;
+    for (source, written) in [
+        (
+            r#"{"closed":null,"note":null}"#,
+            r#"null null absent {"closed":null,"note":null}"#,
+        ),
+        (
+            r#"{"closed":null}"#,
+            r#"null absent absent {"closed":null}"#,
+        ),
+        (
+            r#"{"closed":"","note":"n","tag":"t"}"#,
+            r#"<> <n> <t> {"closed":"","note":"n","tag":"t"}"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+    let copy = |ty| format!("const x: {ty} = JSON.parse(text); s.out = JSON.stringify(x);");
+    for (ty, source, message) in [
+        (
+            "{ closed: string | null }",
+            "{}",
+            " at closed: expected a string or null, found nothing",
+        ),
+        (
+            "{ closed: string | null }",
+            r#"{"closed":1}"#,
+            " at closed: expected a string or null, found a number",
+        ),
+        (
+            "{ note?: string }",
+            r#"{"note":null}"#,
+            " at note: expected a string, found null",
+        ),
+        (
+            "null[]",
+            "[null,0]",
+            " at [1]: expected null, found a number",
+        ),
+        (
+            "('a' | 'b' | null)[]",
+            r#"["c"]"#,
+            r#" at [0]: expected "a" or "b" or null, found a string"#,
+        ),
+        (
+            "{ kind: 'a' } | { kind: 'b' } | null",
+            r#"{"kind":"c"}"#,
+            r#": expected an object with "kind" set to "a" or "b" or null, found an object"#,
+        ),
+    ] {
+        let (_, run) = handled(&copy(ty), source);
+        assert_eq!(
+            run.result.unwrap_err().fault,
+            RunFault::FailedAssertion(format!("JSON.parse{message}").as_str().into()),
+            "{ty}"
+        );
+    }
+    for (ty, source) in [
+        ("null", "null"),
+        ("(number | null)[]", "[1,null]"),
+        ("[string | null, number]", "[null,2]"),
+        ("('a' | 'b' | null)[]", r#"["b",null]"#),
+        (
+            "({ kind: 'a' } | { kind: 'b' } | null)[]",
+            r#"[null,{"kind":"b"}]"#,
+        ),
+        ("(string | number | null)[]", r#"["x",null,3]"#),
+    ] {
+        assert_eq!(stringified(&copy(ty), source), text(source), "{ty}");
     }
 }
 
