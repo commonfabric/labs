@@ -138,7 +138,7 @@ fn both_executors_give_a_conversion_the_label_of_its_source() {
         );
         for datum in found.into_iter().flatten() {
             let label = app.labels.resolve(&datum.label).unwrap();
-            assert_eq!(label.confidentiality, private, "{source}");
+            assert_eq!(label.confidentiality(), private, "{source}");
         }
     }
 }
