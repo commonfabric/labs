@@ -13743,7 +13743,7 @@ import {pattern,handler,once,type PatternState,type Default} from "@commonfabric
 interface State {tasks:Default<{text:string}[],[]>; unread:Default<{note:string}[],[]>; saved:Default<{copy:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
 const fill=handler<void,State>((_,s)=>{s.unread.push({note:"note"});});
-const save=handler<{text:string},State>(({text},s)=>{if(!s.saved.find(row=>row.copy===text))s.saved.push({copy:text});});
+const save=handler<{text:string},State>(({text},s)=>{const old=s.saved.find(row=>row.copy===text);if(!old)s.saved.push({copy:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),fill:fill(s),send,unread:s.unread.map(row=>row.note),
@@ -13765,6 +13765,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 }
             })
             .await?;
+            // The handler of the rule reads a list through an index.
+            let rule = space.plan.rules.values().next().unwrap();
+            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+                &space.plan,
+                &space.plan.handlers[&rule.handler],
+            );
+            assert_eq!(seeks.unwrap().len(), 1);
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             let start = crate::lifecycle::now();
