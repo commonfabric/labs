@@ -2901,8 +2901,9 @@ fn repeated_sibling_references_share_one_projection_budget() {
     );
 }
 
-// The list has its default, so creation receives no rows and must accept
-// that the captured row has no value yet.
+// Creating the list passes no rows, and must accept that the row captured by
+// `open` has no value yet. A test cannot supply a stored pattern, so it does
+// not call `open`.
 #[test]
 fn a_pattern_with_a_captured_row_starts_from_its_defaults() {
     let plan = compile_scenario(
