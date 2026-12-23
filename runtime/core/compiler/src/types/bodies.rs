@@ -146,12 +146,17 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     if let Some(r) = &a.rest {
-                        c.bind(&r.argument, ty)?
+                        let T::Array(item, _) = &ty else {
+                            return Err(c.bad(r.span, "only an array has a rest here"));
+                        };
+                        c.bind(&r.argument, (**item).clone().array())?
                     }
                 }
                 BindingPattern::AssignmentPattern(a) => {
-                    let base = ty.present();
+                    // A default replaces `undefined` and keeps `null`.
+                    let base = ty.without_absence();
                     c.checked(&a.right, &base)?;
+                    c.save(a.span, &base)?;
                     c.bind(&a.left, base)?
                 }
             }

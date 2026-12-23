@@ -6437,6 +6437,10 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
 

@@ -445,10 +445,10 @@ impl InstructionCheck<'_, '_, '_> {
                     Ok(bits | self.array_origins(self.typed(id, ty)?, *element))
                 })?
             }
-            Operation::ArrayPop { array } => {
+            Operation::ArrayPop { array } | Operation::ArrayShift { array } => {
                 let (_, element) = self.array(*array)?;
                 self.optional_result(element)?;
-                // Array writes can change which reference the pop returns.
+                // Array writes can change which reference this returns.
                 0
             }
             Operation::ArraySplice {
@@ -464,9 +464,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.array_write(array, element, self.elements(insert, element)?)?;
                 self.array_origins(array, element)
             }
-            Operation::ArrayShift { array } | Operation::ArrayReverse { array } => {
-                self.same_array(*array)?
-            }
+            Operation::ArrayReverse { array } => self.same_array(*array)?,
             Operation::ArraySort {
                 array,
                 compare,
@@ -693,7 +691,6 @@ impl InstructionCheck<'_, '_, '_> {
             }
             Operation::ArraySet { array, .. }
             | Operation::ArrayFill { array, .. }
-            | Operation::ArrayShift { array }
             | Operation::ArraySplice { array, .. }
             | Operation::ArrayReverse { array }
             | Operation::ArraySort { array, .. } => {

@@ -2,6 +2,8 @@
 //! array is visited with a block-local index. The loop's leave edge carries the
 //! accumulated result, including the empty input case.
 use super::*;
+use crate::types::Mode;
+use arrays::changes_array;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::{
     Exits,
@@ -58,9 +60,9 @@ const SCAN_ABSENT: &str = "An index does not find the rows that have no value in
 const SCAN_COPY: &str = "A variable or a parameter holds a copy of the rows. An index serves only a call on the field of the state, as in `state.rows.find(test)`.";
 
 pub(super) struct ComparatorArray<'f> {
-    caller: &'f mut Frame,
-    array: &'f Value,
-    wrapped: Option<TypeId>,
+    pub(super) caller: &'f mut Frame,
+    pub(super) array: &'f Value,
+    pub(super) wrapped: Option<TypeId>,
 }
 
 #[derive(Default)]
@@ -328,6 +330,32 @@ impl<'a> Lower<'a, '_> {
             f.effect(op);
             Ok(None)
         }
+    }
+
+    /// Combines the elements of a list one after the other, from `initial` on.
+    pub(super) fn fold(
+        &mut self,
+        f: &mut Frame,
+        list: Value,
+        initial: Value,
+        mut step: impl FnMut(&mut Self, &mut Frame, Value, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let options = WalkOptions {
+            fold_start: Some(0),
+            ..Default::default()
+        };
+        self.walk(
+            f,
+            list,
+            Some(initial),
+            options,
+            |this, inner, item, _, acc| {
+                let acc = acc.ok_or_else(|| inner.fail("missing accumulator"))?;
+                let value = step(this, inner, acc.clone(), item)?;
+                Ok((Trace::new(), Some(value)))
+            },
+        )?
+        .ok_or_else(|| f.fail("missing accumulator"))
     }
 
     /// Starts the frame of a loop. A `break` in the body of a `statement`
@@ -632,6 +660,10 @@ impl<'a> Lower<'a, '_> {
                         Ok(v.trace)
                     })?
                     .unwrap())
+            }
+            (TypeDef::Map { key, value }, [entries]) => {
+                let (key, value) = (*key, *value);
+                self.map_of(f, ty, (key, value), entries)
             }
             _ => Err(f.fail("unsupported constructor")),
         }
@@ -1469,11 +1501,12 @@ impl<'a> Lower<'a, '_> {
         let args = c
             .arguments
             .iter()
-            .map(|a| {
-                a.as_expression()
-                    .ok_or_else(|| f.fail("expected a positional argument"))
+            .map(|a| match a {
+                // The checker allows `...list` only where the call takes one.
+                Argument::SpreadElement(spread) => &spread.argument,
+                a => a.to_expression(),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let target = self.graph.operation(&f.file, c)?.clone();
         if let Some(&arg) = self
             .graph
@@ -1639,6 +1672,9 @@ impl<'a> Lower<'a, '_> {
                     "max" => Op::MathMax,
                     _ => return Err(f.fail("unsupported math method")),
                 };
+                if matches!(op, Op::MathMin | Op::MathMax) {
+                    return self.extreme(f, op, &c.arguments);
+                }
                 let values = args
                     .iter()
                     .map(|e| self.expr(f, e))
@@ -1648,8 +1684,24 @@ impl<'a> Lower<'a, '_> {
             (Ty::Builtin(owner), "parse" | "stringify") if owner == "JSON" => {
                 return self.json(f, c, args[0], name == "parse");
             }
-            (Ty::Builtin(owner), "keys") if owner == "Object" => {
-                return self.record_keys(f, args[0]);
+            (Ty::Builtin(owner), "assign") if owner == "Object" => {
+                if !matches!(
+                    args[0].get_inner_expression(),
+                    Expression::ObjectExpression(_)
+                ) {
+                    return Err(self.plan_error(
+                        &f.file,
+                        c.span,
+                        "Write `Object.assign(target, patch)` as a statement of its own, or build \
+                         a new record, as in `{ ...record, ...patch }`",
+                    ));
+                }
+                let ty = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
+                return self.assigned(f, c, ty);
+            }
+            (Ty::Builtin(owner), "keys" | "values" | "entries") if owner == "Object" => {
+                let ty = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
+                return self.record_fields(f, args[0], &name, ty);
             }
             (Ty::Builtin(owner), "isFinite" | "isInteger" | "isNaN" | "isSafeInteger")
                 if owner == "Number" =>
@@ -1749,41 +1801,9 @@ impl<'a> Lower<'a, '_> {
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";
         let source = if from { args[0] } else { m.object() };
-        let mut array = if let Some(Binding::Field(n)) = self.binding(f, source)
-            && let Some(slot) = self.state.get(&n)
-            && let TypeDef::Reference {
-                kind: RefKind::Members { interface },
-            } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
-        {
-            let input = slot.input;
-            // Identity tests need only the handles. Give the projection its
-            // own stable query ID so both forms can occur in one pattern.
-            let project =
-                f.pure && !matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
-            let query = QueryId(if project {
-                slot.writable
-                    .ok_or_else(|| f.fail("missing member field"))?
-                    .0
-            } else {
-                input.0
-            });
-            if self.plan.inputs[&input].wish.is_some() && !f.ready.contains(&input) {
-                return Err(f.fail("handle refusal before reading a wished collection"));
-            }
-            let element = self.member_query(&f.file, query, input, interface, project)?;
-            let trace = self.read(f, &n, c.span)?.trace;
-            f.push(
-                self.ty(TypeDef::Array { element }),
-                Operation::Query {
-                    query,
-                    arguments: vec![],
-                    cardinality: Cardinality::Many,
-                },
-                trace,
-            )
-        } else {
-            self.expr(f, source)?
-        };
+        // Identity tests need only the handles.
+        let handles = matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
+        let mut array = self.read_list(f, source, handles, c.span)?;
         let mut args = args.as_slice();
         let mut name = name.as_str();
         let mut snapshot_sources = Set::new();
@@ -1827,28 +1847,8 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
         }
-        if name == "push"
-            && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
-            && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
-        {
-            if !array.allocations.all_local {
-                return Err(f.fail(
-                    "`push` changes an array that this function made. Copy another one first, as \
-                     in `const copy = xs.slice()`, or assign a new array to the state",
-                ));
-            }
-            let values = args
-                .iter()
-                .map(|arg| self.expected(f, arg, element))
-                .collect::<Result<Vec<_>>>()?;
-            f.refresh(&mut array);
-            for mut value in values {
-                f.refresh(&mut value);
-                let trace = self.append(f, &array, value);
-                array.trace.extend(trace);
-            }
-            f.collection_write(&mut array, self.graph.budget)?;
-            return Ok(self.array_length(f, array));
+        if changes_array(name) && matches!(receiver.as_ref(), Ty::Array(_, Mode::Mutable)) {
+            return self.change_array(f, c, &receiver, name, array);
         }
         if matches!(name, "has" | "get" | "set" | "add" | "delete") {
             receiver
@@ -2047,22 +2047,8 @@ impl<'a> Lower<'a, '_> {
             };
             return Ok(self.library(f, op, TypeDef::Number, values));
         }
-        // The library sorts strings, and an enum's order is that of its strings.
-        if name == "toSorted"
-            && args.is_empty()
-            && matches!(self.plan.types[element.0 as usize], TypeDef::Enum { .. })
-        {
-            let item = receiver
-                .item()
-                .ok_or_else(|| f.fail("expected an array element"))?;
-            let string = self.ty(TypeDef::String);
-            let strings =
-                self.map_values(f, array, string, |this, inner, v| this.widen_enum(inner, v))?;
-            let sorted = TypeDef::Array { element: string };
-            let sorted = self.library(f, Op::ArrayToSorted, sorted, vec![strings]);
-            return self.map_values(f, sorted, element, |this, inner, v| {
-                this.convert_checked_value(inner, v, element, Some(&item))
-            });
+        if name == "toSorted" {
+            return self.sorted(f, &receiver, array, args);
         }
         let library = match name {
             "join" => Some((Op::ArrayJoin, TypeDef::String)),
@@ -2079,9 +2065,6 @@ impl<'a> Lower<'a, '_> {
             "concat" if scalar => Some((Op::ArrayConcat, TypeDef::Array { element })),
             "with" if scalar => Some((Op::ArrayWith, TypeDef::Array { element })),
             "toSpliced" if scalar => Some((Op::ArrayToSpliced, TypeDef::Array { element })),
-            "toSorted" if scalar && args.is_empty() => {
-                Some((Op::ArrayToSorted, TypeDef::Array { element }))
-            }
             _ => None,
         };
         if let Some((op, result)) = library {
@@ -2145,29 +2128,9 @@ impl<'a> Lower<'a, '_> {
                 },
                 index.trace,
             );
-            array.trace.extend(index.trace);
-            let item = f
-                .push(
-                    self.ty(TypeDef::Optional { value: element }),
-                    Operation::ArrayGet {
-                        array: array.id,
-                        index: index.id,
-                        out_of_range: OutOfRange::Absent,
-                    },
-                    array.trace,
-                )
-                .with_allocations(f.project(&array.allocations, Element));
-            // ArrayGet adds an absence layer even for optional elements.
-            // TypeScript gives a missing index and an undefined item the same type.
-            if matches!(
-                self.plan.types[element.0 as usize],
-                TypeDef::Optional { .. }
-            ) {
-                return self.map_optional(f, item, |_, _, value| Ok(value));
-            }
-            return Ok(item);
+            return self.element_at(f, array, index);
         }
-        if matches!(name, "slice" | "values" | "toSorted" | "toReversed") {
+        if matches!(name, "slice" | "values" | "toReversed") {
             let mut bounds = vec![];
             if name == "slice" {
                 for e in args {
@@ -2194,67 +2157,6 @@ impl<'a> Lower<'a, '_> {
             f.store(&array.allocations, Element, &elements);
             if matches!(name, "slice" | "values") {
                 return Ok(array);
-            }
-            if name == "toSorted" {
-                let [comparator] = args else {
-                    return Err(f.fail("provide a sorting comparator"));
-                };
-                if matches!(
-                    self.plan.types[element.0 as usize],
-                    TypeDef::Reference { .. }
-                ) {
-                    // A comparator receives values from an array with no binding
-                    // provenance. Resolve row handles inside the comparator.
-                    let wrapper = self.layout(&[element]);
-                    let mut wrapped = self.map_values(f, array, wrapper, |this, inner, v| {
-                        Ok(this.value_record(inner, wrapper, &[v]))
-                    })?;
-                    let (compare, trace) = self.comparator(
-                        &f.file.clone(),
-                        comparator,
-                        wrapper,
-                        Some(ComparatorArray {
-                            caller: f,
-                            array: &wrapped,
-                            wrapped: Some(element),
-                        }),
-                    )?;
-                    wrapped.trace.extend(trace);
-                    let sorted = f.push(
-                        wrapped.ty,
-                        Operation::ArraySort {
-                            array: wrapped.id,
-                            compare,
-                            captures: vec![],
-                        },
-                        wrapped.trace,
-                    );
-                    return self.map_values(f, sorted, element, |_, inner, v| {
-                        Ok(inner.column(&v, 0, element))
-                    });
-                }
-                let (compare, trace) = self.comparator(
-                    &f.file.clone(),
-                    comparator,
-                    element,
-                    Some(ComparatorArray {
-                        caller: f,
-                        array: &array,
-                        wrapped: None,
-                    }),
-                )?;
-                array.trace.extend(trace);
-                return Ok(f
-                    .push(
-                        array.ty,
-                        Operation::ArraySort {
-                            array: array.id,
-                            compare,
-                            captures: vec![],
-                        },
-                        array.trace,
-                    )
-                    .with_allocations(array.allocations));
             }
             array = f
                 .push(
@@ -2617,7 +2519,7 @@ impl<'a> Lower<'a, '_> {
     /// Converts a value to the element type of the array that receives it. A
     /// conditional between string literals lowers to a `String`, and its
     /// checked type makes the array one of `Enum`.
-    fn array_item(
+    pub(super) fn array_item(
         &mut self,
         f: &mut Frame,
         array: &Value,
@@ -2630,7 +2532,7 @@ impl<'a> Lower<'a, '_> {
         self.convert_checked_value(f, value, element, checked)
     }
 
-    fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
+    pub(super) fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
         f.store(&out.allocations, Element, &value.allocations);
         f.push(
             self.ty(TypeDef::Int),
@@ -2643,7 +2545,7 @@ impl<'a> Lower<'a, '_> {
         .trace
     }
 
-    fn append_items(
+    pub(super) fn append_items(
         &mut self,
         f: &mut Frame,
         out: &Value,

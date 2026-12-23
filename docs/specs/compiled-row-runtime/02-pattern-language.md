@@ -45,8 +45,9 @@ one of the four rules below requires it.
   value over the rows that remain. A comparison of two strings with `<`
   follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
   only the fields its declared type names, and `JSON.stringify` writes
-  fields in the order of their names (LANG-141). `Object.keys` gives the
-  fields of the record's type that have a value, in that same order.
+  fields in the order of their names (LANG-141). `Object.keys`,
+  `Object.values` and `Object.entries` list the fields of the record's type
+  that have a value, in that same order.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -1746,6 +1747,51 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `new RegExp("a", "g")` with constant texts. In JavaScript such an
     expression with the flag `g` keeps a position from one call of `test` or
     `exec` to the next, so these calls are compile errors.
+- **LANG-153.** `list[i]` has the type `T | undefined`, as `list.at(i)` has. A
+  position without an element gives `undefined`, which includes a negative or
+  fractional one.
+  - An editor gives `list[i]` the type `T` unless its project sets
+    `noUncheckedIndexedAccess`, so the compiler refuses code here that the
+    editor accepts. The author writes `const row = rows[i]; if (row) …`,
+    `rows[i]?.name` or `rows[i] ?? other`. A test of `rows[i]` says nothing
+    about the next `rows[i]`, so the tested value needs a name.
+  - `list[i]!` is a compile error, because nothing checks `!` when the pattern
+    runs.
+  - `const [first, ...others] = list` reads elements in the same way, and
+    `const [first = "none"] = list` gives a value for an absent one. The first
+    segment of a text, as in `text.split(",", 1)[0]`, is always there.
+- **LANG-154.** Code can change an array that it made: with `push`, `pop`,
+  `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill` and
+  `list[i] = value`. A helper can change the array that its caller made and
+  passed. An array that comes from the state or from an event is not changed,
+  and trying to is a compile error. The author copies it first, as in
+  `const copy = list.slice()`.
+  - A change shows through every name of the array, and through every record and
+    array that holds it, as in JavaScript. An assignment to the state stores the
+    elements that the array has then, and later changes do not reach the state.
+  - `list[i] = value` replaces an element, or appends one if `i` is the length.
+    Any other position ends the event as `throw` does, where JavaScript would
+    leave a hole or add a property.
+  - `list[i] += value` and `list[i]++` are compile errors, because the element
+    can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
+  - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
+    costs little more, so a loop can use an array as a queue. The cost of the
+    other methods grows with the length of the array.
+  - `push`, `Math.min` and `Math.max` take a list as `...list`. No other call
+    does.
+- **LANG-155.** A local record is not changed. The author makes a new one, as in
+  `{ ...record, count: 2 }`. A later field replaces an earlier one with the same
+  name. A field that a spread record leaves out keeps its earlier value.
+  - `const { title = "none", ...others } = record` takes the default if the
+    field is absent. A `null` stays `null`.
+  - `Object.keys`, `Object.values` and `Object.entries` list the fields that the
+    type of the record names and that have a value, in the order in which
+    `JSON.stringify` writes them (LANG-141).
+  - `Object.assign(target, patch)` changes the state or a stored row, and stands
+    as a statement of its own. It evaluates the whole patch before it writes, so
+    `Object.assign(row, { a: row.b, b: row.a })` exchanges two fields. LANG-19
+    says what an absent entry does. With a record literal as its target it gives
+    a new record.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of

@@ -11321,6 +11321,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
     accepted(&req);
 }
 
+#[path = "lowering/arrays.rs"]
+mod arrays;
+
 #[path = "lowering/matches.rs"]
 mod matches;
 

@@ -543,7 +543,8 @@ impl<'a> Checker<'a, '_> {
                     ));
                 }
                 T::Optional(_) | T::Available(_) => {
-                    return Err(c.error(s, "narrow the receiver before reading this field"));
+                    let message = "narrow the receiver before reading this field";
+                    return Err(c.error(s, &format!("{message}. {ABSENT}")));
                 }
                 T::Tuple(_) | T::Bytes if name == "length" => return Ok(T::Number),
                 T::Blob if name == "type" => return Ok(T::String),
@@ -608,10 +609,11 @@ impl<'a> Checker<'a, '_> {
         {
             return Ok(t.clone());
         }
+        // JavaScript gives `undefined` for a position without an element.
         if matches!(obj, T::Array(..))
             && let Some(t) = obj.item()
         {
-            return Ok(t);
+            return Ok(t.optional());
         }
         Err(self.error(s, "expected an array or a constant key"))
     }
@@ -667,7 +669,14 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(x.span, "index is not writable"));
                 }
                 let key = self.expr(&x.expression, None)?;
-                self.index(obj, key, x.span)?
+                let element = match &obj {
+                    T::Array(item, _) if write || crate::frontend::first_segment(x) => {
+                        Some((**item).clone())
+                    }
+                    _ => None,
+                };
+                let read = self.index(obj, key, x.span)?;
+                element.unwrap_or(read)
             }
             MemberExpression::PrivateFieldExpression(x) => {
                 return Err(self.bad(x.span, "private field"));
@@ -779,9 +788,23 @@ impl<'a> Checker<'a, '_> {
             .ok_or_else(|| self.bad(t.span(), "write a field or binding"))?;
         self.read(m, true)
     }
+    /// The type of what `target` holds before a change by `+=` or `++`. An
+    /// array can have no element at the position.
+    fn element_or(&self, target: &SimpleAssignmentTarget<'a>, ty: &Ty) -> Ty {
+        match target {
+            SimpleAssignmentTarget::ComputedMemberExpression(_) => ty.clone().optional(),
+            _ => ty.clone(),
+        }
+    }
     /// Ends the narrowing of what an assignment changes. A variable keeps it if
-    /// the assigned value has the narrowed type too.
-    fn assign(&mut self, target: &SimpleAssignmentTarget<'a>, value: &Ty) -> Result<()> {
+    /// the assigned value has the narrowed type too, and a value that is always
+    /// there narrows the variable. `&&=` can leave the old value.
+    fn assign(
+        &mut self,
+        target: &'a SimpleAssignmentTarget<'a>,
+        value: &Ty,
+        op: &str,
+    ) -> Result<()> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target else {
             self.forget_fields(target.span());
             return Ok(());
@@ -795,6 +818,11 @@ impl<'a> Checker<'a, '_> {
             && self.assignable(value, &ty)?
         {
             self.flow.facts.insert((key, vec![]), ty);
+        } else if op != "&&=" && value.excludes_absence() {
+            let declared = self.identifier(id)?;
+            if let T::Optional(ty) = declared {
+                self.flow.facts.insert((key, vec![]), (*ty).clone());
+            }
         }
         Ok(())
     }
@@ -833,13 +861,19 @@ impl<'a> Checker<'a, '_> {
                             fs.entry(name.clone()).or_insert_with(|| field.clone());
                         }
                     } else {
-                        for key in items.keys() {
-                            if declared.contains(key) {
+                        for (key, item) in items {
+                            let mut item = item.clone();
+                            // A field that the spread can leave out keeps its
+                            // earlier value.
+                            if let (T::Optional(value), Some(earlier)) = (&item.ty, fs.get(key)) {
+                                item.ty =
+                                    self.join(earlier.ty.clone(), (**value).clone(), sp.span)?;
+                            } else if declared.contains(key) {
                                 return Err(self
                                     .error(sp.span, &format!("spread overwrites field `{key}`")));
                             }
+                            fs.insert(key.clone(), item);
                         }
-                        fs.extend(items.clone());
                     }
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
@@ -988,7 +1022,11 @@ impl<'a> Checker<'a, '_> {
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
-            c.error(s, &format!("invalid operands for {op}: {operands}"))
+            let mut message = format!("invalid operands for {op}: {operands}");
+            if [&l, &r].iter().any(|t| matches!(t, T::Optional(_))) {
+                message.push_str(&format!(". {ABSENT}"));
+            }
+            c.error(s, &message)
         };
         match op {
             "===" | "!=="
@@ -1290,11 +1328,13 @@ impl<'a> Checker<'a, '_> {
                 let t = c.target(left)?;
                 let target = if t == T::Text { &T::String } else { &t };
                 let mut v = c.checked(&a.right, target)?;
-                if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
-                    v = c.binary(a.operator.as_str().trim_end_matches('='), t.clone(), v, s)?;
+                let op = a.operator.as_str();
+                if !matches!(op, "=" | "??=" | "||=" | "&&=") {
+                    let old = c.element_or(left, &t);
+                    v = c.binary(op.trim_end_matches('='), old, v, s)?;
                     c.require(&v, target, s)?;
                 }
-                c.assign(left, &v)?;
+                c.assign(left, &v, op)?;
                 if !c.local_accumulator(left) {
                     let effect = c.assigned(left);
                     c.change(effect, s);
@@ -1303,7 +1343,9 @@ impl<'a> Checker<'a, '_> {
             }
             UpdateExpression(u) => {
                 let t = c.target(&u.argument)?;
-                c.assign(&u.argument, &t)?;
+                c.assign(&u.argument, &t, u.operator.as_str())?;
+                let old = c.element_or(&u.argument, &t);
+                c.binary("+", old, t.clone(), s)?;
                 if !matches!(t, T::Number | T::Int) {
                     return Err(c.error(s, "expected a numeric target"));
                 }

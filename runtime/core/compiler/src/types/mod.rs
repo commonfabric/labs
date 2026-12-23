@@ -262,7 +262,7 @@ impl Ty {
     /// The type of `value` in `value ?? fallback` where the fallback is not
     /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
     /// replaces both.
-    fn without_absence(&self) -> Self {
+    pub(crate) fn without_absence(&self) -> Self {
         match self {
             Self::Optional(x) => (**x).clone(),
             _ => self.clone(),
@@ -564,9 +564,16 @@ impl<'a> Source<'a> {
                     .push((node.span(), "conditional type; write a concrete type"));
                 None
             }
+            AstKind::TSNonNullExpression(_) => {
+                self.forbidden.push((
+                    node.span(),
+                    "nothing checks `!` when the pattern runs. Put the value into a `const` and \
+                     test that, or give another value with `??`",
+                ));
+                None
+            }
             AstKind::TSAnyKeyword(_)
             | AstKind::TSMappedType(_)
-            | AstKind::TSNonNullExpression(_)
             | AstKind::TSIndexSignature(_)
             | AstKind::TSTemplateLiteralType(_)
             | AstKind::Decorator(_) => {
@@ -659,6 +666,11 @@ pub(crate) struct Facts<'a> {
     pub instance_writes: Map<(String, u32), (Key, String)>,
 }
 
+/// What to do about a value that can be `undefined`. A test of `list[i]` says
+/// nothing about the next `list[i]`, so the test needs a name.
+const ABSENT: &str = "The value can be undefined here. Put it into a `const` and test that, use \
+                      `?.`, or give another value with `??`.";
+
 struct Checker<'a, 'b> {
     facts: Facts<'a>,
     attributes: Attributes,
@@ -698,6 +710,8 @@ struct Checker<'a, 'b> {
     session_reads: usize,
     session_bindings: Set<Key>,
     session_guard: bool,
+    /// The spread arguments of calls, by the position of the list.
+    spreads: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
     for_each: Option<Span>,
@@ -742,6 +756,7 @@ pub(crate) fn check<'a>(
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
+        spreads: Set::new(),
         depth: 0,
         bodies: vec![],
         for_each: None,
@@ -949,6 +964,7 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+    /// Checks that `a` can stand where `b` is expected.
     fn require(&mut self, a: &Ty, b: &Ty, s: Span) -> Result<()> {
         if self.assignable(a, b)? {
             Ok(())
@@ -971,6 +987,11 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if let T::Optional(value) = a
+                && a.present() != T::Opaque
+                && self.assignable(value, b)?
+            {
+                message.push_str(&format!(". {ABSENT}"));
             } else if a.present() == T::Opaque {
                 message = if b.present() == T::Opaque {
                     "This value of type `unknown` can be absent. Compare it with `undefined` first."
