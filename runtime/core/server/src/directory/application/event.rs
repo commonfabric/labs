@@ -3391,9 +3391,11 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            // A row of a configured collection carries its author. The state
-            // belongs to the instance, as the row that setup seeds does.
-            let owner = if configured && !singletons.contains(&k.relation) {
+            // A row of a configured collection or of a person's state carries
+            // the author. Shared state belongs to the instance, as the row
+            // that setup seeds does.
+            let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
+            let owner = if configured && !shared {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)

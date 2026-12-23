@@ -515,7 +515,7 @@ impl<'a> RootSpace<'a> {
         let Self { server, root, .. } = self;
         drop(server);
         let lock = fs::read_to_string(root.join("profile.lock")).unwrap();
-        let mut db = Store::open(database(root, &self.path)).unwrap();
+        let db = Store::open(database(root, &self.path)).unwrap();
         let value = read(&db, &PlanLock::parse(&lock).unwrap());
         db.park().unwrap();
         let server = Server::start(root, cli);
