@@ -376,6 +376,7 @@ impl<'a> Provider<'a> {
                 }
                 let packed = views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(cell.value.clone()),
                     labels: vec![portable_class(classes, cell.label)?],
                     references: Default::default(),
