@@ -370,7 +370,10 @@ fn regexp_groups_are_certain_when_every_match_has_them() {
         assert_eq!(groups.join(" "), expected, "{source}");
     }
     let broken: Vec<_> = "(a".encode_utf16().collect();
-    assert_eq!(collections::regexp_groups(&broken, &[]).err(), Some(Fault::Syntax));
+    assert_eq!(
+        collections::regexp_groups(&broken, &[]).err(),
+        Some(Fault::Syntax)
+    );
 }
 
 #[cfg(feature = "text")]
