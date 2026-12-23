@@ -326,7 +326,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 #[test]
 fn a_period_is_a_rule_with_a_schedule_and_one_event_for_each_instance() {
     let plan = decode_executable(&accepted(CHECKS).plan_bytes).unwrap();
-    let [(&id, rule)] = &Vec::from_iter(&plan.rules)[..] else {
+    let [(id, rule)] = Vec::from_iter(&plan.rules)[..] else {
         panic!("{:?}", plan.rules)
     };
     assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes: 90 });
@@ -340,7 +340,7 @@ fn a_period_is_a_rule_with_a_schedule_and_one_event_for_each_instance() {
     ));
     let verify = |edit: &dyn Fn(&mut RuleDef)| {
         let mut plan = plan.clone();
-        edit(plan.rules.get_mut(&id).unwrap());
+        edit(plan.rules.get_mut(id).unwrap());
         commonfabric_core_verify::verify_plan(&plan).is_ok()
     };
     assert!(verify(&|_| {}));

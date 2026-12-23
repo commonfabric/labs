@@ -1,6 +1,7 @@
 //! Keeps the times of the events that wait for one, and sends each event once
 //! its time has come (VIEW-71).
 use super::*;
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::DueEvent;
 
 /// An event without a marker.
