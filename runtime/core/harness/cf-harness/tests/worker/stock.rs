@@ -926,12 +926,22 @@ export const Work=pattern((s:PatternState<State>)=>{
         );
     }
     if scenario != Scenario::Private {
-        let other = outsider.read(&run, Read::default()).await.unwrap();
+        let mut other = outsider.read(&run, Read::default()).await.unwrap();
         let public = !per_user;
         assert_eq!(other.to_string().contains("done"), public, "{other}");
         assert_eq!(other.to_string().contains("working"), public, "{other}");
-        if !public {
+        if scenario == Scenario::PerUser {
+            // The reply to a first read is built before the read sends this
+            // person's own request, and delivered once that has settled.
             assert_eq!(fields(&other)["1"], true, "{other}");
+            other = outsider.read(&run, Read::default()).await.unwrap();
+        }
+        if !public {
+            // Only the owner has a grant to send to the harness (LANG-136).
+            assert_eq!(fields(&other)["0"], "policy", "{other}");
+            assert_eq!(fields(&other)["1"], false, "{other}");
+            let queue = worker.read(&requests, Read::default()).await.unwrap();
+            assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
         }
     }
     drop(outsider);
