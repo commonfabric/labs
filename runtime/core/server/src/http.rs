@@ -405,13 +405,12 @@ impl PlanAssets {
             } else {
                 decode_executable(&bytes)?.header.lineage
             };
-            // The store keeps the record and the descriptor of a removed root,
-            // but only a live instance needs its program.
-            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
+            let configured = match &directory {
+                Some((space, _)) => crate::exec_core::install::installed(space, lineage)?,
+                None => crate::exec_core::install::configured(store, lineage)?,
+            };
+            if let Some(row) = configured
                 && Some(row.plan) != root
-                && directory
-                    .as_ref()
-                    .is_none_or(|(space, _)| space.live_instance(row.id))
             {
                 stack.push(row.plan);
                 next.registered.insert(row.plan);

@@ -6,8 +6,9 @@ use commonfabric_core_ir::plan::LineageId;
 
 const COUNTER: &str = include_str!("../../../../../patterns/examples/counter/main.tsx");
 
-// A page that reads a session field takes its rows from the engine, as the
-// counter's page does. Without one, an index serves a list this short.
+// The pages of both patterns take their rows from the engine. This one does so
+// because it reads a session field. Without one, an index serves a list this
+// short.
 const TALLY: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
 type State = {items:Default<{title:string}[],[]>;draft:PerSession<Default<string,"">>};
@@ -20,7 +21,7 @@ export const Tally = pattern((s:PatternState<State>)=>({
 /// The lineage that the genesis of a [`Desk`] names as its root.
 const ROOT: [u8; 32] = [42; 32];
 
-/// An instance with the numbers of its two views.
+/// An instance with the identifiers of its two views.
 struct App {
     address: Space,
     lineage: [u8; 32],
@@ -136,12 +137,32 @@ impl Desk {
         result(&invoke(&mut self.owner, request).await).clone()
     }
 
-    async fn remove(&mut self, app: &App) {
+    /// Removes an instance. Returns a press of its button that was not sent.
+    async fn remove(&mut self, app: &App) -> EventMessage {
+        let n = self.next();
+        let press = unit_event(&mut self.owner, app.address, "increment", n).await;
         let args = one(app.address.1);
         assert_eq!(
             self.administer(SpaceVerbId::Remove, args).await,
             Value::Unit
         );
+        press
+    }
+
+    /// Checks that neither a call, a browser page nor a press of its button
+    /// reaches a removed instance.
+    async fn refuses(&mut self, app: &App, press: &EventMessage) {
+        assert_hidden(&mut self.owner, app.address, app.value).await;
+        let frame = invoke(&mut self.owner, press.clone()).await;
+        assert!(
+            matches!(&frame.outcomes[0].kind,
+                Outcome::Refused { reason } | Outcome::Rejected { reason }
+                    if reason.class() == ReasonClass::NotFound),
+            "{frame:?}"
+        );
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut browser = socket::authenticate_url(url, 1).await;
+        assert_hidden(&mut browser, app.address, app.page).await;
     }
 
     async fn forget(&mut self, app: &App) {
@@ -178,7 +199,7 @@ async fn neighbor_survives_removal(forget: bool, restart: bool) {
     let neighbor = desk.instantiate(&neighbor, false).await;
     desk.increment(&removed).await;
     desk.increment(&neighbor).await;
-    desk.remove(&removed).await;
+    let press = desk.remove(&removed).await;
     if forget {
         desk.forget(&removed).await;
     }
@@ -189,7 +210,7 @@ async fn neighbor_survives_removal(forget: bool, restart: bool) {
     desk.shows(&neighbor, 1).await;
     desk.increment(&neighbor).await;
     desk.shows(&neighbor, 2).await;
-    assert_hidden(&mut desk.owner, removed.address, removed.value).await;
+    desk.refuses(&removed, &press).await;
 
     // The lineage is as usable as one that has never had an instance.
     if !forget {
@@ -232,11 +253,11 @@ async fn a_space_stays_open_after_removing_its_root() {
         desk.increment(app).await;
         desk.shows(app, 1).await;
     }
-    desk.remove(&root).await;
+    let press = desk.remove(&root).await;
     desk.shows(&neighbor, 1).await;
     desk = desk.restart().await;
     desk.shows(&neighbor, 1).await;
-    assert_hidden(&mut desk.owner, root.address, root.value).await;
+    desk.refuses(&root, &press).await;
 
     let fresh = desk.instantiate(&lock, false).await;
     desk.shows(&fresh, 0).await;
@@ -279,9 +300,11 @@ async fn a_root_does_not_show_the_rows_of_a_removed_instance_of_its_pattern() {
     desk.increment(&removed).await;
     desk.increment(&removed).await;
     desk.shows(&root, 1).await;
-    desk.remove(&removed).await;
+    let press = desk.remove(&removed).await;
     desk.shows(&root, 1).await;
     desk = desk.restart().await;
+    desk.shows(&root, 1).await;
+    desk.refuses(&removed, &press).await;
     desk.shows(&root, 1).await;
     desk.server.stop().await;
 }

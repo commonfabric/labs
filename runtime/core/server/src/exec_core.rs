@@ -189,6 +189,7 @@ pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
+    removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
@@ -483,6 +484,7 @@ impl BrowserBindings {
             directory_image: None,
             opening_actor: None,
             directory_instances: None,
+            removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
             links: None,
@@ -3989,6 +3991,7 @@ impl ExecSpaceCore {
     ) -> HostResult<()> {
         self.bindings.directory_instances =
             Some(space.rule_instances().map(|i| i.instance_id).collect());
+        self.bindings.removed_instances = space.removed_instances().collect();
         self.bindings.directory_states(space)?;
         for peer in self.bindings.peers.values_mut() {
             for demand in peer.demand.values_mut() {

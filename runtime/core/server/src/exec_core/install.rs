@@ -268,6 +268,16 @@ pub(crate) fn configured(
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
+/// Reads the configured application of a lineage unless it was removed from
+/// the space. The store keeps the record and the descriptor of a removed root.
+pub(crate) fn installed(
+    space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    lineage: LineageId,
+) -> HostResult<Option<commonfabric_core_store::instances::Instance>> {
+    let row = configured(space.store(), lineage)?;
+    Ok(row.filter(|row| !space.removed_instance(row.id)))
+}
+
 // A directory root keeps its owner and seed across releases. The column
 // bindings and relation IDs come from the lock of the installed generation.
 fn installation(
@@ -548,20 +558,18 @@ impl BrowserBindings {
         Ok(())
     }
 
-    /// Reads the descriptor of a configured installation that is still in the
-    /// space. The store keeps the descriptor of a removed root, and a later
-    /// version of its pattern can have other state bindings.
+    /// Reads the descriptor of a configured installation, unless the directory
+    /// removed that installation. The store keeps the descriptor of a removed
+    /// root, and a later version of its pattern can have other state bindings.
     fn descriptor(&self, store: &Store, lineage: LineageId) -> HostResult<Option<Vec<u8>>> {
         let Some(bytes) = store.installation(lineage)? else {
             return Ok(None);
         };
-        if let Some(live) = &self.directory_instances {
-            let state: Installation = crate::persistence::decode(&bytes)?;
-            if !live.contains(&Id::from_bytes(state.owner)) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(bytes))
+        let state: Installation = crate::persistence::decode(&bytes)?;
+        let removed = self
+            .removed_instances
+            .contains(&Id::from_bytes(state.owner));
+        Ok((!removed).then_some(bytes))
     }
 
     /// Prepares every installation and checks that none is missing.
@@ -575,9 +583,9 @@ impl BrowserBindings {
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
             // A configured installation always needs its own descriptor in the
-            // root graph. All other rows in a directory have an instance as
-            // their owner. A space opens whatever rows it holds for a lineage
-            // without an instance (LIFE-72).
+            // root graph. All other rows in a directory belong to an instance.
+            // Rows of a lineage without an instance do not keep the space from
+            // opening (LIFE-72).
             if self.descriptor(store, lineage)?.is_some()
                 || self.directory_instances.is_none()
                     && has_rows(store, lineage)?
