@@ -65,7 +65,6 @@ fn names_case(op: &Operation) -> bool {
             | Operation::OptionalNone
             | Operation::OptionalIsSome { .. }
             | Operation::UnionNew { .. }
-            | Operation::Copy { .. }
     )
 }
 

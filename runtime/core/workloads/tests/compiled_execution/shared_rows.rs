@@ -1,7 +1,7 @@
 //! The part of a list callback that does not depend on the row runs once.
 
 use super::*;
-use commonfabric_core_ir::plan::{Operator, QueryArgument};
+use commonfabric_core_ir::plan::{Operator, QueryArgument, QueryNode};
 use commonfabric_core_reference::plan_exec as reference;
 use std::collections::BTreeMap;
 
@@ -291,7 +291,7 @@ fn cases() -> Vec<Case> {
             NAMED,
             "s.items.map(r => {
                 const found = named.filter(m => m.id === r.group);
-                return <li>{found.at(0)?.amount ?? 0}</li>;
+                return <li>{found.find(m => m.amount >= 0)?.amount ?? 0}</li>;
             })",
             JOINED,
         ),
@@ -412,27 +412,33 @@ fn a_row_cannot_see_what_another_row_wrote() {
 }
 
 #[test]
-fn a_conditional_filter_compares_each_item_with_a_shared_value() {
+fn a_conditional_find_compares_each_item_with_a_shared_value() {
     let per_items = |sizes: u8| {
         let fuel = |parts| {
-            let mut list = board(
-                "const { parts, config } = s;
-                 const last = config.sizes.filter(n => n < 3).length;
-                 const found = last === 99 ? [] : parts.filter(p => p.id === last);",
-                "<ul>{found.map(p => <li>{p.amount}</li>)}</ul>",
-                "/list/0",
-            );
-            let mut nodes = list.app.plan.queries[&list.query].nodes.iter();
-            assert!(nodes.any(|node| {
-                matches!(&node.operator, Operator::Project { arguments, filter: true, .. }
-                    if matches!(arguments.last(), Some(QueryArgument::Shared { .. })))
-            }));
+            let app = Survey::source(&format!(
+                "{HEAD}
+                export const Board = pattern((s: PatternState<State>) => {{
+                    const last = s.config.sizes.filter(n => n < 3).length;
+                    const found = last === 99 ? undefined : s.parts.find(p => p.id === last);
+                    return {{ amount: found?.amount ?? 0 }};
+                }});"
+            ));
+            let find = |node: &QueryNode| {
+                matches!(&node.operator, Operator::Project { arguments, first: true, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            };
+            let mut queries = app.plan.queries.iter();
+            let (&query, _) = queries.find(|(_, q)| q.nodes.iter().any(find)).unwrap();
+            let mut list = List { app, query };
             list.fill(0, parts);
             let sizes = (0..sizes).map(|n| list.app.value(number(f64::from(n))));
             let sizes = Value::Array(sizes.collect());
             let config = list.app.record(vec![sizes]);
             list.app.set_input("config", config);
-            assert_eq!(list.rows().iter().map(shown).collect::<Vec<_>>(), ["30"]);
+            let [amount] = &list.rows()[..] else {
+                panic!("one output")
+            };
+            assert_eq!(*amount.value, number(30.));
             list.fuel()
         };
         fuel(24) - fuel(8)
@@ -440,46 +446,54 @@ fn a_conditional_filter_compares_each_item_with_a_shared_value() {
     assert_eq!(per_items(40), per_items(10));
 }
 
-#[test]
-fn rows_can_share_more_references_than_an_array_value_holds() {
+/// Counts the items of each group in a value that the rows share.
+fn counts_per_group(items: u32, body: &str) -> Vec<String> {
     let mut list = board(
-        "const open = s.items.filter(r => r.group === 0);",
+        body,
         "<ul>{s.groups.map(g => <li>{open.filter(r => r.n === g.n).length}</li>)}</ul>",
         "/list/0",
     );
     list.fill(0, 0);
-    let count = 4100;
-    let relation = list.app.relation("items");
-    let (n, group) = (
-        list.app.field(relation, "n"),
-        list.app.field(relation, "group"),
-    );
-    for i in 0..count {
+    let app = &mut list.app;
+    let relation = app.relation("items");
+    let fields = [app.field(relation, "n"), app.field(relation, "group")];
+    for i in 0..items {
         let mut id = [1; 32];
         id[..4].copy_from_slice(&u32::to_be_bytes(i));
-        let id = Id::from_bytes(id);
-        let row = Row {
-            existence: list.app.labels.public(),
-            fields: [
-                (n, list.app.value(number(f64::from(i % 4)))),
-                (group, list.app.value(number(0.))),
-            ]
-            .into(),
+        let key = RowKey {
+            relation,
+            id: Id::from_bytes(id),
         };
-        let key = RowKey { relation, id };
-        list.app.world.partitions.insert(key.clone(), vec![1]);
-        list.app.world.rows.insert(key, row);
+        let row = Row {
+            existence: app.labels.public(),
+            fields: fields
+                .into_iter()
+                .zip([f64::from(i % 4), 0.].map(|n| app.value(number(n))))
+                .collect(),
+        };
+        app.world.partitions.insert(key.clone(), vec![1]);
+        app.world.rows.insert(key, row);
     }
     let mut counts = EvalCounters::default();
-    let output = list
-        .app
-        .query_with_budget(list.query, &mut counts, 10_000_000);
+    let output = app.query_with_budget(list.query, &mut counts, 50_000_000);
     let rows = output.unwrap().rows;
-    let rows = rows.iter().map(|row| &row.record);
-    assert_eq!(
-        rows.map(shown).collect::<Vec<_>>(),
-        ["1025", "1025", "1025", "1025"]
+    rows.iter().map(|row| shown(&row.record)).collect()
+}
+
+#[test]
+fn rows_can_share_more_references_than_an_array_value_holds() {
+    let counts = counts_per_group(4100, "const open = s.items.filter(r => r.group === 0);");
+    assert_eq!(counts, ["1025"; 4]);
+}
+
+#[test]
+fn rows_can_share_a_value_larger_than_a_function_may_receive() {
+    let fields = (0..20).map(|i| format!("f{i}: r.n")).collect::<Vec<_>>();
+    let body = format!(
+        "const open = s.items.map(r => ({{ n: r.n, {} }}));",
+        fields.join(", ")
     );
+    assert_eq!(counts_per_group(4000, &body), ["1000"; 4]);
 }
 
 #[test]

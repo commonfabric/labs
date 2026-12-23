@@ -123,9 +123,9 @@ joins the labels of everything the shared function read. A fault in the function
 fails the list even when no row uses the value. If a row would also have failed,
 the shared fault is the one reported.
 
-A step that can fail, such as `.find(...)!`, removes authorship from the values
-after it, because they depend on its success. When the rows share such a step,
-the row's function keeps a marker in its place, which has the same effect.
+A step that can fail, such as a check that throws, removes authorship from the
+values after it, because they depend on its success. When the rows share such a
+step, the row's function keeps a marker in its place, which has the same effect.
 
 These stay with the row:
 

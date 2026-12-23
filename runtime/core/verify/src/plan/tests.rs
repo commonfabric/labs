@@ -4444,6 +4444,21 @@ fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
         let body = &mut plan.functions[shared.0 as usize].body;
         body.instructions.push(body.instructions[0].clone());
     });
+    // A function without inputs or results has no last value at all.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan).remove(0);
+        for id in [shared, row_function] {
+            let function = &mut plan.functions[id.0 as usize];
+            function.body.parameters.remove(0);
+            function.body.instructions.clear();
+            function.body.exit = Exit::InvalidValue;
+            let signature = function.signature.0 as usize;
+            let TypeDef::Signature { parameters, .. } = &mut plan.types[signature] else {
+                unreachable!()
+            };
+            parameters.remove(0);
+        }
+    });
     // An operator without rows has nothing to share between them.
     mutation(&plan, QueryOperatorType, |plan| {
         let arguments = arguments(plan).clone();

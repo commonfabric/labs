@@ -2757,12 +2757,12 @@ fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
     let (_, plan) = accepted(&request(
         r#"
 import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
-interface Input { word:Wish<string,"home","fruit">; items:{n:number}[]; parts:{n:number}[] }
+interface Item { n:number }
+interface Input { xs:Wish<Item[],"home","items">; parts:Item[] }
 export const App=pattern((s:PatternState<Input>)=>{
     const sizes=s.parts.map(p=>p.n+1);
-    return {[UI]:<div>{isReady(s.word)
-        ? <ul>{s.items.map(r=><li>{s.word} {sizes.at(r.n)??0}</li>)}</ul>
-        : <p>Waiting</p>}</div>};
+    return {[UI]:<ul>{isReady(s.xs)&&s.xs.map(x=>
+        <li>{sizes.filter(size=>size>x.n).length}</li>)}</ul>};
 });"#,
     ));
     let guarded = plan.queries.values().any(|query| {

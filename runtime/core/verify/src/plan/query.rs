@@ -585,16 +585,13 @@ impl QueryCheck<'_, '_> {
         // The evaluator hands over the operands of the last instruction.
         let body = &self.schema.plan.functions[function.0 as usize].body;
         let results = body.instructions.iter().filter(|i| i.result.is_some());
-        let last = inputs.len() + results.count() - 1;
+        let slots = (inputs.len() + results.count()) as u32;
         require(
             matches!(
                 body.instructions.last().map(|i| &i.operation),
                 Some(Operation::RecordNew { fields })
                     if fields.iter().zip(0..).all(|(entry, field)| entry.field == field)
-            ) && body.exit
-                == Exit::Return {
-                    value: Some(ValueId(last as u32)),
-                },
+            ) && matches!(body.exit, Exit::Return { value: Some(id) } if id.0.checked_add(1) == Some(slots)),
             FunctionSignature,
         )?;
         for (argument, ty) in shared.iter().zip(values) {
