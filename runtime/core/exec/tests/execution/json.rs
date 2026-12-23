@@ -159,7 +159,7 @@ impl App {
             &authority,
         );
         eval.session_inputs = Some(&supplied);
-        let mut args = vec![Datum::new(Value::Undefined, public)];
+        let mut args = vec![Datum::new(Value::Record(BTreeMap::new()), public)];
         for input in verified.executable().handlers[&handler].state.values() {
             args.push(eval.input(*input, &mut self.labels).unwrap());
         }

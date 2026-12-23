@@ -374,11 +374,15 @@ over authenticated peer connections as follows:
      stored data. An event names its handler and not the control that sent it,
      so the plan's answer covers all controls that send to the handler. A
      constant has no label, also if stored data decides which control the page
-     shows.
+     shows. A session can keep what it copied from an instance after the view
+     names another one. So such a copy counts as stored data if a handler of
+     the view can change which instance that is.
 
      The label that a stored value or an export declares does not reach the
      event of a page that shows it. That is so for every event of a page, and
-     also inside one space. The runtime does not support this yet.
+     also inside one space. Nor does the event of a page say which instance a
+     value came from if the view has named another one since the page showed
+     it. The runtime does not support this yet.
   2. The field that receives a value decides whether it admits the label, as
      for any other write. A field without declared confidentiality admits
      public data. Data of a space that everyone can read is public.

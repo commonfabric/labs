@@ -1186,6 +1186,12 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     assert_eq!(refused(&connected), None, "{connected:?}");
     // The watcher stores the count where more people can read it.
     spaces.restart(|s| s.open(s.board)).await;
+    // The board's space wakes the rule once somebody has read its call.
+    let server = spaces.server.as_ref().unwrap();
+    let (mut waiting, mut reader) = (server.connect(1).await, server.connect(1).await);
+    let [pending, seen] = ["pending", "seen"].map(|name| export(&shape, name).id);
+    subscribe(&mut waiting, watcher, pending).await;
+    subscribe(&mut reader, watcher, seen).await;
 
     let limited = scope(&[10, 11], Covered::All, Ceiling::Writer);
     let mut agent = agent(&spaces, limited).await;
@@ -1195,9 +1201,6 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
 
-    let mut reader = spaces.server.as_ref().unwrap().connect(1).await;
-    let seen = export(&shape, "seen").id;
-    subscribe(&mut reader, watcher, seen).await;
     while !contains_value(
         &rows(&mut spaces.owner, watcher, seen, None).await,
         Value::Number(2f64.to_bits()),

@@ -10,7 +10,7 @@ use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
-    type PerSession,UI} from "@commonfabric/pattern-language";
+    type PerSession,myRole,UI} from "@commonfabric/pattern-language";
 type Room = InstanceRef<{n:number;join:Verb<{by:number}>}>;
 type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:{room:Room}[];
     page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
@@ -80,7 +80,7 @@ export const View = pattern((s:PatternState<State>)=>{{
                 ..Default::default()
             },
         };
-        for name in ["board", "other", "saved", "note", "draft", "tab"] {
+        for name in ["main", "board", "other", "saved", "note", "draft", "tab"] {
             let (input, place) = (view.input(name), view.field(name));
             view.inputs.places.insert(input, place);
         }
@@ -160,6 +160,8 @@ const PASS: &str = r#"const pass = handler<{by:number},State>(({by},s)=>{
     if (s.board===undefined) throw new Error("Not connected.");
     s.board.add({by});
 });"#;
+/// A handler that calls the instance that its event names.
+const GO: &str = "const go = handler<{to:Board;by:number},State>(({to,by},_)=>{to.add({by});});";
 const EDIT: &str = "const edit = handler<{value:string},State>(({value},s)=>{s.draft=value;});";
 const SEND: &str = r#"const send = handler<void,State>((_,s)=>{
     if (s.board===undefined) throw new Error("Not connected.");
@@ -241,6 +243,9 @@ fn a_button_beside_each_row_of_the_called_instance_sends_its_exports() {
         ("s.items", "main.add({by:i})", true),
         ("s.items.filter(n=>main.n>0)", "main.add({by:i})", true),
         ("main.rooms", "i.room.join({by:s.saved})", true),
+        // The room can be in any space, also in that of the view.
+        ("main.rooms", "i.room.join({by:main.n})", true),
+        ("main.rooms", "main.add({by:i.room.n})", true),
     ] {
         assert_eq!(list(rows, call, "Go"), stored, "{rows} {call}");
     }
@@ -254,6 +259,36 @@ fn a_condition_holds_only_in_the_function_that_it_is_in() {
     let markup = "{main.items.map(i=>({v:s.open?i.id:s.saved})).map(r=>
         s.open && <button onClick={()=>main.add({by:r.v})}>Go</button>)}";
     assert!(argument("", markup));
+}
+
+/// The page shows one row, and other rows decide which one that is.
+#[test]
+fn a_row_that_other_rows_decide_holds_what_they_hold() {
+    let press = |other: &str| {
+        let markup = format!(
+            "{{main.items
+                .map(i=>{{const c=i.id>1; return {{show:c,key:c?i.id:{other},id:i.id}};}})
+                .toSorted((a,b)=>a.key-b.key).slice(0,1)
+                .map(r=>r.show && <button onClick={{()=>main.add({{by:r.id}})}}>Go</button>)}}"
+        );
+        argument("", &markup)
+    };
+    assert!(press("s.saved"));
+    assert!(!press("0"));
+}
+
+#[test]
+fn the_number_of_rows_depends_on_what_made_them() {
+    let press = |rows: &str, by: &str| {
+        let body = format!("const rows={rows}.map(()=>({{v:1}}));");
+        let markup =
+            format!("{{rows.map(r=><button onClick={{()=>main.add({{by:{by}}})}}>Go</button>)}}");
+        View::with("", &body, &markup).page().argument
+    };
+    assert!(press("s.boards", "rows.length"));
+    assert!(press("main.items.filter(i=>i.id>s.saved)", "rows.length"));
+    assert!(!press("main.items", "r.v"));
+    assert!(!press("s.boards", "r.v"));
 }
 
 #[test]
@@ -301,17 +336,45 @@ fn buttons_can_send_different_instances_their_own_exports() {
 /// An event names the instance that its handler calls.
 #[test]
 fn an_event_that_names_one_of_two_instances_cannot_send_the_exports_of_one() {
-    let go = "const go = handler<{to:Board;by:number},State>(({to,by},_)=>{to.add({by});});";
     let press = |event: &str| {
         let markup = format!(
             "{{board!==undefined && other!==undefined &&
             <button onClick={{()=>go(s)({event})}}>Go</button>}}"
         );
-        argument(go, &markup)
+        argument(GO, &markup)
     };
     assert!(!press("{to:other,by:other.n}"));
     assert!(press("{to:other,by:board.n}"));
     assert!(press("{to:s.open?board:other,by:other.n}"));
+    let markup = "{s.boards.map(e=>
+        <button onClick={()=>go(s)({to:s.open?main:e.board,by:main.n})}>Go</button>)}";
+    assert!(
+        argument(GO, markup),
+        "a stored list holds the other instance"
+    );
+}
+
+/// Only the reference itself needs no label, not what is sent beside it.
+#[test]
+fn an_event_can_hold_the_called_instance_beside_stored_data() {
+    let go = "const go = handler<{to:{board:Board;by:number}},State>(({to},_)=>{
+        to.board.add({by:to.by});
+    });";
+    let markup = "<button onClick={()=>go(s)({to:{board:main,by:s.saved}})}>Go</button>";
+    assert!(argument(go, markup));
+}
+
+/// The event names one instance, and its handler calls another that the first
+/// one's export names.
+#[test]
+fn a_handler_can_call_an_instance_that_an_export_names() {
+    let go = "const go = handler<{to:Board;by:number},State>(({to,by},_)=>{
+        const first=to.rooms.at(0);
+        if (first!==undefined) first.room.join({by});
+    });";
+    let markup = "<button onClick={()=>go(s)({to:main,by:main.n})}>Go</button>";
+    assert!(argument(go, markup));
+    assert!(!argument(GO, markup));
 }
 
 #[test]
@@ -352,6 +415,21 @@ fn a_collection_holds_what_a_loop_puts_into_it() {
     };
     assert!(press("s.items"));
     assert!(!press("[1,2]"));
+}
+
+/// A branch can read more than the values that it receives.
+#[test]
+fn a_collection_holds_what_a_branch_reads() {
+    let press = |value: &str| {
+        let body = format!(
+            r#"const m=new Map<string,number>();
+            if (main.n>0) m.set("role",{value});"#
+        );
+        let markup = r#"<button onClick={()=>main.add({by:m.get("role")??0})}>Go</button>"#;
+        View::with("", &body, markup).page().argument
+    };
+    assert!(press(r#"myRole()==="owner"?1:2"#));
+    assert!(!press("main.n"));
 }
 
 #[test]
@@ -408,6 +486,29 @@ fn a_draft_can_start_with_an_export_of_the_called_instance() {
         let handlers = format!("{EDIT}{SEND}{start}");
         assert_eq!(draft(&handlers, &markup), stored, "{name}");
     }
+}
+
+/// The draft keeps the text of the first board when the view gets another one.
+#[test]
+fn a_draft_can_hold_an_export_of_an_instance_that_the_view_named_before() {
+    let start = r#"const start = handler<void,State>((_,s)=>{
+        if (s.board===undefined) throw new Error("Not connected.");
+        s.draft=s.board.title;
+    });"#;
+    let connect = "const connect = handler<{to:Board},State>(({to},s)=>{s.board=to;});";
+    let markup = format!(
+        "{DRAFT}<button onClick={{start(s)}}>Edit</button>
+        {{other!==undefined && <button onClick={{()=>connect(s)({{to:other}})}}>Switch</button>}}"
+    );
+    assert!(draft(&format!("{EDIT}{SEND}{start}{connect}"), &markup));
+    let typed = markup.replace("<button onClick={start(s)}>Edit</button>", "");
+    assert!(!draft(&format!("{EDIT}{SEND}{connect}"), &typed));
+    // The handler that clears the draft reads the board, but copies nothing.
+    let send = SEND.replace(
+        "s.board.post",
+        r#"if (s.board.n>9) throw new Error("Full."); s.board.post"#,
+    );
+    assert!(!draft(&format!("{EDIT}{send}{connect}"), &typed));
 }
 
 #[test]
