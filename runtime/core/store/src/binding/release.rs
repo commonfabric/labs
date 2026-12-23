@@ -292,8 +292,10 @@ impl ReleaseMigration {
                                         && !held.contains(&(p, c))
                                 })
                             };
-                            let previous = job.sources.get(&dest).ok_or(STALE)?;
-                            if !LabelPosition::kept(position, previous, &job.schema) && !moved() {
+                            let kept = job.sources.get(&dest).is_none_or(|previous| {
+                                LabelPosition::kept(position, previous, &job.schema)
+                            });
+                            if !kept && !moved() {
                                 continue;
                             }
                             let preserved =
