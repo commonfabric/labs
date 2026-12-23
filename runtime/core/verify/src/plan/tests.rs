@@ -5665,6 +5665,58 @@ fn sinks_match_every_template_use_site() {
 }
 
 #[test]
+fn a_file_source_takes_a_stored_file_that_can_be_absent() {
+    let picture = FieldId(1);
+    let hole = HoleId(0);
+    let mut base = query_fixture();
+    let blob = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Blob);
+    let maybe = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Optional { value: blob });
+    for (ty, sink, valid) in [
+        (blob, SinkClass::BlobSource, true),
+        (maybe, SinkClass::BlobSource, true),
+        (STRING, SinkClass::BlobSource, false),
+        (blob, SinkClass::Url, false),
+        // Stored plans have this pair, and a space verifies them again when it
+        // opens. The server refuses such a file when it shows the page.
+        (maybe, SinkClass::Url, true),
+        (STRING, SinkClass::Url, true),
+    ] {
+        let mut plan = base.clone();
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(picture, field(ty));
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut definition = relation.fields[&FIELD].clone();
+        definition.ty = field(ty);
+        definition.default = None;
+        relation.fields.insert(picture, definition);
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        let case = format!("{ty:?} {sink:?}");
+        template.holes.insert(
+            hole,
+            Hole {
+                ty,
+                field: picture,
+                sink,
+            },
+        );
+        template.root = TemplateNode::Element {
+            tag: "img".into(),
+            attributes: [("src".into(), Attribute::Hole { hole })].into(),
+            children: vec![],
+            events: PlanTable::new(),
+        };
+        let result = verify_plan(&plan).map(|_| ());
+        let expected = if valid { Ok(()) } else { Err(InvalidTemplate) };
+        assert_eq!(result, expected, "{case}");
+    }
+}
+
+#[test]
 fn native_property_holes_require_browser_scalar_types() {
     let property_field = FieldId(1);
     let hole_id = HoleId(0);
