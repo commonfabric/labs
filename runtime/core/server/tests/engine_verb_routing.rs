@@ -2205,9 +2205,10 @@ const Dot = pattern(({ size }: { size: number }) => ({ [UI]: <i>{size}</i> }));
 const visit = handler<{ by: number }, State>(({ by }, s) => { s.visits += by; });
 const add = handler<void, State>((_, s) => { s.rooms.push({ name: "hall" }); });
 export const Topics = pattern((s: PatternState<State>) => {
+  const send = visit(s);
   CALL
   return {
-    visit: visit(s),
+    send,
     [UI]: <div>
       {`visits: ${s.visits}`}
       <button onClick={add(s)}>Add</button>
@@ -2216,7 +2217,7 @@ export const Topics = pattern((s: PatternState<State>) => {
   };
 });
 "#;
-const SEND: &str = r#"once<PerUser<boolean>>(visit(s), { by: 1 }).pending ? "waits" : "sent""#;
+const SEND: &str = r#"once<PerUser<boolean>>(send, { by: 1 }).pending ? "waits" : "sent""#;
 
 /// Runs the steps of a test, which wait for an update of a page.
 async fn before_timeout(steps: impl Future<Output = ()>) {
