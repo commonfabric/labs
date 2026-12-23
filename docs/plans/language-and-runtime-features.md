@@ -159,12 +159,12 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+11. [x] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
     declared type, on the server and in the browser
     ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
-    faults on the first value that does not match, so one malformed item refuses
-    a whole page. Add a form that checks one item at a time and gives its value,
-    or the reason that it does not match.
+    faults on the first value that does not match. `decode` checks one item at a
+    time and gives its value, or the reason that it does not match
+    ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
@@ -182,10 +182,12 @@ bytes from outside keep the label they arrived with.
     the pinned snapshot that the execution profile already names. Repeating
     events are out of scope: a library in the pattern language can expand them
     with this step.
-15. [ ] **HTML to Markdown.** One built-in function converts the visible content
-    of an HTML document or fragment. It drops scripts, styles and comments. It
-    does not guess which part of a page is the main content. Tools differ in
-    that, so it stays a choice of the author.
+15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
+    an HTML document or fragment
+    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    scripts, styles and comments. It does not guess which part of a page is the
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts
