@@ -1,6 +1,14 @@
 //! Builds ordered collection stages and keeps row and membership influences separate.
 use super::*;
 
+/// What the slice bounds of one query read.
+#[derive(Default)]
+struct Bounded {
+    parameters: Vec<Parameter>,
+    inputs: Set<ViewInput>,
+    trace: Trace,
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn window(
         &mut self,
@@ -64,8 +72,79 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Resolves the bounds of one `slice`. Returns `None` where the query
+    /// cannot take one of them as an argument.
+    fn slice_bounds(
+        &mut self,
+        frame: &Frame,
+        slice: &'a CallExpression<'a>,
+        bounded: &mut Bounded,
+    ) -> Result<Option<(Vec<QueryArgument>, Vec<LabelExpr>)>> {
+        let mut arguments = vec![];
+        let mut labels = vec![];
+        for argument in &slice.arguments {
+            let bound = argument
+                .as_expression()
+                .ok_or_else(|| frame.fail("expected a slice bound"))?;
+            let (expr, negative) = Self::bound_operand(bound);
+            let id = ParameterId(bounded.parameters.len() as u32);
+            if let Some(Binding::Field(name)) = self.binding(frame, expr) {
+                let Some((input, relation, field)) = self
+                    .state
+                    .get(&name)
+                    .and_then(|slot| Some((slot.input, slot.relation, slot.field?)))
+                else {
+                    return Ok(None);
+                };
+                let ty = self.plan.inputs[&input].ty;
+                if self.plan.types[ty.0 as usize] != TypeDef::Number {
+                    return Ok(None);
+                }
+                bounded.parameters.push(Parameter {
+                    id,
+                    ty,
+                    source: ParameterSource::Input { input },
+                });
+                bounded.inputs.insert(ViewInput::Binding { input });
+                let def = &self.plan.relations[&relation].fields[&field];
+                let (floor, ceiling) = (def.floor, def.write_ceiling.is_some());
+                let influence = self.influence(frame, &name, expr.span(), floor, ceiling);
+                bounded.trace.insert(influence);
+                arguments.push(if negative {
+                    self.negative_bound(&frame.file, id)?
+                } else {
+                    QueryArgument::Parameter { id }
+                });
+                labels.push(LabelExpr::Param { parameter: id });
+            } else if let Expression::NumericLiteral(n) = expr {
+                let value = Number::new(if negative { -n.value } else { n.value });
+                let ty = self.ty(TypeDef::Number);
+                let id = self.constant(ty, Literal::Number { value });
+                arguments.push(QueryArgument::Constant { id });
+            } else {
+                let candidate = frame.clone_with_budget(self.graph.budget)?;
+                let view::ComputedBound::Query(argument, parameter, trace) =
+                    self.computed_bound(candidate, bound, Some(id))?
+                else {
+                    return Ok(None);
+                };
+                if let Some(parameter) = parameter {
+                    if let ParameterSource::Input { input } = parameter.source {
+                        bounded.inputs.insert(ViewInput::Binding { input });
+                    }
+                    labels.push(LabelExpr::Param { parameter: id });
+                    bounded.parameters.push(parameter);
+                }
+                bounded.trace.extend(trace);
+                arguments.push(argument);
+            }
+        }
+        Ok(Some((arguments, labels)))
+    }
+
     /// Reports what a chain of collection stages reads from the enclosing
-    /// frame. A constant scalar is copied into a callback and needs no frame.
+    /// frame. An input that is only a slice bound does not count, because
+    /// every query takes one as an argument.
     pub(super) fn output_captures(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<Captures> {
         let mut captures = Captures::Nothing;
         let mut e = e.get_inner_expression();
@@ -79,7 +158,6 @@ impl<'a> Lower<'a, '_> {
                 break;
             };
             if method == "slice" {
-                // The query takes an input as a bound without a callback.
                 for argument in &c.arguments {
                     let bound = self.frame_captures(f, &f.file, argument.span())?;
                     if bound == Captures::Computed {
@@ -97,8 +175,29 @@ impl<'a> Lower<'a, '_> {
         Ok(captures)
     }
 
+    /// Reports what the code at `span` and the helpers that it calls read
+    /// from the enclosing frame. A constant scalar is copied into the code
+    /// and needs no frame.
     fn frame_captures(&mut self, f: &Frame, file: &str, span: Span) -> Result<Captures> {
         let symbols = self.graph.callback_symbols(file, span)?;
+        let helpers = symbols
+            .iter()
+            .filter_map(|key| Some((key.0.as_str(), self.graph.helper(key)?.body.span)));
+        // Only the frame knows the viewer and the state of a wish.
+        let reads_frame = std::iter::once((file, span))
+            .chain(helpers)
+            .any(|(file, span)| {
+                let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+                self.graph.facts.calls.range(calls).any(|(_, (_, callee, _))| {
+                matches!(callee, Ty::Author(name) if matches!(
+                    name.as_str(),
+                    "members" | "myRole" | "isReady" | "isRefused" | "isSyncing" | "isUnavailable"
+                ))
+            })
+            });
+        if reads_frame {
+            return Ok(Captures::Computed);
+        }
         Ok(symbols
             .iter()
             .filter(|key| {
@@ -186,27 +285,30 @@ impl<'a> Lower<'a, '_> {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
         // A stage holds one expression over its row, or over two for an order.
-        // The function evaluator accepts every other callback.
+        // The function evaluator takes a callback with an index or with more
+        // than one statement.
         for (kind, c) in &stages {
-            let rows = match *kind {
-                "slice" | "reverse" => continue,
-                "sort" => 2,
-                _ => 1,
+            if matches!(*kind, "slice" | "reverse") {
+                continue;
+            }
+            let Ok((module, body)) = self.graph.resolved_callback(&frame.file, c) else {
+                return Ok(false);
             };
-            let expression = self
-                .graph
-                .resolved_callback(&frame.file, c)
-                .is_ok_and(|(_, body)| {
-                    body.params.items.len() == rows
-                        && body.body.statements.len() == 1
-                        && body.returned().is_some()
-                        && body
-                            .params
-                            .items
-                            .iter()
-                            .all(|p| p.initializer.is_none() && !p.optional)
-                });
-            if !expression {
+            let parameters = &body.params.items;
+            let refuse = |message| self.graph.error(&module, c.span, "PLAN-61", message);
+            if parameters
+                .iter()
+                .any(|p| p.initializer.is_some() || p.optional)
+            {
+                return Err(refuse("use a row parameter without a default"));
+            }
+            if *kind == "sort" && parameters.len() != 2 {
+                return Err(refuse("use a comparator with two parameters"));
+            }
+            if parameters.len() != if *kind == "sort" { 2 } else { 1 }
+                || body.body.statements.len() != 1
+                || body.returned().is_none()
+            {
                 return Ok(false);
             }
         }
@@ -217,6 +319,17 @@ impl<'a> Lower<'a, '_> {
             return Ok(false);
         }
         let mut frame = frame.clone_with_budget(self.graph.budget)?;
+        // The function evaluator takes a bound that the query cannot, and it
+        // needs a frame that no stage has used.
+        let mut bounded = Bounded::default();
+        let mut slices = vec![];
+        for (_, c) in stages.iter().rev().filter(|(kind, _)| *kind == "slice") {
+            let Some(bounds) = self.slice_bounds(&frame, c, &mut bounded)? else {
+                return Ok(false);
+            };
+            slices.push(bounds);
+        }
+        let mut slices = slices.into_iter();
         let rel = &self.plan.relations[&relation];
         let row_type = rel.row_type;
         let query = QueryId(id);
@@ -235,10 +348,12 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.declared_floor != rel.policies.write_ceiling,
         )]);
+        membership.extend(bounded.trace);
         let mut fields = Map::new();
         let file = frame.file.clone();
-        let mut parameters = Vec::new();
-        let mut inputs = Set::from([ViewInput::Relation { relation }]);
+        let parameters = bounded.parameters;
+        let mut inputs = bounded.inputs;
+        inputs.insert(ViewInput::Relation { relation });
         let mut bounds = Map::new();
         let mut id_for_stage = frame.id;
         let mut projected_value = None;
@@ -246,82 +361,16 @@ impl<'a> Lower<'a, '_> {
             self.graph.budget.charge(&file, 64 + membership.len())?;
             let node = NodeId(nodes.len() as u32);
             if matches!(kind, "slice" | "reverse") {
-                let mut args = vec![];
-                let mut labels = vec![];
-                for arg in &c.arguments {
-                    let expr = arg
-                        .as_expression()
-                        .ok_or_else(|| frame.fail("expected a slice bound"))?;
-                    let bound = expr;
-                    let (expr, negative) = Self::bound_operand(expr);
-                    if let Some(Binding::Field(name)) = self.binding(&frame, expr) {
-                        let slot = self
-                            .state
-                            .get(&name)
-                            .ok_or_else(|| frame.fail("unknown slice bound"))?;
-                        let input = slot.input;
-                        let ty = self.plan.inputs[&input].ty;
-                        if self.plan.types[ty.0 as usize] != TypeDef::Number {
-                            return Err(frame.fail("use a numeric slice bound"));
-                        }
-                        let id = ParameterId(parameters.len() as u32);
-                        parameters.push(Parameter {
-                            id,
-                            ty,
-                            source: ParameterSource::Input { input },
-                        });
-                        inputs.insert(ViewInput::Binding { input });
-                        let field = slot.field.ok_or_else(|| frame.fail("use a scalar bound"))?;
-                        let def = &self.plan.relations[&slot.relation].fields[&field];
-                        membership.insert(self.influence(
-                            &frame,
-                            &name,
-                            expr.span(),
-                            def.floor,
-                            def.write_ceiling.is_some(),
-                        ));
-                        args.push(if negative {
-                            self.negative_bound(&file, id)?
-                        } else {
-                            QueryArgument::Parameter { id }
-                        });
-                        labels.push(LabelExpr::Param { parameter: id });
-                    } else if let Expression::NumericLiteral(n) = expr {
-                        let number = if negative { -n.value } else { n.value };
-                        let ty = self.ty(TypeDef::Number);
-                        args.push(QueryArgument::Constant {
-                            id: self.constant(
-                                ty,
-                                Literal::Number {
-                                    value: Number::new(number),
-                                },
-                            ),
-                        });
-                    } else {
-                        let id = ParameterId(parameters.len() as u32);
-                        let candidate = frame.clone_with_budget(self.graph.budget)?;
-                        let view::ComputedBound::Query(arg, param, trace) =
-                            self.computed_bound(candidate, bound, Some(id))?
-                        else {
-                            return Ok(false);
-                        };
-                        if let Some(p) = param {
-                            if let ParameterSource::Input { input } = p.source {
-                                inputs.insert(ViewInput::Binding { input });
-                            }
-                            labels.push(LabelExpr::Param { parameter: id });
-                            parameters.push(p);
-                        }
-                        membership.extend(trace);
-                        args.push(arg);
-                    }
-                }
-                let mut args = args.into_iter();
+                let (arguments, labels) = match kind {
+                    "slice" => slices.next().expect("one entry for each slice"),
+                    _ => Default::default(),
+                };
+                let mut arguments = arguments.into_iter();
                 bounds.insert(node, labels);
                 let spec = if kind == "reverse" {
                     self.reverse_window()
                 } else {
-                    self.window(args.next(), args.next())
+                    self.window(arguments.next(), arguments.next())
                 };
                 nodes.push(QueryNode {
                     row_type,

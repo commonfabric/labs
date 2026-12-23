@@ -2280,6 +2280,7 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
+            let piped = pipeline.is_some();
             if !presentation
                 && pipeline.is_none()
                 && collection_output
@@ -2294,17 +2295,10 @@ impl<'a> Lower<'a, '_> {
                 // The query leaves out the work of the pattern body.
                 && ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
             {
+                // Only the function evaluator gives an output a declared label.
                 let labeled = declared
                     .get(&name)
-                    .is_some_and(|d| !d.attributes.is_empty());
-                if labeled && base.block.instructions.is_empty() {
-                    return Err(self.graph.error(
-                        file,
-                        e.span(),
-                        "PLAN-50",
-                        "unsupported collection output policy",
-                    ));
-                }
+                    .is_some_and(|field| !field.attributes.is_empty());
                 if !labeled && self.collection_output(&f, e, &name, view, id)? {
                     continue;
                 }
@@ -2778,18 +2772,29 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
-            if self.plan.queries[&query]
-                .nodes
+            let nodes = &self.plan.queries[&query].nodes;
+            let filters = nodes
                 .iter()
-                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }));
+            let scans = piped
+                && nodes.iter().all(|node| {
+                    matches!(
+                        node.operator,
+                        Operator::Scan { .. }
+                            | Operator::Project { .. }
+                            | Operator::Map { .. }
+                            | Operator::Sort { .. }
+                    )
+                });
+            if (filters || scans)
                 && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
             {
-                self.notice(
-                    file,
-                    e.span(),
-                    "VIEW-11",
-                    "The filter scans the collection.",
-                );
+                let message = if filters {
+                    "The filter scans the collection."
+                } else {
+                    "The query scans the collection."
+                };
+                self.notice(file, e.span(), "VIEW-11", message);
             }
             self.plan.views.insert(
                 view,

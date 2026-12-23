@@ -174,6 +174,8 @@ impl Frame {
         }
     }
 
+    /// Reports whether code that uses `binding` needs a value that this
+    /// frame computes. Parameters have the first value IDs.
     pub(super) fn captures(&self, binding: &Binding) -> Captures {
         let parameters = self.block.parameters.len() as u32;
         match binding {
