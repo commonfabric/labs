@@ -2,9 +2,10 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
-    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
+    ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
+    QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts,
+    decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -561,6 +562,79 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
             error.message.contains("Declare each record with `type`"),
             "{ty}: {error:?}"
         );
+    }
+}
+
+/// Writes a JSON shape as a type. `_` stands for a scalar of any value.
+fn json_shape(plan: &ExecutablePlan, id: ConstantId) -> String {
+    let Constant::Json { shape, .. } = &plan.constants[id.0 as usize] else {
+        panic!("{id:?} has no JSON shape")
+    };
+    let text = |text: &Text| String::from_utf16(&text.to_utf16()).unwrap();
+    let all = |ids: &[ConstantId], between: &str| {
+        let shapes = ids.iter().map(|&id| json_shape(plan, id));
+        shapes.collect::<Vec<_>>().join(between)
+    };
+    match shape {
+        JsonShape::Scalar => "_".into(),
+        JsonShape::Literals { values } => {
+            let values = values.iter().map(|value| match value {
+                Literal::String { value } => format!("'{}'", text(value)),
+                Literal::Number { value } => f64::from_bits(value.bits()).to_string(),
+                Literal::Bool { value } => value.to_string(),
+                value => panic!("{value:?}"),
+            });
+            values.collect::<Vec<_>>().join("|")
+        }
+        JsonShape::Array { element } => format!("{}[]", json_shape(plan, *element)),
+        JsonShape::Tuple { elements } => format!("[{}]", all(elements, ", ")),
+        JsonShape::Optional { value } => format!("{}?", json_shape(plan, *value)),
+        JsonShape::Nullable { value } => format!("{} or null", json_shape(plan, *value)),
+        JsonShape::Record { fields } => {
+            let fields = fields
+                .iter()
+                .map(|field| format!("{}: {}", text(&field.name), json_shape(plan, field.shape)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(", "))
+        }
+        JsonShape::Union { cases } => all(cases, " or "),
+        JsonShape::Tagged { tag, cases } => format!("by {}: {}", text(tag), all(cases, " or ")),
+    }
+}
+
+#[test]
+fn json_keeps_the_literals_and_the_tag_of_a_declared_type() {
+    for (ty, expected) in [
+        ("number[]", "_[]"),
+        ("[number, boolean]", "[_, _]"),
+        ("string | null", "_ or null"),
+        ("'all'", "'all'"),
+        ("10 | 20", "10|20"),
+        ("true", "true"),
+        // Literals of one primitive are one case. Any other value of that
+        // primitive makes the case accept all of its values.
+        ("'all' | number", "'all' or _"),
+        ("'all' | 1 | 'none' | 2", "'all'|'none' or 1|2"),
+        (
+            "Note",
+            "by type: {body: _, type: 'text'} or {type: 'image', width: _}",
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Note = {{ type: "text"; body: string }} | {{ type: "image"; width: number }};
+type Held = {{ value: {ty} }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const held: Held = JSON.parse(text);
+    s.text = JSON.stringify(held);
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        )));
+        // The shape of the whole value follows the shapes of its parts.
+        let whole = ConstantId(plan.constants.len() as u32 - 1);
+        let expected = format!("{{value: {expected}}}");
+        assert_eq!(json_shape(&plan, whole), expected, "{ty}");
     }
 }
 
@@ -9513,6 +9587,146 @@ export const helper = (on: boolean): string => on ? "color: red" : "float: left"
     ] {
         accepted(&request(constants, body));
     }
+}
+
+#[test]
+fn a_style_takes_the_branch_that_a_constant_selects() {
+    let request = |helper: &str, argument: &str| {
+        request(&format!(
+            r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Kind = {{type: 'plain'}} | {{type: 'marked'; mark: string}};
+type State = {{kind: Kind; word: Default<string, ''>}};
+const css = {helper};
+export const App = pattern((s: PatternState<State>) => ({{
+  [UI]: <p style={{css({argument})}}>{{s.word}}{{s.kind.type}}</p>
+}}));"##
+        ))
+    };
+    // Each helper with an argument that selects the refused declaration, and
+    // one that does not.
+    for (helper, refuses, accepts) in [
+        (
+            "(n: number): string => n === 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n !== 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n < 1 ? 'float: left' : ''",
+            "0",
+            "1",
+        ),
+        (
+            "(n: number): string => n <= 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n > 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n >= 1 ? 'float: left' : ''",
+            "1",
+            "0",
+        ),
+        (
+            "(on: boolean): string => !on ? 'float: left' : ''",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w === undefined ? 'float: left' : w; }",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w ?? 'float: left'; }",
+            "false",
+            "true",
+        ),
+        // Nothing runs after a throw.
+        (
+            "(on: boolean): string => { if (on) throw new Error('on'); return 'float: left'; }",
+            "false",
+            "true",
+        ),
+    ] {
+        let d = refused(&request(helper, refuses), "PLAN-61");
+        assert!(d.message.contains("`float: left`"), "{helper}: {d:?}");
+        accepted(&request(helper, accepts));
+    }
+
+    // Constants do not decide these. The style is checked when it renders.
+    for (helper, argument) in [
+        (
+            "(w: string): string => { for (const c of w.split('')) { if (c === 'a') return 'float: left'; } return ''; }",
+            "'b'",
+        ),
+        (
+            "(kind: Kind): string => { switch (kind.type) { case 'plain': return ''; case 'marked': return `float: ${kind.mark}`; } }",
+            "s.kind",
+        ),
+        (
+            "(w: string): string => ({small: '', large: `width: ${w}`}).large",
+            "s.word",
+        ),
+    ] {
+        accepted(&request(helper, argument));
+    }
+}
+
+#[test]
+fn an_optional_field_takes_one_case_of_its_union() {
+    for value in [
+        "1.5",
+        "chosen ? 1.5 : 'few'",
+        "count(chosen)",
+        "chosen ? 'few' : count(chosen)",
+        "color(chosen)",
+        "chosen ? 1.5 : color(chosen)",
+        "chosen ? color(chosen) : undefined",
+    ] {
+        accepted(&request(&format!(
+            r#"import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{out?: number | string}};
+const count = (chosen: boolean): number | undefined => chosen ? 2 : undefined;
+const color = (chosen: boolean): 'red' | 'blue' => chosen ? 'red' : 'blue';
+const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+  const chosen = text === 'a';
+  s.out = {value};
+}});
+export const App = pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"#
+        )));
+    }
+}
+
+#[test]
+fn a_guard_in_a_conditional_gives_a_text_or_a_number() {
+    let (_, plan) = accepted(&request(
+        r#"import {isUnavailable, pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+const total = (prices: number[]): number => {
+  if (prices.length === 0) throw new Error('empty');
+  return prices.reduce((sum, price) => sum + price, 0);
+};
+export const App = pattern((s: PatternState<{open: boolean; prices: number[]}>) => {
+  const sum = total(s.prices);
+  return {[UI]: <div>{s.open ? <p>{isUnavailable(sum) ? '?' : sum}</p> : null}</div>};
+});"#,
+    ));
+    // The branch is not shown at first, so its value can be absent.
+    let optional = plan.types.iter().any(|ty| match ty {
+        TypeDef::Row { fields } => fields.values().any(|field| {
+            field.optional && matches!(plan.types[field.ty.0 as usize], TypeDef::Union { .. })
+        }),
+        _ => false,
+    });
+    assert!(optional, "{:?}", plan.types);
 }
 
 #[test]

@@ -158,7 +158,7 @@ pub(super) fn arguments(
                 } else {
                     vec![row.ok_or(Refusal::Missing)?.record.clone()]
                 };
-                let run = evaluator.function(*function, args, labels, BUDGET)?;
+                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
                 observed.extend_reads(run.observations);
                 run.result.map_err(|_| Refusal::Refused)?
@@ -179,6 +179,10 @@ pub(super) fn arguments(
                 | EventArgument::Constant { .. }
         ) {
             field_payload(plan, input, &mut value, labels)?;
+        }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if value.reason().is_some() {
+            return Err(Refusal::Refused);
         }
         fields.insert(field.0, value);
     }
@@ -218,16 +222,18 @@ pub(super) fn captured(
         }
         Binding::Constant { constant } => evaluator.constant(*constant, labels)?,
         Binding::Compute { function } => {
-            let run =
-                evaluator.function(*function, vec![mounted()?.record.clone()], labels, BUDGET)?;
+            let row = mounted()?.record.clone();
+            let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
+            observed.extend_reads(run.observations);
             run.result.map_err(|_| Refusal::Refused)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,
         _ => return Err(Refusal::Refused),
     };
-    if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
-        .map_err(|_| Refusal::Refused)?
+    if value.reason().is_some()
+        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+            .map_err(|_| Refusal::Refused)?
     {
         return Err(Refusal::Refused);
     }
