@@ -52,8 +52,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
     shown,
     selectedNumber,
     query,
-    needle,
     mode,
+    modeQuery,
     authorName,
     commentDraft,
   } = state;
@@ -210,15 +210,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
           </strong>
           <button
             type="button"
-            aria-pressed={mode === "activity"}
-            onClick={() => switchMode({ mode: "activity" })}
+            aria-pressed={!(query === modeQuery
+              ? mode === "words"
+              : query.trim() !== "")}
+            onClick={() => switchMode({ mode: "activity", query })}
           >
             Activity
           </button>
           <button
             type="button"
-            aria-pressed={mode === "words"}
-            onClick={() => switchMode({ mode: "words" })}
+            aria-pressed={query === modeQuery
+              ? mode === "words"
+              : query.trim() !== ""}
+            onClick={() => switchMode({ mode: "words", query })}
           >
             Words
           </button>
@@ -282,7 +286,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </button>
             )}
             <ul style="padding:0">
-              {(mode !== "words" || needle === "") && (
+              {(query.trim() === "" ||
+                (query === modeQuery && mode === "activity")) && (
                 <>
                   {topics.toSorted((a, b) =>
                     b.lastActivityAt - a.lastActivityAt
@@ -301,9 +306,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   ))}
                 </>
               )}
-              {mode === "words" && needle !== "" && (
+              {query.trim() !== "" &&
+                (query !== modeQuery || mode === "words") && (
                 <>
-                  {searchText(topics, needle, {
+                  {searchText(topics, query, {
                     fields: (row) => [row.title, row.body],
                     weights: [2, 1],
                     prefix: true,
