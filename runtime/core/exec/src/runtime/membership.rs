@@ -97,6 +97,10 @@ impl World {
                 Some((reader, role, audience)) if session.is_reader(reader) => {
                     (Some(*role), Some(audience.clone()))
                 }
+                None if self.withheld.withholds(id) => {
+                    self.withheld.read_instance(id);
+                    (None, None)
+                }
                 None if self.member_values.keys().any(|(member, _, _)| member == id) => {
                     (session.viewer_role, None)
                 }
@@ -131,6 +135,10 @@ impl World {
                 }
             }
             Some(Value::Reference(Reference::Handle(id))) => {
+                if self.withheld.withholds(id) {
+                    self.withheld.read_instance(id);
+                    return Err(Refused);
+                }
                 if let Some((reader, members)) = self.instance_members.get(id) {
                     return session
                         .is_reader(reader)
