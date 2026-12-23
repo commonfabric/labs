@@ -1065,7 +1065,7 @@ it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
     );
     await writer(room);
     await open(room);
-    const guest = page.frameLocator("cf-iframe iframe");
+    const guest = page.frameLocator("cf-iframe iframe").frameLocator("iframe");
     await guest.getByText("true", { exact: true }).waitFor();
     const press = async (name: string) => {
       await page.getByRole("button", { name, exact: true }).click();
@@ -2289,6 +2289,7 @@ describe("row-assets", () => {
       const activity = await topics.allTextContents();
       await search.pressSequentially("lun");
       await settled(page);
+      expect(await search.inputValue()).toBe("lun");
       expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
       await search.fill("  SAL  ");
       await settled(page);
