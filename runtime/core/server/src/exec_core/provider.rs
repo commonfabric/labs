@@ -865,23 +865,96 @@ impl BrowserBindings {
             let name = reader.input_name(input).ok_or("Missing instance input")?;
             let (row, field) = parent.world.inputs.get(&input).ok_or("Unbound instance")?;
             let row = parent.world.rows.get(row).ok_or("Missing input row")?;
-            let datum = row.fields.get(field).ok_or("Missing handle")?;
-            let id = Id::from_bytes(edge.instance);
             let interface = InterfaceId(edge.interface);
             let consumer = reader.declaration().plan;
-            let ty = consumer
+            let slot = consumer
                 .inputs
                 .get(&input)
-                .ok_or("Missing instance input")?
-                .ty;
-            if !matches!(consumer.types[ty.0 as usize], TypeDef::Reference{kind:RefKind::Instance{interface:i}} if i==interface)
+                .ok_or("Missing instance input")?;
+            if commonfabric_core_exec::space_instance::instance_interface(&consumer, slot)
+                != Some(interface)
             {
                 return Err("Mismatched instance interface".into());
             }
-            if *datum.value != Value::Reference(Reference::Handle(id)) {
+            let Some(datum) = row.fields.get(field) else {
+                if matches!(consumer.types[slot.ty.0 as usize], TypeDef::Optional { .. }) {
+                    continue;
+                }
+                return Err("Missing handle".into());
+            };
+            let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return Err("Mismatched instance binding".into());
+            };
+            let mut mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
+            if let Some(demand) = demand.as_deref_mut() {
+                demand.targets_read.insert(Target::Handle(*id.as_bytes()));
             }
-            let mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
+            // Resolve the current column, which can have changed since
+            // creation, before constructing any dependent provider frame.
+            let target = match source {
+                columns::Source::Store(store) => store.read(|s| s.external_instance(id))?,
+                columns::Source::Overlay(view) => view.durable_snapshot().external_instance(id)?,
+            };
+            if let Some(target) = target {
+                let resolved = if let Some(links) = self.directory_links.get(&actor.id) {
+                    links.project_external(
+                        &|_| Ok(Some(target)),
+                        &self.roots.homes,
+                        &consumer,
+                        &mut parent.world,
+                        &caller,
+                        &mut parent.dictionary,
+                        id,
+                        interface,
+                        &mut mark,
+                    )?
+                } else {
+                    None
+                };
+                if resolved.is_none() {
+                    crate::directory::application::unavailable_instance(
+                        &mut parent.world,
+                        &consumer,
+                        id,
+                        interface,
+                        mark,
+                    );
+                }
+                // Clear the previous query parameters on withdrawal, even
+                // when the parent projection came from the same viewer's cache.
+                let projected =
+                    reader
+                        .declaration()
+                        .input_arguments(name, id, interface, &mut parent.world)?;
+                if resolved.is_some() {
+                    arguments.extend(projected);
+                }
+                continue;
+            }
+            let replaced;
+            let edge = if edge.instance == *id.as_bytes() {
+                edge
+            } else if let Some(directory) = self
+                .installations
+                .get(id.as_bytes())
+                .and_then(|s| s.selection.directory.as_ref())
+            {
+                replaced = commonfabric_core_store::instances::InstanceSource {
+                    instance: *id.as_bytes(),
+                    provider: directory.plan.0,
+                    ..edge.clone()
+                };
+                &replaced
+            } else {
+                crate::directory::application::unavailable_instance(
+                    &mut parent.world,
+                    &consumer,
+                    id,
+                    interface,
+                    mark,
+                );
+                continue;
+            };
             let contract = &consumer.interface.requires[&interface];
             let delegated = self
                 .programs

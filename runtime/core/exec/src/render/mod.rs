@@ -386,7 +386,7 @@ impl Builder<'_, '_, '_> {
                     continue;
                 }
                 let shown = checked
-                    .map(|v| display_value(self.plan, hole, v))
+                    .map(|v| display_value(self.plan, hole, target, v))
                     .transpose()?;
                 if node.holes.get(key) != shown.as_ref() {
                     let bindings = Rc::make_mut(&mut node.holes);
@@ -414,7 +414,9 @@ impl Builder<'_, '_, '_> {
             definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
         });
         for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
-            *datum = display_value(self.plan, &definition.holes[id], datum.clone())?;
+            let target = self.targets[&node.template].get(id).copied();
+            let hole = &definition.holes[id];
+            *datum = display_value(self.plan, hole, target.unwrap_or_default(), datum.clone())?;
         }
         Ok(node)
     }
@@ -541,7 +543,12 @@ pub fn displayed(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Option<Dat
 
 // Keep the typed row for captures and selectors. The browser receives the
 // characters that a review of the same hole signs.
-fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result<Datum, Refusal> {
+fn display_value(
+    plan: &ExecutablePlan,
+    hole: &Hole,
+    target: Target,
+    mut datum: Datum,
+) -> Result<Datum, Refusal> {
     // A prediction contains ordinary authored strings or references.
     // Only the checked server projection carries a link destination.
     if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
@@ -554,10 +561,11 @@ fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result
         datum = Datum::new(shown, datum.label.clone());
         return Ok(datum);
     }
-    let shown = match &hole.sink {
+    let shown = match hole.sink {
         SinkClass::Text | SinkClass::Title | SinkClass::Attribute => true,
-        // The guest bridge resolves literal tags from its own contract.
-        SinkClass::ComponentProperty { property } => property.index_key() != b"guest",
+        // The client names the cases in a component's property, from the shape
+        // that its attribute carries. A native control's property has no shape.
+        SinkClass::ComponentProperty { .. } => target.native,
         _ => false,
     };
     if shown {

@@ -28,7 +28,8 @@ import type {
   DomSelection,
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
-import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
+import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 
@@ -137,7 +138,7 @@ interface List {
 }
 
 interface Mounted {
-  readonly shown: Map<HoleId, string>;
+  readonly shown: Map<HoleId, string | number | bigint | boolean>;
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -158,6 +159,9 @@ interface HoleWriter {
   readonly node: DomNode;
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
+
+  /** Names that `write` restores before its component receives the value. */
+  readonly shape?: ValueShape;
 
   /** Names the declaration a style sink refuses in a value. */
   readonly refused?: ReturnType<typeof makeWriter>["refused"];
@@ -708,7 +712,7 @@ export class Renderer {
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
-        targets.map(({ path, name, sink, component }) => {
+        targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
@@ -743,7 +747,8 @@ export class Renderer {
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
-            write,
+            shape,
+            write: shape ? namedWriter(shape, write) : write,
             refused,
           };
         }),
@@ -837,7 +842,7 @@ export class Renderer {
           if (hole.cases) cases.set(String(id), hole.cases);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
-          disclosed[id] = value;
+          disclosed[id] = String(value);
         }
         return {
           ...review,
@@ -958,7 +963,10 @@ export class Renderer {
         (name) => {
           const attr = attributes.get(name);
           if (!attr) return;
-          if (attr.kind === "Hole") return mounted.shown.get(attr.hole);
+          if (attr.kind === "Hole") {
+            const value = mounted.shown.get(attr.hole);
+            return value === undefined ? undefined : String(value);
+          }
           const value = constants.get(attr.value);
           if (
             typeof value === "string" || typeof value === "boolean"
@@ -1102,11 +1110,15 @@ export class Renderer {
       }
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
+    // A review discloses the name that the component received.
+    const shape = writers.find((writer) => writer.shape)?.shape;
+    const shown = accepted && shape ? restoreNames(shape, value) : value;
     if (
       accepted &&
-      ["boolean", "string", "number", "bigint"].includes(typeof value)
+      (typeof shown === "boolean" || typeof shown === "string" ||
+        typeof shown === "number" || typeof shown === "bigint")
     ) {
-      mounted.shown.set(hole, String(value));
+      mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
   }
 

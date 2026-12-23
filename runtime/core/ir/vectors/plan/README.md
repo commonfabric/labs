@@ -19,6 +19,7 @@ parts of the format that few plans use:
 - presence and collaborative text fields
 - the `Present` and `FirstRows` query operators
 - blob types, blob sources and operations 102 through 108
+- a component property with the names of its fields and cases
 - a guest row as an event argument
 
 The test in [`golden.rs`](../../src/plan/tests/golden.rs) constructs both plans

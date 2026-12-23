@@ -59,7 +59,7 @@ pub(crate) fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    native: bool,
+    pub native: bool,
     pub local: bool,
     pub style: bool,
 }
@@ -88,6 +88,8 @@ impl Target {
         };
         // Conditional string literals can be enum cases. Validate the exact
         // text written to the DOM, leaving the typed row intact for events.
+        // The compiler's `property_shape` sends no names for a component property
+        // that becomes text here, because the client would look them up again.
         let mut value = datum.clone();
         if matches!(
             sink,
@@ -172,7 +174,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
     if let Some((tag, attributes)) = attributes {
         let native = node.uses_native_properties();
         for (name, attribute) in attributes {
-            if let Attribute::Hole { hole } = attribute {
+            if let Some(hole) = attribute.hole() {
                 let tag = tag.index_key();
                 let ordinary = commonfabric_core_verify::safe_property(name);
                 let name = name.index_key();
@@ -194,12 +196,12 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                             | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
                     )
                 };
-                if let Some(target) = targets.get_mut(hole) {
+                if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;
                     target.local &= local;
                 } else {
                     targets.insert(
-                        *hole,
+                        hole,
                         Target {
                             native,
                             local,
@@ -238,6 +240,18 @@ mod tests {
             };
             assert!(!hole_targets(&both)[&hole].local);
         }
+        // The names of a value do not change where it may go.
+        let mut named = component("cf-space-act", "subjects");
+        if let TemplateNode::Component { properties, .. } = &mut named {
+            let shape = ValueShape {
+                name: "".into(),
+                kind: "value".into(),
+                fields: vec![],
+            };
+            let shape = shape.into();
+            properties.insert("subjects".into(), Attribute::Named { hole, shape });
+        }
+        assert!(hole_targets(&named)[&hole].local);
         for property in ["act", "verb", "root", "space", "role"] {
             assert!(!hole_targets(&component("cf-space-act", property))[&hole].local);
         }

@@ -377,7 +377,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -393,9 +397,11 @@ A template holds:
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different
   values read different columns.
-  Text, an attribute and a component property receive the scalar a person
-  sees: a string literal union gives the name of its case, and a union of
-  scalars gives the value it holds. A reviewed action discloses those same
+  Text, an attribute and the value of a native control receive the scalar a
+  person sees: a string literal union gives the name of its case, and a union
+  of scalars gives the value it holds. The client gives a component property
+  the same scalar from the names its hole carries, except that a union with a
+  principal keeps its case number. A reviewed action discloses those same
   characters (CLIENT-65), and a pattern test reads them in text and in
   accessible names (LIFE-81). The row keeps its typed value for event
   arguments and region selectors.
