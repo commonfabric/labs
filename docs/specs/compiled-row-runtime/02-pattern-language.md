@@ -560,15 +560,16 @@ ends.
   uses the parameter, and the arguments after the collection are
   constants, names or fields. Any other variable or parameter that is
   given the collection holds a copy of its rows. The compiler reports a
-  notice at each of these calls that no index serves, also on a copy. The
-  notice says why, and what to write instead. A lookup's work is the rows
-  it returns, at any size of the collection, so it is not work over a
-  large collection under LANG-39. A handler that is sent a thousand
-  records, looks each up by its key, and changes the row it finds or
-  creates one does a thousand lookups and reads no other row. The language
-  has no operation that creates a row or replaces one under a key
-  (LANG-37): the lookup and the write that follows it are the whole of it,
-  and they are safe for the reason LANG-38 gives.
+  notice at each of these calls that no index serves, also on a copy that
+  a `const` or a parameter holds. The notice says why, and what to write
+  instead. A lookup's work is the rows it returns, at any size of the
+  collection, so it is not work over a large collection under LANG-39. A
+  handler that is sent a thousand records, looks each up by its key, and
+  changes the row it finds or creates one does a thousand lookups and
+  reads no other row. The language has no operation that creates a row or
+  replaces one under a key (LANG-37): the lookup and the write that
+  follows it are the whole of it, and they are safe for the reason LANG-38
+  gives.
 - **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
   then writes nothing, and its outcome is a refusal with that reason,
   labeled as [Labels and policy](08-labels-and-policy.md#observations)

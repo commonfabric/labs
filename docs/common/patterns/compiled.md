@@ -57,14 +57,16 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
-To look up a row in a handler, compare its fields with `===`, as in
-`state.rows.find((row) => row.flavor === flavor)`. An index then answers the
-call, so the call reads only the rows it returns. `filter` and `some` work the
-same way, and `&&` can combine several fields. Put any other test into a second
-call: `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`.
-When a call has to read every row, `cf check` and `cf save` list a notice with
-the rule `LANG-126` that says why. The server loads a list whole before the
-lookup when its rows hold a reference, a record or an array.
+To look up a row in a handler, compare its fields with `===` to values that you
+have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
+An index then answers the call, so the call reads only the rows it returns.
+`filter` and `some` work the same way, and `&&` can combine several fields. Put
+any other test into a second call, as in
+`rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
+call has to read every row, `cf check` and `cf save` list a notice with the rule
+`LANG-126` that says why. The server loads a list whole before the lookup when
+its rows hold a reference, a record or an array, or when the same handler also
+reads the list in another way.
 
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
 can start a shared collection with public literals such as
