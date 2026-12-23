@@ -651,6 +651,27 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_read_accepts_an_empty_wal_without_an_index() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("space");
+        let key = ExportKey {
+            instance: [1; 32],
+            export: 1,
+            params_digest: [0; 32],
+        };
+        let mut store = Store::open(&path).unwrap();
+        store.write(|w| w.advance_export(key)).unwrap();
+        store.park().unwrap();
+        let index = sidecar(&path, "-shm");
+        if index.exists() {
+            fs::remove_file(index).unwrap();
+        }
+        fs::write(sidecar(&path, "-wal"), []).unwrap();
+        let reader = ParkedRead::open(&path).unwrap();
+        assert_eq!(reader.snapshot().export_rev(key).unwrap(), 1);
+    }
+
+    #[test]
     fn t_store_31_read_only_inspection_leaves_torn_wal_tail_for_writer() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("space");
