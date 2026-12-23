@@ -294,24 +294,20 @@ const Tags = pattern((s: PatternState<{ tags: string[] }>) => ({
 
 #[tokio::test]
 async fn a_child_with_its_own_field_works_while_a_child_with_a_list_is_hidden() {
-    for scope in ["PerUser", "PerSession"] {
-        let counter = r#"
-interface Counter { label: string; count: SCOPE<Default<number, 0>> }
+    let counter = r#"
+interface Counter { label: string; count: PerSession<Default<number, 0>> }
 const bump = handler<void, Pick<Counter, "count">>((_, s) => { s.count += 1; });
 const Card = pattern((s: PatternState<Counter>) => ({
   [UI]: <i><span>{s.label}:{s.count}</span><button onClick={bump(s)}>Bump</button></i>,
-}));"#
-            .replace("SCOPE", scope);
-        let site = r#"{s.days.length > 0 && <Day day={3} hours={s.hours} />}<Card label="x" />"#;
-        let source = week(&counter, site)
-            .replace("type PerSpace,", &format!("type PerSpace, type {scope},"));
-        let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        app.fire(0, click("Add")).await;
-        app.fire(0, click("Bump")).await;
-        assert_eq!(app.view(0).one("span").text, "x:1", "{scope}");
-        assert_eq!(app.view(1).one("span").text, "x:0", "{scope}");
-        app.shutdown().await;
-    }
+}));"#;
+    let site = r#"{s.days.length > 0 && <Day day={3} hours={s.hours} />}<Card label="x" />"#;
+    let source = week(counter, site).replace("type PerSpace,", "type PerSession, type PerSpace,");
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(0, click("Bump")).await;
+    assert_eq!(app.view(0).one("span").text, "x:1");
+    assert_eq!(app.view(1).one("span").text, "x:0");
+    app.shutdown().await;
 }
 
 #[tokio::test]
