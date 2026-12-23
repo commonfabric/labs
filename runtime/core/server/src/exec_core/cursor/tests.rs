@@ -393,7 +393,7 @@ fn an_offline_execution_loads_the_complete_projection() {
 }
 
 #[test]
-fn an_internal_event_has_no_peer_summary() {
+fn an_event_without_a_session_has_no_direct_projection() {
     assert!(direct(Some(()), None::<()>, false, false).is_none());
 }
 
