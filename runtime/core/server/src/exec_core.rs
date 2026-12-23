@@ -318,6 +318,7 @@ pub(crate) fn integrity_floor(
                 sender: Some(who),
                 message_id: None,
             },
+            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
             _ => return Err("Unbound integrity atom".into()),
         };
         floors.push(floor);
@@ -377,6 +378,24 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
         Label {
             confidentiality: owner.confidentiality,
             ..represented
+        },
+    ]
+}
+
+/// The classes a delegate's writes need beside the
+/// ones of the principal it acts for.
+pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> [Label; 2] {
+    let principal = subject(principal);
+    let owner = private(&principal);
+    let written = claim(IntegrityAtom::AuthoredFor {
+        principal,
+        delegate: subject(delegate),
+    });
+    [
+        written.clone(),
+        Label {
+            confidentiality: owner.confidentiality,
+            ..written
         },
     ]
 }
@@ -2968,7 +2987,10 @@ impl Bindings for BrowserBindings {
             if external(&event)
                 || crate::directory::files::admit(
                     &mut event,
-                    actor,
+                    (
+                        actor,
+                        client::supplied_label(subject(actor)).integrity.first(),
+                    ),
                     Some(read.store()),
                     &mut labels,
                 )

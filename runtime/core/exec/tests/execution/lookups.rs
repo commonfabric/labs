@@ -210,6 +210,7 @@ impl Lookup {
         let issuer = oracle_value(&Datum::new(issuer, self.labels.public()));
         world.context.insert(ContextValue::Principal, issuer);
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: alice.clearance(),

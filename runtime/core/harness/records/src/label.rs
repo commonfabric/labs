@@ -307,6 +307,14 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
                 "represents_principal",
                 object(json!({ "subject": string() }), &["subject"], true),
             ),
+            variant(
+                "authored_for",
+                object(
+                    json!({ "principal": string(), "delegate": string() }),
+                    &["principal", "delegate"],
+                    true,
+                ),
+            ),
             variant("prompt_slot_influence", json!(influence)),
         ],
     })
