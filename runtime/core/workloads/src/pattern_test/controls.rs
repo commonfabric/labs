@@ -10,6 +10,18 @@ pub(super) enum Draft {
     Message(TemplateId, commonfabric_core_ir::identity::Id, String),
 }
 
+/// Returns the arm of a region that `selector` shows.
+pub(super) fn selected_arm(selector: &Datum) -> Result<u32> {
+    Ok(match &*selector.value {
+        Value::Bool(b) => u32::from(*b),
+        Value::Enum(n) | Value::Union { tag: n, .. } => *n,
+        Value::Int(n) => u32::try_from(*n).map_err(debug)?,
+        Value::Some(_) => 1,
+        Value::Undefined => 0,
+        _ => return Err("invalid region selector".into()),
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct Observation {
     role: String,
@@ -291,14 +303,7 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let arm = match &*self.hole(row, t, *selector)?.value {
-                    Value::Bool(b) => u32::from(*b),
-                    Value::Enum(n) | Value::Union { tag: n, .. } => *n,
-                    Value::Int(n) => u32::try_from(*n).map_err(debug)?,
-                    Value::Some(_) => 1,
-                    Value::Undefined => 0,
-                    _ => return Err("invalid region selector".into()),
-                };
+                let arm = selected_arm(self.hole(row, t, *selector)?)?;
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(Shown::default());
                 };

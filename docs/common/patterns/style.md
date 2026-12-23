@@ -149,10 +149,11 @@ these limits:
 
 Where a refused declaration is reported depends on its cause:
 
-- The compiler reports a declaration that breaks one of the first two limits
-  where constants decide it: written out in the `style`, held in a constant
-  outside the pattern, or returned by a helper. It names the declaration and the
-  place of the `style` value.
+- The compiler reports a declaration that no style can hold, such as
+  `float: left` or one that breaks one of the first two limits, where constants
+  decide it: written out in the `style`, held in a constant outside the pattern,
+  or returned by a helper. It names the declaration and the place of the `style`
+  value.
 - `cf test` reports such a declaration when a stored or entered value decides
   it, or a condition decides one part of it, as in
   `` `float: ${s.wide ? "none" : "left"}` ``. It renders the view of each

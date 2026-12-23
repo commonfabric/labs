@@ -203,6 +203,10 @@ impl Constants<'_> {
         let scopes = &[scopes, &[(arguments, block)]].concat()[..];
         for instruction in &block.instructions {
             self.spend(0);
+            if self.exhausted {
+                found.push(Fact::Unknown.into());
+                return false;
+            }
             match &instruction.operation {
                 operation if !operation.may_exit_function() => {}
                 Operation::If { condition, yes, no } => {

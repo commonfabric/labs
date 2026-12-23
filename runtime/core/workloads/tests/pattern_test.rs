@@ -85,6 +85,38 @@ export const styles = test("reads only an output",t=>{{
 }
 
 #[test]
+fn a_refused_style_in_a_branch_that_is_not_shown_is_not_reported() {
+    let source = r#"import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {on:boolean; shown:string; other:string};
+export const Page = pattern((s:PatternState<State>)=>({
+    on:s.on,
+    [UI]: <div>
+        {s.on ? <p style={s.shown}>a</p> : <p style={s.other}>b</p>}
+        {s.on ? <b>c</b> : <b style={s.other}>d</b>}
+    </div>
+}));"#;
+    let report = |shown: &str| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("reads only an output",t=>{{
+    const ada=t.owner("Ada");
+    const page=Page({{on:true,shown:"{shown}",other:"float: left"}});
+    return [ada.sees(page.on,true)];
+}});"#
+            ),
+        )
+    };
+    let accepted = report("color: red");
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let refused = report("float: right");
+    let failure = refused.tests[0].failure.as_ref().unwrap();
+    assert!(failure.detail.contains("`float: right`"), "{refused}");
+}
+
+#[test]
 fn styles_are_checked_for_each_session_and_other_refusals_are_not() {
     let source = r#"import {pattern, UI, type Confidential, type Default, type PatternState,
   type Principal, type UserRole} from "@commonfabric/pattern-language";

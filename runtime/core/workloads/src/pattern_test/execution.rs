@@ -31,23 +31,59 @@ use commonfabric_core_store::{
 /// Starts the failure of a view with a declaration that no style can hold.
 pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
 
-/// Returns the first refused declaration that a computed style in `delivered`
-/// holds.
-fn refused_style(plan: &ExecutablePlan, delivered: &views::Delivered) -> Option<String> {
-    plan.templates.values().find_map(|template| {
-        let query = plan.views[&template.view].query;
-        let rows = delivered
-            .iter()
-            .filter(|((id, _), _)| *id == query)
-            .flat_map(|(_, output)| &output.rows);
-        rows.flat_map(|row| template.holes.values().map(move |hole| (row, hole)))
-            .filter(|(_, hole)| hole.sink == SinkClass::Style)
-            .find_map(|(row, hole)| {
-                let style = cfc::disclosure_text(plan, hole.ty, row.field(hole.field).ok()?)?;
-                let refused = commonfabric_core_verify::refused_declaration(&style)?;
-                Some(refused.trim().to_owned())
-            })
-    })
+/// Returns a refused declaration that a computed style on the page of `view`
+/// holds. A style in a branch that is not shown does not count.
+fn refused_style(
+    plan: &ExecutablePlan,
+    delivered: &views::Delivered,
+    view: ViewId,
+) -> Option<String> {
+    let rows = |view: ViewId, slot| {
+        let output = delivered.get(&(plan.views[&view].query, slot));
+        output.into_iter().flat_map(|output| &output.rows)
+    };
+    let root = plan.views[&view].template?;
+    let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
+    while let Some((row, id)) = shown.pop() {
+        let template = &plan.templates[&id];
+        for hole in template.holes.values() {
+            if hole.sink != SinkClass::Style {
+                continue;
+            }
+            let style = row.field(hole.field).ok();
+            let style = style.and_then(|style| cfc::disclosure_text(plan, hole.ty, style));
+            if let Some(style) = style
+                && let Some(refused) = commonfabric_core_verify::refused_declaration(&style)
+            {
+                return Some(refused.trim().to_owned());
+            }
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    let selector = row.field(template.holes[selector].field).ok()?;
+                    let arm = controls::selected_arm(selector).ok()?;
+                    shown.extend(arms.get(&arm).or(default.as_ref()).map(|&arm| (row, arm)));
+                }
+                TemplateNode::List {
+                    view, item, window, ..
+                } => {
+                    let slot = views::window_id(plan, window).ok()?;
+                    shown.extend(rows(*view, slot).map(|row| (row, *item)));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Whose event `execute` runs.
@@ -944,7 +980,7 @@ impl Runner<'_> {
                 &mut self.labels,
             ) {
                 let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-                return Err(match refused_style(&plan, &delivered) {
+                return Err(match refused_style(&plan, &delivered, view) {
                     Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
                     None => format!("display refused: {error:?}"),
                 });
