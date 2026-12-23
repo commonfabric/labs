@@ -269,13 +269,17 @@ pub(crate) fn admit(
                     &caveats[..],
                 ]
                 .concat(),
+                // Bytes a web fetch received are no one's words: their
+                // store adds no claim of its own to the fetch's evidence
+                // (§13.14.5, WF4).
                 integrity: author
+                    .filter(|_| fetched.is_empty())
                     .cloned()
                     .into_iter()
                     .chain([commonfabric_core_exec::runtime::file_evidence(&file)?])
+                    .chain(fetched)
                     .collect(),
             };
-            label.integrity.extend(fetched);
             label.integrity.sort();
             label.integrity.dedup();
             *datum = Datum::new(Value::Blob(Box::new(file)), labels.intern(label).ok()?);
@@ -704,6 +708,10 @@ mod tests {
                 code_hash: None,
             }));
         }
+        assert!(
+            !integrity.iter().any(IntegrityAtom::is_authorship),
+            "fetched bytes are no one's words: {integrity:?}"
+        );
         let (plain, unfetched) = admitted(b"plain", &[]);
         assert!(
             unfetched.is_empty(),
@@ -716,11 +724,7 @@ mod tests {
                     commonfabric_core_kernel::ExternalIngest::UrlFetch { .. }
                 )
         )));
-        assert!(
-            plain
-                .iter()
-                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
-        );
+        assert!(plain.contains(&author), "{plain:?}");
         let db = connector(&store).unwrap();
         let rows = || {
             db.query_row("SELECT count(*) FROM fetched", [], |r| r.get::<_, usize>(0))

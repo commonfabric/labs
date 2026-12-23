@@ -27,8 +27,9 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 | IntegrityAtom::AuthoredBy { .. }
                 | IntegrityAtom::ExternalIngest(_)
                 | IntegrityAtom::NetworkProvenance { .. }
-                | IntegrityAtom::TransformedBy(_)
-                | IntegrityAtom::ReleaseDecided { .. }
+                | IntegrityAtom::TransformedBy(_) => false,
+                // Each bound to its value or digest under §13.13.19.
+                IntegrityAtom::ReleaseDecided { .. }
                 | IntegrityAtom::AnswerReleased { .. }
                 | IntegrityAtom::NeedReleased { .. }
                 | IntegrityAtom::FetchPromptCovered { .. }
