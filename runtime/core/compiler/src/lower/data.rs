@@ -291,9 +291,14 @@ impl<'a> Lower<'a, '_> {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
                 return Ok(f.union(ty, tag, v));
             }
-            // A guard can narrow an optional field to one scalar case.
+            // A guard can show that an optional field has one of the cases.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
-                && cases.values().any(|&payload| payload == value)
+                && (cases.values().any(|&payload| payload == value)
+                    || match self.plan.types[value.0 as usize] {
+                        TypeDef::Enum { .. } => true,
+                        TypeDef::Union { .. } => !self.variants.contains_key(&value),
+                        _ => false,
+                    })
             {
                 let present = self.present(f, v)?;
                 return self.convert_value(f, present, ty);
@@ -376,6 +381,15 @@ impl<'a> Lower<'a, '_> {
             self.type_name(ty),
             self.type_name(v.ty)
         )))
+    }
+
+    /// Whether `ty` is a stored file, which can be absent.
+    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Blob => true,
+            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            _ => false,
+        }
     }
 
     /// Converts a tagged union to the cases that a guard left. `checked` is the

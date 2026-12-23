@@ -147,8 +147,19 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                let ty = self.ty(hole.ty)?;
+                let file = match ty {
+                    TypeDef::Optional { value } => self.ty(*value)?,
+                    ty => ty,
+                } == &TypeDef::Blob;
+                // An optional file can have another sink: a guest binding has
+                // its own, and the display check refuses a file as an address.
                 require(
-                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    if hole.sink == SinkClass::BlobSource {
+                        file
+                    } else {
+                        ty != &TypeDef::Blob
+                    },
                     InvalidTemplate,
                 )?;
                 match hole.sink {

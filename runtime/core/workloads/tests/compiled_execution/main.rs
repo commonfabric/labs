@@ -4578,10 +4578,11 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     }
 }
 
-/// Returns the texts that the events of a rule hold, each with its authors.
-/// `form` writes the text to send as `<<text>>`. Alice wrote the first task's
-/// text, Bob the second one's, and Carol what the conditions read.
-fn sent_texts(helper: &str, form: &str, call: &str) -> BTreeSet<(String, String)> {
+/// Returns the texts that the events of a rule hold, each with its authors and
+/// with whether only Carol may read it. `form` writes the text to send as
+/// `<<text>>`. Alice wrote the first task's text, Bob the second one's, and
+/// Carol what the conditions read, which is private to Carol.
+fn sent_texts(helper: &str, form: &str, call: &str) -> BTreeSet<(String, String, bool)> {
     use commonfabric_core_exec::issues::Candidates;
     let form = form.replace("<<", call).replace(">>", "}).pending");
     let mut app = Survey::source(&format!(
@@ -4599,6 +4600,7 @@ export const Work=pattern((s:PatternState<State>)=>{{
     let query = rule.query;
     let candidates = Candidates::new(id);
     app.world.issues = Some(candidates.clone());
+    let private = vec![vec![Atom::User("carol".into())]];
     for (row, body, author) in [(1, "go", "alice"), (2, "stop", "bob")] {
         let fields = [
             ("text", text(body), author),
@@ -4611,7 +4613,10 @@ export const Work=pattern((s:PatternState<State>)=>{{
                     sender: author.into(),
                     message_id: None,
                 }],
-                ..Default::default()
+                confidentiality: match author {
+                    "carol" => private.clone(),
+                    _ => vec![],
+                },
             };
             (name, Datum::new(value, app.labels.intern(label).unwrap()))
         });
@@ -4619,11 +4624,13 @@ export const Work=pattern((s:PatternState<State>)=>{{
     }
     app.query(query);
     let events = candidates.events.take();
-    let mut pending: Vec<_> = events.values().map(|(_, event)| event).collect();
+    let mut pending: Vec<_> = events.values().map(|(_, event)| (event, false)).collect();
     let mut found = BTreeSet::new();
-    while let Some(datum) = pending.pop() {
+    while let Some((datum, private_outside)) = pending.pop() {
+        let label = app.labels.resolve(&datum.label).unwrap();
+        // What a record holds has the confidentiality of the record as well.
+        let private = private_outside || label.confidentiality() == private;
         if let Value::Text(body) = &*datum.value {
-            let label = app.labels.resolve(&datum.label).unwrap();
             let authors: Vec<_> = label
                 .integrity()
                 .iter()
@@ -4635,14 +4642,16 @@ export const Work=pattern((s:PatternState<State>)=>{{
             found.insert((
                 String::from_utf16(&body.to_utf16()).unwrap(),
                 authors.join(","),
+                private,
             ));
         }
-        pending.extend(match &*datum.value {
+        let inner = match &*datum.value {
             Value::Record(fields) => fields.values().collect::<Vec<_>>(),
             Value::Array(items) => items.iter().collect(),
             Value::Some(inner) | Value::Union { payload: inner, .. } => vec![inner],
             _ => vec![],
-        });
+        };
+        pending.extend(inner.into_iter().map(|datum| (datum, private)));
     }
     found
 }
@@ -4651,72 +4660,74 @@ const CALLS: [&str; 2] = ["once(send,{text:", "agent<string>({prompt:"];
 
 #[test]
 fn a_text_that_a_rule_passes_on_keeps_its_author() {
-    let go = ("go".to_string(), "alice".to_string());
-    let stop = ("stop".to_string(), "bob".to_string());
-    let (first, last, both) = (
-        BTreeSet::from([go.clone()]),
-        BTreeSet::from([stop.clone()]),
-        BTreeSet::from([go, stop]),
-    );
+    let (first, last) = (("go", "alice"), ("stop", "bob"));
+    let both = [first, last];
+    let (first, last, both) = (&[first][..], &[last][..], &both[..]);
     for (helper, form, expected) in [
-        ("", "s.tasks.map(t=><<t.text>>)", &both),
-        ("", "<<s.tasks[0]?.text??'none'>>", &first),
-        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", &both),
-        ("", "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)", &both),
-        ("", "s.tasks.map(t=><<t.note??t.text>>)", &both),
-        ("", "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)", &both),
-        ("", "<<s.tasks.find(t=>t.ready)?.text??'none'>>", &first),
+        ("", "s.tasks.map(t=><<t.text>>)", both),
+        ("", "<<s.tasks.at(0)?.text??'none'>>", first),
+        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both),
+        ("", "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)", both),
+        ("", "s.tasks.map(t=><<t.note??t.text>>)", both),
+        ("", "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)", both),
+        ("", "<<s.tasks.find(t=>t.ready)?.text??'none'>>", first),
         (
             "",
             "<<s.tasks.reduce((a,t)=>t.ready?t.text:a,'none')>>",
-            &last,
+            last,
         ),
         (
             "const pick=(t:Task)=>t.text;",
             "s.tasks.map(t=><<pick(t)>>)",
-            &both,
+            both,
         ),
         (
             "const pick=(t:Task)=>{switch(t.kind){case 'a':return t.text;default:return 'none';}};",
             "s.tasks.map(t=><<pick(t)>>)",
-            &both,
+            both,
         ),
         (
             "const pick=(ts:Task[])=>{let last='none';for(const t of ts){if(t.ready)last=t.text;}return last;};",
             "<<pick(s.tasks)>>",
-            &last,
+            last,
         ),
         (
             "const pick=(ts:Task[])=>{for(const t of ts){if(t.ready)return t.text;}return 'none';};",
             "<<pick(s.tasks)>>",
-            &first,
+            first,
         ),
     ] {
         for call in CALLS {
             let mut found = sent_texts(helper, form, call);
-            found.retain(|(_, authors)| !authors.is_empty());
-            assert_eq!(&found, expected, "{helper} {form} {call}");
+            found.retain(|(_, authors, _)| !authors.is_empty());
+            // Who may read a text depends on what a condition read.
+            let guarded = [helper, form]
+                .iter()
+                .any(|t| t.contains("t.ready") || t.contains("switch"));
+            let expected = expected.iter();
+            let expected = expected.map(|&(text, author)| (text.into(), author.into(), guarded));
+            assert_eq!(found, expected.collect(), "{helper} {form} {call}");
         }
     }
 }
 
 #[test]
 fn a_text_that_a_rule_composes_has_no_author() {
-    for (form, expected) in [
-        ("s.tasks.map(t=><<t.text+'!'>>)", "go!"),
-        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on"),
-        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO"),
+    for (form, expected, private) in [
+        ("s.tasks.map(t=><<t.text+'!'>>)", "go!", false),
+        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on", false),
+        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO", false),
         // Carol decided it and did not write it.
-        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes"),
+        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", true),
     ] {
         for call in CALLS {
             let found = sent_texts("", form, call);
             assert!(
-                found.contains(&(expected.into(), String::new())),
+                found.contains(&(expected.into(), String::new(), private)),
                 "{form} {call} {found:?}"
             );
             assert!(
-                found.iter().all(|(_, authors)| authors.is_empty()),
+                found.iter().all(|(_, authors, _)| authors.is_empty()),
                 "{form} {call} {found:?}"
             );
         }

@@ -313,7 +313,13 @@ fn projection(
                             }
                         }
                     }
-                    let row = |data| json!({(kind):null,"fields":data});
+                    let row = |data| {
+                        let mut row = json!({(kind):null,"fields":data});
+                        if let Some(reasons) = item.get("unavailable") {
+                            row["unavailable"] = reasons.clone();
+                        }
+                        row
+                    };
                     let size = |row: &Value, named: usize| {
                         row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
                     };
@@ -951,6 +957,20 @@ mod tests {
         assert_eq!(last.label, Some(all));
 
         assert!(begin(&held, b"finished").is_err());
+    }
+
+    /// A failed value is distinct from a value that the row does not have.
+    #[test]
+    fn a_row_names_its_values_that_failed() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let ceiling = Label::default();
+        let mut page = labeled(&[ceiling.clone(), ceiling.clone()]);
+        page.json["edits"][1]["unavailable"] = json!({"9":"error"});
+        let out = projection(&space, vec![page], None, None, &ceiling, Reading::default());
+        let rows = &out.unwrap().view.unwrap().fields.unwrap()["rows"];
+        assert_eq!(rows[0].get("unavailable"), None);
+        assert_eq!(rows[1]["unavailable"], json!({"9":"error"}));
     }
 
     #[test]

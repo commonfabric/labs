@@ -90,6 +90,7 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(&'a Slot, Datum)> {
         let slot = frame.slot(id)?;
         let datum = self.datum(slot)?;
+        let datum = self.available(datum)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),

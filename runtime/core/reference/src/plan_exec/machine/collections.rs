@@ -368,9 +368,7 @@ impl Machine<'_, '_, '_> {
                 None => Value::Undefined,
             },
             (SetValues { .. }, Value::Set(values)) => {
-                return self
-                    .result(Value::Array(values.clone()), true)
-                    .map(Some);
+                return self.result(Value::Array(values.clone()), true).map(Some);
             }
             (MapEntries { .. }, Value::Map(entries)) => {
                 let label = self.operation_label()?;

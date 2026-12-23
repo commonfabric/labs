@@ -205,11 +205,9 @@ pub(super) fn execute(
                 }),
             None => Err(RunFault::InvalidPlan.into()),
         },
-        Entry::Function(id) => machine.evaluate(
-            id,
-            arguments.into_iter().map(Slot::immutable).collect(),
-            0,
-        ),
+        Entry::Function(id) => {
+            machine.evaluate(id, arguments.into_iter().map(Slot::immutable).collect(), 0)
+        }
         Entry::Query(id) => machine
             .query_rows(id, arguments, 0)
             .and_then(|(rows, label)| machine.query_array(rows, label)),

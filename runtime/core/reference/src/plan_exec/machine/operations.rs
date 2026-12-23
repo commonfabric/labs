@@ -419,9 +419,7 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                return Ok(Some(Slot::immutable(
-                    self.read_field(row, *field, &link)?,
-                )));
+                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
             }
             RowCreate {
                 relation,

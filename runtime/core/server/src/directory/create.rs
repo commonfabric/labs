@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
 use super::remote::{Arrivals, NoRemoteView, RemoteView};
-use super::restore::{Restore, read_restore, record_bound};
+use super::restore::{Restore, read_restore, record_bound, save};
 use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
@@ -1404,13 +1404,13 @@ fn reconcile(
         }
         Registration::Deleted => (),
         Registration::Unknown if active.creating => {
-            remove_unpublished(root, id)?;
+            abandon_creation(root, id)?;
             catalog.release(id)?;
             return Ok(false);
         }
         _ => return Err("Missing or inconsistent active registration".into()),
     }
-    remove_data(root, id)?;
+    remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
     Ok(false)
 }
@@ -1440,7 +1440,7 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
             state.revocations.push(bytes);
         }
     }
-    replace(&path, &serde_json::to_vec(&state)?)
+    save(&path, &state)
 }
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
@@ -1456,6 +1456,32 @@ pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
         File::open(path.parent().unwrap())?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes every file of a space whose creation did not finish. Only the
+/// catalog's mark or the creation itself can tell that. A missing registration
+/// alone can also be a loss.
+fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    // Without the checkpoint, a flat journal can no longer be located.
+    let journal = layout::locate(&root.join("restore"), id)?;
+    remove_unpublished(root, id)?;
+    super::restore::remove_entries(&journal)
+}
+
+/// Removes the files of a space whose record says that it is deleted, after
+/// `keep` has taken the statements that outlive it. If they cannot be read, the
+/// data goes nevertheless. The journal stays, and the error keeps the space
+/// marked, so that the next start tries again.
+pub(super) fn remove_deleted(
+    root: &Path,
+    id: SpaceId,
+    keep: impl FnOnce(&[Vec<u8>]) -> HostResult<()>,
+) -> HostResult<()> {
+    let mut revocations = vec![];
+    let cleared = super::restore::clear(root, id, &mut revocations);
+    keep(&revocations)?;
+    remove_data(root, id)?;
+    cleared
 }
 
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
@@ -2138,7 +2164,9 @@ impl Shared {
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
-        remove_data(&root, id)?;
+        remove_deleted(&root, id, |revoked| {
+            self.catalog.recover_revocations(id, revoked)
+        })?;
         self.catalog.release(id)
     }
 
@@ -2214,8 +2242,10 @@ impl Shared {
             return Ok(Refused);
         };
         let root = self.space_root(id);
+        let journal = layout::locate(&root.join("restore"), id)?;
         if layout::locate(&root.join("data"), id)?.try_exists()?
-            || layout::locate(&root.join("restore"), id)?.try_exists()?
+            || journal.try_exists()?
+            || journal.with_extension("entries").try_exists()?
         {
             return Err("Unregistered space data".into());
         }
@@ -2231,7 +2261,7 @@ impl Shared {
         let (record, live, directory) = match initialize() {
             Ok(result) => result,
             Err(error) => {
-                remove_unpublished(&root, id)?;
+                abandon_creation(&root, id)?;
                 self.catalog.release(id)?;
                 slot.record = Registration::Unknown;
                 return Err(error);
@@ -2758,6 +2788,8 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                     }
                 }
                 assert!(store.text_maintenance_pending());
+                // Merge steps have the larger WAL limits of bulk commits.
+                store.fill_wal_for_test()?;
                 live.core = resume(store)?;
                 Ok(live)
             })

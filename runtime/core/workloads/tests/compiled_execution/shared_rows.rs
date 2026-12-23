@@ -508,12 +508,8 @@ fn rows_can_share_a_value_larger_than_a_function_may_receive() {
 }
 
 #[test]
-fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
-    // The check runs once, but no row would exist if it had failed.
-    for (check, kept) in [
-        ("if (all > 1000) throw new Error('large');", false),
-        ("", true),
-    ] {
+fn a_step_that_can_throw_keeps_the_authors_of_the_rows_after_it() {
+    for check in ["if (all > 1000) throw new Error('large');", ""] {
         let ui = format!(
             "<ul>{{s.items.map(r => {{
                 const all = total(s.parts);
@@ -549,7 +545,7 @@ fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
                 let label = list.app.labels.resolve(&value.label).unwrap();
                 !label.integrity().is_empty()
             });
-            assert_eq!(authored, kept, "{check}");
+            assert!(authored, "{check}");
         }
     }
 }

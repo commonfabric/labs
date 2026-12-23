@@ -1930,10 +1930,7 @@ fn check_intermediate(source: Source) {
                     if *staged.value == Value::Text(sender.as_str().into()))
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            labels.resolve(&staged.label).unwrap().integrity(),
-            expected
-        );
+        assert_eq!(labels.resolve(&staged.label).unwrap().integrity(), expected);
     }
 }
 
