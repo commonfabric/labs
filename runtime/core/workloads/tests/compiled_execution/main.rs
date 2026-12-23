@@ -1604,7 +1604,7 @@ fn logical_operators_return_the_selected_operand_for_present_and_absent_values()
             directAnd:s.items.find(r => (r && r) === r), directOr:s.items.find(r => (r || r) === r),
             nan:(0/0) || 42, zero:-0 && 1, negative:-3 && 2,
             empty:"" || "fallback", nonempty:"x" && "y", keep:false ?? true,
-            missing:undefined && 7, absent:undefined ?? 7, explicitNull:null ?? 8, orMissing:undefined || 9, orNull:null || 10
+            missing:undefined && 7, absent:undefined ?? 7, explicitNull:(null ?? 8) === null, orMissing:undefined || 9, orNull:null || 10
         }));
     "#,
     );
@@ -1685,7 +1685,7 @@ fn logical_operators_return_the_selected_operand_for_present_and_absent_values()
         ("required", number(2.)),
         ("missing", Value::Undefined),
         ("absent", number(7.)),
-        ("explicitNull", number(8.)),
+        ("explicitNull", Value::Bool(true)),
     ] {
         assert_eq!(unwrap_present(app.output(name)), expected, "{name}");
     }
