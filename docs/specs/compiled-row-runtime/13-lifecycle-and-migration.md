@@ -177,23 +177,26 @@ source with the plan.
   one the owners accepted, and the maintainers of the runtime are
   responsible for what a new build makes of it. A looser label also
   applies to rows already stored, and no row is rewritten. A label that a
-  value has from the data it was computed from stays (§8.12.7). What names
-  the replaced plan holds for the new one (LABEL-120). The input names the
+  value has from the data it was computed from stays (§8.12.7). Where the
+  new label cannot be worked out for a stored value, nobody reads that
+  value until someone whom the new plan lets write it writes it again. The
+  upgrade's report counts such values for each relation. What names the
+  replaced plan holds for the new one (LABEL-126). The input names the
   host, as a rewind's does (LIFE-87). It acts for no principal and is
   evidence of no gesture. This holds for a followed lineage too, and it
   changes nothing in the follow. Where a release's plan is not known to
   come from its bundle, the server may install the result only as an
   update of the publisher, while the follow would admit that release. It
-  then loosens nothing, and LABEL-120 does not apply. Where the result is
+  then loosens nothing, and LABEL-126 does not apply. Where the result is
   refused, or the bundle does not compile, the space keeps the plan it
   runs. No person is prompted in either case. The succession (LIFE-62)
   records the host as what admitted the upgrade, with the list of changes,
   and owners can read it. Where an upgrade brings new source, LIFE-12
-  judges what it loosens for each relation, verb, and view against the
+  judges what it loosens for each relation, with its fields, against the
   plan the space runs. Where that refuses it, LIFE-12 judges the whole
-  relation, verb, or view against the stored bundle compiled by the same
-  compiler. A change that only the compiler made is then no reason to
-  refuse the new source.
+  relation against the stored bundle compiled by the same compiler. A
+  change that only the compiler made is then no reason to refuse the new
+  source.
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
   that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
