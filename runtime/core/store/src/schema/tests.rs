@@ -229,6 +229,26 @@ fn compound_keys_rows_and_external_values_match_the_serde_wire_format() {
 }
 
 #[test]
+fn keys_of_a_nullable_number_compare_the_two_zeros_as_equal() {
+    let nullable = |tag, value| Value::Union(tag, Some(Box::new(value)));
+    let number = |number| nullable(1, Value::number(number));
+    let null = nullable(0, Value::Unit);
+    let [negative, zero, one, nan] = [-0.0, 0.0, 1.0, f64::NAN].map(number);
+    for descending in [false, true] {
+        let key = |value| encode(Kind::Compound, value, descending).unwrap();
+        assert_eq!(key(Some(&negative)), key(Some(&zero)));
+        let values = [None, Some(&null), Some(&zero), Some(&one), Some(&nan)];
+        let keys = values.map(key);
+        let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len());
+    }
+    // The column keeps the sign.
+    let stored = Kind::Compound.store(&negative).unwrap();
+    assert_eq!(Kind::Compound.load(&stored).unwrap(), negative);
+    assert_ne!(stored, Kind::Compound.store(&zero).unwrap());
+}
+
+#[test]
 fn compound_values_preserve_messagepack_length_boundaries() {
     for len in [0, 15, 16, 65536] {
         let value = Value::Record((0..len).map(|field| (field, Value::Unit)).collect());

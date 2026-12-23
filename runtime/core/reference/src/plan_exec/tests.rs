@@ -872,35 +872,6 @@ fn writing_undefined_clears_an_optional_stored_field() {
 }
 
 #[test]
-fn null_cannot_enter_a_stored_field_even_if_verification_is_bypassed() {
-    let mut fixture = Fixture::new();
-    let mut plan = plan();
-    let null_type = add_type(
-        &mut plan,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
-    );
-    let mut body = Body::new(&[OTHER]);
-    let null = body.add(Operation::Null, Some(null_type));
-    body.add(
-        Operation::RowSet {
-            row: v(0),
-            field: FIELD,
-            value: null,
-        },
-        None,
-    );
-    let invalid = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
-    let result = fixture.run(&plan, invalid, vec![fixture.link()], 128);
-    assert_eq!(
-        result.result.unwrap_err().fault,
-        RunFault::NullInStoredValue
-    );
-    assert!(result.changes.is_empty());
-}
-
-#[test]
 fn a_callee_keeps_its_branch_label_after_returning_to_the_handler() {
     let mut fixture = Fixture::new();
     let (plan, main, _) = generated(Scenario::Call, 17);
@@ -2035,7 +2006,7 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
 }
 
 #[test]
-fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
+fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {
         let mut fixture = Fixture::new();
         let mut plan = plan();
@@ -2063,10 +2034,10 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
             },
         );
         let collection = fixture.public(Value::Reference(Reference::Handle(handle)));
-        for (leaf, valid) in [(Value::Int(9), true), (Value::Null, false)] {
+        for leaf in [Value::Int(9), Value::Null] {
             let value = fixture.public(Value::Record(BTreeMap::from([(
                 0,
-                fixture.public(Value::Array(vec![fixture.public(leaf)])),
+                fixture.public(Value::Array(vec![fixture.public(leaf.clone())])),
             )])));
             let run = fixture.run(
                 &plan,
@@ -2074,13 +2045,21 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
                 vec![collection.clone(), value, collection.clone()],
                 256,
             );
-            if valid {
-                assert!(run.result.is_ok());
-                assert_eq!(run.changes.len(), 1);
-            } else {
-                assert_eq!(run.result.unwrap_err().fault, RunFault::NullInStoredValue);
-                assert!(run.changes.is_empty());
-            }
+            assert!(run.result.is_ok());
+            assert_eq!(run.changes.len(), 1);
+            let (Change::Collection(CollectionEdit::Append { value, .. })
+            | Change::Collection(CollectionEdit::Insert { value, .. })) = &run.changes[0].change
+            else {
+                panic!("{:?}", run.changes[0])
+            };
+            let Value::Record(fields) = &*value.value else {
+                panic!("{value:?}")
+            };
+            let Value::Array(items) = &*fields[&0].value else {
+                panic!("{value:?}")
+            };
+            assert_eq!((fields.len(), items.len()), (1, 1));
+            assert_eq!(*items[0].value, leaf);
         }
     }
 }
@@ -2482,4 +2461,117 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn an_unknown_item_decodes_or_gives_the_reason_with_the_label_of_the_text() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let unknown = add_type(&mut plan, TypeDef::Opaque);
+    let mut record = |second| {
+        let field = |ty| FieldType {
+            ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let fields = [(0, field(TEXT)), (1, field(second))].into();
+        add_type(&mut plan, TypeDef::Record { fields })
+    };
+    let cases = [(0, record(NUMBER)), (1, record(TEXT))].into();
+    let outcome = add_type(&mut plan, TypeDef::Union { cases });
+    let base = plan.constants.len() as u32;
+    let shape = |ty| Constant::Json {
+        ty,
+        shape: JsonShape::Scalar,
+    };
+    plan.constants.extend([unknown, NUMBER].map(shape));
+    let call = |op, argument, shape| Operation::Library {
+        op,
+        arguments: vec![argument],
+        regex: Some(ConstantId(base + shape)),
+    };
+    let mut reader = |op, shape, ty| {
+        let mut body = Body::new(&[TEXT]);
+        let item = body.add(call(LibraryOpId::JSON_PARSE, v(0), 0), Some(unknown));
+        let read = body.add(call(op, item, shape), Some(ty));
+        handler(&mut plan, body.finish(ret(read.0)), &[])
+    };
+    let decode = reader(LibraryOpId::JSON_DECODE, 1, outcome);
+    let write = reader(LibraryOpId::JSON_STRINGIFY, 0, TEXT);
+    let secret = fixture.secret.clone();
+    let result = |tag, first: &str, second| {
+        let datum = |value| Datum::new(value, secret.clone());
+        let fields = [(0, datum(Value::Text(text(first)))), (1, datum(second))];
+        let payload = datum(Value::Record(fields.into()));
+        Value::Union { tag, payload }
+    };
+    let reason = "decode: expected a number, found a string";
+    for (handler, source, expected) in [
+        (
+            decode,
+            " 7.0",
+            result(0, "fulfilled", Value::Number(Number::new(7.0))),
+        ),
+        (
+            decode,
+            r#""a""#,
+            result(1, reason, Value::Text(text("rejected"))),
+        ),
+        (
+            write,
+            r#"{"b": 1.0, "a": [ ]}"#,
+            Value::Text(text(r#"{"a":[],"b":1}"#)),
+        ),
+    ] {
+        let event = fixture.hidden(Value::Text(text(source)));
+        let run = fixture.run(&plan, handler, vec![event], 100_000);
+        let found = run.result.unwrap();
+        assert_eq!(*found.value, expected);
+        assert_eq!(found.label, secret);
+    }
+
+    // The reader takes only an unknown value, and it pays for its work.
+    let mut body = Body::new(&[TEXT]);
+    let read = body.add(call(LibraryOpId::JSON_DECODE, v(0), 1), Some(outcome));
+    let wrong = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let event = fixture.hidden(Value::Text(text("7")));
+    let run = fixture.run(&plan, wrong, vec![event.clone()], 100_000);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidValue);
+    let enough = (0..1_000)
+        .find(
+            |&fuel| match fixture.run(&plan, decode, vec![event.clone()], fuel).result {
+                Ok(_) => true,
+                Err(observed) => {
+                    assert_eq!(observed.fault, RunFault::FuelExhausted, "{fuel}");
+                    false
+                }
+            },
+        )
+        .unwrap();
+    assert!(enough > 10);
+}
+
+#[test]
+fn only_a_number_that_is_nan_equals_nothing_also_as_a_case_of_a_union() {
+    let fixture = Fixture::new();
+    let number = |value: f64| Value::Number(Number::new(value));
+    let case = |value| Value::Union {
+        tag: 1,
+        payload: fixture.public(value),
+    };
+    for value in [
+        number(f64::NAN),
+        case(number(f64::NAN)),
+        Value::Some(fixture.public(case(number(f64::NAN)))),
+    ] {
+        assert!(value.is_nan(), "{value:?}");
+    }
+    for value in [
+        number(0.0),
+        case(number(0.0)),
+        case(Value::Null),
+        Value::Null,
+    ] {
+        assert!(!value.is_nan(), "{value:?}");
+    }
 }

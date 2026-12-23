@@ -54,38 +54,66 @@ export const omittedDefaults = defaulted({});
 export const clearedNote = defaulted({ note: undefined });
 // @ts-expect-error A creation input cannot contain null.
 export const nullInput = defaulted({ note: null });
-// @ts-expect-error A null-only field cannot declare a default.
-export type NullDefault = Default<null, null>;
-// @ts-expect-error A defaulted field type cannot include null.
-export type NullableDefault = Default<string | null, "untitled">;
-// @ts-expect-error The only empty default is undefined.
+// @ts-expect-error A default has the type of its field.
 export type NullDefaultValue = Default<string | undefined, null>;
-// @ts-expect-error A defaulted record cannot contain a nullable field.
-export type NestedNullDefault = Default<{ title: string | null }, {
-  title: null;
-}>;
-// @ts-expect-error A scoped field type cannot include null.
-export type NullableScope = PerSpace<string | null>;
+
+interface NullableDefaults {
+  only: Default<null, null>;
+  word: Default<string | null, "untitled">;
+  closed: Default<string | null, null>;
+  nested: Default<{ title: string | null }, { title: null }>;
+  scoped: PerSpace<Default<string | null, null>>;
+}
+const nullableDefaults = pattern<NullableDefaults, { word: string | null }>(
+  ({ word }) => ({ word }),
+);
+export const omittedNulls = nullableDefaults({ only: null });
+// @ts-expect-error A field that is always null has to be given.
+nullableDefaults({});
+export const givenNulls = nullableDefaults({
+  only: null,
+  word: null,
+  closed: "2026-01-02",
+  nested: { title: "title" },
+  scoped: null,
+});
+// @ts-expect-error A field that allows null does not take another type.
+nullableDefaults({ only: null, scoped: 1 });
+
+/** Reads the values of scoped and defaulted fields, `null` among them. */
+export const readNulls = handler<void, NullableDefaults>((_, state) => {
+  const closed: string | null = state.closed;
+  const scoped: string | null = state.scoped;
+  // @ts-expect-error A scoped field that allows null can hold it.
+  const text: string = state.scoped;
+  state.closed = scoped;
+  state.scoped = null;
+  state.nested = { title: closed ?? text };
+});
 
 interface NullableRow {
   details: { notes: readonly (string | null)[] };
 }
 
-export function nullableCollection(rows: Collection<NullableRow>) {
-  // @ts-expect-error Nested row fields cannot contain null.
+export function nullableCollection(
+  rows: Collection<NullableRow>,
+  issues: Collection<{ title: string; gone: null; closed: string | null }>,
+) {
   rows.push({ details: { notes: [null] } });
+  issues.push({ title: "a", gone: null, closed: null });
+  // @ts-expect-error A field that is always null has to be given.
+  issues.push({ title: "a", closed: null });
+  // @ts-expect-error A field that allows null has to be given.
+  issues.push({ title: "a", gone: null });
 }
 
 export const nullableInput = pattern<{ row: NullableRow }, object>(
-  // @ts-expect-error A pattern input type cannot contain null.
   () => ({}),
 );
 export const inferredNullableInput = pattern(
-  // @ts-expect-error Inferred pattern inputs cannot contain null either.
   ({ text }: { text: string | null }) => ({ text: text ?? undefined }),
 );
 export const nullableOutput = pattern<object, { text: string | null }>(
-  // @ts-expect-error A pattern output type cannot contain null.
   () => ({ text: "title" }),
 );
 interface Details {
@@ -143,7 +171,6 @@ export const inferredReadonlyInterfaceArray: readonly Details[] =
   inferredFields.items;
 
 export const nullableInterfaceField = pattern<object, { row: NullableRow }>(
-  // @ts-expect-error Declared interface fields are checked for nested nulls.
   () => ({ row: { details: { notes: [] } } }),
 );
 export const nullableExtraWithInterface = pattern<
@@ -198,71 +225,17 @@ export const broadFields = pattern<
 
 pattern<object, { value: object }>(() => ({ value: [1, 2] }));
 pattern<object, { value: object }>(() => ({ value: { title: "ok" } }));
-pattern<object, { value: object }>(
-  // @ts-expect-error An array in an `object` field cannot contain `null`.
-  () => ({ value: [1, null] }),
-);
-
-export const nullableObjectField = pattern<object, { value: object }>(
-  // @ts-expect-error A field declared as `object` cannot contain nested nulls.
-  () => ({ value: { invalid: null } }),
-);
-export const nullableUnknownField = pattern<object, { value: unknown }>(
-  // @ts-expect-error A field declared as `unknown` cannot be returned as `null`.
-  () => ({ value: null }),
-);
-export const nullableObjectArray = pattern<
-  object,
-  { items: readonly object[] }
->(
-  // @ts-expect-error Broadly typed array elements still have stored fields.
-  () => ({ items: [{ invalid: null }] }),
-);
-export const nullableNestedObject = pattern<
-  object,
-  { box: { value?: object } }
->(
-  // @ts-expect-error An optional nested `object` field cannot contain null.
-  () => ({ box: { value: { invalid: null } } }),
-);
 export const nullableOptionalOutput = pattern<
   object,
   { title?: string | null }
 >(
-  // @ts-expect-error An optional output's declared type cannot contain null.
   () => ({}),
 );
-// @ts-expect-error Inferred pattern outputs cannot contain null either.
 export const inferredNullableOutput = pattern(() => ({ text: null }));
-// @ts-expect-error Inference checks every field of the returned record.
-export const inferredExcessInterfaceField = pattern(() => ({
-  details: { ...details, invalid: null },
-}));
-// @ts-expect-error Inference checks every field of every array element.
-export const inferredExcessInterfaceArray = pattern(() => ({
-  items: [{ ...details, invalid: null }],
-}));
-export function inferredNullableInterfaceOutput(row: NullableRow) {
-  // @ts-expect-error Inference also checks nested fields of interface types.
-  return pattern(() => ({ row }));
-}
-
 export const standalone = pattern<{ id: string }>(({ id }) => ({
   details: [{ id, note: undefined }],
   [UI]: <span>{id}</span>,
 }));
-export const standaloneNullableOutput = pattern<{ id: string }>(
-  // @ts-expect-error A pattern with only its input type specified still checks its output.
-  ({ id }) => ({ id, title: null }),
-);
-export const standaloneNestedNullableOutput = pattern<{ id: string }>(
-  // @ts-expect-error A standalone pattern also checks fields in nested records.
-  ({ id }) => ({ details: [{ id, title: null }] }),
-);
-export const broadNullableOutput = pattern<{ id: string }, object>(
-  // @ts-expect-error An explicit object output still checks its data fields.
-  ({ id }) => ({ id, title: null }),
-);
 export const emptyOutput = pattern<{ id: string }, Record<never, never>>(
   ({ id }) => ({ id, [UI]: <span>{id}</span> }),
 );
@@ -277,26 +250,21 @@ export function exportedVerbTypeChecks(
   valid({}).rename({ title: "ok" });
   // @ts-expect-error A payload literal can only supply declared event fields.
   valid({}).rename({ title: "ok", invalid: null });
-  const invalid = pattern<object>(
-    // @ts-expect-error An exported verb's event cannot contain null.
+  const nullable = pattern<object>(
     () => ({ actions: { rename: nullableRename } }),
   );
-  const invalidDeclared = pattern<object, { rename: typeof nullableRename }>(
-    // @ts-expect-error A declared verb's event cannot contain null either.
+  const declared = pattern<object, { rename: typeof nullableRename }>(
     () => ({ rename: nullableRename }),
   );
-  const invalidCallable = pattern<object, { rename: (event: string) => void }>(
-    // @ts-expect-error A nullable verb cannot be exported as a plain callable.
+  const callable = pattern<object, { rename: (event: string) => void }>(
     () => ({ rename: nullableStringRename }),
   );
-  return { valid, standalone, invalid, invalidDeclared, invalidCallable };
+  return { valid, standalone, nullable, declared, callable };
 }
 
 export function nullableReference(
   reference: PatternRef<{ title: string | null }, object>,
 ) {
-  // @ts-expect-error Creation through a pattern reference cannot store null.
   reference({ title: null });
-  // @ts-expect-error Binding a creation input cannot store null.
   reference.bind({ title: null });
 }
