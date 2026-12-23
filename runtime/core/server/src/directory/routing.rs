@@ -12892,12 +12892,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let code = r#"
 import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
 interface Task {text:string}
-interface State {tasks:Default<Task[],[]>; open:PerSpace<Default<boolean,false>>; first:PerSpace<Default<string,"">>; second:PerSpace<Default<string,"">>; unread:PerSpace<Default<string,"">>}
+interface State {tasks:Default<Task[],[]>; open:PerSpace<Default<boolean,false>>; unread:Default<{note:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
-const other=handler<void,State>((_,s)=>{s.unread="other";});
+const other=handler<void,State>((_,s)=>{s.unread.push({note:"other"});});
 const start=handler<void,State>((_,s)=>{s.open=true;});
-const one=handler<{text:string},State>(({text},s)=>{s.first=text;});
-const two=handler<{text:string},State>(({text},s)=>{s.second=text;});
+const one=handler<{text:string},State>(({text},s)=>{s.unread.push({note:text});});
+const two=handler<{text:string},State>(({text},s)=>{s.unread.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const before=one(s), after=two(s);
  return {add:add(s),other:other(s),start:start(s),before,after,
@@ -12949,10 +12949,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let code = r#"
 import {pattern,handler,once,type PatternState,type Default,type PerSpace,type PerUser} from "@commonfabric/pattern-language";
-interface State {mine:PerUser<Default<{text:string}[],[]>>; open:PerSpace<Default<boolean,false>>; saved:PerSpace<Default<number,0>>; unread:PerSpace<Default<string,"">>}
+interface State {mine:PerUser<Default<{text:string}[],[]>>; open:PerSpace<Default<boolean,false>>; saved:PerSpace<Default<number,0>>; unread:Default<{note:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.mine.push({text:"mine"});});
 const start=handler<void,State>((_,s)=>{s.open=true;});
-const other=handler<void,State>((_,s)=>{s.unread="other";});
+const other=handler<void,State>((_,s)=>{s.unread.push({note:"other"});});
 const save=handler<{text:string},State>((_,s)=>{s.saved+=1;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
