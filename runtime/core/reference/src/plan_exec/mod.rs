@@ -21,7 +21,7 @@ use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 /// Authenticated inputs and the execution profile used for one run.
 pub struct Environment<'a> {
     pub origin: EventOrigin,
-    /// RULING-PENDING(LABEL-112) Names who wrote a delegate's event.
+    /// Names who wrote a delegate's event.
     pub delegate: Option<&'a str>,
     pub world: &'a World,
     pub clearance: &'a Clearance,

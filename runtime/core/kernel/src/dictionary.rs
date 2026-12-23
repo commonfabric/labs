@@ -268,8 +268,7 @@ impl LabelDictionary {
             }
             for atom in self.resolve(field)?.integrity() {
                 let name = match (claim, atom) {
-                    // RULING-PENDING(LABEL-112) Direct authorship also
-                    // answers the weaker question.
+                    // Direct authorship also answers the weaker question.
                     (
                         PrincipalClaim::AuthoredBy | PrincipalClaim::AuthoredFor,
                         IntegrityAtom::AuthoredBy { sender, .. },

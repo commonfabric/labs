@@ -185,7 +185,7 @@ pub enum IntegrityAtom {
     RepresentsPrincipal {
         subject: String,
     },
-    /// RULING-PENDING(LABEL-112) `delegate` wrote the value in a session that
+    /// `delegate` wrote the value in a session that
     /// acts for `principal`. It never satisfies a requirement for `AuthoredBy`.
     AuthoredFor {
         principal: String,

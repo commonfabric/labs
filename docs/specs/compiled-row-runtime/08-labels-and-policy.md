@@ -314,11 +314,11 @@ Checks run in four places:
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
-  does attest that a row represents the principal. The rest of this
-  requirement is proposed, and is a row of [Rulings
-  needed](#rulings-needed). What the delegate writes to a field that
-  declares authorship carries `AuthoredFor { principal, delegate }`, minted
-  by the server from the authenticated delegation. The atom states that the
+  does attest that a row represents the principal. What the delegate writes
+  to a field that declares authorship carries
+  `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
+  the authenticated delegation, where the deployment sets
+  `record_delegate_authors`. Without the setting it carries no authorship. The atom states that the
   delegate wrote the value in a session that acts for the principal. It does
   not state that the principal asked for the value or saw it. It belongs to
   one value, as `AuthoredBy` does: a computed or replaced value does not
@@ -1250,13 +1250,12 @@ a setting this table does not list.
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
 | `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
 | `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After a recompilation or an upgrade, the new plan is trusted only by a new statement over its hash. A follow still installs releases, and a statement by hash holds for none of them. The owner ruled that this setting is removed when LABEL-97 is ruled. |
-| `record_delegate_authors` | LABEL-112, for the `AuthoredFor` atom | What a delegate writes carries no authorship. A field that requires `authored-for` accepts only what the principal wrote, and no label names a delegate. |
 | `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
 | `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
 Neither of the first two settings changes a handler that requires an
 integrity (LABEL-93), which is not run in either case, and none of the
-first four changes a rule on confidentiality. The last two admit a
+first three changes a rule on confidentiality. The last two admit a
 principal to a space, or admit its events, where the member relation
 without them would not. A test
 that depends on a setting runs with it off and with it on, and states
@@ -1313,6 +1312,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 | Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
+| What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |
 
 ### Parked
 
@@ -1374,7 +1374,6 @@ proposed.
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
 | The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, let the agent's writes represent the issuer without the issuer's authorship, record the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
-| What a delegate writes for a principal | LABEL-112 adds the atom `AuthoredFor { principal, delegate }`, and a requirement that either it or `AuthoredBy` that principal meets. §3.1.6 binds `AuthoredBy` to the value and its author, §18.3 gives a model's output no positive atom, and §13.6.3 treats a person's own notes as context. No section names a claim for a value that an authenticated delegate wrote, or orders one below `AuthoredBy`. [specs#160](https://github.com/commonfabric/specs/pull/160) proposes it as §4.9.6. Behind `record_delegate_authors`. |
 | Comparing hidden atoms across sessions | [CLIENT-20 and CLIENT-89](09-client-and-rendering.md#the-protocol) scope a commitment to one issuer on one deployment. The question is which comparisons of hidden label metadata §4.6.4 permits. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
 | An agent writes after stating a read bound | [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal) proposes the stated bound as a confidentiality floor on every event argument. The specification leaves this floor open. |

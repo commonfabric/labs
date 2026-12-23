@@ -382,7 +382,7 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     ]
 }
 
-/// RULING-PENDING(LABEL-112) The classes a delegate's writes need beside the
+/// The classes a delegate's writes need beside the
 /// ones of the principal it acts for.
 pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> [Label; 2] {
     let principal = subject(principal);

@@ -2886,7 +2886,6 @@ impl Execution<'_> {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
                 let author = match (evaluator.origin, &delegate) {
                     (EventOrigin::Session, _) => authored(actor).integrity.pop(),
-                    // RULING-PENDING(LABEL-112)
                     (EventOrigin::Delegate, Some(delegate)) => {
                         Some(commonfabric_core_kernel::IntegrityAtom::AuthoredFor {
                             principal: did(&actor.0),

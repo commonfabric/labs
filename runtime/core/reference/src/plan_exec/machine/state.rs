@@ -504,8 +504,7 @@ impl Machine<'_, '_, '_> {
                         sender: subject,
                         message_id: None,
                     }),
-                    // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
-                    // RULING-PENDING(LABEL-112)
+                    // §4.9.6: a delegate wrote the value for the principal.
                     (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
                         principal: subject,
                         delegate: delegate.into(),

@@ -26,8 +26,7 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 | IntegrityAtom::AuthoredBy { .. }
                 | IntegrityAtom::ExternalIngest(_)
                 | IntegrityAtom::TransformedBy(_) => false,
-                // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
-                // RULING-PENDING(LABEL-112) Bound to one value, as authorship is.
+                // Bound to one value under §4.9.6, as authorship is.
                 IntegrityAtom::AuthoredFor { .. } => false,
                 // Environment provenance under §15.
                 IntegrityAtom::RuntimeImage { .. } => false,
