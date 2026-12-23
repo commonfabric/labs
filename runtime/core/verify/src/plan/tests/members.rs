@@ -241,12 +241,8 @@ fn a_case_matches_the_case_with_the_same_tag() {
         let element = union(plan, cases);
         array(plan, element)
     }
-    let null = |plan: &mut ExecutablePlan| {
-        let ty = FunctionType::Null;
-        add(plan, TypeDef::FunctionLocal { ty })
-    };
     let mut reader = fixture();
-    let nothing = null(&mut reader);
+    let nothing = add(&mut reader, TypeDef::Null);
     let title = named(&mut reader, &[("title", STRING)]);
     let count = named(&mut reader, &[("count", NUMBER)]);
     let texts = items(&mut reader, &[nothing, STRING]);
@@ -254,7 +250,7 @@ fn a_case_matches_the_case_with_the_same_tag() {
     let several = items(&mut reader, &[title, count]);
 
     let mut provider = fixture();
-    let nothing = null(&mut provider);
+    let nothing = add(&mut provider, TypeDef::Null);
     let title = named(&mut provider, &[("count", NUMBER), ("title", STRING)]);
     let count = named(&mut provider, &[("count", NUMBER)]);
     for (cases, [text, record]) in [
