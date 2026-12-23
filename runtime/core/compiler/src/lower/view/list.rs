@@ -1997,8 +1997,13 @@ impl<'a> Lower<'a, '_> {
                     .insert(self.influence(base, &name, e.span(), def.floor, true));
                 return self.members(pipe, &file, slot.input, interface, true);
             }
-            let TypeDef::Array { element } = self.plan.types[base.slots[&name].ty.0 as usize]
-            else {
+            // The view shows the list only where a guard found it.
+            let ty = base.slots[&name].ty;
+            let ty = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
                 return Err(self.plan_error(&file, site, "expected collection"));
             };
             let rel = &self.plan.relations[&slot.relation];

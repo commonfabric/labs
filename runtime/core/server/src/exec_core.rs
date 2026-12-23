@@ -58,12 +58,15 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // reference without its values.
         _display: bool,
     ) -> HostResult<
-        Option<(
-            commonfabric_core_store::instances::ExternalInstance,
-            ProviderExpiry,
-        )>,
+        Result<
+            (
+                commonfabric_core_store::instances::ExternalInstance,
+                ProviderExpiry,
+            ),
+            UnavailableReason,
+        >,
     > {
-        Ok(None)
+        Ok(Err(UnavailableReason::Refused))
     }
 }
 pub use links::{LinkResolver, LinkWindow};
@@ -2123,7 +2126,6 @@ impl BrowserBindings {
                 let mut policy = match policy {
                     Some(policy) => policy,
                     None if demand.projected_only && request.is_none() => {
-                        demand.begin();
                         // Even an empty image must resolve every declared policy.
                         // Reuse only the declarations already admitted for this
                         // subscription. Access facts and inputs stay empty.
@@ -2133,6 +2135,7 @@ impl BrowserBindings {
                             .ok_or("Missing previous policy")?;
                         let mut empty =
                             self.base_policy(instance, labels, peer.actor, delivery_time);
+                        demand.begin(empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
                         empty.policy_space = prior.policy_space;
