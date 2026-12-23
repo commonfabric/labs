@@ -1097,6 +1097,10 @@ async fn cross_origin(
     h.append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(origin) = listed {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("retry-after"),
+        );
     }
     response
 }
@@ -2115,8 +2119,9 @@ async fn fetch_file(
 }
 
 /// Reads the file at `at` in the page's `space`. The value can read other
-/// spaces. An attempt that lacks the turn of one of them tells which, and the
-/// next attempt takes that turn too.
+/// spaces. An attempt that lacks the turn of one of them names a space to take
+/// as well, and the next attempt does that. An attempt that names no further
+/// space ends the read.
 async fn read_file(
     state: &HttpState,
     space: [u8; 32],

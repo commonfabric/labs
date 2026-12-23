@@ -900,3 +900,39 @@ fn a_peer_request_inside_a_turn_panics() {
     drop(turn);
     assert_not_in_turn();
 }
+
+#[test]
+fn a_pass_knows_the_files_that_its_images_name() {
+    let file = BlobRef {
+        space: [3; 32],
+        hash: [4; 32],
+        size: 7,
+        media_type: "image/png".into(),
+        upload: None,
+    };
+    let picture = Stored::Blob(Box::new(file.clone()));
+    let mut image = profile("Ada", 1);
+    image.fields.get_mut("name").unwrap().value = Some(Stored::Array(vec![
+        None,
+        Some(Stored::Record(
+            [(0, Stored::Union(1, Some(picture.into())))].into(),
+        )),
+    ]));
+    let key = ImageKey {
+        space: ELSEWHERE,
+        instance: Id::from_bytes(INSTANCE),
+        viewer: PrincipalId([1; 32]),
+        authority: [2; 32],
+        reader: image.plan.verified().hash(),
+        interface: InterfaceId(0),
+    };
+    let mut pass = Pass::default();
+    assert!(!pass.names(&file));
+    pass.reads.insert(key, ready(image));
+    assert!(pass.names(&file));
+    let other = BlobRef {
+        hash: [5; 32],
+        ..file
+    };
+    assert!(!pass.names(&other));
+}

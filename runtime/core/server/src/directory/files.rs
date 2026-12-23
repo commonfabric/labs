@@ -3,6 +3,7 @@
 
 use super::{
     CreationPolicy, Peer, SpaceId,
+    application::exports::Isolated,
     create::{Live, Shared, Turn},
     views::Demand,
 };
@@ -310,53 +311,33 @@ impl Shared {
     /// which can belong to another space (EFFECT-59). `sources` are the turns
     /// that the caller holds besides `turn`.
     pub(crate) fn fetch(
-        self: &Arc<Self>,
+        &self,
         turn: &mut Turn,
         sources: BTreeMap<SpaceId, Turn>,
         peer: &Peer,
         at: &Location,
     ) -> Fetched {
-        /// Gives back the lent turns, also when the evaluation panics.
-        struct Lent<'a>(&'a mut Live);
-
-        impl Drop for Lent<'_> {
-            fn drop(&mut self) {
-                self.0.application.sources.get_mut().clear();
-            }
-        }
-
         #[cfg(any(test, debug_assertions))]
         let _turn = super::remote::Active::enter();
         let id = turn.id;
         if turn.slot.wake(self, id).is_err() {
-            return Fetched::Refused;
+            return Fetched::Unavailable;
         }
-        let Some(live) = turn.slot.live.as_mut() else {
+        let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
         };
-        *live.application.sources.get_mut() = sources;
-        let lent = Lent(live);
-        let live = &mut *lent.0;
-        let fetched = self.fetch_from(live, id, peer, at);
-        if let Err(error) = self.finish_sources(live) {
-            crate::auth::log_error("Cannot release a file's sources", error);
-            return Fetched::Refused;
-        }
-        fetched
+        let _isolated = Isolated::new(&live.application, &[]);
+        live.application.sources.replace(sources);
+        self.fetch_from(live, id, peer, at)
     }
 
-    fn fetch_from(
-        self: &Arc<Self>,
-        live: &mut Live,
-        id: SpaceId,
-        peer: &Peer,
-        at: &Location,
-    ) -> Fetched {
+    fn fetch_from(&self, live: &Live, id: SpaceId, peer: &Peer, at: &Location) -> Fetched {
         if !may_read(live, peer) {
             return Fetched::Refused;
         }
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
+        let worker = &live.application;
         let mut readable = BTreeSet::new();
         let mut missing = BTreeSet::new();
         for space in sent_from(live, peer, at) {
@@ -371,7 +352,7 @@ impl Shared {
             if self.fenced(space) {
                 return Fetched::Unavailable;
             }
-            let sources = live.application.sources.get_mut();
+            let mut sources = worker.sources.borrow_mut();
             if !sources.contains_key(&space) {
                 match self.available(space) {
                     Ok(turn) => sources.insert(space, turn),
@@ -395,25 +376,24 @@ impl Shared {
         if readable.is_empty() {
             return Fetched::Refused;
         }
-        let file = self.evaluate(live, id, peer, at);
-        // Only this request waits for these spaces. The page needs no refresh.
-        let busy = std::mem::take(live.application.busy_sources.get_mut());
-        let Some(file) = file else {
+        let Some(file) = self.evaluate(live, id, peer, at) else {
+            let busy = worker.busy_sources.take();
             return if !busy.is_empty() {
                 Fetched::Needs(busy)
-            } else if live.application.remote.get_mut().lacking {
+            } else if worker.remote.borrow().lacking {
                 Fetched::Unavailable
             } else {
                 Fetched::Refused
             };
         };
-        if !readable.contains(&file.space) {
+        if !readable.contains(&file.space) || worker.remote.borrow().names(&file) {
             return Fetched::Refused;
         }
         let bytes = if file.space == id {
             stored(live, &file)
         } else {
-            let Some(turn) = live.application.sources.get_mut().get(&file.space) else {
+            let sources = worker.sources.borrow();
+            let Some(turn) = sources.get(&file.space) else {
                 return Fetched::Unavailable;
             };
             turn.slot.live.as_ref().and_then(|live| stored(live, &file))

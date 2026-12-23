@@ -586,12 +586,12 @@ impl Projection {
 
 /// The turn of another space for one read. A turn that the evaluation was lent
 /// goes back to it, because a later read can need the same space.
-pub(super) struct Source<'a> {
+pub(super) struct SourceTurn<'a> {
     turn: Option<super::super::create::Turn>,
     lender: Option<&'a Worker>,
 }
 
-impl std::ops::Deref for Source<'_> {
+impl std::ops::Deref for SourceTurn<'_> {
     type Target = super::super::create::Turn;
 
     fn deref(&self) -> &Self::Target {
@@ -599,7 +599,7 @@ impl std::ops::Deref for Source<'_> {
     }
 }
 
-impl Drop for Source<'_> {
+impl Drop for SourceTurn<'_> {
     fn drop(&mut self) {
         if let Some(lender) = self.lender
             && let Some(turn) = self.turn.take()
@@ -610,15 +610,15 @@ impl Drop for Source<'_> {
 }
 
 impl Live {
-    // A cold miss may need installation metadata. The turn belongs to
-    // the lookup and drops before evaluating the consumer, even on refusal.
-    pub(super) fn source(&self, space: Space) -> Option<Source<'_>> {
+    // A cold miss may need installation metadata. The lookup gives the turn
+    // back before the consumer is evaluated, even on refusal.
+    pub(super) fn source(&self, space: Space) -> Option<SourceTurn<'_>> {
         let source = self.acquire_source(space)?;
         self.observe(space)?;
         Some(source)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<Source<'_>> {
+    fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -639,7 +639,7 @@ impl Live {
             },
         };
         turn.slot.wake(&directory, space).ok()?;
-        Some(Source {
+        Some(SourceTurn {
             turn: Some(turn),
             lender: reserved.then_some(worker),
         })
@@ -948,7 +948,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, address.space, interface, label),
+            (handle, interface, label),
             labels,
         )?;
         Some(ProviderExpiry(None))
@@ -2490,6 +2490,7 @@ async fn a_read_gives_back_the_turn_it_was_lent() {
         assert_eq!(live.source(provider).unwrap().id, provider);
         assert!(directory.shared.available(provider).is_err());
     }
+    live.application.sources.get_mut().clear();
 }
 
 #[cfg(test)]
@@ -4189,4 +4190,18 @@ export const App = pattern((s: PatternState<Counter>) => ({
         Some("entry#Button")
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn ordered_turns_give_up_on_a_later_space_that_stays_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = two_spaces(root.path());
+    let shared = &directory.shared;
+    let spaces = BTreeSet::from(spaces);
+    let held = shared.turn(*spaces.last().unwrap()).await.unwrap();
+    assert!(shared.ordered_turns(&spaces).await.is_none());
+    assert!(shared.available(*spaces.first().unwrap()).is_ok());
+    drop(held);
+    let turns = shared.ordered_turns(&spaces).await.unwrap();
+    assert!(turns.keys().eq(&spaces));
 }

@@ -555,9 +555,80 @@ const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{
 export const Shelf=pattern((s:PatternState<State>)=>({add:add(s), shared:s.books.map(b=>({file:b.cover.picture})), [UI]:<p>Shelf</p>}));
 "#;
 
+/// A cover that takes its picture from another cover.
+const ALBUM: &str = r#"
+import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Cover={ picture?:BlobRef };
+type State={ covers:Default<{cover:InstanceRef<Cover>}[],[]> };
+const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{s.covers.push({cover});});
+export const Album=pattern((s:PatternState<State>)=>({add:add(s), picture:s.covers.find(()=>true)?.cover.picture, shared:s.covers.map(c=>({file:c.cover.picture})), [UI]:<p>Album</p>}));
+"#;
+
+/// Calls the page's `add` with the root of `other`, which the socket's session
+/// must resolve first: it can name only an instance that the server showed it.
+async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let resolve = Resolve {
+        request_id: 5,
+        address: format!(
+            "cf://{}/{}/cfrow1:{}",
+            page.addr,
+            key(other.space).did(),
+            hex(&other.root)
+        ),
+    };
+    socket
+        .send(Message::Binary(resolve.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let resolved = loop {
+        let Message::Binary(reply) = socket.next().await.unwrap().unwrap() else {
+            continue;
+        };
+        if let Ok(message) = ResolvedMessage::decode(&reply) {
+            break message.result;
+        }
+    };
+    assert!(matches!(resolved, Resolved::Found { .. }), "{resolved:?}");
+    let instance = Argument::ExternalInstance {
+        space: installed::id(other.space),
+        instance: other.root,
+    };
+    let outcome = page.invoke(socket, "add", Some(instance)).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn t_effect_20_a_file_can_come_through_a_third_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cover, album) = (gesture::compile(COVER), gesture::compile(ALBUM));
+    seed(dir.path(), 8, &cover);
+    seed(dir.path(), 9, &album);
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(SHELF)).await;
+    site.view = site.shared;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let album = Page::new(dir.path(), site.addr, 9, &album);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut editor, ..) = album.connect(1).await;
+    add_link(&album, &mut editor, &cover).await;
+    let (mut owner, ..) = site.connect(1).await;
+    add_link(&site, &mut owner, &album).await;
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0].to_string();
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+    drop((author, editor, owner, viewer));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
-    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
     let dir = tempfile::tempdir().unwrap();
     let cover = gesture::compile(COVER);
     seed(dir.path(), 8, &cover);
@@ -572,31 +643,7 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     let (mut author, _) = add_picture(&cover, 1, "choose").await;
 
     let (mut owner, owner_token, _) = site.connect(1).await;
-    // A session can name an instance after the server has shown it to it.
-    let resolve = Resolve {
-        request_id: 5,
-        address: format!(
-            "cf://{}/{}/cfrow1:{}",
-            site.addr,
-            key(8).did(),
-            hex(&cover.root)
-        ),
-    };
-    owner
-        .send(Message::Binary(resolve.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let Message::Binary(reply) = owner.next().await.unwrap().unwrap() else {
-        panic!()
-    };
-    let resolved = ResolvedMessage::decode(&reply).unwrap().result;
-    assert!(matches!(resolved, Resolved::Found { .. }), "{resolved:?}");
-    let instance = Argument::ExternalInstance {
-        space: installed::id(8),
-        instance: cover.root,
-    };
-    let outcome = site.invoke(&mut owner, "add", Some(instance)).await;
-    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    add_link(&site, &mut owner, &cover).await;
 
     let (mut viewer, token, rows) = site.connect(3).await;
     let locations = site.locations(&rows);

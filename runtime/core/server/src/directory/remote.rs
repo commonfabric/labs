@@ -21,7 +21,10 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
-    events::PrincipalId, instances::ExternalInstance, log::RemoteBasisEntry, schema::Role,
+    events::PrincipalId,
+    instances::ExternalInstance,
+    log::RemoteBasisEntry,
+    schema::{BlobRef, Role, Value},
 };
 use commonfabric_core_verify::InstalledPlan;
 
@@ -104,6 +107,27 @@ pub struct ExportImage {
 }
 
 impl ExportImage {
+    /// Whether an export holds a reference to `file`.
+    fn names(&self, file: &BlobRef) -> bool {
+        let mut pending: Vec<_> = self
+            .fields
+            .values()
+            .filter_map(|field| field.value.as_ref())
+            .collect();
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Blob(held) if (held.space, held.hash) == (file.space, file.hash) => {
+                    return true;
+                }
+                Value::Record(fields) => pending.extend(fields.values()),
+                Value::Array(items) => pending.extend(items.iter().flatten()),
+                Value::Union(_, Some(value)) => pending.push(value),
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
         RemoteBasisEntry {
             space_id: space,
@@ -128,7 +152,7 @@ impl ExportImage {
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, space, interface, label): (Id, SpaceId, InterfaceId, &mut TimedLabel),
+        (handle, interface, label): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -163,8 +187,7 @@ impl ExportImage {
             |name, ty, labels| {
                 Ok((!self.pending.contains(name))
                     .then(|| self.fields.get(name)?.restore(&plan, ty, labels).ok())
-                    .flatten()
-                    .filter(|value| holds_files_of(value, &space)))
+                    .flatten())
             },
         )
         .ok()?;
@@ -176,13 +199,6 @@ impl ExportImage {
         }
         Some(())
     }
-}
-
-/// Whether every file in `value` belongs to `space`. The host of one space
-/// cannot name a file of another, which this server might then hand out.
-fn holds_files_of(value: &Datum, space: &SpaceId) -> bool {
-    !matches!(&*value.value, Value::Blob(file) if file.space != *space)
-        && value.children().all(|child| holds_files_of(child, space))
 }
 
 /// What a [`RemoteView`] knows about an image.
@@ -329,7 +345,7 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
-    /// Whether an image that can still arrive was lacking.
+    /// Whether an image was lacking that a later evaluation might get.
     pub lacking: bool,
 }
 
@@ -361,7 +377,8 @@ impl Pass {
                     return RemoteLookup::Pending;
                 }
             },
-            RemoteLookup::Refused | RemoteLookup::Unavailable => (),
+            RemoteLookup::Unavailable => self.lacking = true,
+            RemoteLookup::Refused => (),
         }
         found
     }
@@ -375,6 +392,14 @@ impl Pass {
         } else {
             self.missing.insert(key, stale);
         }
+    }
+
+    /// Whether an image that was read refers to `file`. Another server can
+    /// name any file, so such a reference gives no right to its bytes.
+    pub fn names(&self, file: &BlobRef) -> bool {
+        self.reads
+            .values()
+            .any(|found| matches!(found, RemoteLookup::Ready(image) if image.names(file)))
     }
 
     /// Whether the view now answers differently for an image of `space`.
