@@ -222,7 +222,7 @@ struct Body {
     follows: bool,
     /// Whether it takes a reference to an instance from such an export.
     borrows: bool,
-    /// Whether it can end with a fault that the source or a check states.
+    /// Whether it can end with a fault that the source states.
     throws: bool,
 }
 
@@ -504,21 +504,12 @@ type Sent = BTreeMap<FieldId, Origin>;
 /// A handler or a control that writes fields of the session.
 struct Writer {
     fields: BTreeSet<FieldUse>,
-    written: Written,
-    /// Whether it is a handler that calls an instance.
-    calls: bool,
-}
-
-/// What something in the plan writes into a field.
-#[derive(Default)]
-struct Written {
-    value: Contents,
-    /// What decides whether the value is written.
-    cause: Contents,
+    /// What it writes, and what decides whether it writes it.
+    contents: Contents,
 }
 
 /// A value in a handler.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Traced {
     /// The parameter of the handler that this is.
     parameter: Option<ParameterId>,
@@ -613,25 +604,15 @@ impl<'a> Analysis<'a> {
         // The session keeps what it copied from an instance after the view
         // names another one.
         let exporters = self.fixed(called, &lent);
-        let writers = self.writers();
-        let weights = writers.iter().map(
-            |Writer {
-                 fields, written, ..
-             }| {
-                let Written { value, cause } = written;
-                value.session.len() + cause.session.len() + fields.len() + 1
-            },
-        );
+        let writers = self.writers(called);
+        let weights = writers
+            .iter()
+            .map(|writer| writer.contents.session.len() + writer.fields.len() + 1);
         let weight = weights.sum();
         while self.steps.charge(weight)
             && let Some(writer) = writers.iter().find(|writer| {
-                let Written { value, cause } = &writer.written;
-                // A handler that calls the instance can check its exports
-                // first. What it writes then shows no more than that it ran.
-                let seen = if writer.calls { called } else { &exporters };
-                (value.holds_stored(&stored, &exporters, &exporters)
-                    || cause.holds_stored(&stored, &exporters, seen))
-                    && !writer.fields.is_subset(&stored)
+                let Writer { fields, contents } = writer;
+                contents.holds_stored(&stored, &exporters, &exporters) && !fields.is_subset(&stored)
             })
         {
             stored.extend(writer.fields.iter().cloned());
@@ -659,10 +640,10 @@ impl<'a> Analysis<'a> {
         relation.is_some_and(|relation| relation.scope == Scope::PerSession)
     }
 
-    /// Everything in the plan that writes a value into the session. A
-    /// reference is never such a value, so a field that holds one does not
-    /// count.
-    fn writers(&self) -> Vec<Writer> {
+    /// Everything in the plan that writes a value into the session, for a call
+    /// to the instance that the inputs in `called` name. A reference is never
+    /// such a value, so a field that holds one does not count.
+    fn writers(&self, called: &BTreeSet<InputId>) -> Vec<Writer> {
         let plan = self.plan;
         let mut writers = vec![];
         for (&id, def) in &plan.handlers {
@@ -682,35 +663,23 @@ impl<'a> Analysis<'a> {
             values.for_each(|origin| event.add(&origin.all()));
             let mut used = self.reads(def);
             used.add(&event);
-            let (mut stores, called) = if self.internal(id) {
+            let mut stores = BTreeMap::new();
+            if self.internal(id) {
                 used.stored = true;
-                Default::default()
             } else {
-                self.stores(def, &event, &used)
-            };
+                stores = self.stores(def, &event, &used, called);
+            }
             fields.retain(|field| {
-                let Some(mut written) = stores.remove(field) else {
+                let Some(contents) = stores.remove(field) else {
                     return true;
                 };
-                // The call itself shows which instance the handler named.
-                written
-                    .cause
-                    .references
-                    .retain(|input| !called.contains(input));
-                writers.push(Writer {
-                    fields: [field.clone()].into(),
-                    written,
-                    calls: !called.is_empty(),
-                });
+                let fields = [field.clone()].into();
+                writers.push(Writer { fields, contents });
                 false
             });
             writers.push(Writer {
                 fields,
-                written: Written {
-                    value: used,
-                    ..Written::default()
-                },
-                calls: false,
+                contents: used,
             });
         }
         self.bindings(&mut |template, node, event, binding| {
@@ -726,15 +695,11 @@ impl<'a> Analysis<'a> {
                 Some(_) => return,
                 None => self.session_fields(|_, _| true),
             };
-            let mut written = Written::default();
+            let mut contents = Contents::default();
             for origin in self.arguments(template, node, event, binding).values() {
-                written.value.add(&origin.all());
+                contents.add(&origin.all());
             }
-            writers.push(Writer {
-                fields,
-                written,
-                calls: false,
-            });
+            writers.push(Writer { fields, contents });
         });
         writers
     }
@@ -751,16 +716,19 @@ impl<'a> Analysis<'a> {
         Some(fields)
     }
 
-    /// What a handler writes into the fields behind its parameters, without
-    /// those that it can also write in another way, and the inputs that name
-    /// the instances it calls. `event` is what its event can hold, and `used`
-    /// is everything that it reads or receives.
+    /// What a handler writes into the fields behind its parameters and what
+    /// decides whether it writes it, without the fields that it can also write
+    /// in another way. `event` is what its event can hold, and `used` is
+    /// everything that it reads or receives. A call to an instance already
+    /// shows what decided the call, so this leaves out which instance that is,
+    /// and what the call's target exports if `called` names it.
     fn stores(
         &self,
         def: &HandlerDef,
         event: &Contents,
         used: &Contents,
-    ) -> (BTreeMap<FieldUse, Written>, BTreeSet<InputId>) {
+        called: &BTreeSet<InputId>,
+    ) -> BTreeMap<FieldUse, Contents> {
         let functions = &self.plan.functions;
         let pure = |id: &FunctionId| {
             let function = functions.get(id.0 as usize);
@@ -768,7 +736,7 @@ impl<'a> Analysis<'a> {
         };
         let function = functions.get(def.function.0 as usize);
         let Some(function) = function.filter(|function| function.calls.iter().all(pure)) else {
-            return Default::default();
+            return BTreeMap::new();
         };
         let parameters = (0..function.body.parameters.len() as u32).map(|id| {
             let parameter = ParameterId(id);
@@ -782,16 +750,18 @@ impl<'a> Analysis<'a> {
             analysis: self,
             def,
             used,
-            changes: self.function(def.function).changes,
-            stores: BTreeMap::new(),
-            called: BTreeSet::new(),
+            conditions: vec![],
+            frames: vec![],
+            writes: vec![],
+            calls: vec![],
             others: BTreeSet::new(),
-            ends: Contents::default(),
-            branched: Contents::default(),
+            faults: BTreeSet::new(),
         };
-        let body = walk.block(&function.body, parameters.collect(), &Contents::default());
+        walk.frames.push(Frame::default());
+        let parameters = parameters.collect();
+        let body = walk.block(&function.body, parameters, &Causes::new(), &[]);
         if body.is_none() {
-            return Default::default();
+            return BTreeMap::new();
         }
         let mut in_rows = BTreeSet::new();
         function.body.contains_op(|operation| {
@@ -800,18 +770,14 @@ impl<'a> Analysis<'a> {
             }
             false
         });
-        let Walk {
-            mut stores,
-            called,
-            others,
-            ends,
-            ..
-        } = walk;
-        stores.retain(|field, _| !others.contains(field) && !in_rows.contains(&field.field));
-        for written in stores.values_mut() {
-            written.cause.add(&ends);
+        let mut stores = BTreeMap::<_, Contents>::new();
+        for write in &walk.writes {
+            if !walk.others.contains(&write.field) && !in_rows.contains(&write.field.field) {
+                let stored = stores.entry(write.field.clone()).or_default();
+                stored.add(&walk.contents(write, called));
+            }
         }
-        (stores, called)
+        stores
     }
 
     /// The inputs among `named` that nothing in the plan can point at another
@@ -1774,7 +1740,7 @@ impl<'a> Analysis<'a> {
         let mut seen = called;
         loop {
             while let Some(block) = blocks.pop() {
-                body.throws |= matches!(block.exit, Exit::Fault { .. } | Exit::InvalidValue);
+                body.throws |= matches!(block.exit, Exit::Fault { .. });
                 for instruction in &block.instructions {
                     let operation = &instruction.operation;
                     let borrows = self.borrows(instruction);
@@ -1804,122 +1770,351 @@ impl<'a> Analysis<'a> {
     }
 }
 
+/// Positions in [`Walk::conditions`], each with the block of the operation that
+/// the condition chose. This is `OPEN` where more than one can go on.
+type Causes = BTreeMap<usize, u32>;
+
+const OPEN: u32 = u32::MAX;
+
 /// Follows what a handler writes into the fields behind its parameters.
 struct Walk<'a, 'b> {
     analysis: &'b Analysis<'a>,
     def: &'b HandlerDef,
     /// Everything that the handler reads or receives.
     used: &'b Contents,
-    /// Whether the handler changes a collection in place.
-    changes: bool,
-    stores: BTreeMap<FieldUse, Written>,
-    /// The inputs that name the instances that the handler calls.
-    called: BTreeSet<InputId>,
+    /// What each condition in the handler is made from.
+    conditions: Vec<Contents>,
+    /// The operations around the current block, below the handler itself.
+    frames: Vec<Frame>,
+    writes: Vec<Write>,
+    /// All calls of the handler, in any of its blocks.
+    calls: Vec<Sending>,
     /// The fields that something else than a `FieldSet` can write.
     others: BTreeSet<FieldUse>,
-    /// What decides whether the handler reaches its end.
-    ends: Contents,
-    /// What a branch out of a block can carry.
-    branched: Contents,
+    /// The conditions that decide whether the handler ends with a fault.
+    faults: BTreeSet<usize>,
+}
+
+/// An operation with blocks.
+#[derive(Default)]
+struct Frame {
+    /// Its own condition, which is the first one inside it.
+    first: usize,
+    /// What its result is made from.
+    result: Contents,
+    /// The block of the operation that is being followed.
+    block: u32,
+    /// The blocks after which the next instruction can run.
+    open: BTreeSet<u32>,
+    /// The instances that the handler has called whenever that one runs.
+    called: Option<BTreeSet<InputId>>,
+    /// What decides whether the rest of its current block is skipped.
+    skipped: Causes,
+    /// The values that the next turn of a loop receives.
+    turn: Option<Vec<Traced>>,
+    /// Whether the next turn can differ from those that were followed.
+    grew: bool,
+}
+
+/// What an instruction leaves behind.
+#[derive(Default)]
+struct Outcome {
+    /// What its result is made from.
+    contents: Contents,
+    /// The instances that it has called if the next instruction runs.
+    called: BTreeSet<InputId>,
+}
+
+impl From<Contents> for Outcome {
+    fn from(contents: Contents) -> Self {
+        Self {
+            contents,
+            ..Self::default()
+        }
+    }
+}
+
+impl Frame {
+    fn outcome(self) -> Outcome {
+        Outcome {
+            contents: self.result,
+            called: self.called.unwrap_or_default(),
+        }
+    }
+}
+
+struct Write {
+    field: FieldUse,
+    value: Contents,
+    /// Whether the value is or holds a collection.
+    collects: bool,
+    /// What decides whether it is reached.
+    causes: Causes,
+    /// The calls that run if it does.
+    calls: Vec<Sending>,
+}
+
+/// A call that a handler makes to the instance that an input names.
+#[derive(Clone)]
+struct Sending {
+    instance: InputId,
+    /// What decides whether it is reached.
+    causes: Causes,
 }
 
 impl Walk<'_, '_> {
-    /// Returns what the value that `block` yields is made from. `cause` is what
-    /// decides whether the block runs. The result is `None` if the handler has
-    /// a form that is not followed.
+    /// What the field shows after a write. `called` is as in
+    /// [`Analysis::stores`].
+    fn contents(&self, write: &Write, called: &BTreeSet<InputId>) -> Contents {
+        let mut contents = write.value.clone();
+        let mut add = |condition: &usize, shown: &dyn Fn(&Sending) -> bool| {
+            let mut condition = self.conditions[*condition].clone();
+            for call in write.calls.iter().filter(|call| shown(call)) {
+                condition.references.remove(&call.instance);
+                if called.contains(&call.instance) {
+                    condition.exports.remove(&call.instance);
+                }
+            }
+            contents.add(&condition);
+        };
+        for cause in write.causes.keys() {
+            // If the handler calls the instance either way, the call does not
+            // show how the condition turned out.
+            add(cause, &|call| {
+                let chosen = |other: &Sending| other.causes.get(cause).copied();
+                let mut others = self.calls.iter();
+                chosen(call).is_some()
+                    && others.all(|other| {
+                        other.instance != call.instance
+                            || chosen(other).is_none_or(|block| Some(block) == chosen(call))
+                    })
+            });
+        }
+        // A fault undoes the write and the call.
+        self.faults.iter().for_each(|fault| add(fault, &|_| true));
+        contents
+    }
+
+    /// Follows a block of the last frame. `causes` decide whether it runs, and
+    /// `calls` come before it. The result is `None` if the handler has a form
+    /// that is not followed.
     fn block(
         &mut self,
         block: &Block,
         mut values: Vec<Traced>,
-        cause: &Contents,
-    ) -> Option<Contents> {
+        causes: &Causes,
+        calls: &[Sending],
+    ) -> Option<()> {
         let analysis = self.analysis;
         let mut types = block.parameters.clone();
+        let mut causes = causes.clone();
+        let mut calls = calls.to_vec();
+        // The writes after which nothing has skipped the rest of the block.
+        let mut reached = self.writes.len();
+        self.frames.last_mut()?.skipped.clear();
         for instruction in &block.instructions {
-            if !analysis.steps.charge(values.len() + 1) {
+            let operation = &instruction.operation;
+            if !analysis.steps.charge(values.len() + causes.len() + 1) {
                 return None;
             }
-            let contents = self.instruction(instruction, &values, &types, cause)?;
+            let outcome = self.instruction(instruction, &values, &types, &causes, &calls)?;
+            for (&condition, &block) in &self.frames.last()?.skipped {
+                causes.entry(condition).or_insert_with(|| {
+                    reached = self.writes.len();
+                    block
+                });
+            }
+            for instance in outcome.called {
+                if calls.iter().any(|call| call.instance == instance) {
+                    continue;
+                }
+                let causes = causes.clone();
+                let call = Sending { instance, causes };
+                let writes = &mut self.writes[reached..];
+                writes
+                    .iter_mut()
+                    .for_each(|write| write.calls.push(call.clone()));
+                self.calls.push(call.clone());
+                calls.push(call);
+            }
             // Several values can name the collection that changes.
-            if analysis.body(&instruction.operation).changes {
+            if analysis.body(operation).changes {
                 for (value, ty) in values.iter_mut().zip(&types) {
                     if analysis.collects(*ty) {
                         value.contents.add(self.used);
                     }
                 }
+                let writes = self.writes.iter_mut().filter(|write| write.collects);
+                writes.for_each(|write| write.value.add(self.used));
             }
             if let Some(ty) = instruction.result {
                 types.push(ty);
                 values.push(Traced {
                     parameter: None,
-                    contents,
+                    contents: outcome.contents,
                 });
             }
         }
-        let value = |id: &ValueId| self.value(&values, id).contents;
+        let carried = |walk: &Self, ids: &[ValueId]| -> Vec<_> {
+            ids.iter().map(|id| walk.value(&values, id)).collect()
+        };
         match &block.exit {
-            Exit::Yield { value: result } => {
-                return Some(result.as_ref().map(value).unwrap_or_default());
+            Exit::Yield { value } => {
+                let last = self.frames.len() - 1;
+                self.leave(last, &causes);
+                self.go_on(last, &calls);
+                for value in carried(self, value.as_slice()) {
+                    self.frames[last].result.add(&value.contents);
+                }
+                Some(())
             }
             Exit::Branch { target } => {
-                let carried: Vec<_> = target.arguments.iter().map(value).collect();
-                carried
-                    .iter()
-                    .for_each(|contents| self.branched.add(contents));
-                self.branched.add(cause);
+                let carried = carried(self, &target.arguments);
+                self.branch(target, carried, &causes, &calls)
             }
             Exit::BranchIf { condition, yes, no } => {
-                let arguments = yes.arguments.iter().chain(&no.arguments);
-                let carried: Vec<_> = arguments.map(value).collect();
-                let condition = value(condition);
-                carried
-                    .iter()
-                    .for_each(|contents| self.branched.add(contents));
-                self.branched.add(&condition);
-                self.branched.add(cause);
-                self.ends.add(&condition);
+                let condition = self.value(&values, condition).contents;
+                causes.insert(self.condition(condition), OPEN);
+                for target in [yes, no] {
+                    let carried = carried(self, &target.arguments);
+                    self.branch(target, carried, &causes, &calls)?;
+                }
+                Some(())
             }
-            Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue => {}
+            Exit::Return { .. } => {
+                self.leave(0, &causes);
+                Some(())
+            }
+            Exit::Fault { .. } => {
+                self.faults.extend(causes.keys());
+                Some(())
+            }
+            // The compiler ends a block so only where the types exclude it. The
+            // runtime's own labels do count it.
+            Exit::InvalidValue => Some(()),
         }
-        self.ends.add(cause);
-        Some(Contents::default())
     }
 
-    /// Returns what the result of an instruction is made from.
+    /// Follows the end of a block that goes on at another operation.
+    fn branch(
+        &mut self,
+        branch: &Branch,
+        carried: Vec<Traced>,
+        causes: &Causes,
+        calls: &[Sending],
+    ) -> Option<()> {
+        let target = self.frames.len().checked_sub(1 + branch.depth as usize)?;
+        self.leave(target, causes);
+        let first = self.frames[target].first;
+        let mut chosen = Contents::default();
+        for (&cause, _) in causes.range(first..) {
+            chosen.add(&self.conditions[cause]);
+        }
+        if branch.kind == BranchKind::Leave {
+            self.go_on(target, calls);
+        }
+        let frame = &mut self.frames[target];
+        match branch.kind {
+            BranchKind::Leave => {
+                carried
+                    .iter()
+                    .for_each(|value| frame.result.add(&value.contents));
+                frame.result.add(&chosen);
+            }
+            BranchKind::Continue => {
+                let turn = frame.turn.as_mut()?;
+                if turn.len() != carried.len() {
+                    return None;
+                }
+                for (next, value) in turn.iter_mut().zip(carried) {
+                    let before = next.clone();
+                    if value.parameter.is_none() || value.parameter != next.parameter {
+                        next.parameter = None;
+                        next.contents.add(&chosen);
+                    }
+                    next.contents.add(&value.contents);
+                    frame.grew |= *next != before;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Notes that the instruction after the operation in the frame `target` can
+    /// run after `calls`.
+    fn go_on(&mut self, target: usize, calls: &[Sending]) {
+        let frame = &mut self.frames[target];
+        frame.open.insert(frame.block);
+        let mut called: BTreeSet<_> = calls.iter().map(|call| call.instance).collect();
+        if let Some(before) = &frame.called {
+            called.retain(|instance| before.contains(instance));
+        }
+        frame.called = Some(called);
+    }
+
+    /// Notes that `causes` decide whether the current block goes on at the
+    /// operation in the frame `target` or outside of it.
+    fn leave(&mut self, target: usize, causes: &Causes) {
+        let last = self.frames.len() - 1;
+        for frame in &mut self.frames[target..last] {
+            frame
+                .skipped
+                .extend(causes.keys().map(|&cause| (cause, OPEN)));
+        }
+        // They also decide whether a loop takes another turn.
+        for frame in &mut self.frames[target..] {
+            if frame.turn.is_some() {
+                let mut contents = self.conditions[frame.first].clone();
+                for (&cause, _) in causes.range(frame.first + 1..) {
+                    contents.add(&self.conditions[cause]);
+                }
+                frame.grew |= contents != self.conditions[frame.first];
+                self.conditions[frame.first] = contents;
+            }
+        }
+    }
+
+    fn condition(&mut self, contents: Contents) -> usize {
+        self.conditions.push(contents);
+        self.conditions.len() - 1
+    }
+
     fn instruction(
         &mut self,
         instruction: &Instruction,
         values: &[Traced],
         types: &[TypeId],
-        cause: &Contents,
-    ) -> Option<Contents> {
+        causes: &Causes,
+        calls: &[Sending],
+    ) -> Option<Outcome> {
         let analysis = self.analysis;
         let operation = &instruction.operation;
         let value = |walk: &Self, id: &ValueId| walk.value(values, id);
         match operation {
-            Operation::FieldGet { reference } => return Some(value(self, reference).contents),
+            Operation::FieldGet { reference } => {
+                return Some(value(self, reference).contents.into());
+            }
             Operation::FieldSet {
                 reference,
                 value: id,
             } => {
-                let place = self.place(value(self, reference).parameter?)?;
-                let mut stored = value(self, id).contents;
-                // The handler can still put something into it.
+                let field = self.place(value(self, reference).parameter?)?;
                 let ty = types.get(id.0 as usize);
-                if self.changes && ty.is_none_or(|&ty| analysis.collects(ty)) {
-                    stored.add(self.used);
-                }
-                let written = self.stores.entry(place).or_default();
-                written.value.add(&stored);
-                written.cause.add(cause);
-                return Some(Contents::default());
+                self.writes.push(Write {
+                    field,
+                    value: value(self, id).contents,
+                    collects: ty.is_none_or(|&ty| analysis.collects(ty)),
+                    causes: causes.clone(),
+                    calls: calls.to_vec(),
+                });
+                return Some(Outcome::default());
             }
             Operation::Block { arm } => {
-                return self.arms([&**arm], values, Contents::default(), cause);
+                return self.arms([&**arm], values, Contents::default(), causes, calls);
             }
             Operation::If { condition, yes, no } => {
                 let condition = value(self, condition).contents;
-                return self.arms([&**yes, &**no], values, condition, cause);
+                return self.arms([&**yes, &**no], values, condition, causes, calls);
             }
             Operation::Switch {
                 value: id,
@@ -1928,7 +2123,11 @@ impl Walk<'_, '_> {
             } => {
                 let chosen = value(self, id).contents;
                 let arms = arms.values().chain(default.as_deref());
-                return self.arms(arms, values, chosen, cause);
+                return self.arms(arms, values, chosen, causes, calls);
+            }
+            Operation::Loop { initial, body } => {
+                let turn = initial.iter().map(|id| value(self, id)).collect();
+                return self.turns(body, turn, causes, calls);
             }
             _ => {}
         }
@@ -1944,9 +2143,6 @@ impl Walk<'_, '_> {
             .filter_map(|id| self.place(id))
             .collect();
         self.others.extend(places);
-        if let Operation::SendMember { member, .. } = operation {
-            self.called.extend(value(self, member).contents.references);
-        }
         // A local value can come from any instruction before.
         let local = matches!(operation, Operation::LocalGet { .. });
         let body = analysis.body(operation);
@@ -1955,11 +2151,16 @@ impl Walk<'_, '_> {
         } else {
             self.used.clone()
         };
-        if operation.may_leave_block() || body.throws {
-            self.ends.add(cause);
-            self.ends.add(&contents);
+        if body.throws {
+            self.faults.extend(causes.keys());
+            let fault = self.condition(contents.clone());
+            self.faults.insert(fault);
         }
-        Some(contents)
+        let mut called = BTreeSet::new();
+        if let Operation::SendMember { member, .. } = operation {
+            called = value(self, member).contents.only_reference();
+        }
+        Some(Outcome { contents, called })
     }
 
     /// Follows the blocks of an operation, one of which runs. `chosen` is what
@@ -1969,18 +2170,57 @@ impl Walk<'_, '_> {
         arms: impl IntoIterator<Item = &'p Arm>,
         values: &[Traced],
         chosen: Contents,
-        cause: &Contents,
-    ) -> Option<Contents> {
-        let mut cause = cause.clone();
-        cause.add(&chosen);
-        let mut result = chosen;
-        for arm in arms {
+        causes: &Causes,
+        calls: &[Sending],
+    ) -> Option<Outcome> {
+        let first = self.condition(chosen.clone());
+        self.frames.push(Frame {
+            first,
+            result: chosen,
+            ..Frame::default()
+        });
+        let mut causes = causes.clone();
+        for (block, arm) in (0..).zip(arms) {
+            self.frames.last_mut()?.block = block;
+            causes.insert(first, block);
             let arguments = arm.arguments.iter().map(|id| self.value(values, id));
-            let yielded = self.block(&arm.body, arguments.collect(), &cause)?;
-            result.add(&yielded);
+            self.block(&arm.body, arguments.collect(), &causes, calls)?;
         }
-        result.add(&self.branched);
-        Some(result)
+        let frame = self.frames.pop()?;
+        // Going on then shows which block ran.
+        if let (1, Some(&block)) = (frame.open.len(), frame.open.first())
+            && let Some(skipped) = self.frames.last_mut()?.skipped.get_mut(&first)
+        {
+            *skipped = block;
+        }
+        Some(frame.outcome())
+    }
+
+    /// Follows a loop until another turn adds nothing.
+    fn turns(
+        &mut self,
+        body: &Block,
+        turn: Vec<Traced>,
+        causes: &Causes,
+        calls: &[Sending],
+    ) -> Option<Outcome> {
+        let first = self.condition(Contents::default());
+        let mut causes = causes.clone();
+        causes.insert(first, 0);
+        self.frames.push(Frame {
+            first,
+            turn: Some(turn),
+            ..Frame::default()
+        });
+        loop {
+            let frame = self.frames.last_mut()?;
+            frame.grew = false;
+            let turn = frame.turn.clone()?;
+            self.block(body, turn, &causes, calls)?;
+            if !self.frames.last()?.grew {
+                return Some(self.frames.pop()?.outcome());
+            }
+        }
     }
 
     fn value(&self, values: &[Traced], id: &ValueId) -> Traced {

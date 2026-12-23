@@ -577,6 +577,23 @@ fn a_draft_can_hold_a_constant_that_an_export_chose() {
             r#"for (const i of s.items) { if (i>9) s.draft="open"; }"#,
             true,
         ),
+        (
+            r#"for (const i of s.items) { if (i>9) s.tab="open"; } s.draft="open";"#,
+            false,
+        ),
+        (
+            r#"for (const mark of s.marks) if (mark==="") return; s.draft="open";"#,
+            false,
+        ),
+        (
+            r#"s.draft="open"; if (s.saved>9) return; s.tab="open";"#,
+            false,
+        ),
+        // Only the second turn of the loop adds stored data.
+        (
+            r#"const n=[1,2].reduce((sum,i)=>sum+i*s.saved,0); s.draft=`${n}`;"#,
+            true,
+        ),
         (r#"if (s.draft==="") s.draft="open";"#, false),
     ] {
         assert_eq!(press(body, "1"), stored, "{body}");
@@ -612,6 +629,112 @@ fn a_draft_can_tell_which_case_an_event_had() {
     }
 }
 
+/// Whether a handler ran a call is no news to the instance that it called.
+#[test]
+fn a_draft_can_show_that_the_handler_made_a_call() {
+    let needs = r#"const {board}=s; if (board===undefined) throw new Error("Not connected.");"#;
+    let post = r#"board.post({text:s.draft}); s.draft="";"#;
+    let markup = format!("{DRAFT}<button onClick={{()=>connect(s)({{to:main}})}}>Switch</button>");
+    for (body, stored) in [
+        (format!("{needs} if (board.n>9) return; {post}"), false),
+        (
+            r#"if (s.board!==undefined) s.board.post({text:s.draft}); s.draft="";"#.into(),
+            false,
+        ),
+        (
+            format!(r#"{needs} const text=s.draft; s.draft=""; board.post({{text}});"#),
+            false,
+        ),
+        (
+            format!(r#"{needs} if (s.marks.some(m=>m==="")) return; {post}"#),
+            false,
+        ),
+        (
+            format!("{needs} {post} if (s.saved>9) return; s.marks=[];"),
+            false,
+        ),
+        // Each way through the handler makes a call.
+        (
+            format!(
+                r#"{needs} if (s.draft==="") board.add({{by:1}}); else board.post({{text:s.draft}});
+                s.draft="";"#
+            ),
+            false,
+        ),
+        (
+            format!(
+                r#"const {{board}}=s; if (board===undefined) return;
+                if (s.draft==="") {{ board.add({{by:1}}); return; }} {post}"#
+            ),
+            false,
+        ),
+        (
+            format!(
+                r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; return; }}
+                board.post({{text:"x"}}); s.draft="open";"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }}
+                else board.post({{text:"x"}});"#
+            ),
+            true,
+        ),
+        // The exports decide more than whether the handler makes the call.
+        (
+            format!(
+                r#"{needs} if (board.n>9) s.draft="full"; else s.draft="open";
+                board.post({{text:"x"}});"#
+            ),
+            true,
+        ),
+        (
+            format!(r#"{needs} if (board.n>9) s.draft="full"; board.post({{text:"x"}});"#),
+            true,
+        ),
+        (
+            format!(r#"{needs} board.post({{text:s.draft}}); if (board.n>9) return; s.draft="";"#),
+            true,
+        ),
+        // Nothing is called when the draft gets this text.
+        (
+            format!(
+                r#"const {{board}}=s; if (board===undefined) {{ s.draft="none"; return; }} {post}"#
+            ),
+            true,
+        ),
+        (format!("{needs} if (s.saved>9) return; {post}"), true),
+    ] {
+        let send = format!("const send = handler<void,State>((_,s)=>{{{body}}});");
+        let handlers = format!("{EDIT}{send}{CONNECT}");
+        assert_eq!(draft(&handlers, &markup), stored, "{body}");
+    }
+}
+
+/// A call to one instance says nothing about the exports of another one.
+#[test]
+fn a_draft_can_tell_what_decided_the_call_of_another_instance() {
+    let send = r#"const send = handler<void,State>((_,s)=>{
+        s.main.post({text:s.draft}); s.draft="";
+    });
+    const pick = handler<{to:Board},State>(({to},s)=>{s.main=to;});"#;
+    let tag = r#"const tag = handler<void,State>((_,s)=>{
+        if (s.other===undefined) throw new Error("Not connected.");
+        if (s.main.n>9) return;
+        s.other.post({text:"x"}); s.draft="full";
+    });"#;
+    let markup = format!(
+        "{DRAFT}<button onClick={{tag(s)}}>Tag</button>
+        {{other!==undefined && <button onClick={{()=>pick(s)({{to:other}})}}>Pick</button>}}"
+    );
+    let view = View::new(&format!("{EDIT}{send}{tag}"), &markup);
+    let send = HandlerId(view.lock.handlers.active["entry#send"]);
+    let page = page(&view.plan, &view.inputs, send);
+    assert!(page.session.contains(&view.field("draft")));
+}
+
 /// Which instance a view named before is data of its space.
 #[test]
 fn a_draft_can_tell_whether_the_view_named_an_instance_before() {
@@ -640,6 +763,7 @@ fn a_handler_that_clears_drafts_puts_nothing_into_them() {
         // The argument and another field do not decide what a draft gets.
         format!("{throws} s.board.post({{text:`${{s.draft}}${{s.saved}}`}}); {clear}"),
         format!("{throws} s.board.post({{text:s.draft}}); {clear} s.tab=s.tab+\"1\";"),
+        format!(r#"{throws} s.board.post({{text:s.marks.map(m=>m.trim()).join(" ")}}); {clear}"#),
     ] {
         let send = format!("const send = handler<void,State>((_,s)=>{{{body}}});");
         let markup =

@@ -362,14 +362,14 @@ impl Spaces {
 
     async fn board_shows(&mut self, view: &str, value: Value) {
         let view = export(&self.board_shape, view).id;
-        let shown = rows(&mut self.owner, self.board, view, None).await;
+        let shown = read_rows(&mut self.owner, self.board, view).await;
         assert_value(&shown, value);
     }
 
     /// Checks the field of the board that only person 2 can read.
     async fn kept(&mut self, value: f64) {
         let view = export(&self.board_shape, "kept").id;
-        let shown = rows(&mut self.tab, self.board, view, None).await;
+        let shown = read_rows(&mut self.tab, self.board, view).await;
         assert_value(&shown, Value::Number(value.to_bits()));
     }
 
@@ -429,6 +429,22 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
         let outcome = reply.kind.clone();
         let Outcome::Busy { retry_after_ms } = outcome else {
             return (frame, outcome);
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    }
+}
+
+/// Reads a view once. A call or a rule can hold the space for a moment, and the
+/// server then says when to ask again.
+async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
+    loop {
+        let reason = match read(socket, instance, view, vec![], None).await {
+            ServerMessage::First(first) => return first.rows,
+            ServerMessage::Refusal(refusal) => refusal.reason,
+            other => panic!("{other:?}"),
+        };
+        let Refusal::Busy { retry_after_ms } = reason else {
+            panic!("{reason:?}")
         };
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
@@ -1221,7 +1237,7 @@ export const Watcher = pattern((s:PatternState<State>)=>{
         // Only the number of runs shows that a call caused none.
         while count != 2.0
             && !contains_value(
-                &rows(&mut spaces.owner, watcher, seen, None).await,
+                &read_rows(&mut spaces.owner, watcher, seen).await,
                 Value::Number(count.to_bits()),
             )
         {
@@ -1289,7 +1305,7 @@ export const View = pattern((s:PatternState<State>)=>({
     let called = reply(&mut device, event).await;
     assert_eq!(refused(&called), None, "{called:?}");
     let all = Value::Number(70.0_f64.to_bits());
-    while !contains_value(&rows(&mut spaces.owner, board, n, None).await, all.clone()) {
+    while !contains_value(&read_rows(&mut spaces.owner, board, n).await, all.clone()) {
         receive(&mut reader).await;
     }
     spaces.stop().await;
@@ -1359,7 +1375,7 @@ async fn a_handler_cannot_yet_combine_a_call_with_other_changes() {
     }
     spaces.count(0.0).await;
     let saved = export(&spaces.view_shape, "saved").id;
-    let shown = rows(&mut spaces.owner, spaces.view, saved, None).await;
+    let shown = read_rows(&mut spaces.owner, spaces.view, saved).await;
     assert_value(&shown, Value::Number(5f64.to_bits()));
     spaces.stop().await;
 }

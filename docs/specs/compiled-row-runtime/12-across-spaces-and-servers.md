@@ -363,9 +363,9 @@ over authenticated peer connections as follows:
   except while a space that failed is opened again.
 - **XSPACE-68.** Labels go with a call, and the rules of one space apply to
   them in the other.
-  1. Data of the calling space goes with its label. Data that has none gets
-     the label of its space (SPACE-10). The label of a session's own input is
-     the one that its event gives it. The event of a page holds values without
+  1. Data of the calling space goes with its label. Data that has none gets the
+     label of its space (SPACE-10). The label of a session's own input is the
+     one that its event gives it. The event of a page holds values without
      their origin, so the server reads the origin from the verified plan. A
      value that a control, or a field of the session, can take from stored data
      has the label of the calling space. So has one that it can take from
@@ -375,10 +375,13 @@ over authenticated peer connections as follows:
      so the plan's answer covers all controls that send to the handler. A
      constant has no label, also if stored data decides which control the page
      shows. A constant that a handler stores in the session can have one,
-     because it tells what decided that the handler stores it. A session can
-     keep what it copied from an instance after the view names another one. So
-     such a copy counts as stored data if a handler of the view, or an
-     instance around it, can change which instance that is.
+     because it tells what decided that the handler stores it. Where this also
+     decided whether the handler made a call, the call has already shown it to
+     the called instance. So neither which instance that is nor what it exports
+     adds a label then. A session can keep what it copied from an instance
+     after the view names another one. So such a copy counts as stored data if
+     a handler of the view, or an instance around it, can change which instance
+     that is.
 
      The label that a stored value or an export declares does not reach the
      event of a page that shows it. That is so for every event of a page, and
@@ -413,19 +416,19 @@ over authenticated peer connections as follows:
   that arrives after the window, or after the called space was deleted, is
   refused as `expired`. The class then says that the outcome is not known,
   because an earlier delivery can have run.
-- **XSPACE-70.** The called space checks a delegated or narrowed session as
-  it checks one that calls the verb directly: which spaces, role and verbs its
+- **XSPACE-70.** The called space checks a delegated or narrowed session as it
+  checks one that calls the verb directly: which spaces, role and verbs its
   grant covers, and whether the grant still holds. The runtime does not store
   the grant. If the session ends, the server restarts, or the calling space is
   opened again after a failure, before the call runs, the call is refused as
   `unavailable`. A rule in another space that runs because of what the call
   changed has the limits of the same session (VIEW-90). As after a direct call,
-  such a rule runs only while that session is open if the session has a
-  delegation chain, or if the rule reads the exports of another instance. The
-  runtime does not support these rules without the session yet. A session that
-  has all of the person's access adds no limit to a call. The call then
-  depends on the person's access when it runs, and not on that session or its
-  key.
+  such a rule runs only while that session is open if the rule reads the
+  exports of another instance, or if the session has a delegation chain and was
+  still open when the call ran. The runtime does not support these rules
+  without the session yet. A session that has all of the person's access adds
+  no limit to a call. The call then depends on the person's access when it
+  runs, and not on that session or its key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed

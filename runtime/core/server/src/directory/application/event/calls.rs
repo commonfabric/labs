@@ -386,8 +386,7 @@ impl Execution<'_> {
         }
         // A branch, a rule, a review and an edit in the same event do not
         // have a way to wait for another space yet.
-        let (Some(live), Input::Verb(peer, message, _, Origin::Live(_))) = (self.live, input)
-        else {
+        let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Policy);
         };
         if !plain || installed.branch.is_some() || self.request.is_some() {
