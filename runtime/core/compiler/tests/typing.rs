@@ -198,6 +198,279 @@ fn closures_only_keep_narrowing_for_stable_bindings() {
 }
 
 #[test]
+fn a_loop_ends_the_narrowing_of_what_it_assigns() {
+    let source = |body: &str| {
+        format!(
+            r#"
+            type Mode = "first" | "rest";
+            function use(x: string): string {{ return x; }}
+            function next(x: string): string | undefined {{ return x === "" ? undefined : x.slice(1); }}
+            function run(given: string | undefined, list: string[]): string {{
+                let out = "";
+                {body}
+                return out;
+            }}
+            "#
+        )
+    };
+    let start = "let x = given; if (x === undefined) return out;";
+    for (body, accepted) in [
+        // The next round starts with the assigned value.
+        (
+            "for (const s of list) { out += use(x) + s; x = undefined; }",
+            false,
+        ),
+        (
+            "for (let i = 0; i < 2; i += 1) { out += use(x); x = undefined; }",
+            false,
+        ),
+        (
+            "for (let i = 0; i < 2; x = undefined) { out += use(x); i += 1; }",
+            false,
+        ),
+        (
+            "for (let i = 0; use(x) === out; i += 1) { x = undefined; }",
+            false,
+        ),
+        (
+            "while (out === '') { out += use(x); x = undefined; }",
+            false,
+        ),
+        (
+            "do { out += use(x); x = undefined; } while (out === '');",
+            false,
+        ),
+        (
+            "for (const s of list) { for (const t of list) { out += use(x); } x = next(s); }",
+            false,
+        ),
+        (
+            "for (const s of list) { for (const t of list) { x = next(t); } out += use(x) + s; }",
+            false,
+        ),
+        // What the loop does not assign stays narrowed.
+        ("for (const s of list) { out += use(x) + s; }", true),
+        (
+            "x = 'a'; for (const s of list) { let y = given; y = s; out += use(x) + y; }",
+            false,
+        ),
+        (
+            "x = next(x); if (x === undefined) return out; for (const s of list) { out += use(x) + s; }",
+            true,
+        ),
+        // A test in the loop narrows again.
+        (
+            "for (const s of list) { if (x === undefined) break; out += use(x) + s; x = next(x); }",
+            true,
+        ),
+        (
+            "while (x !== undefined) { out += use(x); x = next(x); }",
+            true,
+        ),
+        (
+            "for (; x !== undefined; x = next(x)) { out += use(x); }",
+            true,
+        ),
+        (
+            "do { if (x === undefined) break; out += use(x); x = next(x); } while (x !== undefined);",
+            true,
+        ),
+        // A `continue` skips a test that comes after it.
+        (
+            "for (let i = 0; i < 2; out += use(x)) { i += 1; if (i === 1) continue; if (x === undefined) break; x = 'a'; }",
+            false,
+        ),
+        (
+            "do { x = next(out); if (out === '') continue; if (x === undefined) break; } while (use(x) === '');",
+            false,
+        ),
+        (
+            "do { x = next(out); if (x === undefined) break; } while (use(x) === '');",
+            true,
+        ),
+    ] {
+        let source = source(&format!("{start} {body}"));
+        let result = check(&source);
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+    for (body, accepted) in [
+        // The first value of a union narrows it, up to a loop that assigns it.
+        (
+            "let mode: Mode = 'first'; for (const s of list) { out += mode === 'rest' ? s : ''; mode = 'rest'; }",
+            true,
+        ),
+        (
+            "const row: { x?: string } = { x: given }; if (row.x === undefined) return out; for (const s of list) { out += use(row.x) + s; }",
+            true,
+        ),
+        (
+            "const row: { x?: string } = { x: given }; if (row.x === undefined) return out; for (const s of list) { out += use(row.x); row.x = next(s); }",
+            false,
+        ),
+        (
+            "const row: { x?: string } = { x: given }; if (row.x === undefined) return out; for (const s of list) { if (row.x === undefined) break; out += use(row.x); row.x = next(s); }",
+            true,
+        ),
+    ] {
+        let result = check(&source(body));
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
+    let start = r#"
+        import { handler, type PatternState } from "@commonfabric/pattern-language";
+        type Item = { name: string; note?: string };
+        type State = { note?: string; items: Item[]; mode: "first" | "rest" };
+        type List = { list: string[] };
+        const use = (text: string): string => text;
+        const go = handler<List, PatternState<State>>(({ list }, s) => {
+          if (s.note === undefined) return;
+    "#;
+    for (body, accepted) in [
+        ("for (const t of list) { use(s.note + t); }", true),
+        (
+            "for (const t of list) { use(s.note); s.items.push({ name: t }); }",
+            false,
+        ),
+        (
+            "for (const t of list) { s.items.push({ name: t }); use(s.note); }",
+            false,
+        ),
+        (
+            "const note = s.note; for (const t of list) { use(note); s.items.push({ name: t }); }",
+            true,
+        ),
+        (
+            "for (const t of list) { for (const u of list) { use(s.note); } s.items.push({ name: t }); }",
+            false,
+        ),
+        (
+            "for (const t of list) { use(s.note); for (const u of list) { s.items.push({ name: u }); } }",
+            false,
+        ),
+        (
+            "for (const t of list) { use(s.note); list.forEach((u) => { s.items.push({ name: u }); }); }",
+            false,
+        ),
+        // A change to a variable or an array of the handler changes no field.
+        (
+            "let out = ''; for (const t of list) { out += s.note + t; use(s.note); }",
+            true,
+        ),
+        (
+            "const out: string[] = []; for (const t of list) { out.push(s.note); use(s.note + t); }",
+            true,
+        ),
+        (
+            "const out: string[] = []; for (const t of list) { use(s.note); list.forEach((u) => { out.push(u); }); }",
+            true,
+        ),
+        (
+            "const a: { x?: string } = { x: list[0] }; const b = a; if (b.x === undefined) return; for (const t of list) { use(b.x); a.x = undefined; }",
+            false,
+        ),
+        (
+            "const a: { x?: string } = { x: list[0] }; const b = a; if (b.x === undefined) return; for (const t of list) { use(b.x); list.forEach((u) => { a.x = undefined; }); }",
+            false,
+        ),
+        // No round follows the write.
+        (
+            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); return; } }",
+            true,
+        ),
+        (
+            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); break; } }",
+            true,
+        ),
+        (
+            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); continue; } }",
+            false,
+        ),
+        (
+            "for (const t of list) { use(s.note); s.items.push({ name: t }); break; }",
+            true,
+        ),
+        (
+            "for (const t of list) { use(s.note); s.items.push({ name: t }); if (t === '') continue; break; }",
+            false,
+        ),
+        (
+            "for (const t of list) { for (const u of list) { if (u === s.note) { s.items.push({ name: t }); break; } } }",
+            false,
+        ),
+        // The end of a round comes after a new test.
+        (
+            "for (const t of list) { s.items.push({ name: t }); if (s.note === undefined) return; use(s.note); }",
+            true,
+        ),
+        (
+            "for (const t of list) { use(s.note); switch (s.mode) { case 'first': s.mode = 'rest'; break; case 'rest': break; } }",
+            false,
+        ),
+    ] {
+        let result = check(&format!("{start} {body} }});"));
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+        if !accepted && !body.contains("name: t }); use(s.note)") {
+            assert!(
+                format!("{result:?}").contains("Read the field into a `const`"),
+                "{body}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_code_after_a_switch_runs_after_a_break() {
+    let start = r#"
+        type Mode = "first" | "rest";
+        function use(x: string): string { return x; }
+    "#;
+    for (body, accepted) in [
+        (
+            "function f(x: string | undefined, m: Mode): string { if (x === undefined) { switch (m) { case 'first': break; case 'rest': break; } } return use(x); }",
+            false,
+        ),
+        (
+            "function f(x: string | undefined, m: Mode): string { if (x === undefined) { switch (m) { case 'first': return ''; case 'rest': return 'b'; } } return use(x); }",
+            true,
+        ),
+        (
+            "function f(x: string | undefined, m: Mode): string { if (x === undefined) { switch (m) { case 'first': return ''; case 'rest': break; } } return use(x); }",
+            false,
+        ),
+        (
+            "function f(x: string[], m: Mode): string { switch (m) { case 'first': for (const s of x) { break; } return 'a'; case 'rest': return 'b'; } }",
+            true,
+        ),
+        (
+            "function f(m: Mode): string { switch (m) { case 'first': return 'a'; case 'rest': break; } }",
+            false,
+        ),
+    ] {
+        let result = check(&format!("{start} {body}"));
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn template_interpolation_preserves_narrowing_and_exhaustiveness() {
     let source = r#"
         type Shape={kind:"a";x:string}|{kind:"b";y:number};

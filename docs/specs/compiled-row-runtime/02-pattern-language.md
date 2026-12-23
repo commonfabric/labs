@@ -1534,10 +1534,17 @@ declarations. Compiling a pattern requires no TypeScript type check.
   the block has the narrowing of the other branch. What is narrowed is a
   `const`, a parameter, a `let` that no closure assigns, or a field read
   from one of these through constant property names. An assignment to the
-  binding or to the field ends its narrowing. The narrowing of a field
+  binding or to the field ends its narrowing, and a loop that holds such an
+  assignment starts without it, because its next round starts with the
+  assigned value. The test of a `while` or a `for` narrows the body. The
+  update of a `for` and the test of a `do` have the narrowing that holds at
+  the end of the body and at each `continue`. The narrowing of a field
   read through a row also ends at the next write, and at the next call of
   a function that writes (LANG-73), because the field may then hold
-  another value. Comparing distinct literal types by `===` or `!==` is
+  another value. A loop that reads such a field with the narrowing from
+  before the loop, and that can write before its next round, is an error.
+  It asks the author to read the field into a `const` before the loop.
+  Comparing distinct literal types by `===` or `!==` is
   a type error even where both widen to the same base type.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for

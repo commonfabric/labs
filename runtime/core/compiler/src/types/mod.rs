@@ -134,6 +134,8 @@ pub(crate) enum Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     Local,
+    /// A field of a record that an enclosing function made.
+    LocalField,
     State,
 }
 use Ty as T;
@@ -408,6 +410,8 @@ pub(crate) struct Source<'a> {
     parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
+    /// The variable and the fields that each assignment writes, by position.
+    assigned: Map<u32, (SymbolId, Vec<String>)>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -430,6 +434,7 @@ impl<'a> Source<'a> {
             parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
+            assigned: Map::new(),
             forbidden: vec![],
             calls: Map::new(),
         }
@@ -470,6 +475,14 @@ impl<'a> Source<'a> {
                 if matches!(m.object.get_inner_expression(), Expression::Identifier(_)) =>
             {
                 self.accesses.insert(m.span.start, m);
+                None
+            }
+            AstKind::AssignmentExpression(a) => {
+                self.assign(a.left.as_simple_assignment_target(), scopes);
+                None
+            }
+            AstKind::UpdateExpression(u) => {
+                self.assign(Some(&u.argument), scopes);
                 None
             }
             AstKind::CallExpression(c) => {
@@ -513,11 +526,53 @@ impl<'a> Source<'a> {
         }
     }
 }
+impl Source<'_> {
+    fn assign(&mut self, target: Option<&SimpleAssignmentTarget>, scopes: &oxc_semantic::Scoping) {
+        let Some(target) = target else { return };
+        let symbol = |id: &IdentifierReference| {
+            let reference = scopes.get_reference(id.reference_id.get()?);
+            Some((String::new(), reference.symbol_id()?))
+        };
+        let path = if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+            symbol(id).map(|key| (key, vec![]))
+        } else {
+            target.as_member_expression().and_then(|member| {
+                let mut path = crate::resolve::path(member.object(), symbol)?;
+                // An assignment to a computed place can change every field.
+                if let Some(name) = member.static_property_name() {
+                    #[cfg(feature = "oxc-0-158")]
+                    let name = name.as_str()?;
+                    path.1.push(name.to_string());
+                }
+                Some(path)
+            })
+        };
+        if let Some(((_, symbol), fields)) = path {
+            self.assigned.insert(target.span().start, (symbol, fields));
+        }
+    }
+}
 #[derive(Default, Clone)]
 struct Flow {
     facts: Map<Path, Ty>,
-    first_write: Option<Span>,
-    first_local: Option<Span>,
+    /// The first change of the strongest kind.
+    effect: Option<(Effect, Span)>,
+    /// The number of the last change to a field on the way here, as
+    /// `Checker::writes` counts them.
+    written: usize,
+}
+/// A loop whose body is being checked.
+struct Loop {
+    /// The narrowed fields at the start of the loop.
+    fields: Map<Path, Ty>,
+    /// Counts the writes before the loop.
+    writes: usize,
+    /// The first read of one of those fields before a write in the body.
+    read: Option<Span>,
+    /// What holds at every `continue`, and the last write before one.
+    next: Option<(Map<Path, Ty>, usize)>,
+    /// Whether a `break` was found before the loop.
+    breaks: bool,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -566,6 +621,10 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    loops: Vec<Loop>,
+    writes: usize,
+    /// Whether the innermost loop or `switch` holds a `break` so far.
+    breaks: bool,
     // A request depends on the reads of its options and the branch that selects it.
     session_reads: usize,
     session_bindings: Set<Key>,
@@ -604,6 +663,9 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        loops: vec![],
+        writes: 0,
+        breaks: false,
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
