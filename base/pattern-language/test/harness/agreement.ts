@@ -228,6 +228,8 @@ const unresolved: string[] = [];
 const typeErrors = new Set([
   "syntax-18",
   "syntax-43",
+  // It compares a value of type `unknown` (LANG-142).
+  "syntax-60",
   "stdlib-array length assignment",
   "stdlib-number bitwise operator",
   "stdlib-parseInt without radix",
