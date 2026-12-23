@@ -3029,6 +3029,77 @@ export const rules = test("rules", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The event of a period makes 66 runs due, and 64 may start in a second. The
+/// others start when the allowance renews, with no change of a member.
+#[test]
+fn a_time_starts_the_agents_over_the_allowance_later() {
+    let replies = r#"mock("harness", { ok: '"done"' }), "#.repeat(66);
+    let steps = r#"wait(60_000),
+    wait(1),
+    ada.sees(app.runs, runs => runs[64] === "done" && runs[65] === "none"),
+    wait(1000),
+    wait(1),
+    ada.sees(app.runs, runs => runs[0] === "none" && runs[66] === "done")"#;
+    check_time(66, "{ prompt: row.topic }", &(replies + steps));
+}
+
+/// The call may ask the model once in a second. It asks for the second row when
+/// the rate renews, and leaves the sender's row to a member.
+#[test]
+fn a_time_sends_the_requests_of_an_agent_over_the_rate_later() {
+    let steps = r#"mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    wait(60_000),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["none", "done", "none"]),
+    wait(1000),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["none", "done", "done"])"#;
+    let prompt = "topic ? { prompt: topic } : undefined";
+    check_time(2, prompt, steps);
+}
+
+/// Runs `steps` where a period's event adds `rows`, and each row starts an agent
+/// with `prompt`. A sender's row waits for a member.
+fn check_time(rows: usize, prompt: &str, steps: &str) {
+    let source = r#"import {agent, every, generateText, handler, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { names: Default<{ name: string }[], []>; rows: Default<{ topic: string }[], []> };
+const add = handler<AdmitsSender<{ topic: string }>, State>(({ topic }, s) => { s.rows.push({ topic }); });
+const setNames = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.names.push({ name }); });
+const check = handler<{}, State>((_, s) => { for (const item of s.names) s.rows.push({ topic: item.name }); });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  return { add: add(s), setNames: setNames(s), checkAll,
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    runs: s.rows.map(row => {
+      MODEL
+      return agent<string>(PROMPT).result ?? "none";
+    }) };
+});"#;
+    let model = r#"const topic = generateText({ prompt: row.topic, maxRequests: 1 }).result;"#;
+    let model = if prompt.contains("row.") { "" } else { model };
+    let source = source.replace("MODEL", model).replace("PROMPT", prompt);
+    let names = Vec::from_iter((0..rows).map(|i| format!("item {i}")));
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    ada.sends(app.setNames, { names: NAMES }),
+    eve.sends(app.add, { topic: "offered" }),
+    STEPS,
+  ];
+});"#;
+    let names = serde_json::to_string(&names).unwrap();
+    let tests = tests.replace("NAMES", &names).replace("STEPS", steps);
+    let report = list_test(&source, &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// Ben reads `copied` and never `finished`, whose calls stay unsent for them.
 #[test]
 fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {

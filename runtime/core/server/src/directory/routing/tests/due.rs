@@ -1,6 +1,9 @@
 //! Events that are sent at a time (LANG-145, VIEW-71).
 
 use super::*;
+use crate::directory::restore;
+use commonfabric_core_exec::firing;
+use commonfabric_core_ir::plan::{ExecutablePlan, RuleDef, RulePrincipal};
 use commonfabric_core_store::{binding::DueEvent, members::Subject, schema::Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,6 +73,10 @@ impl Reminders {
     }
 
     async fn with(code: &str) -> HostResult<Self> {
+        Self::with_plan(code, |_| ()).await
+    }
+
+    async fn with_plan(code: &str, edit: impl FnOnce(&mut ExecutablePlan)) -> HostResult<Self> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (lease, first, out) = connect(&host);
         let (other, second, other_out) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -78,7 +85,7 @@ impl Reminders {
         std::mem::forget((lease, out, other, other_out));
         let dir = tempfile::tempdir()?;
         let directory = Self::open(dir.path())?;
-        let space = RuleSpace::install(&directory, &first, code, |_| ()).await?;
+        let space = RuleSpace::install(&directory, &first, code, edit).await?;
         let this = Self {
             _dir: dir,
             _host: host,
@@ -222,7 +229,6 @@ impl Reminders {
 
     /// The people for whom an agent works.
     fn runs(&self) -> HostResult<Vec<Vec<u8>>> {
-        use commonfabric_core_ir::plan::RulePrincipal;
         let store = Store::open(self.path())?;
         let mut rules = self.space.plan.rules.iter();
         let agent = rules
@@ -463,6 +469,70 @@ async fn a_time_starts_only_the_agents_that_it_makes_due() -> HostResult<()> {
     assert_eq!(r.runs()?, [first.clone()]);
     r.call(&r.first, "offer").await?;
     assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
+    Ok(())
+}
+
+/// A check makes three runs due, and the call may start one in `interval`
+/// seconds. The run of the sender's row is due before.
+async fn over_the_allowance(interval: u64) -> HostResult<(Reminders, u64)> {
+    let rows = ["a", "b", "c"].map(|topic| format!("s.rows.push({{topic:{topic:?}}});"));
+    let code = RUNS.replace(r#"s.rows.push({topic:"now"});"#, &rows.concat());
+    let r = Reminders::with_plan(&code, |plan| {
+        let mut rules = plan.rules.values_mut();
+        let agent = |r: &&mut RuleDef| firing::personal(&r.principal);
+        let budget = &mut rules.find(agent).unwrap().budget;
+        budget.effects = 1;
+        budget.interval_seconds = interval;
+    })
+    .await?;
+    r.set_role(&r.second, Some(Role::Sender))?;
+    r.call(&r.second, "offer").await?;
+    let at = r.earliest()?.expect("a period starts with its instance");
+    Ok((r, at.duration_since(UNIX_EPOCH)?.as_millis() as u64))
+}
+
+/// The runs over the allowance start when it renews, without a person.
+#[tokio::test]
+async fn a_time_starts_the_runs_over_its_allowance_later() -> HostResult<()> {
+    let (r, at) = over_the_allowance(1).await?;
+    r.wake(at).await?;
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
+    Ok(())
+}
+
+/// The server stops after the commit of the event of a period, before the chain
+/// goes on. The next server starts the runs that the event made due, and leaves
+/// the sender's to a person.
+#[tokio::test]
+async fn a_chain_of_a_time_goes_on_after_a_stop() -> HostResult<()> {
+    let (mut r, at) = over_the_allowance(86_400_000).await?;
+    r.directory().wake_due(time(at))?;
+    r.directory().shutdown().await;
+    r.directory = None;
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.runs()?, [first.clone()]);
+    // The record as it was before the chain first went on.
+    let db = rusqlite::Connection::open(r.path())?;
+    let sql = "SELECT ingress FROM deferred_issue_scans";
+    let ingress: u64 = db.query_row(sql, [], |row| row.get(0))?;
+    let mut scan = restore::deferred_scan(&r.path(), ingress)?.unwrap();
+    assert_eq!((scan.before.len(), scan.targets.len()), (1, 2));
+    scan.deadline = 0;
+    scan.targets.clear();
+    restore::defer_scan(&r.path(), ingress, &scan)?;
+    for table in ["issue_writers", "issue_sources"] {
+        db.execute(&format!("DELETE FROM {table}"), [])?;
+    }
+    drop(db);
+    r.directory = Some(Reminders::open(r._dir.path())?);
+    let recovered = restore::deferred_scan(&r.path(), ingress)?.unwrap();
+    assert_ne!(recovered.deadline, 0);
+    assert_eq!(
+        (recovered.before, recovered.targets.len()),
+        (scan.before, 2)
+    );
+    r.directory().shutdown().await;
     Ok(())
 }
 
