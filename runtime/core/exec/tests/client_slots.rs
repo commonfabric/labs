@@ -161,3 +161,60 @@ fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
     assert!(!fields.contains_key(&0));
     assert_eq!(*fields[&1].value, Value::Int(42));
 }
+
+#[test]
+fn local_child_rejects_stateful_plan_with_server_projected_descendant() {
+    use commonfabric_core_ir::plan::{
+        HoleId, InputId, PlanHash, Scope, SinkClass, SiteId, SubPlanMode, SubPlanTarget,
+        SubPlanUse, SubPlanUseId, TemplateId,
+    };
+
+    let mut leaf = fixture::fixture();
+    let leaf_hash = PlanHash([1; 32]);
+
+    let mut stateful = fixture::fixture();
+    stateful.inputs.insert(
+        InputId(0),
+        commonfabric_core_ir::plan::InputDef {
+            ty: fixture::INT,
+            kind: commonfabric_core_ir::plan::InputKind::Value,
+            scope: Some(Scope::PerSession),
+            default: None,
+            requires_integrity: None,
+            wish: None,
+        },
+    );
+    stateful.sub_plans.insert(
+        SubPlanUseId(0),
+        SubPlanUse {
+            site: SiteId([2; 32]),
+            target: SubPlanTarget::Plan { hash: leaf_hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let stateful_hash = PlanHash([2; 32]);
+
+    let plans = [(leaf_hash, leaf.clone()), (stateful_hash, stateful.clone())];
+    let lookup = |hash: PlanHash| plans.iter().find(|(h, _)| *h == hash).map(|(_, p)| p);
+    assert!(projected::local_child(stateful_hash, &lookup));
+    assert!(!projected::local_child(leaf_hash, &lookup));
+
+    // Adding a server-checked destination on the descendant disqualifies the
+    // enclosing stateful child from pure local browser composition.
+    leaf.templates
+        .get_mut(&TemplateId(0))
+        .unwrap()
+        .holes
+        .get_mut(&HoleId(0))
+        .unwrap()
+        .sink = SinkClass::OutsideLink;
+    let plans_with_link = [(leaf_hash, leaf), (stateful_hash, stateful)];
+    let lookup_with_link = |hash: PlanHash| {
+        plans_with_link
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .map(|(_, p)| p)
+    };
+    assert!(!projected::local_child(stateful_hash, &lookup_with_link));
+}

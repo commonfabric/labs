@@ -233,7 +233,12 @@ impl Demand {
         let mut children_plans = BTreeSet::new();
         let mut captures = BTreeSet::new();
         let mut withheld_child_capture = false;
-        let mut has_local_children = false;
+        let lookup = |hash| {
+            assets
+                .entries
+                .get(&hash)
+                .map(|asset| asset.installed.verified().executable())
+        };
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -344,13 +349,8 @@ impl Demand {
                             };
                             children_plans.insert(hash);
                             matches!(sub.target, SubPlanTarget::Plan { .. })
-                                && assets.entries.get(&hash).is_some_and(|asset| {
-                                    local_child(asset.installed.verified().executable())
-                                })
+                                && local_child(hash, &lookup)
                         };
-                        if site_local {
-                            has_local_children = true;
-                        }
                         let mut site_withheld = false;
                         for binding in sub
                             .bindings
@@ -418,6 +418,9 @@ impl Demand {
                 }
             }
         }
+        let has_local_children = children_plans
+            .iter()
+            .any(|&hash| local_child(hash, &lookup));
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
         let mut targets = relations.clone();

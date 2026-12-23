@@ -199,18 +199,70 @@ pub fn requires_server_projection(plan: &ExecutablePlan) -> bool {
 
 /// Returns true when a static child plan owns its own state (for example
 /// child-owned `PerUser`/`PerSession` relations or defaulted/scoped/wish
-/// inputs) and does not require server-side projection. Such children stay
-/// on the browser's local composition path even when sibling children are
-/// server-projected.
+/// inputs) and neither it nor any of its static descendants require
+/// server-side projection (membership reads, opened handlers, checked display
+/// destinations, member views, or dynamic reference slots). Such children stay
+/// on the browser's local composition path even when sibling or ancestor mounts
+/// are server-projected.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub fn local_child(child: &ExecutablePlan) -> bool {
-    !requires_server_projection(child)
-        && (child.relations.values().any(|r| r.scope != Scope::PerSpace)
-            || child.inputs.values().any(|i| {
-                i.default.is_some()
-                    || matches!(i.scope, Some(Scope::PerUser | Scope::PerSession))
-                    || i.wish.is_some()
-            }))
+pub fn local_child<'a>(
+    hash: PlanHash,
+    lookup: &dyn Fn(PlanHash) -> Option<&'a ExecutablePlan>,
+) -> bool {
+    let Some(root) = lookup(hash) else {
+        return false;
+    };
+    let stateful = root.relations.values().any(|r| r.scope != Scope::PerSpace)
+        || root.inputs.values().any(|i| {
+            i.default.is_some()
+                || matches!(i.scope, Some(Scope::PerUser | Scope::PerSession))
+                || i.wish.is_some()
+        });
+    if !stateful {
+        return false;
+    }
+    let mut pending = vec![hash];
+    let mut seen = PlanSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(plan) = lookup(id) else {
+            return false;
+        };
+        if requires_server_projection(plan)
+            || plan.templates.values().any(|t| {
+                sites(&t.root)
+                    .into_iter()
+                    .any(|n| matches!(n, TemplateNode::MemberView { .. }))
+            })
+            || plan
+                .sub_plans
+                .values()
+                .any(|s| matches!(s.target, SubPlanTarget::Reference { .. }))
+        {
+            return false;
+        }
+        for sub in plan.sub_plans.values() {
+            if let SubPlanTarget::Plan { hash } = sub.target {
+                pending.push(hash);
+            }
+        }
+    }
+    true
+}
+
+/// Returns true when `plan` directly references at least one static `local_child`.
+pub fn has_local_child<'a>(
+    plan: &ExecutablePlan,
+    lookup: &dyn Fn(PlanHash) -> Option<&'a ExecutablePlan>,
+) -> bool {
+    plan.sub_plans.values().any(|sub| {
+        matches!(
+            sub.target,
+            SubPlanTarget::Plan { hash } if local_child(hash, lookup)
+        )
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -353,6 +405,17 @@ fn hidden_region(
     Ok(false)
 }
 
+/// A server-projected mount that hosts at least one browser-composed local child.
+pub(super) struct ProjectedHost {
+    pub entry: u32,
+    pub plan: PlanHash,
+    pub instance: Id,
+    pub view: ViewId,
+    pub image: views::Image,
+    pub delivered: views::Delivered,
+    pub changes: Vec<Change>,
+}
+
 #[derive(Clone)]
 struct Entry {
     id: u32,
@@ -372,6 +435,13 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn root(&self, entry: u32) -> Option<&render::Mounted> {
+        self.renderer.root(entry)
+    }
+
+    pub(super) fn contains_entry(&self, entry: u32) -> bool {
+        self.entries.iter().any(|e| e.id == entry)
+    }
     pub(super) fn event(
         &self,
         gesture: &Gesture,
@@ -408,7 +478,20 @@ impl Windows {
     }
 
     // Removing an ancestor disposes its entire subtree, including scalar slots.
-    fn retained(&self, slot: &SlotRef, subscriptions: &BrowserMounts, id: u32) -> bool {
+    fn retained(
+        &self,
+        slot: &SlotRef,
+        subscriptions: &BrowserMounts,
+        id: u32,
+        replaced: &crate::Seen<InstanceRef>,
+    ) -> bool {
+        let mut ancestor = &slot.instance;
+        while let InstanceRef::Region(parent, _) = ancestor {
+            if replaced.contains(ancestor) {
+                return false;
+            }
+            ancestor = parent;
+        }
         let mut owner = slot.instance.clone();
         let n = slots::explicit(&mut owner);
         if *n & slots::CHILD != 0 {
@@ -436,8 +519,20 @@ impl Windows {
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
         ids: &mut PlanTable<u32, u32>,
-    ) -> Result<Vec<Command>, Refusal> {
+    ) -> Result<(Vec<Command>, Vec<ProjectedHost>), Refusal> {
         let mut output = vec![];
+        let mut hosts = vec![];
+        let mut replaced = crate::Seen::new();
+        for change in &roots.changes {
+            if let Change::SetRegion {
+                instance, region, ..
+            } = change
+            {
+                let mut region_ref = InstanceRef::Region(Box::new(instance.clone()), *region);
+                *slots::explicit(&mut region_ref) |= slots::CHILD;
+                replaced.insert(region_ref);
+            }
+        }
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
         let nodes = subscriptions.nodes(id);
@@ -692,7 +787,17 @@ impl Windows {
             };
             let batch = self.renderer.browser_scene(local, Some(scene))?;
             roots.templates.extend(batch.templates);
+            let track_local = has_local_child(child.executable(), &|h| {
+                plans.get(&h).map(|p| p.verified().executable())
+            });
+            let host_changes = track_local.then(|| batch.changes.clone());
             for change in batch.changes {
+                if let Change::SetRegion {
+                    instance, region, ..
+                } = &change
+                {
+                    replaced.insert(InstanceRef::Region(Box::new(instance.clone()), *region));
+                }
                 if let Some(addr) = address(&change)
                     && !self.addresses.contains(&(local, addr.clone()))
                 {
@@ -714,6 +819,17 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            if let Some(changes) = host_changes {
+                hosts.push(ProjectedHost {
+                    entry: local,
+                    plan: m.plan,
+                    instance: m.instance,
+                    view: m.view,
+                    image,
+                    delivered: delivered.clone(),
+                    changes,
+                });
+            }
             // Several hidden slots can share the same list window.
             owner_images.insert(index as u32 + 1, delivered);
             rendered[index] = Some(self.entries.len());
@@ -727,20 +843,21 @@ impl Windows {
         }
         let mut removals = vec![];
         for parent in old_texts {
-            if !self.texts.contains(&parent) && self.retained(&parent, subscriptions, id) {
+            if !self.texts.contains(&parent) && self.retained(&parent, subscriptions, id, &replaced)
+            {
                 removals.push(Command::Minimum { parent, text: None });
             }
         }
         for entry in old {
             let mut changes = vec![];
             self.renderer.unsubscribe(entry.id, &mut changes);
-            if self.retained(&entry.parent, subscriptions, id) {
+            if self.retained(&entry.parent, subscriptions, id, &replaced) {
                 removals.extend(changes.into_iter().map(Command::Render));
             }
         }
         removals.append(&mut output);
         self.addresses
             .retain(|(p, a)| *p == 0 || self.renderer.contains(*p, a));
-        Ok(removals)
+        Ok((removals, hosts))
     }
 }

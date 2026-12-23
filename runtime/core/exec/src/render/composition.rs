@@ -318,19 +318,6 @@ impl Frame<'_> {
         let Source {
             evaluator, request, ..
         } = source;
-        if self.only_local && depth == 1 {
-            let local = matches!(
-                slot,
-                Slot::Application(id, _)
-                    if matches!(
-                        evaluator.plan().sub_plans[id].target,
-                        SubPlanTarget::Plan { hash } if self.snapshot.is_local_child(hash)
-                    )
-            );
-            if !local {
-                return Ok(());
-            }
-        }
         self.fuel = self.fuel.checked_sub(1).ok_or(Refusal::Limit)?;
         // Region IDs are implicit and can be reused by a new arm.
         let mut ancestor = &address.instance;
@@ -341,6 +328,20 @@ impl Frame<'_> {
                 break;
             }
             ancestor = parent;
+        }
+        if self.only_local && depth == 1 {
+            let local = matches!(
+                slot,
+                Slot::Application(id, _)
+                    if matches!(
+                        evaluator.plan().sub_plans[id].target,
+                        SubPlanTarget::Plan { hash } if self.snapshot.is_local_child(hash)
+                    )
+            );
+            if !local {
+                self.clear(&address, old);
+                return Ok(());
+            }
         }
         let mut inputs = PlanTable::new();
         let key = match slot {

@@ -2067,14 +2067,8 @@ impl BrowserCore {
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
-                    let has_local_children = verified.executable().sub_plans.values().any(|sub| {
-                        matches!(
-                            sub.target,
-                            SubPlanTarget::Plan { hash }
-                                if self.plans.get(&hash).is_some_and(|plan| {
-                                    projected::local_child(plan.verified().executable())
-                                })
-                        )
+                    let root_has_local = projected::has_local_child(verified.executable(), &|h| {
+                        self.plans.get(&h).map(|plan| plan.verified().executable())
                     });
                     trees
                         .windows(
@@ -2089,19 +2083,17 @@ impl BrowserCore {
                             &mut labels,
                             &mut counters,
                         )
-                        .and_then(|()| {
-                            if !has_local_children {
-                                return Ok(());
-                            }
-                            slots::Library::new(
-                                self,
-                                &mut labels,
-                                &policy,
-                                &sub,
-                                &evaluator,
-                                snapshot,
-                            )
-                            .and_then(|library| {
+                        .and_then(|hosts| {
+                            if root_has_local {
+                                let library = slots::Library::new(
+                                    self,
+                                    &mut labels,
+                                    &policy,
+                                    &sub,
+                                    &evaluator,
+                                    &snapshot.views,
+                                    &snapshot.classes,
+                                )?;
                                 trees.refresh(
                                     slots::Paint {
                                         id: request.id,
@@ -2118,30 +2110,92 @@ impl BrowserCore {
                                     },
                                     &mut roots,
                                     &mut batch.children,
-                                )
-                            })
+                                )?;
+                            }
+                            for host in hosts {
+                                let host_plan = self
+                                    .plans
+                                    .get(&host.plan)
+                                    .ok_or(Refusal::Missing)?
+                                    .verified();
+                                let host_world = World::default();
+                                let mut host_eval = Evaluator::new(
+                                    &host_plan,
+                                    &host_world,
+                                    &session,
+                                    &identity,
+                                    &bindings,
+                                    &authority,
+                                );
+                                host_eval.delivered = Some((&host.delivered, &[]));
+                                let host_sub = Subscription {
+                                    plan: host.plan,
+                                    instance: host.instance.as_bytes().to_vec(),
+                                    view: host.view,
+                                    parameters: vec![],
+                                    window: Default::default(),
+                                    ..sub.clone()
+                                };
+                                let library = slots::Library::new(
+                                    self,
+                                    &mut labels,
+                                    &policy,
+                                    &host_sub,
+                                    &host_eval,
+                                    &host.image,
+                                    &snapshot.classes,
+                                )?;
+                                trees.refresh_projected(
+                                    host.entry,
+                                    &host.changes,
+                                    slots::Paint {
+                                        id: request.id,
+                                        sub: &host_sub,
+                                        evaluator: &host_eval,
+                                        library,
+                                        root: None,
+                                        remaining: BUDGET
+                                            .checked_sub(counters.fuel_used - start)
+                                            .ok_or(Refusal::Limit)?,
+                                        only_local: true,
+                                        labels: &mut labels,
+                                        counters: &mut counters,
+                                    },
+                                    &mut roots,
+                                    &mut batch.children,
+                                )?;
+                            }
+                            Ok(())
                         })
                 } else {
-                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, snapshot)
-                        .and_then(|library| {
-                            trees.refresh(
-                                slots::Paint {
-                                    id: request.id,
-                                    sub: &sub,
-                                    evaluator: &evaluator,
-                                    library,
-                                    root: subscriptions.root(request.id),
-                                    remaining: BUDGET
-                                        .checked_sub(counters.fuel_used - start)
-                                        .ok_or(Refusal::Limit)?,
-                                    only_local: false,
-                                    labels: &mut labels,
-                                    counters: &mut counters,
-                                },
-                                &mut roots,
-                                &mut batch.children,
-                            )
-                        })
+                    slots::Library::new(
+                        self,
+                        &mut labels,
+                        &policy,
+                        &sub,
+                        &evaluator,
+                        &snapshot.views,
+                        &snapshot.classes,
+                    )
+                    .and_then(|library| {
+                        trees.refresh(
+                            slots::Paint {
+                                id: request.id,
+                                sub: &sub,
+                                evaluator: &evaluator,
+                                library,
+                                root: subscriptions.root(request.id),
+                                remaining: BUDGET
+                                    .checked_sub(counters.fuel_used - start)
+                                    .ok_or(Refusal::Limit)?,
+                                only_local: false,
+                                labels: &mut labels,
+                                counters: &mut counters,
+                            },
+                            &mut roots,
+                            &mut batch.children,
+                        )
+                    })
                 };
                 self.labels = labels;
                 self.counters = counters;

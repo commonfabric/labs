@@ -303,9 +303,13 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
-                    if depth == 0
-                        && matches!(site.target, SubPlanTarget::Plan { .. })
-                        && projected::local_child(&child)
+                    if matches!(site.target, SubPlanTarget::Plan { .. })
+                        && projected::local_child(hash, &|h| {
+                            assets
+                                .entries
+                                .get(&h)
+                                .map(|a| a.installed.verified().executable())
+                        })
                     {
                         continue;
                     }
@@ -422,8 +426,14 @@ pub(crate) fn collect<'a>(
                 );
                 views::check_window(check, &sub, display.clone(), image, labels).is_ok()
             });
+            let has_local = projected::has_local_child(&verified, &|h| {
+                assets
+                    .entries
+                    .get(&h)
+                    .map(|a| a.installed.verified().executable())
+            });
             let mut image = match cached.map_or_else(
-                || window(&child, &sub, display, labels),
+                || window(&child, &sub, display, labels, has_local),
                 |image| Ok(image.clone()),
             ) {
                 Ok(image) => image,
@@ -477,6 +487,7 @@ fn window(
     sub: &BrowserSubscription,
     display: &Clearance,
     labels: &mut LabelDictionary,
+    has_local: bool,
 ) -> Result<views::Image, commonfabric_core_exec::Refusal> {
     let plan = eval.plan();
     let mut image = views::Image::new();
@@ -497,7 +508,11 @@ fn window(
         } else {
             0
         };
-        let packed = views::pack_window(eval, display, id, &out, labels)?;
+        let packed = if has_local {
+            views::pack(eval, display, id, &out, labels)?
+        } else {
+            views::pack_window(eval, display, id, &out, labels)?
+        };
         image.insert((id, slot), packed);
         Ok(out.rows)
     })?;
