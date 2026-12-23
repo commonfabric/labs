@@ -645,7 +645,12 @@ mod tests {
                 Ok(rows.remove(&id).unwrap())
             };
             while !stage.turn(&mut store, 8, &mut copy).unwrap() {}
-            let plans = [SourcePlan::plain(&next)];
+            let plans = [SourcePlan {
+                plan: &next,
+                entry: "main.tsx",
+                export: "default",
+                debug: None,
+            }];
             let record = bundle();
             let source = record.validate(&plans, None).unwrap();
             store
