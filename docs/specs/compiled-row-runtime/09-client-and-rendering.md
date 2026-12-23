@@ -702,9 +702,17 @@ server's durable store (DATA-24).
   `event` message carries their values. On the server they are inputs of the
   event, with the label of a value the acting principal supplied.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
-  draft after a send, is applied by the client and discarded by the server.
-  The client makes it final when the event commits and undoes it when the
-  event is refused, so a refused send returns the draft.
+  draft after a send, belongs to the client. The server does not store it. The
+  client makes it final when the event commits and undoes it when the event is
+  refused, so a refused send returns the draft. A client that does not predict
+  the handler can lack stored rows that it reads, and its own run could then
+  write another value or none. For such a handler the committed outcome comes
+  with every session-scope value that the server's run wrote, and the client
+  makes those final in place of its own. A value carries the confidentiality
+  that it has on the server and no integrity, since the client cannot vouch
+  for it in a later event. Where the person may not read one of the values, or
+  where a retried event gets its outcome from the receipt of an earlier run,
+  nothing is returned and the client makes the values of its own run final.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1745,9 +1753,11 @@ run in a native application in place of a browser.
 - **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
   person: a draft stays in its tab, a preference follows the person to the
   other tab, a send clears the draft, a refused send returns it, and the
-  server's database holds no session-scope row. A button bound to a
-  handler that the pattern does not return, which writes a shared field,
-  commits on the server and reaches the second person.
+  server's database holds no session-scope row. A handler that writes a
+  session-scope value after it has looked through stored rows that the page
+  does not hold gives the next event the value of the server's run. A button
+  bound to a handler that the pattern does not return, which writes a shared
+  field, commits on the server and reaches the second person.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

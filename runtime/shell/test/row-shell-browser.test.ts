@@ -393,6 +393,19 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps the row that a handler chose from a stored list", async () => {
+    await exerciseInstance(
+      new URL("./chosen-row.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Plant" }).click();
+        await page.getByRole("button", { name: "Choose" }).click();
+        await page.getByRole("button", { name: "Choose", pressed: true })
+          .waitFor();
+        await page.getByRole("button", { name: "Water" }).click();
+        await page.locator('p:text-is("Tulip, watered")').waitFor();
+      },
+    );
+  });
   it("shares the open topic with the page's URL in both directions (T-CLIENT-36)", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),

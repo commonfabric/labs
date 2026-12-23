@@ -438,15 +438,17 @@ fn frame(
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         let projection = views.get(&delta.subscription);
-        if !delta.edits.is_empty() || delta.window.is_some() || projection.is_some() {
-            count(
-                &mut edits,
-                delta.edits.len() + usize::from(projection.is_some()),
-            )?;
+        let entries = delta.edits.len() + delta.session.len() + usize::from(projection.is_some());
+        if entries != 0 || delta.window.is_some() {
+            count(&mut edits, entries)?;
         }
         if let Some(projected) = projection {
             edits.byte(3)?;
             super::views::write(&mut edits, projected, expose)?;
+        }
+        for result in &delta.session {
+            edits.byte(4)?;
+            super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
             match edit {
@@ -585,6 +587,7 @@ mod tests {
                 plans: vec![],
                 settlements: vec![],
                 deltas: vec![ConfirmedDelta {
+                    session: vec![],
                     window: None,
                     policy: Some(policy.clone()),
                     request_id: None,
@@ -701,6 +704,7 @@ mod tests {
                         .insert(hash, id_from_bytes(&[subscription as u8; 32]));
                 }
                 message.deltas.push(ConfirmedDelta {
+                    session: vec![],
                     subscription,
                     policy: Some(policy),
                     request_id: None,
@@ -762,6 +766,7 @@ mod tests {
             sequence: 1,
             plans: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 policy: None,
                 request_id: Some(2),

@@ -182,6 +182,23 @@ struct Peer {
     recipient: Recipient,
     presence_dirty: bool,
     demand: BTreeMap<u32, Demand>,
+    /// What the next frame returns to each subscription for its own events.
+    returned: BTreeMap<u32, Vec<client::SessionResult>>,
+}
+
+impl Peer {
+    /// Returns `result` with the next frame of a subscription that shows
+    /// `instance`.
+    fn give_back(&mut self, instance: [u8; 32], result: client::SessionResult) {
+        let member = Id::from_bytes(instance);
+        if let Some((&sub, _)) = self.demand.iter().find(|(_, d)| {
+            d.subscription.instance == instance
+                || d.children.contains(&result.plan)
+                || d.applied.contains_key(&member)
+        }) {
+            self.returned.entry(sub).or_default().push(result);
+        }
+    }
 }
 
 /// Installed instances share verified plans and retain independent input bindings.
@@ -217,6 +234,7 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -525,6 +543,7 @@ impl BrowserBindings {
             sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
+            session_results: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -1521,6 +1540,25 @@ impl BrowserBindings {
                     }
                 }
             }
+            let returned = client::session_values(
+                plan,
+                handler,
+                world,
+                &run,
+                policy.instance,
+                policy.partition,
+                dictionary,
+            );
+            if let Some(values) = returned {
+                self.session_results.insert(
+                    request.ingress(),
+                    client::SessionResult {
+                        event: message.client_event_id.clone(),
+                        plan: verified.hash(),
+                        values,
+                    },
+                );
+            }
         }
         run.changes.retain(|entry| match &entry.change {
             Change::Create(k, _)
@@ -1903,6 +1941,7 @@ impl BrowserBindings {
             presence_dirty: false,
             session,
             demand: BTreeMap::new(),
+            returned: BTreeMap::new(),
         });
         demand.applied = applied;
         let plans = self.assets.delivery(
@@ -2071,6 +2110,7 @@ impl BrowserBindings {
         });
         let mut active = None;
         let mut states = Vec::new();
+        let mut returned = std::mem::take(&mut peer.returned);
         let result: HostResult<FrameDelivery> = (|| {
             if !self.roots.can_read(peer.actor) {
                 return Err("Space read refused".into());
@@ -2329,6 +2369,18 @@ impl BrowserBindings {
                         .settlements
                         .iter()
                         .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                // A browser without a result replays the handler.
+                let mut session = returned.remove(&sub).unwrap_or_default();
+                if unavailable {
+                    session.clear();
+                } else {
+                    let release = Release {
+                        plan: &verified,
+                        policy: &policy,
+                        session: &peer.session,
+                    };
+                    session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+                }
                 // A local wish observes the root position even when an
                 // optional export remains absent at the new cut.
                 let root_advanced = demand.wishes.iter().any(|i| {
@@ -2349,6 +2401,7 @@ impl BrowserBindings {
                     && reset.is_some() == demand.withdrawn.is_some()
                     && !policy_changed
                     && edits.is_empty()
+                    && session.is_empty()
                     && !projections.contains_key(&sub)
                     && !settling_projection
                     && demand.applied == policy.members
@@ -2373,6 +2426,7 @@ impl BrowserBindings {
                     resets.push((frame.deltas.len(), reset));
                 }
                 frame.deltas.push(client::ConfirmedDelta {
+                    session,
                     window: request.map(|w| window(&w.window)).transpose()?,
                     subscription: sub,
                     request_id: request.map(|w| w.request_id),
@@ -3348,6 +3402,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut session_results = std::mem::take(&mut self.session_results);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
         for (ingress, decision) in report.outcomes {
@@ -3359,6 +3414,12 @@ impl BrowserBindings {
             let Outcome::Receipt(stored) = &outcome else {
                 return Err("Missing durable receipt".into());
             };
+            if matches!(stored.disposition, Disposition::Committed { .. })
+                && let Some(result) = session_results.remove(&ingress)
+                && let Some(peer) = self.peers.get_mut(&request.session.id)
+            {
+                peer.give_back(request.target.instance, result);
+            }
             if !matches!(stored.disposition, Disposition::PlanChanged)
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
                 && let Some((&sub, _)) = peer.demand.iter().find(|(_, d)| {
@@ -3798,10 +3859,14 @@ impl ExecSpaceCore {
         hash: PlanHash,
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
+        returned: Option<client::SessionResult>,
         columns_changed: bool,
     ) {
         self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
+            if let Some(result) = returned {
+                peer.give_back(instance, result);
+            }
             for demand in peer.demand.values_mut() {
                 if let Some(edits) = edits
                     && demand.subscription.instance == instance

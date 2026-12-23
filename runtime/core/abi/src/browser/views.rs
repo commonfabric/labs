@@ -1,8 +1,12 @@
 //! Encodes view edits inside the subscription's opaque row payload.
 
 use super::*;
-use commonfabric_core_exec::client::views::{Changes, Edit, Field};
+use commonfabric_core_exec::client::{
+    SessionResult,
+    views::{Changes, Edit, Field},
+};
 use commonfabric_core_kernel::Label;
+use commonfabric_core_protocol::payload;
 
 pub(crate) fn write(
     out: &mut Writer,
@@ -93,6 +97,64 @@ pub(crate) fn field_value(out: &mut Writer, field: &Field) -> Result<()> {
 
 pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
+}
+
+/// Writes the session values that one event left in its tab (CLIENT-54).
+pub(super) fn write_session(
+    out: &mut Writer,
+    result: &SessionResult,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
+    server::identifier(out, &result.event)?;
+    out.bytes(&result.plan.0)?;
+    count(out, result.values.len())?;
+    for (slot, value) in &result.values {
+        out.u32(slot.relation.0)?;
+        out.u32(slot.field.0)?;
+        field_value(out, value)?;
+        count(out, value.labels.len())?;
+        for label in &value.labels {
+            evidence::encode(out, &expose(label))?;
+        }
+        count(out, value.references.len())?;
+        for (id, relation) in &value.references {
+            out.bytes(id)?;
+            out.u32(relation.0)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read_session(input: &mut Reader) -> Result<SessionResult> {
+    let event = identifier(input)?.to_vec();
+    let plan = PlanHash(input.fixed()?);
+    let values = table(input, 9, |input| {
+        let slot = FieldUse {
+            relation: RelationId(input.u32()?),
+            field: FieldId(input.u32()?),
+        };
+        let (wrapped, reason, value) = payload::field_value(input)?;
+        let labels = list(input, evidence::decode)?;
+        if reason.is_some() && labels.len() != 1 {
+            return Err(Error::Encoding);
+        }
+        let references = table(input, 36, |input| {
+            Ok((input.fixed()?, RelationId(input.u32()?)))
+        })?;
+        let value = Field {
+            wrapped,
+            reason,
+            value,
+            labels,
+            references,
+        };
+        Ok((slot, value))
+    })?;
+    Ok(SessionResult {
+        event,
+        plan,
+        values: values.into_iter().collect(),
+    })
 }
 
 #[test]
@@ -197,4 +259,49 @@ fn view_edits_limit_classes_across_view_boundaries() {
         read(&mut Reader::payload(&out.finish())),
         Err(Error::Limit)
     ));
+}
+
+#[test]
+fn a_session_result_keeps_its_values_and_labels() {
+    use commonfabric_core_kernel::Atom;
+    let slot = |field| FieldUse {
+        relation: RelationId(3),
+        field: FieldId(field),
+    };
+    let field = |value, labels, references: &[([u8; 32], RelationId)]| Field {
+        wrapped: value != Some(schema::Value::Bool(true)),
+        reason: None,
+        value,
+        labels,
+        references: references.iter().copied().collect(),
+    };
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    let result = SessionResult {
+        event: vec![7; 24],
+        plan: PlanHash([5; 32]),
+        values: vec![
+            (
+                slot(1),
+                field(
+                    Some(schema::Value::Ref([9; 32])),
+                    vec![Label::default()],
+                    &[([9; 32], RelationId(2))],
+                ),
+            ),
+            (
+                slot(2),
+                field(Some(schema::Value::Bool(true)), vec![secret], &[]),
+            ),
+        ],
+    };
+    let mut out = Writer::payload();
+    write_session(&mut out, &result, &Label::clone).unwrap();
+    let bytes = out.finish();
+    let mut input = Reader::payload(&bytes);
+    assert_eq!(read_session(&mut input).unwrap(), result);
+    input.finish().unwrap();
+    assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
 }
