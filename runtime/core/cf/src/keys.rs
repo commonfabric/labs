@@ -97,7 +97,7 @@ fn check_private(
             "Other users can access the key file {}. Run `chmod 600 {}`, and replace the key \
              if someone else could have read it.",
             path.display(),
-            shell_quoted(path)
+            shell_quoted(path)?
         ))));
     }
     // Components still to follow, the next one last.
@@ -123,7 +123,7 @@ fn check_private(
                 if replaceable((holder.uid(), holder.mode()), entry.uid(), user) {
                     // Only the directory's owner can change its mode.
                     let chmod = if holder.uid() == user {
-                        format!("Run `chmod go-w {}`, or move", shell_quoted(&directory))
+                        format!("Run `chmod go-w {}`, or move", shell_quoted(&directory)?)
                     } else {
                         "Move".into()
                     };
@@ -151,10 +151,12 @@ fn check_private(
     Ok(Ok(()))
 }
 
-/// The path as one literal word of a shell command.
+/// The path as one literal word of a shell command. It is absolute, so that it
+/// cannot be read as an option.
 #[cfg(unix)]
-fn shell_quoted(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+fn shell_quoted(path: &Path) -> std::io::Result<String> {
+    let path = std::path::absolute(path)?.display().to_string();
+    Ok(format!("'{}'", path.replace('\'', r"'\''")))
 }
 
 /// Whether files of this owner are as safe as the user's own. The
