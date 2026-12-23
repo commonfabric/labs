@@ -860,6 +860,9 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         ty: TypeId,
     ) -> Result<Value> {
+        if self.first_rows.contains_key(&ty) {
+            return self.first_row(f, e, ty);
+        }
         let e = e.get_inner_expression();
         if let Expression::CallExpression(call) = e
             && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
@@ -1032,6 +1035,11 @@ impl<'a> Lower<'a, '_> {
                             .item();
                         if v.ty == ty {
                             v
+                        } else if self.first_rows.contains_key(&element) {
+                            let span = spread.argument.span();
+                            self.map_values(f, v, element, |this, inner, value| {
+                                this.copied_row(inner, value, element, item.as_ref(), span)
+                            })?
                         } else {
                             self.map_values(f, v, element, |this, inner, value| {
                                 this.convert_checked_value(inner, value, element, item.as_ref())
@@ -1279,6 +1287,7 @@ impl<'a> Lower<'a, '_> {
                 yes.trace = v.trace;
                 Ok(yes)
             }
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("unsupported truth value")),
         }
     }

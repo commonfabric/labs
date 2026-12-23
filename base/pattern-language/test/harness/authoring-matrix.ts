@@ -237,6 +237,15 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "htmlToMarkdown",
+    test: typed(`
+      import { htmlToMarkdown } from "@commonfabric/pattern-language";
+      export function probe(page: { html: string }): string {
+        return htmlToMarkdown(page.html);
+      }
+    `),
+  },
+  {
     exports: "embed EmbeddingRequest EmbeddingResult",
     test: typed(`
       import { embed, type EmbeddingRequest, type EmbeddingResult } from "@commonfabric/pattern-language";
@@ -315,6 +324,10 @@ export const excludedAuthoringExports = new Map<string, string>([
   ...excluded(
     "Presence members myRole onInsert present principalOf",
     "Presence, viewer, member list and row label reads checked by the native compiler and executor tests",
+  ),
+  ...excluded(
+    "decode",
+    "Its check of the written type is in the plan, and the executor tests cover it",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",

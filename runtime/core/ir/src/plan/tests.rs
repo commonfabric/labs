@@ -1048,6 +1048,99 @@ fn an_instance_is_found_at_any_depth_of_a_type() {
     assert!(!plan.holds_instance(ADDED, None));
 }
 
+// DATA-32. A creating handler can write only values that hold no reference.
+#[test]
+fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 7] = [
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |value| TypeDef::Optional { value },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(3)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        plan.types.extend([
+            TypeDef::String,
+            wrap(ADDED),
+            instance_type(1),
+            wrap(TypeId(14)),
+        ]);
+        assert!(plan.is_data(TypeId(13)), "{i}");
+        assert!(!plan.is_data(TypeId(15)), "{i}");
+    }
+
+    for (scalar, data) in [
+        (TypeDef::Decimal { scale: 2 }, true),
+        (TypeDef::Time, true),
+        (TypeDef::Date, true),
+        (TypeDef::Null, true),
+        (TypeDef::Blob, false),
+        (TypeDef::Opaque, false),
+    ] {
+        let mut plan = generated_plan(0).executable;
+        plan.types.push(scalar.clone());
+        assert_eq!(plan.is_data(ADDED), data, "{scalar:?}");
+    }
+
+    // A type can contain itself, and an unknown type is not data.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(plan.is_data(ADDED));
+    assert!(!plan.is_data(TypeId(99)));
+}
+
+// DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
+// other list as a reference to the rows of a collection.
+#[test]
+fn a_list_input_names_the_row_type_of_its_collection() {
+    let mut plan = generated_plan(0).executable;
+    let (rows, collection) = (TypeId(13), TypeId(14));
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Array { element: ADDED },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Array {
+            element: collection,
+        },
+    ]);
+    assert_eq!(plan.row_list(rows), Some(ROW));
+    assert_eq!(plan.row_list(collection), Some(ROW));
+    for other in [ADDED, TypeId(15), ROW, TypeId(99)] {
+        assert_eq!(plan.row_list(other), None, "{other:?}");
+    }
+
+    let input = *plan.inputs.keys().next().unwrap();
+    let mut list = |ty, default| {
+        let slot = plan.inputs.get_mut(&input).unwrap();
+        slot.ty = ty;
+        slot.default = default;
+        plan.list_input(input)
+    };
+    assert_eq!(list(rows, Some(ConstantId(0))), Some(ROW));
+    assert_eq!(list(rows, None), None);
+    assert_eq!(list(collection, None), Some(ROW));
+    assert_eq!(list(ROW, None), None);
+    assert_eq!(plan.list_input(InputId(99)), None);
+}
+
 /// A plan that reads one member of an instance only through a window.
 fn windowed() -> ExecutablePlan {
     let mut plan = generated_plan(0).executable;
@@ -2211,6 +2304,67 @@ fn json_keeps_the_place_of_an_absent_element() {
         json_refusal(&plan, shape, "[null]"),
         "JSON.parse at [0]: expected a number, found null"
     );
+}
+
+#[test]
+fn json_keeps_the_text_of_an_unknown_value() {
+    let record = |types: &[u32]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| typed(ty))).collect(),
+    };
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let (plan, page) = json_shapes(
+        vec![
+            TypeDef::Opaque,
+            TypeDef::String,
+            TypeDef::Array { element: TypeId(0) },
+            record(&[1, 0]),
+            record(&[2, 3]),
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (2, JsonShape::Array { element: shape(0) }),
+            (
+                3,
+                JsonShape::Tuple {
+                    elements: vec![shape(1), shape(0)],
+                },
+            ),
+            (
+                4,
+                JsonShape::Record {
+                    fields: vec![named("items", 2), named("pair", 3)],
+                },
+            ),
+        ],
+    );
+    let item = |text: &str| Bytes(text.as_bytes().to_vec());
+    let mut fuel = Fuel::new(1_000_000);
+    let source = r#"{"pair":["x",{"b":1.50,"a":[null]}],"other":1,"items":[7," y "]}"#;
+    let value = plan.parse_json(page, &source.into(), &mut fuel).unwrap();
+    assert_eq!(
+        plan.stringify_json(page, value.clone(), &mut fuel),
+        Ok(r#"{"items":[7," y "],"pair":["x",{"a":[null],"b":1.5}]}"#.into())
+    );
+    // An item is read again with the same rules.
+    assert_eq!(plan.decode_json(page, &item(source), &mut fuel), Ok(value));
+    let Err(JsonError::Refused(message)) = plan.decode_json(page, &item("[]"), &mut fuel) else {
+        panic!("expected a refusal")
+    };
+    let expected = "decode: expected an object, found an array";
+    assert_eq!(message, expected.into());
+    // No JSON text gave these values.
+    for text in [b"{".to_vec(), vec![0xff]] {
+        let value = Literal::Opaque { value: Bytes(text) };
+        assert_eq!(
+            plan.stringify_json(shape(0), value, &mut fuel),
+            Err(Error::InvalidOperands)
+        );
+    }
 }
 
 #[test]
