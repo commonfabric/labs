@@ -219,6 +219,22 @@ fn committed(reply: Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Whether an installed plan was compiled from this source under this lock.
+/// Two builds of the compiler can give one source two plans, so a plan that
+/// differs from the one this program compiles does not show other source.
+async fn installed_from(
+    client: &mut Client,
+    base: &Address,
+    hash: [u8; 32],
+    source: &SourceBundle,
+    lock: &str,
+) -> Result<bool> {
+    let installed = client.source(base, hash).await?;
+    Ok(installed["entry"] == source.entry
+        && installed["modules"] == json!(source.modules)
+        && installed["lock"] == lock)
+}
+
 /// Returns the same instance on a repeat and resumes after a committed
 /// genesis or save. An existing root is never replaced by setup.
 pub async fn home(
@@ -258,22 +274,20 @@ pub async fn home(
     let base = client.home_address()?;
     let lock = &PROPOSALS.compiled.updated_lock;
     let lineage = fixed(&lock.lineage)?;
+    let text = lock.to_json().map_err(|_| "Invalid proposals lock")?;
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
+        lock: Some(text.as_bytes().to_vec()),
+    };
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
         if hash != PROPOSALS.hash().0
             && !(system && client.system_source("proposals", lineage).is_some())
+            && !installed_from(client, &base, hash, &bundle, &text).await?
         {
-            return Err("Installed proposals plan differs from the bundled plan".into());
+            return Err("Installed proposals pattern differs from the bundled source".into());
         }
     } else {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
-            lock: Some(
-                lock.to_json()
-                    .map_err(|_| "Invalid proposals lock")?
-                    .into_bytes(),
-            ),
-        };
         let saved = committed(
             client
                 .send_save(
@@ -289,8 +303,8 @@ pub async fn home(
                 )
                 .await?,
         )?;
-        if saved["plan_hash"] != hex::encode(PROPOSALS.hash().0) {
-            return Err("Server and bundled proposals plans disagree".into());
+        if saved["lock"] != text {
+            return Err("Server and bundled proposals locks disagree".into());
         }
     }
     home["proposals"] = if let Some(row) = client.catalog_row(&base, "instances", lineage).await? {
@@ -433,8 +447,8 @@ async fn home_root(
     }
     let mut revision = None;
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
-        if hash != plan.plan_hash {
-            return Err("Installed root differs from the local plan".into());
+        if hash != plan.plan_hash && !installed_from(client, &base, hash, &source, &text).await? {
+            return Err("Installed root differs from the local source".into());
         }
     } else {
         source.lock = Some(text.as_bytes().to_vec());
@@ -453,8 +467,10 @@ async fn home_root(
             )
             .await?,
         )?;
-        if saved["plan_hash"] != hex::encode(plan.plan_hash) || saved["lock"] != text {
-            return Err("Server and local compiles disagree".into());
+        // The server runs the plan that its own compiler made. The lock holds
+        // the identities that this setup and the file at `path` use.
+        if saved["lock"] != text {
+            return Err("Server and local locks disagree".into());
         }
         revision = saved["revision"].as_u64();
     }
