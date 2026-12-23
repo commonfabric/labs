@@ -7158,6 +7158,7 @@ fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
             (STRING, JsonShape::Scalar),
             (nullable, admits(0)),
             (NUMBER, JsonShape::Scalar),
+            (null, JsonShape::Scalar),
         ]
         .map(|(ty, shape)| Constant::Json { ty, shape }),
     );

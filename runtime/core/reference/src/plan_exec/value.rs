@@ -599,3 +599,13 @@ fn optional_scalar_keys_agree_in_scans_and_indexes() {
     assert!(!wrapped.same_key(&Value::Undefined));
     assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
 }
+
+#[test]
+fn null_and_absence_stay_apart_as_literals() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let null = Value::literal(&Literal::Null, &public);
+    assert!(matches!(null, Value::Null));
+    assert!(matches!(null.to_literal(), Some(Literal::Null)));
+    let absent = Value::literal(&Literal::None, &public);
+    assert!(matches!(absent.to_literal(), Some(Literal::None)));
+}
