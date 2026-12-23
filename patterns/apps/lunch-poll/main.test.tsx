@@ -24,6 +24,8 @@ export const join =
     const guest = t.writer("Guest");
     const card = Profile({});
     const poll = LunchPoll({ profile: card });
+    const picture = [{ name: "a.png", file: mockFile("image/png", "png") }];
+    const text = [{ name: "a.txt", file: mockFile("text/plain", "text") }];
     return [
       owner.sends(card.rename, { displayName: "  Ada  " }),
       owner.presses(button("Join poll", poll)),
@@ -43,20 +45,26 @@ export const join =
       guest.sends(poll.addOption, { detail: { value: "Ramen" } }).refused(
         "handler",
       ),
-      guest.sends(poll.storeImage, {
-        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
-      }).refused("handler"),
+      guest.sends(
+        poll.storeImage,
+        ({ read }) => ({ option: read(poll.options)[0], files: text }),
+      ).refused("handler"),
+      owner.sends(
+        poll.storeImage,
+        ({ read }) => ({ option: read(poll.options)[0], files: picture }),
+      ).refused("handler"),
+      // The host edits one option while the picture of another arrives.
+      guest.sends(poll.addOption, { detail: { value: "Tacos" } }),
       guest.presses(button("Manage option", poll)),
-      guest.sends(poll.storeImage, {
-        files: [{ name: "a.txt", file: mockFile("text/plain", "text") }],
-      }).refused("handler"),
-      owner.sends(poll.storeImage, {
-        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
-      }).refused("handler"),
-      guest.sends(poll.storeImage, {
-        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
-      }),
-      owner.sees(poll.options, (options) => options[0].image !== undefined),
+      guest.sends(
+        poll.storeImage,
+        ({ read }) => ({ option: read(poll.options)[1], files: picture }),
+      ),
+      owner.sees(
+        poll.options,
+        (options) =>
+          options[0].image === undefined && options[1].image !== undefined,
+      ),
     ];
   });
 

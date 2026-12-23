@@ -105,9 +105,10 @@ export class SpaceViews {
     if (this.#closed) return;
     const container = element("div");
     container.className = "row-inline-space";
-    // The surrounding view keeps no say in how this one's text is drawn.
+    // The surrounding view keeps no say in how this one's text is drawn, and
+    // this one paints nothing outside its own box.
     container.style.cssText =
-      "all:initial;display:block;color-scheme:inherit;font:16px/1.6 system-ui;color:var(--font-color,CanvasText)";
+      "all:initial;display:block;contain:paint;color-scheme:inherit;font:16px/1.6 system-ui;color:var(--font-color,CanvasText)";
     slot.release = requireSeen(container);
     slot.container = container;
     host.replaceChildren(container);

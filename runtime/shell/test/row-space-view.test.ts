@@ -512,6 +512,91 @@ describe("T-CLIENT-38 space views", () => {
       }));
   }
 
+  it("accepts use of a tall view in a scrolling box", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const filler = document.createElement("div");
+        filler.style.height = "900px";
+        document.querySelector(".row-inline-space")!.append(filler);
+        document.querySelector("section")!.style.cssText =
+          "overflow:auto;height:120px";
+      });
+      await page.getByRole("button", { name: "Commit" }).click();
+      expect(await calls(page)).toEqual(["mount", "pointerdown", "click"]);
+    }));
+
+  it("refuses use of a view of which a scrolling box shows a sliver", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const section = document.querySelector("section")!;
+        section.style.cssText = "overflow:auto;height:200px";
+        const filler = document.createElement("div");
+        filler.style.height = "180px";
+        section.prepend(filler);
+      });
+      const box = (await page.locator("button").boundingBox())!;
+      await page.mouse.click(box.x + 8, box.y + 8);
+      expect(await calls(page)).toEqual(["mount"]);
+    }));
+
+  it("accepts use of a view in a clipping box that itself is cut off", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const section = document.querySelector("section")!;
+        section.style.cssText = "overflow:hidden;height:900px";
+        document.querySelector("main")!.style.cssText =
+          "overflow:hidden;height:200px";
+      });
+      await page.getByRole("button", { name: "Commit" }).click();
+      expect(await calls(page)).toEqual(["mount", "pointerdown", "click"]);
+    }));
+
+  it("keeps the content of a view off the pattern around it", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const { calls } = (globalThis as Fixtured).fixture!;
+        const cover = document.createElement("div");
+        cover.style.cssText =
+          "position:absolute;left:0;top:0;width:3000px;height:3000px;" +
+          "z-index:1000";
+        cover.addEventListener("click", () => calls.push("covered"));
+        document.querySelector(".row-inline-space")!.append(cover);
+        const around = document.createElement("button");
+        around.textContent = "Around";
+        around.addEventListener("click", () => calls.push("around"));
+        document.querySelector("section")!.after(around);
+      });
+      const box = (await page.getByRole("button", { name: "Around" })
+        .boundingBox())!;
+      await page.mouse.click(box.x + 8, box.y + 8);
+      expect(await calls(page)).toEqual(["mount", "around"]);
+    }));
+
+  it("shows a dialog of a view outside the view's edge and accepts its use", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const { calls } = (globalThis as Fixtured).fixture!;
+        const dialog = document.createElement("dialog");
+        dialog.style.cssText = "top:300px;margin:0";
+        const confirm = document.createElement("button");
+        confirm.textContent = "Confirm";
+        confirm.addEventListener("click", () => calls.push("confirm"));
+        dialog.append(confirm);
+        document.querySelector(".row-inline-space")!.append(dialog);
+        dialog.showModal();
+      });
+      const box = (await page.getByRole("button", { name: "Confirm" })
+        .boundingBox())!;
+      expect(box.y).toBeGreaterThan(300);
+      await page.mouse.click(box.x + 8, box.y + 8);
+      expect(await calls(page)).toEqual(["mount", "confirm"]);
+    }));
+
   it("accepts a drop on a view and refuses one its surroundings hide", () =>
     withPage(async (page) => {
       await show(page);

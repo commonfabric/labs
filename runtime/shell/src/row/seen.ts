@@ -53,7 +53,33 @@ function parentOf(element: Element): Element | null {
   return parent instanceof ShadowRoot ? parent.host : element.parentElement;
 }
 
-/** Whether one axis of a clipping ancestor leaves enough of the view showing. */
+/** The area two boxes share, if there is any. */
+function shared(a: Box, b: Box): Box | undefined {
+  const area = {
+    left: Math.max(a.left, b.left),
+    top: Math.max(a.top, b.top),
+    right: Math.min(a.right, b.right),
+    bottom: Math.min(a.bottom, b.bottom),
+  };
+  if (area.right > area.left && area.bottom > area.top) return area;
+}
+
+/**
+ * Whether a scrolling box shows enough of something for a person to tell what
+ * it is: most of it, or as much as the smallest opening shows.
+ */
+function enough(part: Box, whole: Box): boolean {
+  const shows = (part: number, whole: number, minimum: number) =>
+    part >= Math.min(whole * 2 / 3, minimum) - 1;
+  return shows(
+    part.right - part.left,
+    whole.right - whole.left,
+    opening.width,
+  ) &&
+    shows(part.bottom - part.top, whole.bottom - whole.top, opening.height);
+}
+
+/** Whether one axis of a clipping ancestor leaves the view room. */
 function fits(
   overflow: string,
   [start, end]: readonly [number, number],
@@ -68,17 +94,17 @@ function fits(
 }
 
 /**
- * Whether every surrounding element draws the view opaquely and leaves it
- * room. The view's own content is outside this check.
+ * The part of the view in sight through the scrolling boxes around it. Gives
+ * nothing unless every surrounding element draws the view opaquely and leaves
+ * it room. The view's own content is outside this check.
  */
-function unobscured(view: Element): boolean {
-  let box: Box = view.getBoundingClientRect();
-  if (box.right - box.left < narrowest || box.bottom <= box.top) return false;
+function unobscured(view: Element): Box | undefined {
+  const whole = view.getBoundingClientRect();
+  if (whole.width < narrowest || whole.height <= 0) return;
+  let part: Box = whole;
   for (let at: Element | null = view; at; at = parentOf(at)) {
     const style = getComputedStyle(at);
-    if (Number(style.opacity) !== 1 || style.visibility !== "visible") {
-      return false;
-    }
+    if (Number(style.opacity) !== 1 || style.visibility !== "visible") return;
     if (
       at === view || at === document.body || at === document.documentElement
     ) continue;
@@ -88,20 +114,22 @@ function unobscured(view: Element): boolean {
     if (
       !fits(
         overflowX,
-        [box.left, box.right],
+        [part.left, part.right],
         [clip.left, clip.right],
         opening.width,
       ) ||
       !fits(
         overflowY,
-        [box.top, box.bottom],
+        [part.top, part.bottom],
         [clip.top, clip.bottom],
         opening.height,
       )
-    ) return false;
-    box = clip;
+    ) return;
+    const rest = shared(part, clip);
+    if (!rest || !enough(rest, whole)) return;
+    part = rest;
   }
-  return true;
+  return part;
 }
 
 /** Lists the elements drawn outside a view, through open shadow roots. */
@@ -197,36 +225,45 @@ function onTop(view: Element, box: Box, covers: readonly Box[]): boolean {
   return hits * 3 > sampled * 2;
 }
 
-/** The control a gesture reached, or the closest element it was sent to. */
-function controlOf(view: Element, event: Event): Element {
+/** The elements of a view that a gesture went through, innermost first. */
+function pathIn(view: Element, event: Event): Element[] {
   const path = event.composedPath();
-  const inside = path.slice(0, path.indexOf(view))
+  return path.slice(0, path.indexOf(view))
     .filter((node): node is Element => node instanceof Element);
+}
+
+/** The control a gesture reached, or the closest element it was sent to. */
+function controlOf(view: Element, inside: readonly Element[]): Element {
   return inside.find((node) =>
     node.matches("button,a,input,select,textarea,label,summary,[tabindex]")
   ) ?? inside[0] ?? view;
 }
 
-/** The part of an element's box that lies on the screen, if any does. */
-function onScreen(element: Element): Box | undefined {
-  const box = element.getBoundingClientRect();
-  const shown = {
-    left: Math.max(box.left, 0),
-    top: Math.max(box.top, 0),
-    right: Math.min(box.right, innerWidth),
-    bottom: Math.min(box.bottom, innerHeight),
-  };
-  if (shown.right > shown.left && shown.bottom > shown.top) return shown;
+/** The part of a box that lies on the screen, if any does. */
+function onScreen(box: Box): Box | undefined {
+  return shared(box, {
+    left: 0,
+    top: 0,
+    right: innerWidth,
+    bottom: innerHeight,
+  });
 }
 
 /** Whether a gesture on this view reached something the person could see. */
 export function seen(view: Element, event: Event): boolean {
-  if (!unobscured(view)) return false;
-  const shown = onScreen(view);
-  if (!shown) return false;
+  const part = unobscured(view);
+  const around = part && onScreen(part);
+  if (!around) return false;
   const covers = untouchable(view);
-  return onTop(view, shown, covers) &&
-    onTop(view, controlOf(view, event).getBoundingClientRect(), covers);
+  if (!onTop(view, around, covers)) return false;
+  const inside = pathIn(view, event);
+  const control = controlOf(view, inside).getBoundingClientRect();
+  // The browser draws a modal dialog above the page and not in the view's box.
+  if (inside.some((node) => node.matches("dialog[open]"))) {
+    return onTop(view, control, covers);
+  }
+  const shown = shared(control, part);
+  return !!shown && enough(shown, control) && onTop(view, shown, covers);
 }
 
 /**
@@ -241,14 +278,16 @@ function guardFrames(view: Element) {
   if (!frames.length || document.hidden) return;
   // An inert element does not answer the hit test.
   for (const frame of frames) frame.inert = false;
-  const clear = unobscured(view);
-  const covers = clear ? untouchable(view) : [];
-  const around = onScreen(view);
+  const part = unobscured(view);
+  const covers = part ? untouchable(view) : [];
+  const around = onScreen(part ?? view.getBoundingClientRect());
   for (const frame of frames) {
-    const shown = onScreen(frame);
+    const whole = frame.getBoundingClientRect();
+    const inPart = part ? shared(whole, part) : whole;
+    const shown = inPart && onScreen(inPart);
     const away = !around || !shown;
     if (
-      !away && clear && onTop(view, around, covers) &&
+      !away && part && enough(inPart, whole) && onTop(view, around, covers) &&
       onTop(view, shown, covers)
     ) continue;
     // A screen reader can still find a frame the person has scrolled past.

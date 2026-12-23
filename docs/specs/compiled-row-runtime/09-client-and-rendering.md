@@ -1340,6 +1340,14 @@ collaboration were compared against the real-time targets:
   them. For a view inside another, every view around it is part of the
   surroundings.
 
+  An embedded view can neither cover the pattern around it nor take a gesture
+  meant for that pattern. The shell paints nothing of the view outside the
+  view's own box, whatever its position, layer or shadow. A menu that opens past
+  that edge is cut off. A dialog that the shell or a trusted surface opens is
+  not, because the browser draws it above the page. The box is as tall as the
+  view's content, so a pattern that gives the view a fixed height lets it
+  scroll there.
+
   A gesture inside a guest frame never reaches the shell. The shell therefore
   makes the same check of each frame in an embedded view four times a second.
   A frame that fails takes no pointer and loses the focus until it passes. A
@@ -1727,6 +1735,7 @@ presence.
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-38 | |
+| An embedded view draws over the pattern around it and takes the clicks meant for that pattern | CLIENT-134 | T-CLIENT-38 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-39 | |
 
@@ -2165,7 +2174,9 @@ run in a native application in place of a browser.
   page are refused. A click, a key, typed text, and a drop each do nothing
   while the view is transparent, cut off, too narrow, in a scroll window too
   small to read, or covered, and a guest frame is out of use meanwhile. A
-  person can still use a view they have scrolled partly out of sight.
+  person can still use a view they have scrolled partly out of sight, and a
+  tall one in a scroll window. Content of the view placed over the pattern
+  around it is cut off, and a click there reaches that pattern.
 - **T-CLIENT-39. Listed attributes.** The verifier refuses a new plan that
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the

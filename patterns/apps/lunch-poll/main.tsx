@@ -240,16 +240,15 @@ const saveImage = handler<
   option.imageUrl = candidate;
 });
 
-/** Stores a picture for the option the host is editing. */
+/** Stores a picture for the option whose picker received it. */
 const storeImage = handler<
-  { files: { file: BlobRef; name: string }[] },
-  Editor
+  { option: Option; files: { file: BlobRef; name: string }[] },
+  Administration & Pick<Poll, "options">
 >(
-  ({ files }, state, { issuer }) => {
+  ({ option, files }, state, { issuer }) => {
     requireHost(state, issuer);
-    const option = state.editing;
     const picked = files.find(({ file }) => file.type.startsWith("image/"));
-    if (option === undefined || !state.options.includes(option)) {
+    if (!state.options.includes(option)) {
       throw new Error("Option unavailable.");
     }
     if (picked === undefined) {
@@ -449,6 +448,7 @@ export const LunchPoll = pattern(
     const resetHere = reset(state);
     const edit = selectOption(state);
     const editing = state.editing;
+    const storeHere = storeImage(state);
     const forget = removeVisit(state);
     const colors: Color[] = ["green", "yellow", "red"];
 
@@ -469,7 +469,7 @@ export const LunchPoll = pattern(
       clear: clearHere,
       addOption: addHere,
       saveImage: saveImage(state),
-      storeImage: storeImage(state),
+      storeImage: storeHere,
       removeOption: removeHere,
       reset: resetHere,
       logVisit: logVisit(state),
@@ -499,10 +499,6 @@ export const LunchPoll = pattern(
               <button type="button" onClick={cancelEdit(state)}>
                 Cancel edit
               </button>
-              <cf-file
-                aria-label="Option picture"
-                oncf-files={storeImage(state)}
-              />
               <button
                 type="button"
                 onClick={() => removeHere({ option: editing })}
@@ -592,6 +588,12 @@ export const LunchPoll = pattern(
                   >
                     Log visit
                   </button>
+                  {editing === option && (
+                    <cf-file
+                      aria-label="Option picture"
+                      oncf-files={({ files }) => storeHere({ option, files })}
+                    />
+                  )}
                 </div>
               )}
             </article>

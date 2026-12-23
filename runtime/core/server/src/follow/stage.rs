@@ -244,10 +244,11 @@ impl Material {
 }
 
 impl Material {
-    /// Returns the plan for a space that does not hold it yet. A plan that
-    /// only a space already holding it may keep is refused.
-    fn new_plan(&self) -> HostResult<&InstalledPlan> {
-        if !self.admitted {
+    /// Returns the plan for a space whose lineage runs the plan `running`. A
+    /// plan that only a space already holding it may keep is refused unless
+    /// the release changes nothing about it.
+    fn plan_after(&self, running: Option<PlanHash>) -> HostResult<&InstalledPlan> {
+        if !self.admitted && running != Some(self.plan.hash()) {
             return Err("The release sets an attribute that a new plan may not set".into());
         }
         Ok(&self.plan)
@@ -436,7 +437,8 @@ impl Prepared<'_> {
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
-        let plan = self.material.new_plan()?.verified();
+        let running = old.as_ref().map(|prior| prior.hash);
+        let plan = self.material.plan_after(running)?.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
         }
@@ -880,9 +882,9 @@ fn a_release_offers_no_new_plan_that_sets_an_unlisted_attribute() {
         }
     }
     assert_eq!(renamed, 1);
-    let offers = |plan: ExecutablePlan| {
-        let hash = executable_hash(&plan).unwrap();
-        let plan = InstalledPlan::from_executable(plan, hash).unwrap();
+    let offers = |plan: &ExecutablePlan, running| {
+        let hash = executable_hash(plan).unwrap();
+        let plan = InstalledPlan::from_executable(plan.clone(), hash).unwrap();
         Material {
             admitted: plan.verified().admit_new().is_ok(),
             plan: Arc::new(plan),
@@ -890,11 +892,16 @@ fn a_release_offers_no_new_plan_that_sets_an_unlisted_attribute() {
             imports: vec![],
             bundle: None,
         }
-        .new_plan()
+        .plan_after(running)
         .is_ok()
     };
-    assert!(offers(listed));
-    assert!(!offers(unlisted));
+    let before = executable_hash(&listed).unwrap();
+    assert!(offers(&listed, None));
+    assert!(!offers(&unlisted, None));
+    assert!(!offers(&unlisted, Some(before)));
+    // A release can name the plan that the space already runs.
+    let held = executable_hash(&unlisted).unwrap();
+    assert!(offers(&unlisted, Some(held)));
 }
 
 pub(super) fn apply(
