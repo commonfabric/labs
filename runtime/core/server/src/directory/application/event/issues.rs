@@ -384,7 +384,8 @@ impl Live {
             let person = (admitted && readable).then_some((actor, peer));
             let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
             unrun |= personal && !admitted;
-            if !(personal && person.is_some()) && !runs(&installed.plan, false, |_| true) {
+            let by_person = personal && person.is_some();
+            if !by_person && !runs(&installed.plan, false, |_| true) {
                 continue;
             }
             let target = *id.as_bytes();
