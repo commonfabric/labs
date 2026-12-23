@@ -147,6 +147,7 @@ mod json;
 mod map;
 mod policy;
 mod query;
+mod session;
 mod template;
 
 pub use exchange::*;

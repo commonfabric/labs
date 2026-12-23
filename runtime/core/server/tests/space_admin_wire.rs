@@ -2,11 +2,19 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/bundle.rs"]
+mod bundle;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/release_cli.rs"]
 mod release_cli;
 #[allow(dead_code)]

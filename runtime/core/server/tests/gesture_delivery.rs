@@ -15,6 +15,7 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[allow(dead_code)]
 #[path = "support/gesture.rs"]
 mod gesture;
 
@@ -1149,6 +1150,62 @@ export default pattern((s: PatternState<Reader>) => {
   </div> };
 });
 "#;
+
+/// CLIENT-54. The page applies the session changes of a handler that reads a
+/// wish, or the compiler refuses the handler.
+#[tokio::test]
+async fn a_session_change_beside_a_wish_is_applied_or_refused_by_the_compiler() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type Default, type PerSession,
+  type Wish } from "@commonfabric/pattern-language";
+interface State {
+  name?: Wish<string, "home", "name">;
+  title: Default<string, "">;
+  draft: PerSession<Default<string, "">>;
+}
+const edit = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.draft = detail.value;
+});
+const go = handler<void, State>((_, s) => { BODY });
+export default pattern((s: PatternState<State>) => ({ [UI]: <div>
+  <cf-input value={s.draft} oncf-input={edit(s)} />
+  <p>{s.title}</p>
+  <button type="button" onClick={go(s)}>Go</button>
+</div> }));
+"#;
+    let mut lost = Vec::new();
+    for (body, expected) in [
+        (r#"s.title = s.name ?? "saved"; s.draft = "";"#, Some("")),
+        (r#"s.title = s.name ?? "saved"; s.draft = "next";"#, None),
+        (r#"s.title = "saved"; s.draft = s.name ?? "next";"#, None),
+        (r#"s.title = "saved"; s.draft = "next";"#, Some("next")),
+    ] {
+        let plan = match compiled_or_refused(&source.replace("BODY", body)) {
+            Ok(plan) => plan,
+            Err(errors) => {
+                assert!(expected.is_none(), "{body}: {errors}");
+                assert!(errors.contains("`PerSession`"), "{body}: {errors}");
+                continue;
+            }
+        };
+        let mut app = Harness::install(plan, &[1]).await;
+        app.fire(0, on("cf-input", "cf-input", json!({"value": "typed"})))
+            .await;
+        let typed = app.view(0).one("cf-input").value.clone();
+        let outcome = app.fire(0, click("Go")).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{body}: {outcome:?}"
+        );
+        assert_eq!(app.view(0).one("p").text, "saved", "{body}");
+        let draft = app.view(0).one("cf-input").value.clone();
+        app.shutdown().await;
+        if typed != "typed" || Some(draft.as_str()) != expected {
+            lost.push((body, typed, draft));
+        }
+    }
+    assert!(lost.is_empty(), "Drafts before and after: {lost:#?}");
+}
 
 #[tokio::test]
 async fn t_data_43_member_binding_and_scalar_defaults_share_a_scope() {

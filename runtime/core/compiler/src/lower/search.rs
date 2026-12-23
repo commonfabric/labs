@@ -571,6 +571,13 @@ impl<'a> Lower<'a, '_> {
                             .iter()
                             .find(|(_, f)| f.name.current.index_key() == name.as_bytes())
                             .ok_or_else(|| f.fail("unknown export"))?;
+                        // The trace holds the inputs that select the instance,
+                        // also through an alias or a helper.
+                        if !f.pure {
+                            let inputs = member.trace.iter().filter_map(|read| read.input);
+                            let asked = inputs.map(|input| (InputId(input), name.into()));
+                            self.asked.extend(asked);
+                        }
                         (LibraryOpId::MEMBER_UNAVAILABLE, id)
                     } else if matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
                     {

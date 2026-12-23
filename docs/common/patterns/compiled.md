@@ -145,6 +145,14 @@ A handler that asks `isUnavailable` about a member needs access to it, so
 `isUnavailable(state.board.count) ? 0 : state.board.count` does not help in a
 handler: without access, the event is refused.
 
+Only the server runs a handler that reads a member, and the server does not keep
+changes to `PerSession` state. The handler can set one `PerSession` field to its
+literal default, for example with `state.draft = ""` as its last statement. The
+compiler refuses any other change of `PerSession` state there, also a reset in a
+condition or after an early `return`. Store the value in a `PerUser` or
+`PerSpace` field, or change the `PerSession` state in another handler. The same
+holds for a handler that reads a `Wish` field.
+
 A handler cannot read members yet when it runs without a live session of the
 person that it acts for. This is the case for the answer of a connector, for
 `onInsert(members(), handler)`, and for a call of `once` for a person who is

@@ -484,9 +484,10 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Checks what each state input requires before any user code runs, as a
-    /// view checks its parameters. An absent optional input meets every
-    /// requirement, and a wish with no binding was checked when it resolved.
+    /// Checks what each state input requires before any user code runs. An
+    /// absent value meets every requirement here, while a view refuses one whose
+    /// label lacks the integrity. A wish with no binding was checked when it
+    /// resolved.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn check_state(&mut self, id: HandlerId, values: &[Datum]) -> Step<()> {
         let (plan, world) = (self.plan, self.environment.world);

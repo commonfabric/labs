@@ -55,6 +55,9 @@ struct Lower<'a, 'b> {
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
+    /// The input of the state field and the member of each `isUnavailable`
+    /// question in the current handler.
+    asked: Set<(InputId, String)>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -382,6 +385,7 @@ pub(crate) fn build(
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
+            asked: Set::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -450,6 +454,7 @@ pub(crate) fn build(
             let id = HandlerId(l.lock.handlers.active[&name]);
             let start = l.sinks.len();
             let branch = l.handler(&key.0, id, callback, &ts)?;
+            l.check_session_changes(&key, id, callback.params.span)?;
             let handler = reports
                 .get(&origin)
                 .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)));

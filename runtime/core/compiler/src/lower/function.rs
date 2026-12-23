@@ -620,38 +620,34 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
-    /// The kind, contract and field of every member operation in `block` and in
-    /// the functions that it calls.
-    pub(super) fn member_operations(&self, block: &Block) -> Set<(u8, TypeId, ExportFieldId)> {
-        let mut found = Set::new();
-        let mut called = Set::new();
-        let mut pending = vec![block];
-        while let Some(block) = pending.pop() {
-            block.contains_op(|operation| {
-                match operation {
-                    Operation::Library { op, .. } => found.extend(op.member_parts()),
-                    Operation::Call { function, .. }
-                    | Operation::ArraySort {
-                        compare: function, ..
-                    } if called.insert(*function) => {
-                        pending.push(&self.plan.functions[function.0 as usize].body);
-                    }
-                    _ => {}
-                }
-                false
-            });
-        }
-        found
-    }
-
     /// Keeps the event, authored arguments and explicit bindings. Only an
-    /// implicit reference to an initialized state column, or a member of a
-    /// referenced instance, can be omitted. An event is refused when one of
-    /// its handler's inputs is unavailable, so a handler that does not read a
-    /// member must not take it (XSPACE-56). A handler that asks `isUnavailable`
-    /// about a member needs access to it.
+    /// implicit reference to an initialized state column, a wish for one value,
+    /// an instance reference, or a member of the referenced instance can be
+    /// omitted. An event is refused when one of its handler's inputs is
+    /// unavailable, so a handler that does not read a wish or a member must not
+    /// take it (XSPACE-56). A handler that asks `isUnavailable` about a member
+    /// needs access to it.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let mut candidates = Set::new();
+        let members = self.projections.keys().filter_map(|member| {
+            let value = f.slots.get(&format!("{}.{}", member.0, member.1))?;
+            Some((member, value.id))
+        });
+        let members = members.collect::<Vec<_>>();
+        let mut candidates = members
+            .iter()
+            .filter(|(member, _)| {
+                let source = self.state[&member.0].input;
+                !self.asked.contains(&(source, member.1.clone()))
+            })
+            .map(|(_, id)| *id)
+            .collect();
+        view::state_uses(&mut f.block, &mut candidates)?;
+        // The server finds a member through the reference to its instance.
+        let named = members
+            .iter()
+            .filter(|(_, id)| !candidates.contains(id))
+            .map(|(member, _)| &member.0)
+            .collect::<Set<_>>();
         for (name, value) in &f.slots {
             let Some(slot) = self.state.get(name) else {
                 continue;
@@ -659,55 +655,21 @@ impl<'a> Lower<'a, '_> {
             let Some(field) = slot.field else { continue };
             let input = &self.plan.inputs[&slot.input];
             let column = &self.plan.relations[&slot.relation].fields[&field];
-            if !slot.explicit_ref
-                && slot
-                    .writable
-                    .is_some_and(|id| !self.providers.is_forwarded(id))
+            let instance = self.instance_input(slot);
+            let state = slot
+                .writable
+                .is_some_and(|id| !self.providers.is_forwarded(id))
                 && !self.policy_inputs.contains_key(name)
-                && input.kind == InputKind::Value
-                && input.wish.is_none()
                 && input.requires_integrity.is_none()
                 && column.storage == StorageClass::Column
-                && (column.default.is_some() || column.ty.optional)
-            {
+                && (instance
+                    || input.kind == InputKind::Value
+                        && (column.default.is_some() || column.ty.optional));
+            if !slot.explicit_ref && !named.contains(name) && (input.wish.is_some() || state) {
                 candidates.insert(value.id);
             }
         }
-        if !self.projections.is_empty() {
-            let asked = self.member_operations(&f.block);
-            for (source, label) in self.projections.keys() {
-                if let Some(value) = f.slots.get(&format!("{source}.{label}"))
-                    && !self.asks_about(&asked, source, label)
-                {
-                    candidates.insert(value.id);
-                }
-            }
-        }
         view::compact_arguments(&mut f.block, candidates)
-    }
-
-    /// Whether `operations` ask if member `label` of the instance in the state
-    /// field `source` is available.
-    fn asks_about(
-        &self,
-        operations: &Set<(u8, TypeId, ExportFieldId)>,
-        source: &str,
-        label: &str,
-    ) -> bool {
-        let instance = self.plan.inputs[&self.state[source].input].ty;
-        let instance = &self.plan.types[instance.0 as usize];
-        operations.iter().any(|&(kind, ty, field)| {
-            let ty = &self.plan.types[ty.0 as usize];
-            matches!(ty, TypeDef::Reference { kind: RefKind::Instance { interface } }
-                if ty == instance
-                    && (kind == LibraryOpId::VIEW_UNAVAILABLE
-                        || kind == LibraryOpId::MEMBER_UNAVAILABLE
-                            && self.plan.interface.requires[interface].outputs[&field]
-                                .name
-                                .current
-                                .index_key()
-                                == label.as_bytes()))
-        })
     }
 
     pub(super) fn handler(
@@ -718,6 +680,7 @@ impl<'a> Lower<'a, '_> {
         args: &[Ty],
     ) -> Result<Trace> {
         let mut f = self.frame(file, false);
+        self.asked.clear();
         let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
             Ty::Void | Ty::Undefined => Map::new(),
@@ -991,15 +954,6 @@ impl<'a> Lower<'a, '_> {
             bound: false,
             effects,
         };
-        if self.server_only(function) && self.changes_session(&handler) {
-            return Err(self.plan_error(
-                file,
-                body.params.span,
-                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
-                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
-                 `PerSpace` field, and change `PerSession` state in another handler.",
-            ));
-        }
         self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
