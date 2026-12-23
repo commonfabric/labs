@@ -164,8 +164,8 @@ impl Site {
         }
     }
 
-    /// Returns the milliseconds after which a request is issued again, or
-    /// nothing for a request without a freshness interval (EFFECT-27).
+    /// Returns the length of a freshness bucket in milliseconds, or nothing for
+    /// a request without a freshness interval (EFFECT-27).
     pub fn freshness_period_ms(&self) -> Option<u64> {
         let interval = self.freshness_interval_ms?;
         Some(interval.get().max(MIN_PERIOD_SECONDS * 1000))

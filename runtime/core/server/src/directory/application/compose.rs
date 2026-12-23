@@ -2593,9 +2593,9 @@ const LATE: &str = "The interval ended before the page was open";
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
-    // host can reach the end before the page is open. The next attempt has more
-    // time.
-    for seconds in [10, 40, 160] {
+    // host can reach the end before the page is open, or while the page reads
+    // the answer again. The next attempt has more time for both.
+    for (seconds, margin) in [(10, 1000), (40, 4000), (160, 16_000)] {
         let end = (now() / 1000 + seconds) * 1000;
         let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -2605,7 +2605,7 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 });
 "#
         .replace("END", &end.to_string());
-        match foreign_windows(&provider, Check::Freshness { end }).await {
+        match foreign_windows(&provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,
         }
@@ -2813,9 +2813,11 @@ enum Check {
     Wave,
     Windows,
     Clock,
-    /// A request whose freshness interval ends at `end`, in milliseconds.
+    /// A request whose freshness interval ends at `end`. The page reads the
+    /// answer again `margin` before that. Both are in milliseconds.
     Freshness {
         end: u64,
+        margin: u64,
     },
     Basis,
     Transitive,
@@ -3269,20 +3271,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
         }
-        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
-            use commonfabric_core_protocol::payload::{Edit, decode_projection};
-            let expected = commonfabric_core_store::schema::Value::text(&text.into());
-            decode_projection(rows, delta)
-                .unwrap()
-                .values()
-                .flatten()
-                .filter_map(|edit| match edit {
-                    Edit::Update { fields, .. } => Some(fields),
-                    _ => None,
-                })
-                .flat_map(|fields| fields.values().flatten())
-                .any(|field| field.value.as_ref() == Some(&expected))
-        }
 
         let (between, _) = install_bound(
             &mut client,
@@ -3518,6 +3506,21 @@ export const Book = pattern((s:PatternState<State>)=>({
     async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket::receive(socket).await
+    }
+
+    fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let expected = commonfabric_core_store::schema::Value::text(&text.into());
+        decode_projection(rows, delta)
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .any(|field| field.value.as_ref() == Some(&expected))
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
@@ -3786,7 +3789,7 @@ export default Page;
             }
         );
     };
-    if let Check::Freshness { end } = check {
+    if let Check::Freshness { end, margin } = check {
         let source = space(&note)?;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
@@ -3849,15 +3852,15 @@ export default Page;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         let expires = deadline(&shared.turn(consumer).await?);
         let held = shared.turn(source).await?;
-        if expires > end || now() + 1000 >= end {
+        if expires > end || now() + margin >= end {
             drop(held);
             stop.cancel();
             server.await??;
             return Err(LATE.into());
         }
         assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
-        // The last whole second in this bucket still uses the cached answer.
-        tokio::time::sleep(left(end - 1000)).await;
+        // Shortly before the end, the page still uses the cached answer.
+        tokio::time::sleep(left(end - margin)).await;
         let warm = exchange(&mut socket, window.clone()).await;
         let late = now() >= end;
         drop(held);
@@ -3871,16 +3874,24 @@ export default Page;
             "{warm:?}"
         );
 
-        // The source issues the request again with no message from a client
-        // (EFFECT-27). Its page and the page that reads its export show the name
-        // until the next answer arrives.
-        for page in [&mut reader, &mut socket] {
-            let wait = left(end) + std::time::Duration::from_secs(30);
-            let update = tokio::time::timeout(wait, socket::receive(page))
-                .await
-                .expect("an update with no message from a client");
-            assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
-            assert!(now() >= end);
+        // At the end, both pages change with no message from a client. The
+        // source issues the request again (EFFECT-27), and its page shows the
+        // new answer.
+        for (page, text) in [(&mut reader, Some("second")), (&mut socket, None)] {
+            loop {
+                let wait = left(end) + std::time::Duration::from_secs(30);
+                let update = tokio::time::timeout(wait, socket::receive(page))
+                    .await
+                    .expect("an update with no message from a client");
+                assert!(now() >= end);
+                let ServerMessage::Frame(frame) = update else {
+                    panic!("{update:?}")
+                };
+                let shows = |text| frame.deltas.iter().any(|d| has_text(&d.delta, true, text));
+                if text.is_none_or(shows) {
+                    break;
+                }
+            }
         }
         stop.cancel();
         server.await??;
