@@ -638,6 +638,20 @@ impl ExecutablePlan {
             || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
     }
 
+    /// The column of a response relation that holds the typed response.
+    pub const REPLY: FieldId = FieldId(11);
+
+    /// The type an author reads from a demand rule's typed response. An
+    /// embedding stores its vector elsewhere and has no such column.
+    pub fn reply(&self, rule: RuleId) -> Option<TypeId> {
+        matches!(self.rules.get(&rule)?.trigger, RuleTrigger::Demand { .. })
+            .then(|| self.relations.get(&RelationId(rule.0)))
+            .flatten()?
+            .fields
+            .get(&Self::REPLY)
+            .map(|field| field.ty.ty)
+    }
+
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
         let allowed = |s| s == Scope::PerSpace || s == scope;
         let binding = |id: &InputId| {

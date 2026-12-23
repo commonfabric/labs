@@ -504,7 +504,8 @@ impl QueryCheck<'_, '_> {
                         target: relation, ..
                     }
                     | ViewInput::BindingRelation { relation, .. } => {
-                        require(self.schema.relation(*relation)?.allow_skip, QueryRowSetMode)?
+                        let allowed = self.schema.relation(*relation)?.allow_skip;
+                        require(allowed || self.only_asks(*relation)?, QueryRowSetMode)?
                     }
                     ViewInput::Members { interface, .. } => require(
                         self.schema.interface(*interface)?.allow_skip,
@@ -515,6 +516,29 @@ impl QueryCheck<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `relation` holds replies and no step of this query reads it as
+    /// a source of its own. A reply that a listed row asked for has the label
+    /// of that row, so the policy of the row's relation decides whether it can
+    /// be left out. Only a scan leaves rows out. Every other read refuses the
+    /// query.
+    fn only_asks(&self, relation: RelationId) -> Check<bool> {
+        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+            return Ok(false);
+        }
+        self.schema.charge_scan(self.query.nodes.len())?;
+        Ok(!self.query.nodes.iter().any(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { relation: read }
+                    | Operator::PointRead { relation: read, .. }
+                    | Operator::CollectionPointRead {
+                        collection: CollectionSource::Relation { relation: read },
+                        ..
+                    } if read == relation
+            )
+        }))
     }
 
     fn function_dependencies(&self, id: FunctionId) -> Check {

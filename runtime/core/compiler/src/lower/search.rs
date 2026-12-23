@@ -678,7 +678,14 @@ impl<'a> Lower<'a, '_> {
                 .map_err(|_| f.fail("invalid embedding sink"))?
                 .to_owned();
             let interval = self.freshness_interval(f, &opts)?;
-            self.derived_request(f, c.span, &sink, &text, interval, None)?;
+            self.derived_request(
+                f,
+                c.span,
+                &sink,
+                &text,
+                interval,
+                effects::Response::Embedding,
+            )?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {
