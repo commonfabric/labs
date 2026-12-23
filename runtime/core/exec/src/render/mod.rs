@@ -85,10 +85,9 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
-    /// A handler failed that runs only in the browser, so nothing was sent.
+    /// A handler refused its gesture in the browser with this message.
     Threw {
-        /// The message of the handler's own `throw`.
-        text: Option<Text>,
+        text: Text,
     },
 }
 

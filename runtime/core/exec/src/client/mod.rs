@@ -1380,35 +1380,31 @@ impl BrowserCore {
                 };
                 let run =
                     evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, BUDGET);
+                let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
-                    Ok(run) if run.result.is_ok() => {
+                    Ok(run)
+                        if run.result.is_ok()
+                            || decides && !session_local && prediction::lacks_row(&run) =>
+                    {
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
                     }
-                    Ok(run) if session_local => {
-                        let failure =
-                            prediction::failure(&run, &session, &display, &mut self.labels)?;
+                    // The handler refused the gesture, so nothing is sent.
+                    Ok(run) if decides => {
+                        let refusal =
+                            prediction::thrown(&run, &session, &display, &mut self.labels)?;
                         return publish(Submission {
                             render: RenderBatch {
-                                changes: vec![failure],
+                                changes: vec![refusal],
                                 ..Default::default()
                             },
                             ..Default::default()
                         });
                     }
-                    Err(error) if binding.prediction != Prediction::ConfirmedOnly => {
-                        return Err(error);
-                    }
-                    // The rows here can be older than the server's, so the
-                    // server decides (CLIENT-50). The run can have stopped
-                    // before it read everything, so all of the handler's
-                    // session fields go with the event.
-                    failed => {
-                        if binding.prediction != Prediction::ConfirmedOnly
-                            && let Ok(run) = failed
-                        {
-                            observed.extend_reads(run.observations);
-                        }
+                    Err(error) if decides => return Err(error),
+                    // A failed confirmed-only run contributes no edits or
+                    // observations. Capture its declared inputs independently.
+                    _ => {
                         for (row, field) in world.inputs.values() {
                             let slot = FieldUse {
                                 relation: row.relation,
@@ -2684,7 +2680,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failure_is_shown_only_to_a_person_who_may_read_its_cause() {
+    fn a_throw_is_shown_only_to_a_person_who_may_read_its_cause() {
         use crate::runtime::{FaultObservation, Run, RunFault};
         use commonfabric_core_kernel::Label;
 
@@ -2693,7 +2689,9 @@ mod tests {
             principal: "ada".into(),
         };
         let mut labels = LabelDictionary::new();
-        let policy = BrowserPolicy::default();
+        let mut policy = BrowserPolicy::default();
+        // The session may read what is Bob's, and the page may not show it.
+        policy.access.facts.push(Atom::User("bob".into()));
         let (session, display) = policy.session(&browser, 0, &labels).unwrap();
         let mut private = |name: &str| {
             let confidentiality = vec![vec![Atom::User(name.into())]];
@@ -2703,7 +2701,7 @@ mod tests {
             };
             labels.intern(label).unwrap()
         };
-        let [own, other] = ["ada", "bob"].map(&mut private);
+        let [own, unshown, unread] = ["ada", "bob", "carol"].map(&mut private);
         let public = labels.public();
         let mut shown = |branch: &TimedLabel, fault: &TimedLabel| {
             let run = Run {
@@ -2718,12 +2716,14 @@ mod tests {
                 fuel_label: public.clone(),
                 bound: None,
             };
-            prediction::failure(&run, &session, &display, &mut labels)
+            prediction::thrown(&run, &session, &display, &mut labels)
         };
-        let text = Some("Bob is away".into());
+        let text = "Bob is away".into();
         assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
-        assert_eq!(shown(&other, &own), Err(Refusal::Refused));
-        assert_eq!(shown(&own, &other), Err(Refusal::Refused));
+        for other in [&unshown, &unread] {
+            assert_eq!(shown(other, &own), Err(Refusal::Refused));
+            assert_eq!(shown(&own, other), Err(Refusal::Refused));
+        }
     }
 
     #[test]

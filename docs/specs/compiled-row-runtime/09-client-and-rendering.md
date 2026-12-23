@@ -532,7 +532,12 @@ the only source of confirmed state.
   says so.
 - **CLIENT-48.** On a refusal the core removes the pending event and its
   dependents, computes the visible state again, and returns a `Refused`
-  change with the reason, so the view or the shell can show it.
+  change with the reason, so the view or the shell can show it. A handler
+  that ends with a `throw` when the client runs it refuses the gesture
+  there, and nothing is sent. If the person may read the label of the
+  `throw` and that of the branch it is in, the change has the class
+  `handler` and carries the handler's message. Otherwise it has the class
+  `policy`.
 - **CLIENT-49.** A prediction covers what the client holds:
   - The plan lists, for each event binding in a template, the lookups its
     handler performs, with the binding's arguments as parameters. The server
@@ -549,11 +554,7 @@ the only source of confirmed state.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not
   predicted. Its event is sent, and its outcome arrives in a frame. The
   compiler reports, for each event binding, whether its handler can be
-  predicted and which holes of the template the prediction covers. A handler
-  that fails when the client runs it, for example by a `throw`, is not
-  predicted either, because the rows that the client holds can be older than
-  the server's. Its event is sent. If the handler fails on the server too, the
-  outcome carries the reason (CALL-14).
+  predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
 
@@ -696,13 +697,10 @@ Session-scope rows are held by the client and are never written to the
 server's durable store (DATA-24).
 
 - **CLIENT-52.** A handler that writes only session-scope rows runs on the
-  client, and its result is final there. Nothing is sent. Where such a
-  handler fails, the core returns a `Refused` change of the class `handler`,
-  with the message of its `throw`, if the person may read the labels of the
-  failure and of the branch it happened in. Where a handler runs follows
-  from the scopes of the rows it writes and from nothing else: a bound
-  handler that the pattern does not return is sent as a verb is when it
-  writes a row of another scope.
+  client, and its result is final there. Nothing is sent. Where a handler
+  runs follows from the scopes of the rows it writes and from nothing
+  else: a bound handler that the pattern does not return is sent as a
+  verb is when it writes a row of another scope.
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
@@ -1696,9 +1694,8 @@ run in a native application in place of a browser.
     person's edit to another field is pending. Both fields show.
   - An event names a dependency the server never saw. It is refused at once.
   - Two unrelated pending events: refusing the first leaves the second.
-  - A handler throws on the rows that the client holds. Where the server's rows
-    are the same, the page shows the handler's message. Where another person's
-    commit has removed the cause, the event commits.
+  - A predicted handler throws. The page shows the handler's message, and
+    nothing is sent.
   - After any generated sequence of gestures by three clients, each client's
     visible state equals a fresh subscription's.
 - **T-CLIENT-5. Provisional identity.** A gesture creates a row and a second

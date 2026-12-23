@@ -23,7 +23,7 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass, call};
+use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
 use gesture::*;
 use serde_json::json;
 
@@ -3567,47 +3567,4 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             }
         }
     }
-}
-
-/// CLIENT-50: what the browser holds can be older than what the server has, so
-/// a handler that fails in the browser is run by the server.
-#[tokio::test]
-async fn the_server_decides_about_a_handler_that_fails_in_the_browser() {
-    let source = r#"
-import { handler, pattern, UI, type Default, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
-interface State { left: PerSpace<Default<number, 1>> }
-const buy = handler<{ loaves: number }, State>(({ loaves }, s) => {
-  if (loaves > s.left) throw new Error("Not enough loaves are left.");
-  s.left -= loaves;
-});
-const bake = handler<void, State>((_, s) => { s.left += 5; });
-export default pattern((s: PatternState<State>) => {
-  const order = buy(s);
-  return { [UI]: <div>
-    <button onClick={() => order({ loaves: 2 })}>Buy two</button>
-    <button onClick={bake(s)}>Bake</button>
-    <p>{s.left}</p>
-  </div> };
-});
-"#;
-    let mut app = Harness::install(compile(source), &[1, 2]).await;
-    let refused = app.fire(0, click("Buy two")).await;
-    let Some(Outcome::Refused { reason }) = refused.outcome else {
-        panic!("expected a refusal, got {:?}", refused.outcome)
-    };
-    let message = "Not enough loaves are left.".encode_utf16().collect();
-    assert_eq!(reason, Reason::detailed(call::Detail::Handler(message)));
-    assert_eq!(app.view(0).one("p").text, "1");
-
-    // The press fails on the rows of this page, and another person has already
-    // changed them.
-    let order = app.submit(0, click("Buy two"));
-    assert_eq!(order.predicted.one("p").text, "1");
-    app.fire(1, click("Bake")).await;
-    let sold = app.settle(order).await;
-    assert!(matches!(sold.outcome, Some(Outcome::Committed { .. })));
-    for viewer in 0..2 {
-        assert_eq!(app.view(viewer).one("p").text, "4");
-    }
-    app.shutdown().await;
 }

@@ -240,16 +240,24 @@ pub(super) fn captured(
     Ok(value)
 }
 
-/// What the page shows of a run that failed and that no server repeats. The
-/// person may know of it only if they may read what made the handler fail.
-pub(super) fn failure(
+/// Whether a run stopped at a row that this browser does not hold.
+pub(super) fn lacks_row(run: &crate::runtime::Run) -> bool {
+    matches!(&run.result, Err(fault) if fault.fault == RunFault::MissingRow)
+}
+
+/// The message of a handler that refused its gesture with a `throw`. The person
+/// may read it only if they may read what made the handler throw.
+pub(super) fn thrown(
     run: &crate::runtime::Run,
     session: &Session,
     display: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<Change, Refusal> {
     let Err(fault) = &run.result else {
-        return Err(Refusal::InvalidInput);
+        return Err(Refusal::Refused);
+    };
+    let RunFault::FailedAssertion(text) = &fault.fault else {
+        return Err(Refusal::Refused);
     };
     for label in [&run.branch_label, &fault.label] {
         for clearance in [session.clearance(), display] {
@@ -258,15 +266,7 @@ pub(super) fn failure(
             }
         }
     }
-    match &fault.fault {
-        RunFault::FailedAssertion(text) => Ok(Change::Threw {
-            text: Some(text.clone()),
-        }),
-        RunFault::ReadRefused | RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => {
-            Err(Refusal::Refused)
-        }
-        _ => Ok(Change::Threw { text: None }),
-    }
+    Ok(Change::Threw { text: text.clone() })
 }
 
 pub(super) fn resolve(
