@@ -2044,7 +2044,7 @@ fn collection_append_and_insert_keep_nested_null() {
             assert!(run.result.is_ok());
             assert_eq!(run.changes.len(), 1);
             let (Change::Collection(CollectionEdit::Append { value, .. })
-            | Change::Collection(CollectionEdit::Insert { value, .. })) = &run.changes[0]
+            | Change::Collection(CollectionEdit::Insert { value, .. })) = &run.changes[0].change
             else {
                 panic!("{:?}", run.changes[0])
             };

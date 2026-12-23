@@ -137,7 +137,7 @@
       "import {handler,pattern} from '@commonfabric/pattern-language'; handler<{x:null},{}>(()=>{})"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{f:(n:null)=>number[]},{}>(()=>({}))"
     ],
     [

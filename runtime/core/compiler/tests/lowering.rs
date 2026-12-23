@@ -8579,7 +8579,7 @@ const isOpen=(r:Item)=>!r.done;
 function isNamed(r:Item) { return r.name==='x'; }
 const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
 const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
-const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+const run=handler<Event,State>((e,s)=>{ const closed=e.closed, found=CALL; if (!found) throw new Error("None"); });
 export default pattern((s:PatternState<State>)=>({run:run(s)}));
 "#;
     let tests = "An index serves only fields compared by `===` with a value from outside the row.";
@@ -8633,8 +8633,13 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
         (
-            "e.closed===null ? undefined : s.items.find((r)=>r.name===e.closed)",
+            "closed===null ? undefined : s.items.find((r)=>r.name===closed)",
             None,
+        ),
+        // A callback does not narrow a field that is checked outside it.
+        (
+            "e.closed===null ? undefined : s.items.find((r)=>r.name===e.closed)",
+            Some(own_type),
         ),
         ("s.items.find((r)=>r.name===e.closed)", Some(own_type)),
         ("s.items.find((r)=>r.closed===e.name)", None),

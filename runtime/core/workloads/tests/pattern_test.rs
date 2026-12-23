@@ -230,6 +230,75 @@ export const query = test("follows provider rows and caller arguments", t=>{
 }
 
 #[test]
+fn a_reference_to_an_instance_and_what_it_offers_can_be_null() {
+    let app = r#"import {handler, pattern, type InstanceRef, type Default, type PatternState, type Verb} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{ note:string|null; tasks:{title:string; closed:string|null}[]; write:Verb<{note:string|null}>; closed:(q:{at:string|null})=>{title:string}[] }>;
+type State = { chosen:Default<Card|null,null>; seen:Default<{card:Card|null; title:string}[],[]> };
+const choose = handler<{card:Card|null; title:string}, State>(({card,title},s)=>{ s.chosen=card; s.seen.push({card,title}); });
+const write = handler<{note:string|null}, State>(({note},s)=>{ const card=s.chosen; if (card!==null) card.write({note}); });
+export const App = pattern((s:PatternState<State>)=>({
+    choose:choose(s),
+    write:write(s),
+    note:s.chosen===null ? "no card" : s.chosen.note===null ? "null" : s.chosen.note,
+    open:s.chosen===null ? 0 : s.chosen.tasks.filter(t=>t.closed===null).length,
+    asked:s.chosen===null ? 0 : s.chosen.closed({at:null}).length,
+    same:s.chosen===null ? 0 : s.chosen.closed({at:s.chosen.note}).length,
+    seen:s.seen.map(e=>e.card===null ? `${e.title}: no card` : `${e.title}: ${e.card.note===null ? "null" : e.card.note}`),
+}));"#;
+    let card = r#"import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = { note:Default<string|null,null>; tasks:Default<{title:string; closed:string|null}[],[]> };
+const write=handler<{note:string|null},State>(({note},s)=>{ s.note=note; s.tasks.push({title:"a",closed:note}); });
+export const Card = pattern((s:PatternState<State>)=>({
+    write:write(s), note:s.note, tasks:s.tasks.map(t=>({title:t.title,closed:t.closed})),
+    closed:(q:{at:string|null})=>s.tasks.filter(t=>t.closed===q.at).map(t=>({title:t.title})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Card} from "./card.ts";
+export const nulls = test("keeps null apart in a reference and in what it offers", t=>{
+    const ada=t.owner("Ada");
+    const card=Card({});
+    const app=App({});
+    return [
+        ada.sees(app.note,"no card"),
+        ada.sends(app.choose,{card:null,title:"first"}),
+        ada.sends(app.choose,{card,title:"second"}),
+        ada.sees(app.note,"null"),
+        ada.sees(app.seen,["first: no card","second: null"]),
+        ada.sends(app.write,{note:null}),
+        ada.sends(app.write,{note:null}),
+        ada.sees(app.open,2),
+        ada.sees(app.asked,2),
+        ada.sees(app.same,2),
+        ada.sends(app.write,{note:"milk"}),
+        ada.sees(app.note,"milk"),
+        ada.sees(app.open,2),
+        ada.sees(app.asked,2),
+        ada.sees(app.same,1),
+        ada.sees(app.seen,["first: no card","second: milk"]),
+        ada.sends(app.choose,{card:null,title:"third"}),
+        ada.sees(app.note,"no card"),
+    ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("card.ts".into(), card.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn instance_arrays_preserve_order_multiplicity_and_the_position_of_a_filter() {
     let app = r#"import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Row={repo:string;title:string};

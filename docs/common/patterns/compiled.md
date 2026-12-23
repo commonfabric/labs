@@ -234,8 +234,8 @@ value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
 An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An output that an iframe guest or
-another pattern reads through an interface cannot hold `null` yet.
+field, or remove it. Add a new field instead. An iframe guest cannot receive or
+send `null` yet.
 
 ## Choose the lifetime and the readers
 
