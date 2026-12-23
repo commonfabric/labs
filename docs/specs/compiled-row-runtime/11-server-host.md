@@ -467,15 +467,20 @@ relies on are taken outside the code they measure:
 ### Configuration, deployment, and backup
 
 - **SERVER-42.** Configuration is one file with an override per setting from
-  the environment. Every setting has a stated default: the data directory,
-  the listen address, the server's keys, the thread counts, the memory
-  budget, the idle time before parking, the batch caps, the queue bounds,
-  the rates per principal, the tick period, the lease lengths, the compile
-  mode, the number of compile workers, the bound of the compile queue, and
-  the limits and the deadline of a compile. The launch settings include
-  the following. An environment value replaces the file value for that
-  setting. A field override applies after the override of its containing
-  object, including on a feature reload.
+  the environment. Every setting but one has a stated default: the data
+  directory, the listen address, the server's keys, the thread counts, the
+  memory budget, the idle time before parking, the batch caps, the queue
+  bounds, the rates per principal, the tick period, the lease lengths, the
+  compile mode, the number of compile workers, the bound of the compile queue,
+  and the limits and the deadline of a compile. For sinks that charge it states
+  the prices, the default and the largest amounts of a budget, and the
+  deployment's limit for one day ([EFFECT-69,
+  EFFECT-78](10-effects-and-agents.md#what-requests-may-cost)). The
+  deployment's limit is the one setting with no default, and a server that has
+  a sink that charges and no such limit reports that when it starts. The launch
+  settings include the following. An environment value replaces the file value
+  for that setting. A field override applies after the override of its
+  containing object, including on a feature reload.
 
   | Setting | Environment override | Meaning |
   | --- | --- | --- |
@@ -521,54 +526,54 @@ relies on are taken outside the code they measure:
 - **SERVER-48.** The directory keeps a _restore journal_ for each space. Its
   entries only grow in number, except that the end of an effect attempt takes
   the place of the attempt's reservation, which it repeats. They hold the
-  things a restored file must not forget: every
-  change to the monotone plane of
+  things a restored file must not forget: every change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
   revocation, a change to the access-control list, a consumed claim) together
   with the `(principal, target, client_event_id)` retry record and settled
   outcome of each session event in that batch that made one, the reservation
   (including every originating session event retry record and settled outcome
   carried from `outbox` across direct handler writes and local rule firings,
-  SERVER-27, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and
-  the egress record of every effect attempt, the bound of every reserved
-  block of ingress identifiers (STORE-13), and the space's monotonic highest
+  SERVER-27, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and the egress
+  record of every effect attempt, each with the amount it charges, its payer,
+  its day, and its cause (EFFECT-71), the bound of every reserved block of
+  ingress identifiers (STORE-13), and the space's monotonic highest
   forced-restore gap generation `journal_gap_gen` preserved in the directory
-  across file replacements. An
-  entry is written and synced after the space's own transaction is durable,
-  and before the batch is acknowledged, any confirmed subscriber delta or
-  cross-space head of the batch is released, an effect it reserved is sent,
-  or an identifier of the block is handed out. A batch that changes none of
-  these writes nothing to the directory. After a crash between the two syncs
-  the space holds an entry the journal lacks, and opening the space appends
-  it. A second file, the checkpoint, holds the history of members and of
-  followed spaces, the revocations and the bounds, and how many entries of
-  each kind there are, so that a journal that lost some does not pass for a
-  complete one. What the
-  directory writes for an attempt does not grow with the attempts before it.
-- **SERVER-49.** Restoring a space raises its generation and then applies
-  the journal to the restored file. Each plane entry and journaled `events`
-  retry record the file lacks (from monotone-plane commits and from reserved
-  effect attempts, including ordinary verbs that enqueued an outbox request
-  directly or through a local rule firing that reached step 3 of EFFECT-11)
-  is written, so a revocation made, a claim consumed, and the
-  settled outcome of any reviewed or dispatched-effect event committed after
-  the backup hold again (both a redelivery under STORE-15 and `outcome` under
-  [CALL-18](20-invocation-and-outcomes.md) return that settled outcome in
-  the new generation without minting a new ingress identifier or sending a
-  second effect). Each attempt the journal shows as reserved or
-  recorded is handled as [EFFECT-12](10-effects-and-agents.md) handles an
-  attempt it finds, so nothing that left is sent again. The ingress bound is
-  raised to the journal's. A space restored with no journal, or with a
-  journal older than its file, opens only by an operator's decision, which
-  advances the directory's monotonic `journal_gap_gen = max(journal_gap_gen,
-  new_gen)` before opening; every restore writes the directory's current
+  across file replacements. An entry is written and synced after the space's
+  own transaction is durable, and before the batch is acknowledged, any
+  confirmed subscriber delta or cross-space head of the batch is released, an
+  effect it reserved is sent, or an identifier of the block is handed out. A
+  batch that changes none of these writes nothing to the directory. After a
+  crash between the two syncs the space holds an entry the journal lacks, and
+  opening the space appends it. A second file, the checkpoint, holds the
+  history of members and of followed spaces, the revocations and the bounds,
+  and how many entries of each kind there are, so that a journal that lost some
+  does not pass for a complete one. What the directory writes for an attempt
+  does not grow with the attempts before it.
+- **SERVER-49.** Restoring a space raises its generation and then applies the
+  journal to the restored file. Each plane entry and journaled `events` retry
+  record the file lacks (from monotone-plane commits and from reserved effect
+  attempts, including ordinary verbs that enqueued an outbox request directly
+  or through a local rule firing that reached step 3 of EFFECT-11) is written,
+  so a revocation made, a claim consumed, and the settled outcome of any
+  reviewed or dispatched-effect event committed after the backup hold again
+  (both a redelivery under STORE-15 and `outcome` under
+  [CALL-18](20-invocation-and-outcomes.md) return that settled outcome in the
+  new generation without minting a new ingress identifier or sending a second
+  effect). Each attempt the journal shows as reserved or recorded is handled as
+  [EFFECT-12](10-effects-and-agents.md) handles an attempt it finds, so nothing
+  that left is sent again. Its amount is added once to what its payer used on
+  its day, unless the restored file already counts it. The ingress bound is
+  raised to the journal's. A space restored with no journal, or with a journal
+  older than its file, opens only by an operator's decision, which advances the
+  directory's monotonic `journal_gap_gen = max(journal_gap_gen, new_gen)`
+  before opening; every restore writes the directory's current
   `journal_gap_gen` (if any) into the restored file's `meta` before the space
-  opens, so restoring an older pre-gap backup again with a newer journal
-  still preserves the gap for `first` (CONN-16) and `outcome` (CALL-18).
-  A space whose journal counted more effect attempts than the journal and the
-  file together still hold does not open either while a connector is
-  configured: a request that already left could be among those that the file
-  shows as pending.
+  opens, so restoring an older pre-gap backup again with a newer journal still
+  preserves the gap for `first` (CONN-16) and `outcome` (CALL-18). A space
+  whose journal counted more effect attempts than the journal and the file
+  together still hold does not open either while a connector is configured: a
+  request that already left could be among those that the file shows as
+  pending.
 
 ## Failure modes this design rules out
 

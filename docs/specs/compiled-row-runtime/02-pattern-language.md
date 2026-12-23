@@ -1262,7 +1262,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-65.** `fetch`-like and `generateObject`-like functions are called
   in a pattern's body with a request and return a value that is pending,
   then a result or an error. The request is an ordinary expression over the
-  pattern's values.
+  pattern's values. Where the request has a freshness interval, the result can
+  be the last answer. The value then also gives the time that answer arrived and
+  the reason there is no newer one
+  ([EFFECT-74](10-effects-and-agents.md#what-requests-may-cost)).
 - **LANG-66.** Such a call in a derived position is limited to repeatable
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
