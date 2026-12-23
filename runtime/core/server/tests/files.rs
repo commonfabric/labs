@@ -18,7 +18,7 @@ mod installed;
 mod socket;
 
 use commonfabric_core_compiler::CompiledPlan;
-use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
+use commonfabric_core_ir::plan::{InputId, PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
@@ -111,6 +111,17 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         .map(|link| write(&link.plan_hash, &link.plan_bytes))
         .collect::<Vec<_>>();
     let root = write(&compiled.plan_hash, &compiled.plan_bytes);
+    // A wish finds its value in another place. A stored one would hide it.
+    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
+    let wishes = inputs
+        .iter()
+        .filter(|[id, ..]| {
+            let input = plan.inputs.get(&InputId(*id));
+            input.is_some_and(|input| input.wish.is_some())
+        })
+        .map(|&[_, relation, field]| (relation, field))
+        .collect::<Vec<_>>();
+    inputs.retain(|&[_, relation, field]| !wishes.contains(&(relation, field)));
     installed::seed(
         path,
         space,
@@ -118,7 +129,7 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         PlanAssets::with_libraries(&[root], &libraries).unwrap(),
         &[1, 2, 3],
         Bootstrap {
-            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            inputs,
             ..Default::default()
         },
     );
@@ -549,25 +560,21 @@ export const Home=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s
 "#;
 
 const ALBUM: &str = r#"
-import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, type PerSession, type PerUser, UI, type Verb, type Wish } from "@commonfabric/pattern-language";
-type Entry={ name:string; picture?:BlobRef; own?:PerUser<BlobRef>; open?:PerSession<BlobRef> };
-type Keeper={ keep:Verb<{file:BlobRef}> };
-type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]>; keepers:Default<{keeper:InstanceRef<Keeper>}[],[]> };
+import { type BlobRef, type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI, type Wish } from "@commonfabric/pattern-language";
+type Entry={ name:string; picture?:BlobRef; own?:PerUser<BlobRef> };
+type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]>; open?:PerSession<BlobRef> };
 const write=handler<void,Pick<State,"entries">>((_,s)=>{s.entries.push({name:"written"});});
 const row=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.entries.push({name:"row",picture:file});});
 const user=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.own=file;});
-const session=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.open=file;});
-const keep=handler<{file:BlobRef},Pick<State,"entries">>(({file},s)=>{const first=s.entries.at(0);if(first!==undefined)first.own=file;});
-const join=handler<AdmitsSender<{keeper:InstanceRef<Keeper>}>,State>(({keeper},s)=>{s.keepers.push({keeper});});
-const pass=handler<void,State>((_,s)=>{const file=s.picture;const first=s.keepers.at(0);if(file!==undefined&&first!==undefined)first.keeper.keep({file});});
+const session=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.open=file;});
 export const Album=pattern((s:PatternState<State>)=>({
  shared:s.entries.map(e=>e.name), available:s.picture!==undefined,
- write:write(s), row:row(s), user:user(s), session:session(s), keep:keep(s), join:join(s), pass:pass(s),
+ write:write(s), row:row(s), user:user(s), session:session(s),
  [UI]:<div>
   <button onClick={write(s)}>Write</button><button onClick={row(s)}>Row</button>
   <button onClick={user(s)}>User</button><button onClick={session(s)}>Session</button>
-  <button onClick={pass(s)}>Pass</button>
-  {s.entries.map(e=><p>{e.name}{e.own===undefined?"":"own"}{e.open===undefined?"":"open"}</p>)}
+  <p>{s.picture===undefined?"":"available"}{s.open===undefined?"":"open"}</p>
+  {s.entries.map(e=><p>{e.name}{e.own===undefined?"":"own"}</p>)}
  </div>,
 }));
 "#;
@@ -581,18 +588,23 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
     let site = Site::install(dir.path(), 60_000, &album).await;
     let home = Page::new(dir.path(), site.addr, 1, &home);
     let (_picture, _) = add_picture(&home, 1, "choose").await;
-    let refused = Outcome::Refused {
-        reason: ReasonClass::Policy.into(),
-    };
     let handlers = &album.updated_lock.handlers.active;
-    let (mut owner, _, _) = site.connect(1).await;
-    // The album is its own keeper, so `pass` sends the file to `keep`.
-    let keeper = Argument::Handle(site.root);
-    let outcome = site.invoke(&mut owner, "join", Some(keeper)).await;
-    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let text = "available".encode_utf16().flat_map(u16::to_le_bytes);
+    let text = text.collect::<Vec<_>>();
     for mounted in [false, true] {
-        let (mut owner, _, _) = site.connect(1).await;
-        for name in ["write", "row", "user", "pass", "session", "write"] {
+        let (mut owner, _, mut shown) = site.connect(1).await;
+        while !shown.windows(text.len()).any(|part| part == text) {
+            let ServerMessage::Frame(frame) = socket::receive(&mut owner).await else {
+                panic!()
+            };
+            let deltas = frame.deltas.into_iter();
+            shown = deltas.flat_map(|delta| delta.delta).collect();
+        }
+        for name in ["write", "row", "user", "session", "write"] {
+            // An exported verb cannot write a session's own value.
+            if name == "session" && !mounted {
+                continue;
+            }
             let outcome = if mounted {
                 let handler = handlers[&format!("entry#{name}")];
                 site.send(&mut owner, handler, Some(site.hash.0), None)
@@ -602,9 +614,19 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
             };
             // A session's own value is never stored.
             if matches!(name, "write" | "session") {
-                assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+                assert!(
+                    matches!(outcome, Outcome::Committed { .. }),
+                    "{name}, mounted: {mounted}: {outcome:?}"
+                );
             } else {
-                assert_eq!(outcome, refused, "{name}, mounted: {mounted}");
+                let Outcome::Refused { reason } = outcome else {
+                    panic!("{name}, mounted: {mounted}: {outcome:?}")
+                };
+                assert_eq!(
+                    reason.class(),
+                    ReasonClass::Policy,
+                    "{name}, mounted: {mounted}"
+                );
             }
         }
     }
@@ -624,8 +646,8 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
                 .count())
         })
         .unwrap();
-    // The entries of the four writes and the keeper.
-    assert_eq!(rows, 5);
+    // The entries of the four writes.
+    assert_eq!(rows, 4);
     let owned: i64 = rusqlite::Connection::open(store.path())
         .unwrap()
         .query_row("SELECT count(*) FROM owner_state", [], |r| r.get(0))

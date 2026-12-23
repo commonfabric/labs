@@ -1459,7 +1459,7 @@ impl BrowserBindings {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =
-            run.refuse_foreign_files(&self.bindings.roots.space, plan, &viewer, dictionary)
+            run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
         {
             return finish(disposition);
         }

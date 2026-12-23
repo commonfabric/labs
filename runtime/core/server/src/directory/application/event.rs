@@ -19,7 +19,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
-    runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
