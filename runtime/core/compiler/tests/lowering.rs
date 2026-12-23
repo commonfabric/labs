@@ -490,13 +490,6 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
     out
 }
 
-fn refused_with(request: &CompileRequest, message: &str, case: &str) {
-    let CompileResponse::Rejected(errors) = parity(request) else {
-        panic!("accepted {case}")
-    };
-    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
-}
-
 #[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
