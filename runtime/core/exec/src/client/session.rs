@@ -86,8 +86,8 @@ pub fn session_values(
         let mut packed = views::Field::pack(plan, ty, value, labels).ok()?;
         // The browser's own run creates the rows of a tab list, with other
         // identities than this run.
-        let mut rows = packed.references.values();
-        if rows.any(|id| plan.relations[id].scope == Scope::PerSession) {
+        let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
+        if packed.references.values().any(of_tab) {
             return None;
         }
         // The browser holds the value from now on, and cannot vouch for it. A
