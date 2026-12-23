@@ -46,6 +46,20 @@ subscription before loading My Spaces. If an address is missing, the shell
 checks Home for a pending join that could grant access before showing the
 result.
 
+The server sends the shell's page with a content security policy that admits
+scripts from the server and the two inline scripts of
+[public/index.html](public/index.html), which it hashes when it loads the build.
+An inline script or an event-handler attribute added anywhere else does not run,
+and neither does a script from another origin or a `blob:` location. Import a
+new script from the build's files. The policy is in
+[page_policy.rs](../core/server/src/page_policy.rs). The shell draws each guest
+frame inside the document the server serves at `/.guest`, because a guest
+embedded directly would run under the shell's policy, which refuses its script.
+A proxy in front of the server must pass `/.guest` through and keep the
+`Content-Security-Policy` header of both documents. The
+[entry test](test/row-entry.test.ts) injects scripts into the page, and the host
+browser test draws a guest in the shell.
+
 A host that serves the build from its own origin imports the build's main
 module, which starts the shell only on the shell's own page.
 `DeviceIdentity.request` makes the page's key and accepts the `represents`
@@ -53,6 +67,9 @@ statement the host has signed for it, which names the server's identity and
 opens a session on that server alone, and `mountAddress` draws an address in an
 element of the host's document. The server lists the host's origin in
 `host_origins`. The device's seed is in that origin's storage, so the host
-serves nothing untrusted from it. The
-[host browser test](test/row-host-browser.test.ts) runs a host page on another
-origin than the server.
+serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
+host's page directly, so the host sets its own policy, which the guest also runs
+under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
+`default-src` where the policy has no `script-src`, otherwise refuses the
+guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
+host page on another origin than the server.
