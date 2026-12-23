@@ -14970,22 +14970,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         for (n, ((_, person, _), _)) in (1..).zip(&sessions) {
             space.submit(shared, &mut turn, n, person, "add")?;
         }
-        let (mut suspended, mut next, mut deadline) = (None, None, None);
-        while turn.slot.live.as_ref().unwrap().application.pending {
-            turn.slot.update(|live| {
-                live.drive_connectors(
-                    &shared.policy,
-                    &mut suspended,
-                    std::task::Waker::noop(),
-                    &mut next,
-                    &mut deadline,
-                )
-            })?;
-        }
+        // As in the server, the answers arrive in a task of their own.
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
         // Their texts are the same, so the model is asked once.
         let mut expected = vec![7];
         expected.extend(vec![8; people.len()]);
         assert_eq!(*asked.lock().unwrap(), expected);
+        let turn = shared.turn(space.id).await.unwrap();
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let sent = |agent: bool| -> HostResult<Vec<Value>> {
             let mut actors = vec![];
