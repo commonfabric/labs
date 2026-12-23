@@ -76,7 +76,8 @@ read `state.board.activity.slice(0, 3)` for the first three titles. A direct
 JSX map over `state.board.activity` follows the provider's row identities
 when the provider exports keyed rows. The values can repeat. A readable
 board with no activity returns an empty array. An optional field can be
-absent.
+absent. A list of keyed rows is unavailable when its provider is on another
+server. Export a single array value for a reader there.
 
 Match record fields by name. A provider can export more fields than the
 reader uses. To publish records from a stored collection, select their
@@ -223,6 +224,12 @@ If the handler also writes another field, the runtime withholds the value and
 the control goes blank while the person types. Derive the other values in the
 view. For example, a search box writes `s.query`, and the view passes
 `s.query` to `searchText`.
+
+When an edit must also change state that the view cannot derive, bind a second
+handler to `onInput`. It runs after the edit handler, receives no text, and
+leaves the private value in its editor. Every edit then sends two events. For
+example, the Topics board forgets which list the viewer chose when they edit
+the search text.
 
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it

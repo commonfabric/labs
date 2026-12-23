@@ -769,7 +769,13 @@ impl Routing {
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
             return match directory
-                .enqueue(state, peer, (admission, permit), request, extensions)
+                .enqueue(
+                    &state.lookups,
+                    peer,
+                    (admission, permit),
+                    request,
+                    extensions,
+                )
                 .await
             {
                 Ok(()) => Ok(()),

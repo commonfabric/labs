@@ -573,6 +573,7 @@ fn application(
             return None;
         }
     }
+    let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
     // lineage and the contract's shape. A contract of another program matches
@@ -589,6 +590,11 @@ fn application(
             return None;
         };
         let export = member.export;
+        let slot = (*handle, interface, Some(export));
+        if let Some(source) = eval.world.withheld.source(&slot) {
+            withheld.insert(id, source);
+            continue;
+        }
         let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
             continue;
         };
@@ -620,6 +626,16 @@ fn application(
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
+    for (input, source) in withheld {
+        world.withheld.input(input, source);
+        for (&q, query) in &child.queries {
+            for param in &query.parameters {
+                if param.source == (ParameterSource::Input { input }) {
+                    world.withheld.parameter((q, param.id), source);
+                }
+            }
+        }
+    }
     Some(world)
 }
 
@@ -635,6 +651,7 @@ pub(crate) fn captured_world(
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
+        withheld: parent.withheld.mounted(),
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),

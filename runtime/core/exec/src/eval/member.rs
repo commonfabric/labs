@@ -216,12 +216,30 @@ pub fn result(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     let result = window_result(shape, output, floor, labels, remaining, None)?;
-    if shape.wrap {
-        let label = result.label.clone();
-        Ok(Datum::new(Value::Some(result), label))
-    } else {
-        Ok(result)
+    Ok(wrap(shape, result))
+}
+
+/// Converts the column of a singleton export that another host evaluated.
+/// A sequence needs the provider's rows.
+pub fn column(
+    shape: &MemberResult,
+    value: &Datum,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<Datum, Refusal> {
+    if shape.sequence {
+        return Err(Refusal::InvalidInput);
     }
+    let value = translate(value, &shape.value, labels, remaining)?;
+    Ok(wrap(shape, value))
+}
+
+fn wrap(shape: &MemberResult, value: Datum) -> Datum {
+    if !shape.wrap {
+        return value;
+    }
+    let label = value.label.clone();
+    Datum::new(Value::Some(value), label)
 }
 
 fn window_result(
@@ -345,6 +363,11 @@ impl QuerySource {
             audience,
             indexes: Default::default(),
         }
+    }
+
+    /// Returns the space of the first withheld member this source has read.
+    pub(crate) fn withheld_read(&self) -> Option<crate::runtime::WithheldSource> {
+        self.world.withheld.read()
     }
 
     pub(crate) fn call(
@@ -498,6 +521,27 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    #[test]
+    fn a_column_from_another_host_is_converted_and_one_row_is_not_a_list() {
+        let mut labels = LabelDictionary::new();
+        let mut shape = MemberResult {
+            view: ViewId(0),
+            sequence: false,
+            wrap: true,
+            column: Some(FieldId(7)),
+            value: Translation::Copy,
+        };
+        let list = Datum::new(Value::Array(vec![]), labels.public());
+        let value = column(&shape, &list, &mut labels, &mut 1_000).unwrap();
+        assert!(matches!(&*value.value, Value::Some(inner) if *inner == list));
+
+        shape.sequence = true;
+        assert!(matches!(
+            column(&shape, &list, &mut labels, &mut 1_000),
+            Err(Refusal::InvalidInput)
+        ));
     }
 
     #[test]

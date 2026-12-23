@@ -450,15 +450,16 @@ impl Machine<'_, '_, '_> {
             for (field, check) in checks {
                 let row = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
                 let instance = self.read_field(Self::row_key(row)?, check.via, row)?;
-                let member = self
-                    .environment
-                    .world
+                let world = self.environment.world;
+                let member = (
+                    Self::handle(&instance)?,
+                    check.interface,
+                    Some(check.export),
+                );
+                world.withheld.read_member(&member);
+                let member = world
                     .member_values
-                    .get(&(
-                        Self::handle(&instance)?,
-                        check.interface,
-                        Some(check.export),
-                    ))
+                    .get(&member)
                     .ok_or_else(Failure::read_refused)?;
                 self.use_read_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;
