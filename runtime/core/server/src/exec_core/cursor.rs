@@ -17,7 +17,10 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
+use commonfabric_core_exec::{
+    eval::indexed::{Bound, SortedWindow, sorted_window_for},
+    issues::markers,
+};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
@@ -476,47 +479,6 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The marker relations of the calls that `functions` can reach. A plan does
-/// not declare a read of a marker among the effects of a function.
-pub(crate) fn markers(
-    plan: &ExecutablePlan,
-    functions: impl IntoIterator<Item = FunctionId>,
-) -> Option<BTreeSet<RelationId>> {
-    let writer = |r: &RuleDef| matches!(r.principal, RulePrincipal::Writer { .. });
-    if !plan.rules.values().any(writer) {
-        return Some(BTreeSet::new());
-    }
-    let found = std::cell::RefCell::new(BTreeSet::new());
-    for id in reachable(plan, functions)? {
-        plan.functions.get(id.0 as usize)?.body.contains_op(|op| {
-            if let Operation::Issue { rule, .. } = op {
-                found.borrow_mut().insert(RelationId(rule.0));
-            }
-            false
-        });
-    }
-    Some(found.into_inner())
-}
-
-/// `functions` with every function that they call, also through a query.
-pub(crate) fn reachable(
-    plan: &ExecutablePlan,
-    functions: impl IntoIterator<Item = FunctionId>,
-) -> Option<BTreeSet<FunctionId>> {
-    let mut pending = Vec::from_iter(functions);
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id) {
-            let function = plan.functions.get(id.0 as usize)?;
-            pending.extend(&function.calls);
-            for query in &function.effects.reads.queries {
-                pending.extend(plan.queries.get(query)?.dependencies(plan).1);
-            }
-        }
-    }
-    Some(seen)
 }
 
 /// The relations an event of `handler` names: those of its effect summary,
@@ -1001,7 +963,11 @@ fn scanned(
                 | RelationSource::Interface {
                     collection: CollectionSource::Query { query },
                     ..
-                } => named.extend(sources(plan, &plan.queries.get(query)?.inputs)?),
+                } => {
+                    let query = plan.queries.get(query)?;
+                    named.extend(sources(plan, &query.inputs)?);
+                    named.extend(markers(plan, query.dependencies(plan).1)?);
+                }
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
                     ..

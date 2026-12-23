@@ -1,7 +1,7 @@
-//! Remembers the rules that have no event left to send, so that a commit
-//! evaluates only the rules whose trigger query it can change.
+//! Remembers the rules that have no event left to send, and those whose query
+//! passes a bound, so that a commit evaluates only the rules whose trigger
+//! query it can change.
 use super::*;
-use crate::exec_core::cursor::{markers, reachable};
 use commonfabric_core_store::log::{PlaneRecord, read_batch};
 
 /// The batches that one check reads before it evaluates the query instead.
@@ -19,8 +19,11 @@ pub(super) struct Cut {
     unlogged: u64,
 }
 
-/// The cut at which a trigger query had no event without a marker.
+/// The cut at which a trigger query had no event without a marker, or passed a
+/// bound.
 pub(in crate::directory) struct Settled {
+    /// The bound that the query passed, if it did.
+    outcome: Result<(), Failure>,
     plan: PlanHash,
     cut: Cut,
     /// The relations whose rows decide the events.
@@ -61,136 +64,25 @@ impl Batches {
     }
 }
 
-/// Whether the rows of its relations decide the result of `query` for every
-/// reader. Other operators read presence, another pattern, or an index that
-/// can change without a commit. A query that skips rows omits the ones that
-/// its reader may not see.
-fn logged(query: &QueryDef) -> bool {
-    query.row_set_mode == RowSetMode::Strict
-        && query.nodes.iter().all(|node| {
-            matches!(
-                node.operator,
-                Operator::Scan { .. }
-                    | Operator::Input { .. }
-                    | Operator::Lookup { .. }
-                    | Operator::Filter { .. }
-                    | Operator::Map { .. }
-                    | Operator::Join { .. }
-                    | Operator::Group { .. }
-                    | Operator::Window { .. }
-                    | Operator::Union { .. }
-                    | Operator::Apply { .. }
-                    | Operator::ApplyWithArguments { .. }
-                    | Operator::Distinct { .. }
-                    | Operator::PointRead { .. }
-                    | Operator::CollectionPointRead { .. }
-                    | Operator::Project { .. }
-                    | Operator::Sort { .. }
-                    | Operator::FirstRows { .. }
-            )
-        })
-}
-
-/// Whether `op` computes with its operands, or reads only rows that its query
-/// declares. Others read a role, the members, an index, an outcome, or an
-/// export of the instance that a row refers to.
-fn computes(op: &Operation) -> bool {
-    use Operation::*;
-    match op {
-        Library { op, .. } => match *op {
-            LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY => true,
-            op => op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
-        },
-        Constant { .. }
-        | Not { .. }
-        | BoolEq { .. }
-        | NumberArithmetic { .. }
-        | IntArithmetic { .. }
-        | DecimalArithmetic { .. }
-        | NumberCompare { .. }
-        | IntCompare { .. }
-        | DecimalCompare { .. }
-        | NumberNegate { .. }
-        | IntNegate { .. }
-        | DecimalNegate { .. }
-        | Convert { .. }
-        | RecordNew { .. }
-        | RecordGet { .. }
-        | RecordWith { .. }
-        | OptionalNone
-        | OptionalSome { .. }
-        | OptionalIsSome { .. }
-        | OptionalGet { .. }
-        | UnionNew { .. }
-        | UnionTag { .. }
-        | UnionGet { .. }
-        | EnumEq { .. }
-        | ArrayNew { .. }
-        | ArrayLen { .. }
-        | ArrayGet { .. }
-        | ArrayPush { .. }
-        | ArraySet { .. }
-        | ArraySlice { .. }
-        | ArrayConcat { .. }
-        | ArrayPop { .. }
-        | ArrayShift { .. }
-        | ArraySplice { .. }
-        | ArrayReverse { .. }
-        | ArrayFill { .. }
-        | ArraySort { .. }
-        | MapNew { .. }
-        | MapGet { .. }
-        | MapSet { .. }
-        | MapHas { .. }
-        | MapDelete { .. }
-        | MapSize { .. }
-        | MapEntries { .. }
-        | MapClear { .. }
-        | SetNew { .. }
-        | SetAdd { .. }
-        | SetHas { .. }
-        | SetDelete { .. }
-        | SetSize { .. }
-        | SetValues { .. }
-        | SetClear { .. }
-        | RefEq { .. }
-        | RowGet { .. }
-        | RowExists { .. }
-        | RowResolve { .. }
-        | RowScan { .. }
-        | RowSeek { .. }
-        | FieldGet { .. }
-        | Query { .. }
-        | Issue { .. }
-        | LocalGet { .. }
-        | LocalSet { .. }
-        | Block { .. }
-        | If { .. }
-        | Switch { .. }
-        | Loop { .. }
-        | Call { .. }
-        | Copy { .. }
-        | Null => true,
-        _ => false,
-    }
-}
-
 /// The relations that decide the events of `rule`, and whether they also
 /// depend on who evaluates it. Returns `None` where anything else can decide
 /// them: a clock, a wish, a response, or rows of another instance.
-fn reads(
+fn relations(
     plan: &ExecutablePlan,
     rule: RuleId,
     projected: &Projection,
 ) -> Option<(BTreeSet<RelationId>, bool)> {
     let definition = &plan.rules[&rule];
-    let query = &plan.queries[&definition.query];
-    // Every query that this one reads declares a subset of its inputs.
-    let mut queries = plan.queries.values();
-    if queries.any(|q| q.inputs.is_subset(&query.inputs) && !logged(q)) {
-        return None;
+    let reads = issues::reads(plan, definition.query)?;
+    let mut relations = reads.relations;
+    for input in reads.inputs {
+        let field = projected.policy.inputs.get(&input)?;
+        if projected.external_fields.contains(field) {
+            return None;
+        }
+        relations.insert(field.relation);
     }
-    let mut personal = query.viewer_dependent
+    let mut personal = reads.viewer
         || matches!(
             definition.principal,
             RulePrincipal::Writer {
@@ -198,40 +90,6 @@ fn reads(
                 ..
             }
         );
-    let mut relations = BTreeSet::new();
-    for input in &query.inputs {
-        match input {
-            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => {
-                relations.insert(*relation);
-            }
-            ViewInput::ThroughField { field, target } => {
-                relations.extend([field.relation, *target]);
-            }
-            ViewInput::Binding { input } => {
-                let field = projected.policy.inputs.get(input)?;
-                let mut responses = plan.rules.keys();
-                if plan.inputs[input].wish.is_some()
-                    || projected.external_fields.contains(field)
-                    || responses.any(|&id| {
-                        commonfabric_core_exec::outbox::native::input(plan, id) == Some(*input)
-                    })
-                {
-                    return None;
-                }
-                relations.insert(field.relation);
-            }
-            ViewInput::Viewer => personal = true,
-            _ => return None,
-        }
-    }
-    let functions = query.dependencies(plan).1;
-    for id in reachable(plan, functions.iter().copied())? {
-        let body = &plan.functions.get(id.0 as usize)?.body;
-        if body.contains_op(|op| !computes(op)) {
-            return None;
-        }
-    }
-    relations.extend(markers(plan, functions)?);
     for relation in &relations {
         let definition = plan.relations.get(relation)?;
         if !matches!(definition.source, RelationSource::Stored)
@@ -260,22 +118,23 @@ impl Live {
         })?)
     }
 
-    /// Whether `rule` has no event to send, because no batch since it last
-    /// had none changed what its trigger query reads.
+    /// Whether `rule` has nothing to do, because no batch since its last
+    /// evaluation changed what its trigger query reads. Returns the outcome of
+    /// that evaluation, which another one would repeat.
     pub(super) fn rule_settled(
         &mut self,
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
         actor: PrincipalId,
         batches: &mut Batches,
-    ) -> HostResult<bool> {
+    ) -> HostResult<Option<Result<(), Failure>>> {
         let head = self.cut()?;
         let rules = &mut self.application.settled_rules;
         let Some((key, settled)) = [None, Some(actor)]
             .into_iter()
             .find_map(|person| rules.remove_entry(&(instance, rule, person)))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let reader = &mut *self.reader.borrow_mut();
         let from = settled.cut;
@@ -288,42 +147,44 @@ impl Live {
             || head.batch - from.batch > LIMIT
             || settled.expiry.is_some_and(|end| end < time)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let lineage = installed.plan.header.lineage;
         for batch in from.batch + 1..=head.batch {
             let Some(changes) = batches.read(reader, head.generation, batch)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if changes
                 .iter()
                 .any(|key| key.lineage == lineage && settled.relations.contains(&key.relation))
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let settled = Settled {
             cut: head,
             ..settled
         };
+        let outcome = settled.outcome;
         self.application.settled_rules.insert(key, settled);
-        Ok(true)
+        Ok(Some(outcome))
     }
 
-    /// Records that `rule` had no event to send at `cut`.
+    /// Records that `rule` had no event to send at `cut`, or that its query
+    /// passed a bound there.
     pub(super) fn settle_rule(
         &mut self,
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
         actor: PrincipalId,
-        cut: Cut,
+        (cut, outcome): (Cut, Result<(), Failure>),
         projected: &Projection,
     ) -> HostResult<()> {
         let plan = &installed.plan;
         if installed.branch.is_some() {
             return Ok(());
         }
-        let Some((relations, personal)) = reads(plan, rule, projected) else {
+        let Some((relations, personal)) = relations(plan, rule, projected) else {
             return Ok(());
         };
         let time = projected.policy.time as i64;
@@ -348,6 +209,7 @@ impl Live {
         rules.insert(
             (instance, rule, personal.then_some(actor)),
             Settled {
+                outcome,
                 plan: installed.hash,
                 cut,
                 relations,

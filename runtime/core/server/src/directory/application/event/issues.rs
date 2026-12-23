@@ -452,9 +452,23 @@ impl Live {
                     continue;
                 }
                 // A retry owes the events that it was kept for.
-                let settled = !checking_withdrawal
-                    && self.rule_settled((instance, installed), id, actor, &mut batches)?;
-                if settled && !crate::exec_core::cursor::check_loads() {
+                let settled = if checking_withdrawal {
+                    None
+                } else {
+                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                };
+                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                    live.report_trigger(instance, installed, id, (actor, full), cause);
+                    if let Some(scan) = local.as_mut() {
+                        scan.failed.insert(id.0);
+                    }
+                };
+                if let Some(outcome) = settled
+                    && !crate::exec_core::cursor::check_loads()
+                {
+                    if let Err(failure) = outcome {
+                        failed(&mut self, &failure);
+                    }
                     continue;
                 }
                 let cut = self.cut()?;
@@ -465,12 +479,6 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, (actor, full), cause);
-                    if let Some(scan) = local.as_mut() {
-                        scan.failed.insert(id.0);
-                    }
-                };
                 let projected = match peer {
                     Some(peer) => self.projection(peer, instance, installed, false),
                     None => self
@@ -502,6 +510,11 @@ impl Live {
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
+                        // The rows that the query reads decide what it costs.
+                        if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
+                            let rule = (instance, installed);
+                            self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
+                        }
                         continue;
                     }
                 };
@@ -577,12 +590,13 @@ impl Live {
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
                 assert!(
-                    !settled || unmarked.is_empty(),
+                    settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
                     if !checking_withdrawal {
-                        self.settle_rule((instance, installed), id, actor, cut, &projected)?;
+                        let rule = (instance, installed);
+                        self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
                     continue;
                 }

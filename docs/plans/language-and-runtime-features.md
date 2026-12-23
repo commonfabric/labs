@@ -31,9 +31,10 @@ the same pull request.
 
 1. [ ] **Record a rule whose query fails.** The operator's log names a rule of
    `once` or `agent` whose query failed, with the cause
-   ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)), and
-   a commit that changes nothing the query reads does not evaluate the rule. A
-   person who may not read the log learns of the failure only where
+   ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). A
+   commit that changes nothing the query reads does not evaluate it again, unless
+   a wish, a response or another instance can decide its events. A person who may
+   not read the log learns of the failure only where
    [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md) allows,
    because whether a query reaches a limit can depend on rows that person may
    not read. Anything more waits for the ruling in step 10. A write to a

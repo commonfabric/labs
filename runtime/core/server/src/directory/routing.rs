@@ -13009,6 +13009,86 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[tokio::test]
+    async fn a_rule_over_its_bound_waits_for_a_change_to_its_rows() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; unread:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const other=handler<void,State>((_,s)=>{s.unread.push({note:"other"});});
+const save=handler<{text:string},State>(({text},s)=>{s.unread.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),other:other(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        const QUERY_FUEL: u64 = 256;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.fuel = QUERY_FUEL;
+            }
+        })
+        .await?;
+        let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let mut store = Store::open(path.join("space.sqlite"))?;
+        let member = Subject::Principal(second.session.principal);
+        store.set_member(member, Some(Role::Writer))?;
+        store.park()?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let tasks = space.relation("text");
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let sent = |turn: &Turn| -> HostResult<usize> {
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            Ok(core.store().read(|s| s.scan_relation(marker))?.len())
+        };
+        let scan = || -> HostResult<Vec<u8>> {
+            let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+            Ok(db.query_row(
+                "SELECT outcome FROM events WHERE outcome IN (x'64656C697665726564', x'6661696C6564') ORDER BY ingress DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let reported = || {
+            let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            let rules = lines.iter().filter(|l| l.starts_with("Rule did not run"));
+            rules.count()
+        };
+
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        assert_eq!(sent(&turn)?, 1);
+        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.submit(shared, &mut turn, 2, &first, "add")?;
+        assert_eq!((reported(), scan()?), (1, b"failed".to_vec()));
+        // Each writer whose commit asks for the rule learns that it fails.
+        for (n, peer, lines) in [(3, &first, 0), (4, &second, 1), (5, &second, 0)] {
+            let rows = rows_loaded(|| space.submit(shared, &mut turn, n, peer, "other"))?;
+            if !crate::exec_core::cursor::check_loads() {
+                assert!(rows < QUERY_FUEL as usize, "{rows}");
+            }
+            assert_eq!((reported(), scan()?), (lines, b"failed".to_vec()));
+        }
+        assert_eq!(sent(&turn)?, 1);
+
+        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, false)?;
+        space.submit(shared, &mut turn, 6, &first, "other")?;
+        assert_eq!((reported(), scan()?), (0, b"delivered".to_vec()));
+        assert_eq!(sent(&turn)?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_rule_runs_again_when_anything_its_query_reads_changes() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
