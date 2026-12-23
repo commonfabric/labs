@@ -1075,6 +1075,47 @@ fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
 }
 
 #[test]
+fn a_fill_sends_the_component_event_and_then_the_native_one() {
+    for tag in ["cf-input", "cf-textarea"] {
+        let dir = scenario(
+            &r#"import {
+  type Default, handler, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+type State = { draft: Default<string, "">; seen: Default<string, ""> };
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; },
+);
+const note = handler<void, State>((_, s) => { s.seen = s.seen + s.draft + ";"; });
+export default pattern((s: PatternState<State>) => ({
+  draft: s.draft,
+  seen: s.seen,
+  [UI]: <TAG aria-label="Draft" value={s.draft} onInput={note(s)} oncf-input={edit(s)} />,
+}));"#
+                .replace("TAG", tag),
+            r#"import { field, test } from "@commonfabric/pattern-language/test";
+import Notes from "./main.tsx";
+export const fill = test("a fill sends both events", (t) => {
+  const ada = t.owner("Ada");
+  const notes = Notes({});
+  return [
+    ada.fills(field("Draft"), "Lime"),
+    ada.sees(notes.draft, "Lime"),
+    ada.sees(notes.seen, "Lime;"),
+    ada.fills(field("Draft"), ""),
+    ada.sees(notes.draft, ""),
+    ada.sees(notes.seen, "Lime;;"),
+  ];
+});"#,
+        );
+        assert_eq!(
+            run(dir.path(), &["main.test.ts"], 0),
+            "seed 0\nPASS a fill sends both events\n",
+            "{tag}"
+        );
+    }
+}
+
+#[test]
 fn a_press_submits_the_paired_input_and_its_current_text() {
     let app = r#"import {pattern,handler,type PatternState,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
     type State={title:TrustedActionWrite<Default<string,"">,typeof save,"Save","Form">};
