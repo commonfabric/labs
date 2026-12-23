@@ -7,7 +7,7 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, TimedLabel};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, LabelDictionary, TimedLabel};
 
 use super::QueryCursor;
 
