@@ -12260,6 +12260,20 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         ));
     }
 
+    /// EFFECT-54. A deployment can configure another verb of the same plan as
+    /// reviewed. Its gesture still signs a nonce from the server.
+    #[test]
+    fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
+        use crate::directory::{Surface, system};
+        let [approve, ..] = system::decisions();
+        assert!(system::decision_view(&approve).is_some());
+        let propose = Surface {
+            verb: system::PROPOSALS.verb("propose"),
+            ..approve
+        };
+        assert_eq!(system::decision_view(&propose), None);
+    }
+
     /// CLIENT-90. The check of the evidence refuses such a session by itself,
     /// also where an earlier rule refuses the call.
     #[tokio::test]

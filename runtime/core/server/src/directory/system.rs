@@ -8,7 +8,7 @@ use commonfabric_core_compiler::{
     lock::Edits as LockEdits,
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, VerbId, decode_executable};
 
 use super::Surface;
 use crate::auth::hex;
@@ -169,10 +169,16 @@ pub(crate) fn standalone(hash: PlanHash) -> bool {
     hash == PROPOSALS.hash() || hash == REQUESTS.hash()
 }
 
+/// The verbs of the Proposals pattern that need a person's gesture.
+const DECISIONS: [&str; 3] = ["approve", "reject", "expire"];
+
 /// The view that shows the person what a decision without a template is
-/// about. Only the deployment's own proposals have one.
+/// about. Only decisions on the deployment's own proposals have one.
 pub(super) fn decision_view(surface: &Surface) -> Option<u32> {
-    if surface.plan != hex(&PROPOSALS.hash().0) {
+    if !DECISIONS
+        .iter()
+        .any(|name| surface.matches_export(PROPOSALS.hash(), VerbId(PROPOSALS.verb(name))))
+    {
         return None;
     }
     let mut outputs = PROPOSALS.plan.interface.outputs.iter();
@@ -182,7 +188,7 @@ pub(super) fn decision_view(surface: &Surface) -> Option<u32> {
 }
 
 pub(super) fn decisions() -> [Surface; 3] {
-    ["approve", "reject", "expire"].map(|name| Surface {
+    DECISIONS.map(|name| Surface {
         plan: hex(&PROPOSALS.hash().0),
         kind: super::SurfaceKind::Verb,
         verb: PROPOSALS.verb(name),
