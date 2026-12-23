@@ -152,7 +152,13 @@ of a session of its own (AGENT-39).
   `elapsed_ms`. When a run is recovered across a process restart where the
   prior process's monotonic clock origin is unavailable, the remaining budget
   falls back to wall-clock elapsed time since the run's start event, so time
-  spent without a running process still counts on cross-process recovery.
+  spent without a running process still counts on cross-process recovery. A
+  harness also has a budget for each requester, space, and day, of $2.00 by
+  default, of which requests with the cause automatic may use $0.50. It claims
+  no request that this budget does not cover, and a run's limit on cost is
+  never more than what is left of it. The amount used is kept with the records
+  of the runs, so a restarted harness continues with it
+  ([EFFECT-73](10-effects-and-agents.md#what-requests-may-cost)).
 
 ### A turn
 

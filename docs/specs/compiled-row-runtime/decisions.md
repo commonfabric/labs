@@ -175,9 +175,9 @@ and an implementer does not settle one silently.
 | Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
 | Q29 | What does the amount of $2 a day apply to? D55 proposes each payer in each space, with the space itself as the payer of what all its readers may see | 10 |
 | Q30 | How much of it may automatic requests use? D55 proposes $0.50 | 10 |
-| Q31 | Who pays by default for a request that the whole space may read: the space, the person who installed the pattern, or the person who looks? And does each person pay for their private ones? | 10 |
+| Q31 | Who pays for a request that the whole space may read: the space, the person who installed the pattern, or the person who looks? D55 proposes the space, and each person for their private ones | 10 |
 | Q32 | Who may raise an amount, and up to what? D55 proposes an owner for the space and each person for themself, up to a largest amount that the operator states. What is the deployment's limit for one day? | 10, 11 |
-| Q33 | Do runs of a person's own agent harness count against the same budget? D55 proposes that they do, and a long run can need more than $2 | 10, 26 |
+| Q33 | What limits the runs of an agent harness? D55 proposes a budget of the same form that the harness keeps for each requester. A long run can need more than $2 | 10, 26 |
 
 ## Rulings the CFC specification has to make
 

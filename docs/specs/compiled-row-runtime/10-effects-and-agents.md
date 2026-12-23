@@ -235,29 +235,36 @@ declares one.
   one rule over the collection of request values. One firing enqueues the
   requests of every row that lacks a response, in one commit. No instance and
   no commit is created per row.
-- **EFFECT-29.** The rule has a limit per call site and label class: fuel and
-  requests per interval. The payer has a budget of money for the day
-  (EFFECT-72). A request over either is _held_: it is not sent, and its firing
-  is recorded with its cause and its label (VIEW-69, EFFECT-67). It is tried
-  again when the interval or the day ends, when the amount is raised, and when
-  a person asks again (EFFECT-75). Requests that a person caused are tried
-  first. A held request that loses its last consumer is removed. Where a firing
-  for many rows (EFFECT-28) is covered in part, the requests are sent in the
-  order of the collection and the rest are held. The value of a held request is
-  the last answer where there is one (EFFECT-74). Otherwise it reads as an
-  error of kind `budget` that states when the next request can be sent.
-- **EFFECT-53.** Who pays for a request is configuration and not a rule of the
-  engine. A _payer_ is the holder of the budget that a request is charged to.
-  The service is paid by whoever holds the sink's credential, and no money
-  moves between the people of a space. By default the payer is the space for a
-  request whose label every reader of the space may read. For any other request
-  it is the person in whose partition the response is kept (EFFECT-22), or,
-  where several people may read it, the first of those who demand it whose
-  budget covers it. A binding can name the principal that installed the
-  instance in place of the space. A request with no payer is not issued, and
-  its value reads as an error that says so. The payer gives a request no
-  authority: the send grant and the role it needs are those of the rule's
-  principal.
+- **EFFECT-29.** Two limits can keep a request from being sent, and a request
+  that either of them stops is _held_. The rule has a limit per call site and
+  label class: fuel and requests per interval. A firing over it is held as
+  VIEW-69 says. The payer has a budget of money for the day (EFFECT-72). A
+  request that the budget does not cover is already durable in the outbox. It
+  stays there with no attempt reserved (EFFECT-70), so a restarted server finds
+  it as EFFECT-12 says. A held request is tried again when the interval or the
+  day ends, when an amount is raised, and when a person asks again (EFFECT-75).
+  Requests that a person caused are tried first, then the others, each in the
+  order of their ingress identifiers and, within one firing (EFFECT-28), in the
+  order of the collection. A held request that loses its last consumer is
+  canceled (EFFECT-25). Its value is the last answer where there is one
+  (EFFECT-74). Otherwise it reads as an error of kind `budget` that states when
+  the next request can be sent. That reason carries the label of the budget's
+  state, and a viewer who may not learn it is shown what VIEW-83 says.
+- **EFFECT-53.** A _payer_ is the holder of the budget that a request is
+  charged to. The service itself is paid by whoever holds the sink's
+  credential, and no money moves between the people of a space. The payer is
+  the first of these that applies:
+
+  1. The space, where every reader of the space may read the request's label.
+  2. The person in whose partition the response is kept (EFFECT-22).
+  3. The acting principal of the event that caused the request.
+  4. The principal of the oldest subscription that demands it.
+  5. The principal that the rule runs as, for a schedule that nobody watches.
+
+  A payer has at least the role `reader` in the space, and a principal without
+  it is passed over. A request with no payer is not issued, and its value reads
+  as an error that says so. The payer gives a request no authority: the send
+  grant and the role it needs are those of the rule's principal.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
 
@@ -451,8 +458,10 @@ A dialog is three things:
   type, and it never becomes a reference (DATA-8). The prompt gives each row
   the model may name a short handle from a table that belongs to the turn. A
   tool call that names a handle outside that table is refused.
-- **EFFECT-42.** Each dialog has a budget: turns, steps per turn, and what
-  the sink charges.
+- **EFFECT-42.** Each dialog has a limit on turns and on steps per turn. What
+  its requests cost is charged to a payer's budget (EFFECT-72). A turn that
+  reaches a limit, or that needs a request the budget does not cover, ends with
+  an error that the dialog shows.
 
 ### Tools
 
@@ -560,11 +569,11 @@ Three kinds of rule can send a request, and none of them decides this by itself:
   a dialog.
 
 - **EFFECT-65.** Every event and every request has a _cause_. It is either _a
-  person's act_ or _automatic_. The engine sets it, records it with the event or
-  the request, and sends it to no pattern code. A pattern cannot state it. The
-  cause decides which limit a request counts against and nothing else. It is no
-  part of a label, it grants nothing, and it is no evidence of a gesture
-  (LABEL-25).
+  person's act_ or _automatic_. The engine sets it, records it with the event
+  or the request, and gives it to no handler or view. A pattern cannot state
+  it. The cause decides which limit a request counts against and nothing else.
+  It is no part of a label, it grants nothing, and it is no evidence of a
+  gesture (LABEL-25).
 
   An event from a session is a person's act where all of these hold:
 
@@ -572,20 +581,24 @@ Three kinds of rule can send a request, and none of them decides this by itself:
     ([IDENT-9](22-identity-and-delegation.md#representing-a-principal)).
   - The person's role in the space is `reader` or higher. What a `sender`
     delivers is data that arrives.
-  - The `event` message states that the client sent it because the person
-    activated a control, edited a value, or ran a command. A client states this
-    for an event of a guest frame only where the browser reports that the person
-    activated the frame just before.
+  - The message states that the client sent it because the person activated a
+    control, edited a value, or ran a command. An `event` and a `seal`
+    (CLIENT-115) can state it, and one that is sent again after a lost
+    connection keeps what it stated. A client states this for an event of a
+    guest frame only where the browser reports that the person activated the
+    frame just before.
 
   Every other event is automatic: an agent's, one that a guest frame sends on a
-  timer, one that a schedule or a clock causes, and one that states nothing. The
-  server cannot check the client's statement, as LABEL-59 says of gestures. A
-  client that states it falsely reaches the total of the budget and no more.
-- **EFFECT-66.** A `subscribe` is a person's act where the session meets the
-  same conditions and the message states that the person opened the page or
-  moved to it. A subscription that a client makes again after it lost its
-  connection ([CONN-15](17-connection-and-compatibility.md#keeping-a-session))
-  states nothing, and is automatic.
+  timer, one that a schedule or a clock causes, and one that states nothing.
+  The server cannot check the client's statement, as LABEL-59 says of gestures.
+  A client that states it falsely can use the whole budget and cannot exceed
+  it.
+- **EFFECT-66.** A `subscribe` or a `window` is a person's act where the
+  session meets the same conditions and the message states that the person
+  opened the page, moved to it, or scrolled. A subscription that a client makes
+  again after it lost its connection
+  ([CONN-15](17-connection-and-compatibility.md#keeping-a-session)) states
+  nothing, and is automatic.
 - **EFFECT-67.** The cause passes to what follows:
 
   | What is caused | Its cause |
@@ -596,7 +609,7 @@ Three kinds of rule can send a request, and none of them decides this by itself:
   | A response, and what its commit causes | That of the request |
   | A request a handler enqueues | That of the handler's event |
   | A request from a derived value, after a commit | That of the events whose writes match the key ranges that the request's value reads (VIEW-35) |
-  | A request from a derived value that gains a consumer | That of the `subscribe`, or of the event whose commit added the consumer |
+  | A request from a derived value that gains a consumer, or an event issued once on a person's first read (EFFECT-61) | That of the `subscribe` or the `window`, or of the event whose commit added the consumer |
   | A request from a derived value whose date, time bucket, or freshness interval ended | Automatic |
   | A request whose response row was removed by retention (EFFECT-30) | Automatic |
 
@@ -614,8 +627,9 @@ Three kinds of rule can send a request, and none of them decides this by itself:
 - **EFFECT-68.** A person's act is the cause of at most 16 requests in
   sequence, where each follows from the response of the one before. The engine
   counts them, as it counts firings (VIEW-70). A later request in the sequence
-  is automatic. It is not refused for this. The steps of an agent and the turns
-  of a dialog count, and the person's next message starts a new sequence.
+  is automatic. It is not refused for this. Where a request follows from
+  several responses, the longest sequence counts. The steps of a dialog count,
+  and the person's next message starts a new sequence.
 
 An invented example. A bakery's page has a question field and a derived value
 `generateText({ prompt: "Answer for our customers: " + question })`. A baker
@@ -638,10 +652,11 @@ evaluation:
   request's inputs. A baker who removes an order leaves no value that could hold
   integrity.
 
-The specification keeps the two apart as well: §3.4 calls what led to a side
-effect control integrity, and forbids copying it into the integrity of values.
-What this design takes from the existing evidence is where a cause starts. The
-authenticated session and the signed event (LABEL-111) say whose act it is.
+The specification keeps the two apart as well. §3.4 defines control integrity
+as what must be trusted to believe that a side effect occurred, and forbids a
+runtime to copy it automatically into the integrity of values. What this design
+takes from the existing evidence is where a cause starts. The authenticated
+session and the signed event (LABEL-111) say whose act it is.
 
 ### What requests may cost
 
@@ -652,19 +667,26 @@ authenticated session and the signed event (LABEL-111) say whose act it is.
   charges nothing states a price of zero. The server refuses a binding that
   allows a model and states no price for it, so no request is sent at an
   unknown price. The binding also states the largest number of output tokens
-  for a request that names none. Amounts are whole millionths of a dollar,
+  for a request that names none. It also states the most that each other
+  counter can reach in one request, and the server refuses a binding with a
+  counter that has no such bound. Amounts are whole millionths of a dollar,
   rounded up for each attempt.
 - **EFFECT-70.** Step 3 of EFFECT-11 reserves the most the attempt can cost, and
   step 5 replaces that amount by what it did cost:
 
-  1. The reservation counts the input tokens, by the service's own count where
-     the connector has one and otherwise as one token for each byte of the
-     payload, and the largest number of output tokens. The check against the
-     budget and the reservation are one transaction with the attempt's record.
-     An attempt the budget does not cover is not reserved, and nothing is sent.
+  1. The reservation counts the input tokens at the highest price the request
+     could have for them, the largest number of output tokens, and the bound of
+     every other counter. The connector counts the input tokens itself and
+     sends the payload nowhere to do so. Where it cannot, each byte of text
+     counts as one token. The check against the budget and the reservation are
+     one transaction with the attempt's record. An attempt the budget does not
+     cover is not reserved, nothing is sent, and the request is held
+     (EFFECT-29).
   2. The egress record holds the counters that the service reported, the cost
-     computed from them, and the version of the price table. The cost is charged
-     in full, also where it is above the reservation.
+     computed from them, and the version of the price table. The cost is
+     charged in full. If a service bills more than the reservation, the amount
+     used can therefore exceed the budget by the difference, and the next
+     request is held.
 
   An attempt that ended before the connector sent anything costs nothing. An
   attempt costs its whole reservation where the service reported no usage,
@@ -673,7 +695,7 @@ authenticated session and the signed event (LABEL-111) say whose act it is.
 - **EFFECT-71.** The amount used is kept in the space's database, and changes
   in the transaction that writes the reservation or the egress record. A
   restarted server therefore continues with the same amount. Both records are
-  also in the restore journal
+  also in the restore journal, each with its amount, payer, day, and cause
   ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)), so a
   space restored from a backup counts what it spent after the backup. A day is
   a day in UTC. An attempt belongs to the day in which it was reserved, also
@@ -686,17 +708,19 @@ authenticated session and the signed event (LABEL-111) say whose act it is.
   $1.50 of the default budget to people, and people can use all of it.
 
   Every request to a sink that charges counts, whatever enqueued it: a demand
-  rule, a handler, `once`, a dialog, an agent, or the index of a search. The
-  limits of EFFECT-29 for one call site apply as well.
-- **EFFECT-73.** A request to the agent harness is paid by its requester. The
-  model calls of a run leave from the harness and not from this server, so the
-  request states a limit: the smallest of the run's own limit on cost
-  ([AGENT-10](26-agent-harness.md)), what the total still covers, and for an
-  automatic request what the automatic share covers. That limit is the
-  reservation. The harness ends the run at the limit and reports the cost with
-  the result (AGENT-23). A run that reports no cost is charged its limit. The
-  engine relies on the harness for that figure, and the harness is one the
-  requester chose.
+  rule, a handler, `once`, a dialog, or the index of a search. EFFECT-73 says
+  what limits the runs of the agent harness. The limits of EFFECT-29 for one
+  call site apply as well.
+- **EFFECT-73.** The model calls of an agent's run leave from the harness and
+  not from this server, and the holder of the harness's credential pays for
+  them. The sink to the harness therefore has a price of zero here, and the
+  harness keeps a budget of the same form for each requester, space, and day,
+  with the same defaults ([AGENT-10](26-agent-harness.md)). The connector
+  writes the request's cause on its row, readable by whoever may read the row.
+  A harness claims a request while its budget covers one, and the run's limit
+  on cost is the smallest of the profile's limit and what the budget still
+  covers. A request that no harness claims yet waits, and its call reads as
+  pending (EFFECT-62). A request that waits has reserved nothing.
 - **EFFECT-74.** Where a call site declares a freshness interval and the
   current bucket has no response of state `ok`, the value is the last one: the
   latest `ok` response with the same instance, call site, digest, and label
@@ -708,17 +732,22 @@ authenticated session and the signed event (LABEL-111) say whose act it is.
   question. A prompt that contains the date has a new digest each day and so
   has no last answer. Retention keeps the last answer while the value has a
   consumer.
-- **EFFECT-75.** A person can ask again for a request that is held or whose
-  answer is old. The host offers the control for this on a page that shows such
-  a value, so it is there without code of the pattern, and an author can bind
-  the same action to a control. It sends `ask` for the subscription. The server
-  then fires the view's demand rules that have such a request, with a person's
-  act as the cause where the session meets the conditions of EFFECT-65. An
-  `ask` coalesces with others (EFFECT-26) and changes no stored field.
-- **EFFECT-76.** A request that a handler enqueued and that the budget does not
-  cover is not held. Nothing is sent, and its response is an error of kind
-  `budget`, which the handler of the response receives. The person can act
-  again. A dialog shows the error in the turn (EFFECT-42).
+- **EFFECT-75.** A person can ask again for a request that is held or that
+  failed. The host shows a button for this beside such a value, with no code in
+  the pattern, and an author can bind the same action to a control. It sends
+  `ask` for the subscription. For each request that the view reads and that is
+  held, the server records the `ask` as a cause (EFFECT-67). For each one whose
+  response is an error, it removes the response row and fires the demand rule,
+  which is a case of the second transition of VIEW-63. The limits of EFFECT-29
+  apply to both. An `ask` is a person's act where the session meets the
+  conditions of EFFECT-65. It coalesces with others (EFFECT-26) and changes no
+  field that a pattern stores.
+- **EFFECT-76.** A request that a handler enqueued for an event of a session is
+  not held, because the person is waiting and can act again. Its response is an
+  error of kind `budget`, which the handler of the response receives. A request
+  that a handler enqueued for any other event, such as one issued once
+  (EFFECT-61) or by a schedule, is held until its deadline. After that its
+  response is the same error.
 - **EFFECT-77.** A reader of a value learns that its request is held and the
   time at which the next one can be sent. Whether a budget is used up reveals
   that requests were made, so budgets are kept apart by who may know of them:
@@ -728,29 +757,43 @@ authenticated session and the signed event (LABEL-111) say whose act it is.
   - A person's budget in a space is charged for requests that not every reader
     of the space may read. Its state is confidential to that person (LABEL-44).
 
-  So a held request that every reader of the space may know of reveals no
-  private request. Where a request is shared by some people and not by the
-  whole space, one of them who sees it held learns that no budget of the others
-  who demand it covers it either. The size of a response can depend on what the
-  response holds. Where the label of a response admits fewer readers than the
-  budget's state, the attempt is charged its whole reservation. The amounts
+  So a held request that every reader of the space may read reveals no private
+  request.
+
+  A request that some people of a space may read, and not all of them, is
+  charged to one of them. The others may not learn the state of that budget.
+  They are shown the last answer with no reason, or that the value is refused
+  with no kind (VIEW-83). That a value they could read is now refused can still
+  reveal something, which is a row of [Rulings
+  needed](08-labels-and-policy.md#rulings-needed).
+
+  The size of a response can depend on what the response holds. Where the
+  label of a response admits fewer readers than the budget's state, the attempt
+  is charged its whole reservation. The amounts
   used, by instance and call site, are rows of the space instance (SPACE-16).
   Owners read those of the space's budget, and each person reads their own.
 - **EFFECT-78.** An owner of the space sets both amounts of the space's budget,
-  and a person sets those of their own. Each does so by a verb of the space
-  instance, from a session of their own, so an agent cannot raise a budget
-  (IDENT-13). Neither amount can exceed the deployment's largest, which is $2.00
-  unless the operator states another, because the operator holds the credential
-  and pays the service. The operator also states the payer of each binding, the
-  prices, the defaults, and a limit for all spaces of the deployment together. A
-  pattern can lower its own requests with `maxRequests` and can neither raise a
-  budget nor read one. A new amount applies from the next reservation.
+  and a person sets those of their own. Each does so by the verb `setBudget` of
+  the space instance (SPACE-17). The server admits it only from a session of
+  their own, as EFFECT-55 does for `cancel`: a session whose chain holds an
+  `acts-for` link is refused, and so is an event that a handler sends. An agent
+  or a pattern therefore cannot raise a budget. Neither amount can exceed the
+  deployment's largest, which is $2.00 unless the operator states another,
+  because the operator holds the credential and pays the service. The operator
+  also states the prices, the defaults, and a limit for all spaces of the
+  deployment together. A pattern can lower its own requests with `maxRequests`
+  and can neither raise a budget nor read one. A new amount applies from the
+  next reservation.
 - **EFFECT-79.** The deployment's limit for one day is kept in the directory.
-  Its used amount changes in the write that the restore journal already makes
-  for each reservation and each egress record. A request it stops reads as one
-  that the space's budget stops, and the operator is told. It reveals to a
-  reader of one space that the deployment was used elsewhere, which is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  Before a space reserves an attempt, the directory sets aside a part of the
+  limit for that space and day, durably, and the space reserves only within
+  what was set aside. A part is $0.10, or the reservation where that is larger.
+  The limit therefore holds though spaces reserve independently, and what a
+  space does not use of a part is not available to others that day. A request
+  it stops is held as one that the space's budget stops, and the operator is
+  told. It reveals to a reader of one space that the deployment was used
+  elsewhere, which is in the same row of [Rulings
+  needed](08-labels-and-policy.md#rulings-needed).
 
 ### Results that are large
 
@@ -864,6 +907,7 @@ to them.
 | A person asks a question, and the request counts as automatic because a derived value sent it | EFFECT-67 | "The cause of a request" | |
 | A restart or a restored backup sets the day's amount back to zero | EFFECT-71 | "The day's budget" | |
 | One person's private requests stop a request that others see, and so reveal themselves | EFFECT-77 | "Budgets and private requests" | |
+| Spaces that reserve at the same moment together exceed the limit of the deployment | EFFECT-79 | "The deployment's limit" | |
 
 ## Tests
 
@@ -1032,24 +1076,26 @@ design.
   ends, and the client subscribes again: automatic. A person's event asks for a
   summary of imported rows, and another removes one of the rows: each a
   person's. An agent that acts for the person stores the same question:
-  automatic. A guest frame sends its event on a timer: automatic. In one batch
-  another person's event writes a row that the prompt does not read, and the
-  interval has ended: automatic. The same batch with a write to the question: a
-  person's. A person's request is held, the server restarts, and a timer sends
+  automatic. A guest frame sends its event on a timer: automatic. The person
+  scrolls to a row whose request was never sent, and types in a text field that
+  commits by `seal`: each a person's. In one batch another person's event
+  writes a row that the prompt does not read, and the interval has ended:
+  automatic. The same batch with a write to the question: a person's. A
+  person's request is held, the server restarts, and the end of the day sends
   it: a person's.
-- **Sequences.** The response of a generation is sent by `once` to a verb that
-  changes the generation's prompt, and one person's event starts it. The first
-  16 requests are the person's, the next are automatic, and requests end when
-  the automatic share is used up. An event that a handler sends to another
-  space on this server keeps its cause there, and one from another server is
-  automatic.
+- **Sequences.** One person's event starts requests that each follow from the
+  response of the one before. The first 16 requests are the person's, the next
+  are automatic, and requests end when the automatic share is used up. An event
+  that a handler sends to another space on this server keeps its cause there,
+  and one from another server is automatic.
 - **Prices.** The connector's service reports known counts. The cost is the sum
   of each count times its price, rounded up, with a prompt on each side of a
   length at which the price changes. A binding with a model that has no price
-  stops with an error that names the model. A response with no usage, one that
-  names a model with no price, and an attempt of unknown outcome are each
-  charged the reservation. A connection that is refused before anything is sent
-  is charged nothing.
+  stops with an error that names the model, and so does one with a counter that
+  has no bound. While the connector counts the tokens of a payload, the service
+  receives nothing. A response with no usage, one that names a model with no
+  price, and an attempt of unknown outcome are each charged the reservation. A
+  connection that is refused before anything is sent is charged nothing.
 - **The day's budget.** Automatic requests stop at the automatic share, and a
   person's request is still sent. Requests of a person stop at the total. Two
   requests that the rest covers only singly are enqueued together: one is sent.
@@ -1058,25 +1104,49 @@ design.
   same each time. At the end of the day in UTC, held requests are sent, a
   person's first. A response that arrives after midnight changes the amount of
   the day before. A generation from a derived value, one that a handler
-  enqueued, a dialog's turn, and an embedding are charged to one amount. The
-  handler's response is an error of kind `budget`.
+  enqueued, a dialog's turn, and an embedding are charged to one amount. A list
+  of five rows has a budget for three: the first three in the order of the list
+  are sent and two are held. One held row is deleted, and its request is never
+  sent. The amount is raised, and the other is sent.
+- **Requests from handlers.** With the budget used up, a person's event
+  enqueues a generation, and its response is an error of kind `budget` at once.
+  A schedule's event and an event issued once enqueue the same: each is held,
+  is sent on the next day where its deadline allows, and has the error at its
+  deadline otherwise. The marker of the event issued once is unchanged and no
+  second event is sent. A dialog's turn ends with the error and shows it.
+- **Who pays.** One request is made for each case of EFFECT-53, and the amount
+  of the payer it names changes. A request in a private group that no one
+  watches is charged to the person whose event caused it. A person whose role
+  was revoked is passed over. A request with no payer is not sent and reads as
+  an error.
 - **The last answer.** An interval ends while the budget is used up: the value
   is the last answer, with the time it arrived and the reason. The same holds
   while the new request is pending and after it failed. The question changes:
-  the last answer is not shown. `ask` from a person sends the request while the
-  total covers it, and `ask` from an agent does not count as a person's.
-- **Budgets and private requests.** Two states differ in the requests that Ana
-  made and only Ana may read, up to the whole of her budget. Ben's results,
-  held requests, times, and frames are identical in both, and so are the rows
-  that an owner reads of the space's budget.
+  the last answer is not shown. The host's button is shown beside the value.
+  `ask` from a person sends the held request while the total covers it, and
+  sends a failed one again. `ask` from an agent does not count as a person's.
+- **Budgets and private requests.** No limit of the deployment is reached. Two
+  states differ in the requests that Ana made and only Ana may read, up to the
+  whole of her budget, and in the size of their responses. Ben's results, held
+  requests, times, and frames are identical in both, and so are the rows that
+  an owner reads of the space's budget. A request that only Ana and Ben may
+  read is charged to Ana and is held: Ana is shown the kind `budget` and the
+  time, and Ben is shown neither.
 - **Who sets a budget.** An owner changes the space's amounts and a person
-  their own. A writer, an agent that acts for the owner, and the person who
-  installed the pattern are refused the space's. An amount above the
-  deployment's largest is refused. An amount below what was used stops the next
-  request.
-- **The cost of a run.** A request to the harness states the limit of
-  EFFECT-73, and a run that reaches it ends there. The reported cost replaces
-  the reservation, and a run that reports none is charged the limit.
+  their own. A writer, an agent that acts for the owner, a handler, and the
+  person who installed the pattern are refused the space's. An agent that acts
+  for the person is refused the person's. An amount above the deployment's
+  largest is refused. An amount below what was used stops the next request.
+- **The cost of a run.** The harness's budget for a requester covers part of a
+  run: the run ends at that part. With the budget used up, no request of that
+  requester is claimed until the next day, and its call reads as pending. An
+  automatic request stops at the automatic share, and a person's request is
+  still claimed. A request that waits, and one that is canceled before a claim,
+  change no amount.
+- **The deployment's limit.** Requests of many spaces are enqueued together
+  against a limit that covers a part of them: the sum of what is reserved never
+  exceeds the limit. The server is killed after the directory set a part aside
+  and before the space reserved, and the sum still does not exceed it.
 
 ## Interfaces to other modules
 
@@ -1100,27 +1170,27 @@ design.
   and relays streams.
 - [Spaces and membership](21-spaces-and-membership.md) defines the space
   instance, which shows the budgets and has the verbs that set them.
-- [The agent harness](26-agent-harness.md) ends a run at its limit on cost and
-  reports what the run cost.
+- [The agent harness](26-agent-harness.md) keeps the budget for the runs it
+  makes and ends a run at its limit on cost.
 - [Search](15-search.md) requests embeddings as derived values, and its
   vector index is a consumer of each row's request.
 
 ## Rulings needed
 
-This module states no rule of its own. It depends on these rows of
-[Rulings needed](08-labels-and-policy.md#rulings-needed), each of which the
-owner has ruled: a request issued by a derived value, a rule's event
-carrying its trigger's label, and writes through a reference with the
-supplier's integrity counted. What a used-up limit of the whole deployment
-reveals (EFFECT-79) is a row there that is open.
+This module states no rule of its own. It depends on these rows of [Rulings
+needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
+ruled: a request issued by a derived value, a rule's event carrying its
+trigger's label, and writes through a reference with the supplier's integrity
+counted. What a used-up limit on cost reveals (EFFECT-77, EFFECT-79) is a row
+there that is open.
 
 ## Open questions
 
 - **The design of budgets.** EFFECT-65 to EFFECT-79 are proposed as D55. The
   owner has named $2 a day as the starting amount. What it applies to, the
-  automatic share, the default payer, who may raise an amount, and whether agent
-  runs count are questions Q29 to Q33 of
-  [the decision register](decisions.md#open-owner-questions).
+  automatic share, who pays, who may raise an amount, and what limits agent
+  runs are questions Q29 to Q33 of [the decision
+  register](decisions.md#open-owner-questions).
 - **The deployment's limit** of EFFECT-79 has no default. Without one, the
   deployment's cost for a day is bounded only by the number of spaces and people
   times the largest amount.

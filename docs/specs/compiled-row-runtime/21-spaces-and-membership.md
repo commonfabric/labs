@@ -227,9 +227,10 @@ struct MembershipChange {
   change them. None of those verbs is a reviewed action.
   [Effects and agents](10-effects-and-agents.md#what-requests-may-cost) adds
   `budgets`, which shows an owner the space's budget and each person their
-  own, and the verb that sets one (EFFECT-77, EFFECT-78).
-- **SPACE-17.** The space instance exports these verbs. Each is admitted
-  only from an owner, except `leave`:
+  own (EFFECT-77).
+- **SPACE-17.** The space instance exports these verbs. Each is admitted only
+  from an owner, except `leave`, and `setBudget` for the acting principal's own
+  budget:
 
   | Verb | Arguments | Effect |
   | --- | --- | --- |
@@ -237,6 +238,7 @@ struct MembershipChange {
   | `revoke` | Subject | Removes the subject's entry |
   | `leave` | None | Removes the acting principal's own entry |
   | `delete` | The space's identifier | Ends the space (SPACE-22) |
+  | `setBudget` | The space or the acting principal, a total, an automatic share | Sets both amounts of that budget ([EFFECT-78](10-effects-and-agents.md#what-requests-may-cost)) |
 
 - **SPACE-18.** `grant`, `revoke`, and `delete` are reviewed actions. Each
   is admitted only with evidence of a person's gesture

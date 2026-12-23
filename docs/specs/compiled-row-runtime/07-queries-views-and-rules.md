@@ -703,20 +703,20 @@ computation never receives an unavailable value as if it were data.
 Work that has to happen while nobody is looking is a declared _rule_: a
 trigger query, a handler, the principal it runs as, a budget, and a mode.
 
-- **VIEW-63.** A rule's trigger is a consumer of the query it reads
-  (VIEW-40). At step 4 of the sequencer, written rows are matched against
-  the rule's key ranges by the mechanism of VIEW-35. A firing comes from
-  one of three declared transitions and from nothing else. The first is
-  this matching of written rows. The second is a trigger that is gated on
-  demand gaining its first consumer while a key it would request has no
-  response row ([EFFECT-19](10-effects-and-agents.md)). The third is the
-  clock passing a time the rule declared: a schedule's due time (VIEW-71)
-  or the boundary of a freshness interval
-  ([EFFECT-27](10-effects-and-agents.md)). In the second and third cases
-  the server host submits the firing as an event of the rule's principal,
-  and the subscription or the tick itself writes nothing. No caller hands
-  the engine a change and asks it to fire, and a change to a relation the
-  trigger does not read fires nothing.
+- **VIEW-63.** A rule's trigger is a consumer of the query it reads (VIEW-40).
+  At step 4 of the sequencer, written rows are matched against the rule's key
+  ranges by the mechanism of VIEW-35. A firing comes from one of three declared
+  transitions and from nothing else. The first is this matching of written
+  rows. The second is a trigger that is gated on demand gaining its first
+  consumer while a key it would request has no response row
+  ([EFFECT-19](10-effects-and-agents.md)), or such a consumer asking again
+  after the response row of a failure is removed (EFFECT-75). The third is the
+  clock passing a time the rule declared: a schedule's due time (VIEW-71) or
+  the boundary of a freshness interval ([EFFECT-27](10-effects-and-agents.md)).
+  In the second and third cases the server host submits the firing as an event
+  of the rule's principal, and the subscription or the tick itself writes
+  nothing. No caller hands the engine a change and asks it to fire, and a
+  change to a relation the trigger does not read fires nothing.
 - **VIEW-64.** The mode is one of two. A rule that fires _for each
   occurrence_ is tested against each event's writes, and fires once per
   event that matches. A rule that fires _for the latest state_ is tested
@@ -770,14 +770,15 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   ([Rulings needed](08-labels-and-policy.md#rulings-needed)). Where the
   trigger query is evaluated one row at a time (VIEW-110), what triggered the
   event of a row is what was read for that row.
-- **VIEW-69.** A budget is fuel and effect requests per interval, kept per
-  rule and per label class of the trigger, so firings on confidential rows
-  cannot use up the budget of public ones. The budget is checked before the
-  handler runs. A firing over budget is held until the budget allows it, and
-  its handler does not run meanwhile. Every run is charged, including one
-  that faults or is refused. A held firing is recorded and is visible to
-  whoever installed the rule. The money that requests cost has a budget of its
-  own, which belongs to a payer and not to a rule
+- **VIEW-69.** A budget is fuel and effect requests per interval, kept per rule
+  and per label class of the trigger, so firings on confidential rows cannot
+  use up the budget of public ones. The budget is checked before the handler
+  runs. A firing over budget is held until the budget allows it, and its
+  handler does not run meanwhile. Every run is charged, including one that
+  faults or is refused. A held firing is recorded and is visible to whoever
+  installed the rule. The money that requests cost has a budget of its own,
+  which belongs to a payer and not to a rule. It is checked when a request is
+  sent and not before the handler runs
   ([EFFECT-72](10-effects-and-agents.md#what-requests-may-cost)).
 - **VIEW-95.** Where the trigger query of a rule that runs as its writer
   (VIEW-90) is refused, or its rows cannot be loaded, the rule fires nothing.
