@@ -26,6 +26,7 @@ fn a_public_write_in_a_case_depends_on_the_value_of_the_switch() {
         // A case is reached only where the tests before it failed.
         "switch (s.visible) { case s.secret: break; case 3:\ns.visible = 1; }",
         "switch (s.visible) { case s.secret: break; default:\ns.visible = 1; }",
+        "switch (s.visible) { default: case 2:\ns.visible = 1; break; case s.secret: break; }",
     ] {
         let d = refused(&handler(body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
@@ -141,7 +142,7 @@ fn a_result_keeps_the_readers_of_what_decided_it_wherever_it_is_used() {
             "s.visible > 1 ? pick(s.N) : 0",
             "s.visible > 1 && pick(s.N) > 1 ? 1 : 0",
             "[1, 2].map(() => pick(s.N)).reduce((all, x) => all + x, 0)",
-            "[1, 2].filter(() => pick(s.N) > 1).length",
+            "[1, 2].filter(() => pick(s.N) > 1).reduce((all, x) => all + x, 0)",
             "[1, 2].some(() => pick(s.N) > 1) ? 1 : 0",
             "[1, 2].reduce((all, x) => all + x * pick(s.N), 0)",
         ] {

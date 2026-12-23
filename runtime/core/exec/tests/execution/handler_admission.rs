@@ -468,6 +468,7 @@ fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
         format!("switch {value} {{ case 1: break; default: s.visible = 1; }}"),
         format!("switch {value} {{ case 1: case 2: break; case 0: s.visible = 1; }}"),
         format!("switch (1) {{ case {value}: break; default: s.visible = 1; }}"),
+        format!("switch (1) {{ default: case 2: s.visible = 1; break; case {value}: break; }}"),
     ] {
         check_jump(&body, true);
     }

@@ -1472,67 +1472,85 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Lowers a `switch` that compares its value with each case in turn. Each
-    /// group of cases that share statements is an `if` that ends by leaving the
-    /// block around all of them, so many cases need no deeper nesting. The
-    /// statements of `default` follow the last of them.
+    /// Lowers a `switch` that compares its value with each case in turn, in a
+    /// block that each case leaves at its end. The statements of `default` come
+    /// last. A case that shares them with `default` and has other cases after it
+    /// goes to them directly, so the comparisons then have a block of their own.
     fn compare_cases(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
         let value = self.expr(f, &sw.discriminant)?;
         f.branch.extend(value.trace.iter().cloned());
-        let mut block = self.branch_frame(f, 0)?;
-        let end = block.path.len();
-        let mut after = f.branch.clone();
-        let mut include = |inner: &Frame| {
-            for mut read in inner.branch.difference(&f.branch).cloned() {
-                Rc::make_mut(&mut read).dynamic = true;
-                after.insert(read);
-            }
-        };
+        let mut tests = self.branch_frame(f, 0)?;
+        let end = tests.path.len();
         // No case sees what another one assigned.
-        let env = block.env.clone();
-        let mut default = None;
-        let mut group: (Option<Value>, bool) = (None, false);
-        for (index, case) in sw.cases.iter().enumerate() {
-            if let Some(test) = &case.test {
+        let env = tests.env.clone();
+        let mut after = f.branch.clone();
+        // Cases without statements belong to the next case that has some.
+        let groups: Vec<_> = sw
+            .cases
+            .split_inclusive(|case| !case.consequent.is_empty())
+            .collect();
+        let default = groups
+            .iter()
+            .position(|group| group.iter().any(|case| case.test.is_none()));
+        let jumps = default.is_some_and(|at| at + 1 < groups.len() && groups[at].len() > 1);
+        let around = if jumps {
+            let inner = self.branch_frame(&tests, 0)?;
+            Some(std::mem::replace(&mut tests, inner))
+        } else {
+            None
+        };
+        for (index, group) in groups.iter().enumerate() {
+            let mut matched: Option<Value> = None;
+            for test in group.iter().filter_map(|case| case.test.as_ref()) {
                 let equal = self
-                    .equal(&mut block, value.clone(), test)
-                    .map_err(|error| self.locate(&block.file, test.span(), error))?;
-                block.branch.extend(equal.trace.iter().cloned());
-                group.0 = Some(match group.0.take() {
-                    Some(earlier) => self.either(&mut block, earlier, equal)?,
+                    .equal(&mut tests, value.clone(), test)
+                    .map_err(|error| self.locate(&tests.file, test.span(), error))?;
+                tests.branch.extend(equal.trace.iter().cloned());
+                matched = Some(match matched {
+                    Some(earlier) => self.either(&mut tests, earlier, equal)?,
                     None => equal,
                 });
+            }
+            let Some(matched) = matched else {
+                continue;
+            };
+            let arm = if default != Some(index) {
+                let statements = &group[group.len() - 1].consequent;
+                self.case_arm(&tests, &env, end, statements)?
+            } else if jumps {
+                self.case_arm(&tests, &env, tests.path.len(), &[])?
             } else {
-                group.1 = true;
-            }
-            if case.consequent.is_empty() && index + 1 < sw.cases.len() {
                 continue;
-            }
-            let (matched, is_default) = std::mem::take(&mut group);
-            if is_default {
-                default = Some(&case.consequent);
-                continue;
-            }
-            let matched = matched.expect("a group without `default` has a test");
-            let arm = self.case_arm(&block, &env, end, &case.consequent)?;
-            include(&arm);
-            block.merge_bindings(&arm, self.graph.budget)?;
-            let no = self.forwarding_arm(&block, None, Exit::Yield { value: None })?;
-            block.effect(Operation::If {
+            };
+            some_reads(&mut after, &arm.branch);
+            tests.merge_bindings(&arm, self.graph.budget)?;
+            let no = self.forwarding_arm(&tests, None, Exit::Yield { value: None })?;
+            tests.effect(Operation::If {
                 condition: matched.id,
                 yes: Box::new(arm.into_arm()),
                 no,
             });
         }
-        if let Some(statements) = default {
+        some_reads(&mut after, &tests.branch);
+        let mut block = if let Some(mut block) = around {
+            some_reads(&mut block.branch, &tests.branch);
+            block.merge_bindings(&tests, self.graph.budget)?;
+            block.effect(Operation::Block {
+                arm: Box::new(tests.into_arm()),
+            });
+            block
+        } else {
+            tests
+        };
+        if let Some(at) = default {
+            let statements = &groups[at][groups[at].len() - 1].consequent;
             let arm = self.case_arm(&block, &env, end, statements)?;
-            include(&arm);
+            some_reads(&mut after, &arm.branch);
             block.merge_bindings(&arm, self.graph.budget)?;
             block.effect(Operation::Block {
                 arm: Box::new(arm.into_arm()),
             });
         }
-        include(&block);
         f.merge_bindings(&block, self.graph.budget)?;
         f.branch = after;
         f.effect(Operation::Block {
@@ -1583,5 +1601,13 @@ impl<'a> Lower<'a, '_> {
             self.statement(f, st)?;
         }
         Ok(())
+    }
+}
+
+/// Adds the reads of `branch` that were made on some of the ways to a place.
+fn some_reads(reads: &mut Trace, branch: &Trace) {
+    for mut read in branch.difference(reads).cloned().collect::<Vec<_>>() {
+        Rc::make_mut(&mut read).dynamic = true;
+        reads.insert(read);
     }
 }

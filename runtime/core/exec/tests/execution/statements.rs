@@ -147,6 +147,15 @@ fn cases_can_share_their_statements() {
             "switch (kindOf(text)) { case 'a': break; case 'b': case 'c': log += '1'; }",
             ["", "1", "1"],
         ),
+        // The first case that matches decides, also where it is `default`.
+        (
+            "switch (true) { default: case text === 'a': log += 'd'; break; case text !== 'c': log += '2'; }",
+            ["d", "2", "d"],
+        ),
+        (
+            "for (const c of ['a', 'b']) { switch (c) { case 'b': default: if (text === 'c') continue; log += 'd'; break; case text: log += '1'; } log += '.'; }",
+            ["1.d.", "d.d.", ""],
+        ),
         // Both variants have `by`, in different places.
         (
             "const p = stepOf(text); switch (p.kind) { case 'add': case 'skip': log += digit(p.by); break; case 'stop': log += '.'; break; }",
