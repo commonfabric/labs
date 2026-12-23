@@ -157,10 +157,15 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     else {
         panic!("the child can write when the public guard is false");
     };
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].severity, Severity::Notice);
+    // The write can be refused, and the browser cannot predict the event.
+    let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    rules.sort();
+    assert_eq!(rules, ["CLIENT-50", "D18"]);
     assert!(plan.diagnostics.is_empty());
-    assert!(plan.links[0].diagnostics.contains(&diagnostics[0]));
+    for notice in &diagnostics {
+        assert_eq!(notice.severity, Severity::Notice);
+        assert!(plan.links[0].diagnostics.contains(notice));
+    }
     assert_eq!(plan.links[0].flows[0].decision, Decision::DecidedAtRunTime);
 
     let private = source.replace("export const App=pattern((s:PatternState<State>",
@@ -237,6 +242,28 @@ fn an_expression_with_two_known_outcomes_gets_a_notice() {
             "{response:?}"
         );
     }
+}
+
+#[test]
+fn handlers_that_share_a_callback_get_one_notice() {
+    let mut req = request("s.visible=s.gate ? s.secret : 1;");
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source
+        .replace(
+            "const copy=handler<{flag:boolean},State>((event,s)=>{",
+            "function run(event:{flag:boolean},s:State){",
+        )
+        .replace(
+            "});\nexport",
+            "}\nconst copy=handler<{flag:boolean},State>(run);\nconst again=handler<{flag:boolean},State>(run);\nexport",
+        )
+        .replace("({copy:copy(s)})", "({copy:copy(s),again:again(s)})");
+    // A build refuses a callback that is not written in place.
+    let CompileResponse::Analyzed { diagnostics, .. } = check_types(&req) else {
+        panic!("expected a successful check");
+    };
+    let rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    assert_eq!(rules, ["D18"]);
 }
 
 #[test]

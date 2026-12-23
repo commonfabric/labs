@@ -1195,6 +1195,174 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    // Only the complete unary predicate may move before the bound. A
+    // selector with effects, an index or a second stage keeps its normal order.
+    fn instance_window(
+        &mut self,
+        f: &mut Frame,
+        source: &'a Expression<'a>,
+        count: i64,
+    ) -> Result<Option<Value>> {
+        // A mounted child receives its array as a checked capture.
+        if !self.entry {
+            return Ok(None);
+        }
+        let (source, filter) = if let Expression::CallExpression(call) =
+            source.get_inner_expression()
+        {
+            if !matches!(self.graph.operation(&f.file,call)?, Ty::Method(_,n) if n=="filter") {
+                return Ok(None);
+            }
+            let Some(body) = Self::row_callback(call) else {
+                return Ok(None);
+            };
+            if body.body.statements.len() != 1 {
+                return Ok(None);
+            }
+            let [item] = body.params.items.as_slice() else {
+                return Ok(None);
+            };
+            let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                return Ok(None);
+            };
+            let Some(Expression::BinaryExpression(eq)) =
+                body.returned().map(Expression::get_inner_expression)
+            else {
+                return Ok(None);
+            };
+            let (Expression::StaticMemberExpression(left), Expression::StringLiteral(right)) = (
+                eq.left.get_inner_expression(),
+                eq.right.get_inner_expression(),
+            ) else {
+                return Ok(None);
+            };
+            if eq.operator.as_str() != "==="
+                || !matches!(left.object.get_inner_expression(),Expression::Identifier(v) if v.name==id.name)
+            {
+                return Ok(None);
+            }
+            let Some(method) = call.callee.as_member_expression() else {
+                return Ok(None);
+            };
+            (
+                method.object(),
+                Some((left.property.name.as_str(), crate::frontend::literal(right))),
+            )
+        } else {
+            (source, None)
+        };
+        let Expression::StaticMemberExpression(member) = source.get_inner_expression() else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.graph.checked(&f.file, member.object.span()),
+            Ok(Ty::Instance(_))
+        ) {
+            return Ok(None);
+        }
+        let Some(Binding::Field(name)) = self.binding(f, &member.object) else {
+            return Ok(None);
+        };
+        let Some(receiver) = f.slots.get(&name).cloned() else {
+            return Ok(None);
+        };
+        let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = self.plan.types[receiver.ty.0 as usize]
+        else {
+            return Ok(None);
+        };
+        let Some((&field, required)) = self.plan.interface.requires[&interface]
+            .outputs
+            .iter()
+            .find(|(_, col)| col.name.current.index_key() == member.property.name.as_bytes())
+        else {
+            return Ok(None);
+        };
+        let ty = required.ty.ty;
+        let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+            return Ok(None);
+        };
+        if required.ty.requires_integrity.is_some() || required.ty.optional {
+            return Ok(None);
+        }
+        let predicate = if let Some((key, needle)) = filter {
+            let TypeDef::Record { fields } = &self.plan.types[element.0 as usize] else {
+                return Ok(None);
+            };
+            let Some(i) = self
+                .names
+                .get(&element)
+                .and_then(|ns| ns.iter().position(|n| n == key))
+            else {
+                return Ok(None);
+            };
+            let col = &fields[&(i as u32)];
+            if col.optional
+                || col.requires_integrity.is_some()
+                || !matches!(self.plan.types[col.ty.0 as usize], TypeDef::String)
+            {
+                return Ok(None);
+            }
+            Some((i as i64, needle))
+        } else {
+            None
+        };
+        let value = self.expr(f, &member.object)?;
+        let Some(op) = LibraryOpId::member(LibraryOpId::MEMBER_WINDOW, value.ty, field) else {
+            return Err(f.fail("member exceeds plan limits"));
+        };
+        let mut arguments = vec![
+            value.id,
+            self.literal(f, TypeDef::Int, Literal::Int { value: count })
+                .id,
+        ];
+        if let Some((column, needle)) = predicate {
+            arguments.push(
+                self.literal(f, TypeDef::Int, Literal::Int { value: column })
+                    .id,
+            );
+            arguments.push(
+                self.literal(f, TypeDef::String, Literal::String { value: needle })
+                    .id,
+            );
+        }
+        let mut trace = value.trace;
+        let name = member.property.name.as_str();
+        trace.insert(
+            self.influence(
+                f,
+                name,
+                member.span,
+                self.member_floors
+                    .get(&(interface, name.to_owned()))
+                    .copied(),
+                true,
+            ),
+        );
+        let selected = f.push(
+            ty,
+            Operation::Library {
+                op,
+                arguments,
+                regex: None,
+            },
+            trace,
+        );
+        // A slice creates a mutable local even when its source already
+        // returned the selected range.
+        let start = self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id;
+        Ok(Some(f.push(
+            ty,
+            Operation::ArraySlice {
+                array: selected.id,
+                start,
+                end: None,
+            },
+            selected.trace,
+        )))
+    }
+
     pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
         let args = c
             .arguments
@@ -1235,7 +1403,7 @@ impl<'a> Lower<'a, '_> {
                 ]
                 .into(),
                 result.into(),
-                crate::types::Effect::Pure,
+                crate::types::Effect::PURE,
             );
             return self
                 .invoke_helper(
@@ -1276,6 +1444,17 @@ impl<'a> Lower<'a, '_> {
             .callee
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a method"))?;
+        if f.pure
+            && name == "slice"
+            && let [start, end] = args.as_slice()
+            && matches!(start.get_inner_expression(), Expression::NumericLiteral(n) if n.value==0.0)
+            && let Expression::NumericLiteral(n) = end.get_inner_expression()
+            && n.value.fract() == 0.0
+            && (0.0..=4096.0).contains(&n.value)
+            && let Some(value) = self.instance_window(f, m.object(), n.value as i64)?
+        {
+            return Ok(value);
+        }
         let bool_ty = self.ty(TypeDef::Bool);
         let int = self.ty(TypeDef::Int);
         match (receiver.as_ref(), name.as_str()) {

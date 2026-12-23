@@ -132,6 +132,48 @@ that value too. A write there to a field with more readers is refused. A write
 before the jump is refused as well, because all writes of an event are checked
 together after its last statement.
 
+## Read another instance's rows
+
+Use the same array type for an ordered view and a single array value.
+For example, declare `InstanceRef<{ activity: { title: string }[] }>` and
+read `state.board.activity.slice(0, 3)` for the first three titles. A direct
+JSX map over `state.board.activity` follows the provider's row identities
+when the provider exports keyed rows. The values can repeat. A readable
+board with no activity returns an empty array. An optional field can be
+absent. A list of keyed rows is unavailable when its provider is on another
+server. Export a single array value for a reader there.
+
+Match record fields by name. A provider can export more fields than the
+reader uses. To publish records from a stored collection, select their
+fields, for example with `state.items.map(item => ({ title: item.title }))`.
+A raw stored row reference and a record containing its title have different
+types. Recompile the provider to publish names and keyed result shapes.
+
+A direct prefix slice with a literal bound can run at the provider. A
+simple string equality before the slice can run there too, preserving
+the order of the two operations. This limits the data that crosses the
+binding. The provider can still scan the source to evaluate the filter.
+Use a query for a changing selection.
+
+Any other read of the list, such as `.length`, a JSX map or a guard, transfers
+the whole list. So does passing the instance to a child pattern whose view
+reads the list. A whole list can hold 4,096 records. A longer one is
+unavailable, while the provider's other members and a direct prefix slice
+stay readable. Publish a count or a query from a provider whose collection
+can grow past that.
+
+Test a member with `isUnavailable` before you read it, to show something else
+when the reader has no access to it or the provider fails. For example,
+`isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
+rest of the page. Without the test, the whole page is unavailable to that
+reader.
+
+A provider can itself read an instance in another space. Such a chain can
+pass through 16 spaces. An instance beyond that, or one that lies in a space
+the chain already passed through, is unavailable to its reader. For example,
+when two pages in different spaces read each other, each page shows the
+other's own fields, and what the other reads back from it is unavailable.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes
@@ -239,6 +281,19 @@ writing. Keep any role requirements on both.
 
 Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
+
+**Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
+`Private` value only when its edit handler writes that field and nothing else.
+If the handler also writes another field, the runtime withholds the value and
+the control goes blank while the person types. Derive the other values in the
+view. For example, a search box writes `s.query`, and the view passes
+`s.query` to `searchText`.
+
+When an edit must also change state that the view cannot derive, bind a second
+handler to `onInput`. It runs after the edit handler, receives no text, and
+leaves the private value in its editor. Every edit then sends two events. For
+example, the Topics board forgets which list the viewer chose when they edit
+the search text.
 
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
@@ -504,6 +559,11 @@ without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
+
+The browser shows the result of some events before the server answers. For each
+event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
+notice, and the page shows the result only when the answer arrives. The notice
+is for information. It remains when the control shows a pending action.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

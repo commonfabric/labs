@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
+pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -1076,7 +1077,14 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         release(&mut self.application)?;
-                        return Ok((self, Some(before_admission(*class)), None));
+                        // A client that is told an image is unavailable has
+                        // already waited for it here.
+                        let outcome = if self.application.awaits_image() {
+                            rejected(*class)
+                        } else {
+                            before_admission(*class)
+                        };
+                        return Ok((self, Some(outcome), None));
                     }
                 };
                 if proposals
@@ -1191,7 +1199,9 @@ impl Live {
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
-                    _ if !self.application.busy_sources.borrow().is_empty() => {
+                    _ if !self.application.busy_sources.borrow().is_empty()
+                        || self.application.awaits_image() =>
+                    {
                         Err(ReasonClass::Unavailable)
                     }
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
@@ -1648,6 +1658,7 @@ impl Live {
             crate::resolve::checked_event_arguments(&m.arguments)?;
             return Ok(message);
         }
+        self.admit_images(peer, m, p, handler)?;
         let store = self.core.store();
         let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
@@ -1681,6 +1692,63 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
+    }
+
+    /// Lets the session name each remote instance in the arguments that an
+    /// image shows it. Unlike a local instance, a remote one can reach the
+    /// session through an address that no view here delivered.
+    fn admit_images(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        p: &InstancePlan,
+        handler: HandlerId,
+    ) -> Result<(), ReasonClass> {
+        let worker = &self.application;
+        let directory = worker.directory.upgrade();
+        let Some(directory) = directory.filter(|d| d.remote.connected()) else {
+            return Ok(());
+        };
+        let public = commonfabric_core_kernel::LabelDictionary::new().public();
+        let mut argument = commonfabric_core_abi::Core::pending_arguments(&m.arguments, &public)
+            .ok_or(ReasonClass::Invalid)?;
+        let mut edges = Default::default();
+        let mut external = BTreeMap::new();
+        let ty = p.plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?;
+        super::inputs::instance_arguments(
+            &p.plan,
+            ty.argument_row_type,
+            &mut argument,
+            &mut edges,
+            &mut external,
+        )
+        .ok_or(ReasonClass::Invalid)?;
+        let mut reader = None;
+        for (handle, interface) in edges {
+            let Some(&target) = external.get(&handle) else {
+                continue;
+            };
+            let instance = *target.instance.as_bytes();
+            if !directory.elsewhere(target.space)
+                || peer.ids.lock().unwrap().contains(target.space, instance)
+            {
+                continue;
+            }
+            if reader.is_none() {
+                reader = Some(worker.checked(p).ok_or(ReasonClass::Unavailable)?);
+            }
+            let reader = reader.as_ref().expect("checked plan").verified();
+            if self
+                .argument_image(&directory, peer, &reader, interface, target)?
+                .is_some()
+            {
+                peer.ids.lock().unwrap().sent(target.space, instance);
+            }
+        }
+        if worker.awaits_image() {
+            return Err(ReasonClass::Unavailable);
+        }
+        Ok(())
     }
 
     pub(in crate::directory) fn filter_receipt(
@@ -1730,7 +1798,7 @@ impl Live {
 
     /// Actions require a live presentation. Only a review consumes the
     /// controls, and that lookup selects a particular view.
-    fn has_presentation(
+    pub(in crate::directory) fn has_presentation(
         &self,
         peer: &Peer,
         branch: u64,
@@ -2170,19 +2238,27 @@ impl Execution<'_> {
             Some((live, peer)) => {
                 // Reviewing the action evaluates the mounted template, which
                 // reads relations the handler's effects do not name.
-                let named = if !full && let Input::Verb(_, message, ..) = input {
-                    // Admission checks the existence of every reference, even
-                    // when the handler never reads any of the row's fields.
-                    let argument = commonfabric_core_abi::Core::pending_arguments(
-                        &message.arguments,
-                        &commonfabric_core_kernel::LabelDictionary::new().public(),
-                    )
-                    .ok_or(ReasonClass::Invalid)?;
-                    client::event_relations(plan, definition.argument_row_type, &argument)
-                        .and_then(|targets| super::cursor::handler(plan, handler, targets))
-                } else {
-                    None
+                // Admission checks the existence of every reference, even
+                // when the handler never reads any of the row's fields.
+                let supplied;
+                let argument = match input {
+                    _ if full => None,
+                    Input::Verb(_, message, ..) => {
+                        supplied = commonfabric_core_abi::Core::pending_arguments(
+                            &message.arguments,
+                            &commonfabric_core_kernel::LabelDictionary::new().public(),
+                        )
+                        .ok_or(ReasonClass::Invalid)?;
+                        Some(&supplied)
+                    }
+                    Input::Issue(_, _, _, argument, _) => Some(argument),
+                    _ => None,
                 };
+                let named = argument.and_then(|argument| {
+                    let ty = definition.argument_row_type;
+                    let targets = client::event_relations(plan, ty, argument)?;
+                    super::cursor::handler(plan, handler, targets)
+                });
                 let windows = named
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
@@ -2245,7 +2321,7 @@ impl Execution<'_> {
             template = Some((
                 action,
                 live.review_action(peer, instance, handler, &action, view, source)
-                    .ok_or(ReasonClass::Evidence)?,
+                    .ok_or_else(|| self.application.unshown(ReasonClass::Evidence))?,
             ));
         }
         let Projection {
@@ -2318,7 +2394,7 @@ impl Execution<'_> {
                 || plan.field_actions(handler).next().is_some()
             {
                 ReviewTarget::resolve_row(plan, handler, &world)
-                    .map_err(|_| ReasonClass::Evidence)?
+                    .map_err(|_| self.application.unread(&world, ReasonClass::Evidence))?
                     .map(|(row, contract)| ReviewTarget {
                         plan: installed.hash,
                         handler,
@@ -2482,15 +2558,40 @@ impl Execution<'_> {
                     positions.space,
                 );
                 for ((id, interface), mut mark) in edge_marks {
-                    live.project_handle(
-                        peer,
-                        &mut host,
-                        &verified,
-                        (id, interface, &mut mark),
-                        external.get(&id).copied(),
-                        (&mut labels, &mut Default::default()),
-                    )
-                    .ok_or(ReasonClass::NotFound)?;
+                    if let Some(&target) = external.get(&id)
+                        && let Some(directory) = self.application.directory.upgrade()
+                        && directory.elsewhere(target.space)
+                    {
+                        let edge = (id, interface);
+                        live.project_argument(
+                            &directory,
+                            peer,
+                            &mut host,
+                            &verified,
+                            edge,
+                            target,
+                            &mut labels,
+                        )?;
+                        continue;
+                    }
+                    let projected = live
+                        .project_handle(
+                            peer,
+                            &mut host,
+                            &verified,
+                            (id, interface, &mut mark),
+                            external.get(&id).copied(),
+                            (&mut labels, &mut Default::default()),
+                        )
+                        .ok_or(ReasonClass::NotFound)
+                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
+                    if let Err(class) = projected {
+                        self.application.remote.borrow_mut().missing.clear();
+                        return Err(class);
+                    }
+                }
+                if self.application.awaits_image() {
+                    return Err(ReasonClass::Unavailable);
                 }
                 world = host.world;
             }
@@ -2726,7 +2827,9 @@ impl Execution<'_> {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
                 let mut counters = Default::default();
-                let output = evaluator.query(rule.query, &[], &mut labels, fuel, &mut counters)?;
+                let output = evaluator
+                    .query(rule.query, &[], &mut labels, fuel, &mut counters)
+                    .map_err(|error| self.application.unread(&world, error.into()))?;
                 fuel = fuel.saturating_sub(counters.fuel_used);
                 output
                     .rows
@@ -2790,11 +2893,16 @@ impl Execution<'_> {
         for &input in definition.state.values() {
             args.push(match home_inputs.get(&input) {
                 Some(value) => value.clone(),
-                None => evaluator.input(input, &mut labels)?,
+                None => evaluator
+                    .input(input, &mut labels)
+                    .map_err(|error| self.application.unread(&world, error.into()))?,
             })
         }
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
+        if world.withheld.read().is_some() {
+            return Err(self.application.unread(&world, ReasonClass::Unavailable));
+        }
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -2898,6 +3006,10 @@ impl Execution<'_> {
             else {
                 return Err(ReasonClass::Invalid);
             };
+            if let Some(space) = world.withheld.withheld_by(&id) {
+                self.application.busy_sources.borrow_mut().insert(space);
+                return Err(ReasonClass::Unavailable);
+            }
             let contract_verb = installed
                 .plan
                 .interface
