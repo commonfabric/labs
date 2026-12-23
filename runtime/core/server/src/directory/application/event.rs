@@ -1746,7 +1746,7 @@ impl Live {
             &mut external,
         )
         .ok_or(ReasonClass::Invalid)?;
-        let mut reader = None;
+        let reader = p.plan.verified();
         for (handle, interface) in edges {
             let Some(&target) = external.get(&handle) else {
                 continue;
@@ -1757,10 +1757,6 @@ impl Live {
             {
                 continue;
             }
-            if reader.is_none() {
-                reader = Some(p.checked().ok_or(ReasonClass::Unavailable)?);
-            }
-            let reader = reader.as_ref().expect("checked plan").verified();
             if self
                 .argument_image(&directory, peer, &reader, interface, target)?
                 .is_some()

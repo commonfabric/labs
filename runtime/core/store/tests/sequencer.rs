@@ -3128,6 +3128,87 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
 }
 
 #[test]
+fn a_save_drops_the_deadlines_of_a_redefined_index_and_keeps_those_of_fields() {
+    use commonfabric_core_kernel::{Atom, FactoredLabel, Label};
+    use commonfabric_core_store::binding::ReleaseMigration;
+    use commonfabric_core_store::labels::{LabelPosition, LabelStore};
+    // A save copies few rows in its own commit and many rows before it.
+    for rows in [10, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live");
+        let before = plan();
+        let mut root = before.clone();
+        let indexes = &mut root.relations.get_mut(&RELATION.relation).unwrap().indexes;
+        indexes.clear();
+        indexes.insert(
+            SearchIndexId(17),
+            IndexDef::Inverse {
+                reference: FieldId(3),
+            },
+        );
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&before).unwrap();
+        let timed = FactoredLabel::try_from(Label {
+            confidentiality: vec![vec![Atom::Expires(10)]],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        let class = labels
+            .write(&mut store, |tx| {
+                let class = tx.intern_class_shape(&timed)?;
+                for n in 0..rows {
+                    let mut item = row(n, 0, 1);
+                    item.labels = Default::default();
+                    item.field_labels = [(1, class)].into();
+                    item.reference_labels.insert(
+                        3,
+                        ReferenceLabels {
+                            link: 0,
+                            supplier: 0,
+                            requirement: 0,
+                        },
+                    );
+                    item.visibility = [(Index::Owner, 0), (ORDERED, class), (INVERSE, 0)].into();
+                    tx.upsert_row_with_deadlines(
+                        RELATION,
+                        &item,
+                        &[
+                            (LabelPosition::Field(1), timed.clone()),
+                            (LabelPosition::Visibility(ORDERED), timed.clone()),
+                        ],
+                    )?;
+                }
+                Ok(class)
+            })
+            .unwrap();
+        // An attempt that stopped leaves its private table.
+        let work = [(RELATION.relation, [RELATION.relation].into())].into();
+        drop(ReleaseMigration::begin(&mut store, &root, work).unwrap());
+        let (mut store, result) =
+            save_source_fixture(store, &[(&root, "Entry")], "another index", None, None);
+        assert_eq!(result.unwrap().accepted, 1);
+        for n in [0, rows - 1] {
+            let item = store.read(|s| s.get(RELATION, &id(n))).unwrap().unwrap();
+            assert_eq!(item.field_labels, [(1, class)].into());
+            assert_eq!(item.visibility[&ORDERED], 0);
+        }
+        assert!(!store.reclaim_release(LINEAGE, 1).unwrap(), "tables left");
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        let kept: (i64, i64, u64) = db
+            .query_row(
+                "SELECT min(position), max(position), count(*) FROM label_deadlines",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let field = (5 << 32) | 1;
+        assert_eq!(kept, (field, field, rows));
+    }
+}
+
+#[test]
 fn upgrade_checks_profiles_in_source_imports_and_roots() -> Result<()> {
     for unsupported in [0, 1] {
         let dir = tempfile::tempdir()?;

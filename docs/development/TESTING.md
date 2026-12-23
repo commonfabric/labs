@@ -11,6 +11,7 @@ Choose the suite by what the change exercises. Run from the checkout root.
 | One Deno package | `(cd runtime/navigation && deno task test)` |
 | Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
 | Native compilation of patterns and tests, plan verification and locks | `deno task check-row-patterns` |
+| What a compiler change does to the plans of unchanged patterns | `deno task compare-row-plans` |
 | Authored scenarios | `bin/cf test patterns/` |
 | Browser and deployment integration | `deno task integration` |
 

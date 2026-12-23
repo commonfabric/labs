@@ -132,6 +132,8 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
+    /// The revision of each lineage whose source was last looked at.
+    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
@@ -186,6 +188,7 @@ impl Live {
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
+            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,

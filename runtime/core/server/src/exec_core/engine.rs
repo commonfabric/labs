@@ -941,7 +941,7 @@ impl ExecSpaceCore {
             .flat_map(|d| &d.targets_read)
     }
 
-    /// The end of the period that the session's last projections hold for.
+    /// The last second for which the session's last projections are current.
     pub(crate) fn session_expiry(&self, id: SessionId) -> ProviderExpiry {
         let mut expiry = ProviderExpiry::default();
         for demand in self
