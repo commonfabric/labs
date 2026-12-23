@@ -1195,8 +1195,10 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
  * wrong, behind a red dot, marked `bad`, when the dashboard is not connected to
  * the controller, its latest pass failed, or runners it did not register take
  * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
- * connected to the relay, only observes, or has fewer than
- * `CONTROLLER_REQUESTS_LOW` GitHub requests left. Pointed at, it says more.
+ * connected to the relay, only observes, has fewer than
+ * `CONTROLLER_REQUESTS_LOW` GitHub requests left, or made notes in its latest
+ * pass, which the line names by the first note up to its first colon. Pointed
+ * at, it says more, with each note word for word.
  */
 export function showController(elements: RunnersElements, state: ControllerState | null): void {
   const shown = elements.controller;
@@ -1213,6 +1215,7 @@ export function showController(elements: RunnersElements, state: ControllerState
   const failed = stamp + (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
   const rogue = latest?.rogue ?? 0;
   const left = latest?.requestsLeft ?? Infinity;
+  const notes = latest?.notes ?? [];
   // Each thing that can be wrong, whether it is, whether it is serious, a
   // few words for the line, and a sentence for when the line is pointed at.
   const wrong = (state.connected
@@ -1247,6 +1250,13 @@ export function showController(elements: RunnersElements, state: ControllerState
         words: `${counted(left, "GitHub request")} left`,
         sentence: `${counted(left, "request")} ${left === 1 ? "is" : "are"} left of the GitHub allowance for this hour.`,
       },
+      {
+        // Each note says what is amiss, a colon and a space, and the detail.
+        is: notes.length > 0,
+        serious: false,
+        words: notes[0]?.split(": ", 1)[0] ?? "",
+        sentence: notes.join("\n"),
+      },
     ]
     : [{
       is: true,
@@ -1255,13 +1265,12 @@ export function showController(elements: RunnersElements, state: ControllerState
       sentence: `Not connected.${clock === null ? "" : `\n${stamp}Last report`}`,
     }]).filter((item) => item.is);
   const bad = wrong.some((item) => item.serious);
-  const notes = latest === null ? "" : latest.notes.map((note) => `\n${note}`).join("");
   shown.classList.toggle("bad", bad);
   shown.classList.toggle("warn", wrong.length > 0 && !bad);
   shown.textContent = wrong.length === 0
     ? `${CONTROLLED_POOL} controller`
     : `${CONTROLLED_POOL} controller: ${wrong.map((item) => item.words).join(", ")}`;
-  shown.title = (wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n")) + notes;
+  shown.title = wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n");
 }
 
 /**
