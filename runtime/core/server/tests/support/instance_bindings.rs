@@ -4881,3 +4881,118 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     assert_eq!(result(&removed), &Value::Unit);
     server.stop().await;
 }
+
+/// Branches a space at one of its batches.
+async fn fork(owner: &mut Socket, target: Space, batch: u64, n: u8) -> u64 {
+    let args = one(batch.to_le_bytes());
+    let frame = invoke(owner, event(target, n, SpaceVerbId::Branch, args, None)).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    u64::from_le_bytes(id.as_slice().try_into().unwrap())
+}
+
+/// Makes each of these statements write more than a commit may, in a space of
+/// a server that has stopped. The statements of an earlier call end.
+fn limit_commits(dir: &Path, space: Space, statements: &[&str]) {
+    let data = sharded_path(&dir.join("directory/data"), space.0);
+    let db = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
+    let mut old = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'large_%'")
+        .unwrap();
+    let old = old
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for name in old {
+        db.execute_batch(&format!("DROP TRIGGER {name};")).unwrap();
+    }
+    db.execute_batch("DROP TABLE IF EXISTS padding;").unwrap();
+    if !statements.is_empty() {
+        db.execute_batch("CREATE TABLE padding(data BLOB);")
+            .unwrap();
+    }
+    let size = i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096;
+    for (n, statement) in statements.iter().enumerate() {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER large_{n} AFTER {statement} BEGIN
+                 INSERT INTO padding VALUES(zeroblob({size}));
+             END;"
+        ))
+        .unwrap();
+    }
+}
+
+// LIFE-23. Each step of a merge can be refused, also for its size (STORE-83).
+#[tokio::test]
+async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let lock = pattern(&mut owner, target, CARD, 1).await;
+    let app = instance(&mut owner, target, &lock, 2, &[("title", text("first"))]).await;
+    let spare = instance(&mut owner, target, &lock, 3, &[("title", text("spare"))]).await;
+    let branch = fork(&mut owner, target, 3, 4).await;
+    let remove = |n: u8| event(target, n, SpaceVerbId::Remove, one(spare.1), None);
+    let scoped = ClientMessage::Event(remove(5))
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut owner, scoped).await;
+    let removed = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert_eq!(result(&removed), &Value::Unit);
+    let source = CARD.replace("<p>", "<b>").replace("</p>", "</b>");
+    let update = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let mut edit = options(6, Condition::ExpectedRevision(1));
+    edit.branch = Some(branch);
+    let (_, saved) = save_message(&mut owner, update.clone(), edit).await;
+    assert_eq!(saved.revision, Some(2));
+    drop(owner);
+    server.stop().await;
+    // Neither the result of the merge nor a new instance changes these rows.
+    let removal = "INSERT ON space_admin WHEN instr(NEW.change, CAST('Remove' AS BLOB))";
+    limit_commits(dir.path(), target, &[removal, "INSERT ON plans"]);
+    let merge = event(
+        target,
+        7,
+        SpaceVerbId::Merge,
+        one(branch.to_le_bytes()),
+        None,
+    );
+    let budget = Some(ReasonClass::Budget);
+    let mut replies = vec![];
+    for n in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let merged = invoke(&mut owner, merge.clone()).await;
+        // The space goes on with what it had.
+        shows(open(&server, 1, app, &lock).await, "first");
+        shows(open(&server, 1, spare, &lock).await, "spare");
+        let more = [("title", text("more"))];
+        instance(&mut owner, target, &lock, 10 + n, &more).await;
+        assert_merge(result(&merged), &[budget, budget]);
+        replies.push(merged.replies);
+        drop(owner);
+        server.stop().await;
+    }
+    assert_eq!(replies[0], replies[1]);
+    limit_commits(dir.path(), target, &[]);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let removed = invoke(&mut owner, remove(8)).await;
+    assert_eq!(result(&removed), &Value::Unit);
+    let edit = options(9, Condition::ExpectedRevision(1));
+    let (_, saved) = save_message(&mut owner, update, edit).await;
+    assert_eq!(saved.revision, Some(2));
+    server.stop().await;
+}
