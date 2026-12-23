@@ -991,6 +991,13 @@ impl QueryCheck<'_, '_> {
                         equal(*row_type)?;
                         require(arguments.is_empty(), InvalidParameter)?;
                     }
+                    TypeDef::Optional { value } if matches!(binding.kind, InputKind::Value) => {
+                        let TypeDef::Array { element } = s.ty(*value)? else {
+                            return Err(QueryOperatorType);
+                        };
+                        equal(*element)?;
+                        require(arguments.is_empty(), InvalidParameter)?;
+                    }
                     TypeDef::Reference {
                         kind: kind @ RefKind::Members { .. },
                     } => {

@@ -139,6 +139,24 @@ export const App=pattern((s:PatternState<State>)=>({look:look(s),flip:flip(s)}))
 }
 
 #[test]
+fn an_event_without_a_prediction_is_not_counted_as_a_flow_notice() {
+    let dir = Temp::new("confirmed");
+    let out = dir.0.join("compiled");
+    let entry = dir.0.join("names.tsx");
+    fs::write(&entry, r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#).unwrap();
+    let result = compile(&entry, &out, &[]);
+    let notice = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        notice.contains("notice: names.tsx:4:") && notice.contains("[CLIENT-50]"),
+        "{notice}"
+    );
+    assert!(manifest(&out, result)["flowNotices"].is_null());
+}
+
+#[test]
 fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     let dir = Temp::new("lunch");
     let out = dir.0.join("compiled");
