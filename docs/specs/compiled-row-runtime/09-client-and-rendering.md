@@ -377,7 +377,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -803,6 +807,31 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-132.** `cf-url-param` shares one string with a parameter in the
+  fragment of the page's URL, the part after the `#`. Its `name` is a
+  constant of up to 32 lowercase letters, digits, `-`, and `_` that begins
+  with a letter. The shell keeps `panel`, `k`, and every name that begins
+  with `cf-`. When the page opens with the parameter and the pattern shows
+  another `value`, the host sends the control's `change` event once with the
+  text from the URL. The text stays in the URL until `value` changes, so a
+  handler that refuses it leaves it there. After that the URL follows
+  `value`, with no new entry in the page's history, and an empty `value`
+  removes the parameter. Copying the URL therefore copies the state it
+  names. Where a control has read the URL, a change of the fragment by the
+  person opens the page again.
+  - A person can be led to open a link without choosing what it says, so
+    the event counts as no gesture. A plan is refused unless the event is
+    bound to a handler that runs on the client (CLIENT-52), and such a
+    handler writes only session-scope rows. The text is untrusted: the
+    handler checks it.
+  - The address bar is a display to the viewer, so `value` may hold what
+    that viewer may read, a private value included (CLIENT-62). A browser
+    sends no fragment to a server. It does keep the URL in its history, and
+    a person who copies the URL shares what it holds.
+  - Only the root template of the page's own pattern controls the URL. The
+    control does nothing in a sub-pattern, in an item of a list, in one arm
+    of a conditional, in an instance the page shows inside another, in a
+    past version, or in a frame.
 - **CLIENT-92.** The file control lets a person pick files. When the
   person picks, the host uploads each file (EFFECT-57) and then sends the
   control's event once, with the name and the blob reference of each
@@ -1338,7 +1367,7 @@ presence.
   location, and images, fonts, and media from `data:` and `blob:` locations.
   It admits no connection, no frame, and no form target. A `srcdoc` document
   also runs under the policy of the document that embeds it. The shell's page
-  admits no inline script but its own (CLIENT-132), so the shell places each
+  admits no inline script but its own (CLIENT-133), so the shell places each
   guest inside a _holder_: a document the server serves at `/.guest`, which
   the shell loads in a frame with the same `sandbox` attribute. The holder
   makes the guest's frame from the message its embedder sends once and passes
@@ -1358,7 +1387,7 @@ presence.
   fullscreen, which would let a guest cover a surface the shell draws
   (CLIENT-73), or a camera, a microphone, a location, or a read of the
   clipboard.
-- **CLIENT-132.** The server sends the shell's page with a content security
+- **CLIENT-133.** The server sends the shell's page with a content security
   policy that starts from `default-src 'none'`. It admits scripts from the
   server's own origin, the inline scripts written in the page by their hashes,
   and the compilation of WebAssembly. It admits no other inline script, no
@@ -1595,7 +1624,7 @@ presence.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
-| The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-132 | T-CLIENT-36 | |
+| The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1730,7 +1759,7 @@ run in a native application in place of a browser.
   request for fullscreen is refused whatever the declaration states.
   Each attempt to reach a location or another window is made both by a guest
   its page embeds and by one in the server's holder document.
-- **T-CLIENT-36. The shell's page policy.** In each supported browser, markup
+- **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
   added to the shell's page holds an inline script, an event-handler
   attribute, a script from another origin, and one from a `data:` location,
   and the page adds an inline script, a script from a `blob:` location, and a
@@ -1902,6 +1931,16 @@ run in a native application in place of a browser.
   synthetic click dispatched by a script in the page opens nothing. A guest
   frame that calls `window.open` or sets its parent's location opens and moves
   nothing.
+- **T-CLIENT-36. A parameter of the URL.** A pattern binds `cf-url-param`
+  to a session-scope field. Opening the page with the parameter shows what
+  it names, and changing the field changes the URL with no reload and no
+  new entry in the history. The URL opened in a second browser shows the
+  same. An empty value removes the parameter. A plan that binds the event
+  to a handler that writes a space-scope field is refused, as is one whose
+  name is `panel` or is not a constant. A value private to the viewer
+  reaches the URL, no request carries it, and a value the viewer may not
+  read does not reach it. The control in a sub-pattern neither reads nor
+  changes the URL.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

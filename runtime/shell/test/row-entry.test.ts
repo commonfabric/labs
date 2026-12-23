@@ -204,7 +204,7 @@ describe("Shipped row shell", () => {
   for (
     const [name, launch] of Object.entries({ Chrome: chrome, WebKit: webkit })
   ) {
-    it("T-CLIENT-36 refuses scripts injected into its page in " + name, {
+    it("T-CLIENT-37 refuses scripts injected into its page in " + name, {
       ignore: launch === webkit && !playwrightInstalled("webkit"),
     }, async () => {
       const owner = new SigningKey();

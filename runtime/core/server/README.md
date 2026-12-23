@@ -300,7 +300,7 @@ An HTML file of the build is served with the content security policy in
 [src/page_policy.rs](src/page_policy.rs), which admits scripts from this server
 and the inline scripts the file holds. `/.guest` serves the document in which
 the shell places a guest frame. A proxy must pass both through with their
-headers (CLIENT-74, CLIENT-132 in
+headers (CLIENT-74, CLIENT-133 in
 [Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
 
 See
