@@ -82,7 +82,7 @@ pub struct PlanAssets {
 /// A plan on its way into a [`PlanAssets`].
 enum Pending {
     Verified(Arc<PlanAsset>),
-    Decoded(Vec<u8>, ExecutablePlan),
+    Decoded(Vec<u8>, Box<ExecutablePlan>),
 }
 
 impl Pending {
@@ -256,7 +256,7 @@ impl PlanAssets {
                     paths.push((resolve(hash), Some(hash)));
                 }
             }
-            pending.insert(hash, Pending::Decoded(bytes, executable));
+            pending.insert(hash, Pending::Decoded(bytes, executable.into()));
         }
         Self::verify(assets, pending, |_, asset| Arc::new(asset))
     }
@@ -480,7 +480,7 @@ impl PlanAssets {
                             if executable_hash(&plan)? != hash {
                                 return Err("Installed plan hash mismatch".into());
                             }
-                            Pending::Decoded(bytes, plan)
+                            Pending::Decoded(bytes, plan.into())
                         }
                     };
                     current.insert(hash);

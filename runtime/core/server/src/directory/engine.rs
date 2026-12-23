@@ -1649,6 +1649,7 @@ impl Live {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         mut store: Store,
         directory: &Shared,

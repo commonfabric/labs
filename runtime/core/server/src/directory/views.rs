@@ -539,7 +539,7 @@ impl Live {
             .and_then(|engine| engine.plan(row.plan, &bytes))
         {
             retained = plan;
-            &*retained
+            &retained
         } else {
             decoded = self
                 .application
