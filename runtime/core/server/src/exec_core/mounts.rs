@@ -666,7 +666,8 @@ fn application(
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and
-/// occurrence labels only for relations selected by its bindings.
+/// occurrence labels, and name the omitted rows, only for relations selected by
+/// its bindings.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -702,6 +703,7 @@ pub(crate) fn captured_world(
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
+        omitted: Default::default(),
         row_order: Default::default(),
         append_positions: Default::default(),
         cursors: parent.cursors.clone(),
@@ -717,6 +719,13 @@ pub(crate) fn captured_world(
             relation,
             id: Id::from_bytes([0; 32]),
         };
+        for (key, _) in parent
+            .omitted
+            .range(start.clone()..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.omitted.insert(key.clone(), ());
+        }
         for (key, row) in parent
             .rows
             .range(start.clone()..)

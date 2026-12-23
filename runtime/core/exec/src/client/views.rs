@@ -791,7 +791,7 @@ pub(super) fn support_row(
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
-    let base = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+    let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
         if !labels
             .can_access_id(c, &base)

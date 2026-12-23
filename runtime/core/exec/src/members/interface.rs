@@ -550,7 +550,11 @@ impl Projection {
         }
         let shape = |id| classes.class_shape(id).ok_or_else(denied);
         let world = evaluator.world;
-        let membership = crate::cfc::membership(world, relation, labels).map_err(|_| denied())?;
+        let key = crate::RowKey {
+            relation,
+            id: Id::from_bytes(source.row),
+        };
+        let membership = crate::cfc::row_membership(world, &key, labels).map_err(|_| denied())?;
         let mut existence =
             shape(row.existence)?.join(labels.resolve(&membership).map_err(|_| denied())?);
         let Some(current) = current else {

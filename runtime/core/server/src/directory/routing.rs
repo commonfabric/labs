@@ -4208,44 +4208,54 @@ impl Shared {
                     .encode()
                     .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance))
             }
-            Request::Describe(m) => crate::describe::describe_path(live.core.store(), m, |m| {
-                let p = live.instance_plan(peer, m.instance, branch)?;
-                let mut d = p.describe(m, access, peer, &live.core)?;
-                for e in &mut d.exports {
-                    if e.callable.is_some() {
-                        e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
-                            s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
-                        });
+            Request::Describe(m) => crate::describe::describe_path(
+                live.core.store(),
+                m,
+                |m, names| {
+                    let p = live.instance_plan(peer, m.instance, branch)?;
+                    let mut d = p.describe(m, access, peer, &live.core, names)?;
+                    for e in &mut d.exports {
+                        if e.callable.is_some() {
+                            e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
+                                s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
+                            });
+                        }
                     }
-                }
-                // RULING-PENDING(LABEL-100) Use the very existence check
-                // that admitted this description, including child instances.
-                d.existence = Some(peer.verified.entry(p.existence)?);
-                if branch.is_none()
-                    && let Some(files) = live
-                        .core
-                        .store()
-                        .source_bundle(p.hash)
-                        .ok()?
-                        .and_then(|v| v.files)
-                    && let Some(text) = files
-                        .modules
-                        .get(&files.entry)
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                {
-                    crate::describe::descriptions(&mut d, text);
-                }
-                Some((p.plan, d))
-            })
-            .and_then(|d| {
-                let bytes = d.encode()?;
-                let mut ids = peer.ids.lock().unwrap();
-                ids.sent(id, m.instance);
-                for origin in d.origins.iter().flat_map(|o| o.values()) {
-                    ids.sent(id, origin.instance);
-                }
-                Some(bytes)
-            }),
+                    // RULING-PENDING(LABEL-100) Use the very existence check
+                    // that admitted this description, including child instances.
+                    d.existence = Some(peer.verified.entry(p.existence)?);
+                    if branch.is_none()
+                        && let Some(files) = live
+                            .core
+                            .store()
+                            .source_bundle(p.hash)
+                            .ok()?
+                            .and_then(|v| v.files)
+                        && let Some(text) = files
+                            .modules
+                            .get(&files.entry)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                    {
+                        crate::describe::descriptions(&mut d, text);
+                    }
+                    Some((p.plan, d))
+                },
+                |d| {
+                    let bytes = d.encode()?;
+                    if bytes.len()
+                        > commonfabric_core_protocol::MAX_FRAME_BYTES
+                            - peer.verified.description_suffix_bytes
+                    {
+                        return None;
+                    }
+                    let mut ids = peer.ids.lock().unwrap();
+                    ids.sent(id, m.instance);
+                    for origin in d.origins.iter().flat_map(|o| o.values()) {
+                        ids.sent(id, origin.instance);
+                    }
+                    Some(bytes)
+                },
+            ),
             Request::View(ClientMessage::Subscribe(m), options)
                 if access.can_read()
                     || options.once

@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use crate::{View, address, failure, view};
+use crate::{View, address, failure, follow_view, read_view};
 
 fn send(id: u64, reply: Value) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -35,6 +35,11 @@ async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
         }
         op @ ("read" | "follow") => {
             let v = View {
+                named: message
+                    .get("named")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 address: field("address")?.to_owned(),
                 parameters: message
                     .get("parameters")
@@ -50,13 +55,10 @@ async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
                     .map(|_| field("after").map(str::to_owned))
                     .transpose()?,
             };
-            let target = address(&v.address)?;
             if op == "follow" {
-                return client
-                    .follow(&target, view(&v)?, |value| send(id, value))
-                    .await;
+                return follow_view(client, &v, |value| send(id, value)).await;
             }
-            client.read(&target, view(&v)?).await?
+            read_view(&mut client, &v).await?
         }
         _ => return Err(usage("Unknown session operation").into()),
     };

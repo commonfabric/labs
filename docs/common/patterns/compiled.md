@@ -113,8 +113,8 @@ can grow past that.
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
-rest of the page. Without the test, the whole page is unavailable to that
-reader.
+rest of the page. Without the test, the whole page is unavailable to a reader
+who has no access. If the provider failed, only what shows the title is empty.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
