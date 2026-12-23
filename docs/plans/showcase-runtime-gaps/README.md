@@ -30,7 +30,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; found while running SHOW-34 again |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; Berni first decides whose tab holds the value; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
-| 28 | A row that uses many shared values is not refused as too large | SHOW-45 | | | ☐ | | | ☐ | ☐ | free; since #10885, not #10882 |
+| 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 
 ### Items that already have an owner
 
@@ -538,6 +538,8 @@ around it.
 It is not the work limit of #10882. The most that a finished showcase uses of that is 73,259 of 1,048,576 units (Line 4).
 
 **Build.**
+- The limit stays at 64. The verifier keeps where a value comes from in a set of bits, with 64 places for parameters
+  (`UNBOUND` in `verify/src/plan/effects.rs`).
 - The compiler never makes a function with more parameters than the verifier accepts. When a row needs more shared values, pass
   them together as one record, or let the row compute the rest, as it did before #10885.
 - A refusal of the verifier for a limit names the limit, and the compiler gives the line of the list. "Invalid(SizeLimit)" at
