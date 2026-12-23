@@ -1189,6 +1189,28 @@ fn reordered_types_expand_scope_aliases_and_keep_generic_policy_names() {
 }
 
 #[test]
+fn html_to_markdown_takes_one_string() {
+    for (parameter, arguments, accepted) in [
+        ("string", "html", true),
+        ("string", "html, {}", false),
+        ("string", "", false),
+        ("number", "html", false),
+        ("string | undefined", "html", false),
+        ("string | undefined", "html ?? ''", true),
+    ] {
+        let source = format!(
+            "import {{htmlToMarkdown}} from '@commonfabric/pattern-language'; \
+             function show(html: {parameter}): string {{ return htmlToMarkdown({arguments}) }}"
+        );
+        assert_eq!(
+            matches!(check(&source), CompileResponse::Analyzed { .. }),
+            accepted,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn json_stringify_checks_nested_values_and_references() {
     let src = "import type {Principal} from '@commonfabric/pattern-language'; interface Item { name: string } ";
     for (ty, accepted) in [
@@ -1288,6 +1310,14 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
         ),
         (
             "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
+            None,
+        ),
+        (
+            "const r = decode<[string, number]>(x); return r.status === 'rejected' ? r.reason : r.value[0]",
+            None,
+        ),
+        (
+            "const r = decode<{ at: 'home' } | { at: 'work'; floor: number }>(x); return r.status === 'rejected' ? r.reason : r.value.at",
             None,
         ),
         ("return JSON.stringify(x)", None),
