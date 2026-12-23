@@ -254,16 +254,40 @@ impl InputFuel {
         }
     }
 
-    fn spend(&mut self, value: &Datum, bytes: u64) -> u64 {
-        let Ok(i) = self
-            .leaves
+    fn leaf(&self, value: &Datum) -> Option<usize> {
+        self.leaves
             .binary_search_by_key(&Rc::as_ptr(&value.value), |(v, _)| Rc::as_ptr(v))
-        else {
+            .ok()
+    }
+
+    fn allowed(&self, value: &Datum) -> u64 {
+        self.leaf(value).map_or(0, |i| self.leaves[i].1)
+    }
+
+    fn spend(&mut self, value: &Datum, bytes: u64) -> u64 {
+        let Some(i) = self.leaf(value) else {
             return 0;
         };
         let paid = std::mem::take(&mut self.leaves[i].1).min(bytes);
         self.used += paid;
         paid
+    }
+
+    /// Divides what a parsed text could still pay among the items in `value`
+    /// that are text themselves, so the event also pays for decoding them.
+    fn pass_on(&mut self, mut rest: u64, value: &Datum) {
+        let mut stack = vec![value];
+        while let Some(datum) = stack.pop() {
+            if let Value::Opaque(item) = &*datum.value {
+                let share = rest.min(2 * item.0.len() as u64);
+                rest -= share;
+                if share > 0 {
+                    self.leaves.push((datum.value.clone(), share));
+                }
+            }
+            stack.extend(datum.value.children());
+        }
+        self.leaves.sort_unstable_by_key(|(v, _)| Rc::as_ptr(v));
     }
 }
 
@@ -657,14 +681,22 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Lets an event pay for reading the text that it carries: the walk before
-    /// the operation, and one unit for each UTF-16 code unit.
-    fn parses(&mut self, text: &Datum) {
-        if let Value::Text(units) = &*text.value {
-            let bytes = units.index_key().len() as u64;
-            let units = units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default();
-            let paid = self.input.spend(text, bytes + units as u64);
-            self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
-        }
+    /// the operation, and one unit for each UTF-16 code unit. Returns what the
+    /// text could still pay.
+    fn parses(&mut self, text: &Datum) -> u64 {
+        let (bytes, units) = match &*text.value {
+            Value::Text(units) => (
+                units.index_key().len(),
+                units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
+            ),
+            // UTF-8 text has at most one UTF-16 unit for each byte.
+            Value::Opaque(item) => (item.0.len(), item.0.len()),
+            _ => return 0,
+        };
+        let allowed = self.input.allowed(text);
+        let paid = self.input.spend(text, (bytes + units) as u64);
+        self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
+        allowed - paid
     }
 
     /// Bounds value walks and charges for a deep observation before inspecting children.

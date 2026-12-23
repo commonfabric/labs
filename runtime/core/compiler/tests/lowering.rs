@@ -9734,7 +9734,11 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     let stored = source(add, "", "sizes: s.rows.map((r) => add(r.tags))")
         .replace("n: number }[]", "n: number; tags: number[] }[]");
     let d = refused(&request(&stored), "PLAN-61");
-    assert!(d.message.contains("local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
     refused(
         &request(&source(
@@ -9785,7 +9789,11 @@ export default pattern((s: PatternState<State>) => {{
     assert!(d.message.contains("writes state"), "{d:?}");
     let stored = "function f(xs: string[]): number { xs.push(\"a\"); return 1; }";
     let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
-    assert!(d.message.contains("`push` on a local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
 }
 
 /// The helper writes the row through its own name for it, which ends the
@@ -11039,7 +11047,12 @@ const add = handler<{ mode: string; pick: boolean }, State>((draft, s) => {
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     let error = refused(&request(source), "PLAN-61");
-    assert!(error.message.contains("local array"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("changes an array that this function made"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -11452,7 +11465,12 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"const titles = (s.titles.length ? s.titles : undefined) ?? ["local"]; titles.push("x");"#,
     ] {
         let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
-        assert!(error.message.contains("local array"), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("changes an array that this function made"),
+            "{error:?}"
+        );
     }
 }
 

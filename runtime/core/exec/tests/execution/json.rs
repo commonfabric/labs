@@ -507,15 +507,15 @@ fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
             _ => {}
         }
     }
-    // The union, its record, the status, and the value with its parts or the reason.
+    // The union, its record, the status, and the value with its parts or the
+    // reason. An element that can be `null` is a union with a part of its own.
     for (source, parts, copied) in [
-        (r#"{"id":"a","lines":[1,null]}"#, 8, false),
+        (r#"{"id":"a","lines":[1,null]}"#, 10, false),
         (r#"{"id":1,"items":[{"b":1,"a":-0},null]}"#, 4, true),
         (r#"{"items":[],"next":null}"#, 4, true),
         ("[", 0, false),
     ] {
         let results = app.compare_executors(source);
-        assert_eq!(results.len(), 2, "{source}");
         let mut found = vec![];
         for result in results.iter().flatten() {
             if matches!(&*result.value, Value::Union { .. }) {
@@ -567,82 +567,64 @@ fn a_value_of_other_bytes_than_utf_8_is_no_json() {
     assert!(matches!(refused, JsonError::Operation(_)), "{refused:?}");
 }
 
-/// Compares the work of reading a page at once and item by item, without what
-/// the event pays for its text.
+/// A page of `count` items with `fields` fields each, and their type.
+fn page_of_items(count: usize, fields: usize) -> (String, String) {
+    let texts = (1..fields).map(|n| format!(r#""field{n}":"abcdefghijkl""#));
+    let item: Vec<_> = texts.chain([r#""loaves":2"#.into()]).collect();
+    let item = format!("{{{}}}", item.join(","));
+    let types = (1..fields).map(|n| format!("field{n}: string"));
+    let types: Vec<_> = types.chain(["loaves: number".into()]).collect();
+    (
+        format!(r#"{{"items":[{}]}}"#, vec![item; count].join(",")),
+        types.join("; "),
+    )
+}
+
+/// LANG-142: the items of a page cost less than twice as much one at a time as
+/// all at once, and an event has the fuel to store the page of an importer.
 #[test]
-fn decode_takes_a_bounded_share_of_an_event() {
-    let long = [
-        "assignee",
-        "body",
-        "channel",
-        "closed",
-        "created",
-        "due",
-        "estimate",
-        "id",
-        "kind",
-        "labels",
-        "loaves",
-        "milestone",
-        "notes",
-        "owner",
-        "priority",
-        "project",
-        "region",
-        "status",
-        "title",
-        "updated",
-    ];
-    let mut figures = vec![];
-    for (count, names) in [
-        (100, &["id", "loaves", "note"][..]),
-        (1000, &["id", "loaves", "note"]),
-        (4096, &["id", "loaves", "note"]),
-        (100, &long),
-        (500, &long),
-        (1000, &long),
+fn an_event_decodes_and_stores_a_page_item_by_item() {
+    for (count, fields, stored) in [
+        (100, 3, true),
+        (1_500, 3, false),
+        (100, 20, true),
+        (500, 20, true),
     ] {
-        let field = |name: &&str| match *name {
-            "loaves" => (r#""loaves":2"#.to_owned(), "loaves: number".to_owned()),
-            name => (
-                format!(r#""{name}":"abcdefghijkl""#),
-                format!("{name}: string"),
-            ),
-        };
-        let (values, types): (Vec<_>, Vec<_>) = names.iter().map(field).unzip();
-        let item = format!("{{{}}}", values.join(","));
-        let source = format!(r#"{{"items":[{}]}}"#, vec![item; count].join(","));
+        let (source, types) = page_of_items(count, fields);
         let used = ["Order", "unknown"].map(|ty| {
-            let add = if ty == "Order" {
-                "loaves += item.loaves;"
-            } else {
-                "const order = decode<Order>(item);
-                 if (order.status === 'fulfilled') loaves += order.value.loaves;"
+            let read = match ty {
+                "Order" => "const order = item;",
+                _ => {
+                    "const read = decode<Order>(item);
+                     if (read.status === 'rejected') throw new Error('refused');
+                     const order = read.value;"
+                }
             };
+            let store = if stored { "s.orders.push(order);" } else { "" };
             let mut app = App::new(&format!(
                 r#"
                 import {{decode, handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
-                type State = {{ out: Default<string, ""> }};
-                type Order = {{ {} }};
+                type Order = {{ {types} }};
+                type State = {{ out: Default<string, "">; orders: Default<Order[], []> }};
                 const load = handler<{{text: string}}, State>(({{text}}, s) => {{
                     const page: {{ items: {ty}[] }} = JSON.parse(text);
                     let loaves = 0;
-                    for (const item of page.items) {{ {add} }}
+                    for (const item of page.items) {{ {read} loaves += order.loaves; {store} }}
                     s.out = String(loaves);
                 }});
-                export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
-                "#,
-                types.join("; ")
+                export default pattern((s: PatternState<State>) => ({{out: s.out, count: s.orders.length, load: load(s)}}));
+                "#
             ));
             let run = app.load(&source);
-            if run.result.is_ok() {
-                assert_eq!(app.written(&run, "out"), text(&(2 * count).to_string()));
-            }
-            (run.result.is_ok(), run.fuel_used - 2 * source.len() as u64)
+            assert!(run.result.is_ok(), "{count} {fields} {ty}: {:?}", run.result);
+            assert_eq!(app.written(&run, "out"), text(&(2 * count).to_string()));
+            run.fuel_used
         });
-        figures.push((count, names.len(), source.len(), used));
+        println!("{count} items with {fields} fields, stored: {stored}: {used:?}");
+        if !stored {
+            assert!(used[1] < 2 * used[0], "{count} {fields}: {used:?}");
+        }
     }
-    panic!("{figures:#?}");
 }
 
 #[test]

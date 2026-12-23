@@ -26,7 +26,7 @@ pub(super) fn enumerate(fields: &mut Fields, fuel: &mut Fuel) -> Result<()> {
 }
 
 /// Puts the fields in the order in which JavaScript enumerates them.
-pub(super) fn order(fields: &mut Fields) {
+pub(super) fn order<T>(fields: &mut [(Vec<u16>, T)]) {
     super::stable_sort_by(fields, |(a, _), (b, _)| {
         array_index(a)
             .unwrap_or(u32::MAX)

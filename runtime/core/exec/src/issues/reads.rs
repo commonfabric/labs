@@ -146,9 +146,9 @@ fn logged(query: &QueryDef) -> bool {
 pub(super) fn computes(op: &Operation) -> bool {
     use Operation::*;
     match op {
-        Library { op, .. } => match *op {
-            op => op.is_json() || op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
-        },
+        Library { op, .. } => {
+            op.is_json() || op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none()
+        }
         Constant { .. }
         | Not { .. }
         | BoolEq { .. }

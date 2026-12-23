@@ -1274,6 +1274,7 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
     let prefix = "import {decode, type Principal} from '@commonfabric/pattern-language'; \
         interface Item { name: string; note?: string } ";
     let unknown = "Only a value from parsed JSON can have the type `unknown`";
+    let checked = "Check a value of type `unknown` with `decode<Order>(item)`";
     let absent = "This value of type `unknown` can be absent. Compare it with `undefined` first.";
     let types = "decode reads booleans, numbers, strings, and arrays";
     for (body, message) in [
@@ -1307,8 +1308,8 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
         ),
         // `??` replaces only an absent value, and `x` is never absent.
         ("return x ?? 1", None),
-        ("return Boolean(x)", Some(unknown)),
-        ("return Boolean([x].at(0))", Some(unknown)),
+        ("return Boolean(x)", Some(checked)),
+        ("return Boolean([x].at(0))", Some(checked)),
         (
             "return decode<unknown | null>(x)",
             Some("`unknown` covers every value"),

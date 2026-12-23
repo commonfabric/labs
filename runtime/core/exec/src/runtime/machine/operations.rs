@@ -522,9 +522,12 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
-                    self.parses(text);
-                }
+                let unspent = match (*op, arguments.as_slice()) {
+                    (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, [text]) => {
+                        self.parses(text)
+                    }
+                    _ => 0,
+                };
                 for argument in &arguments {
                     self.inspect(argument, false)?;
                 }
@@ -699,7 +702,11 @@ impl Machine<'_, '_, '_> {
                         &label,
                         &mut self.fuel,
                     )?;
-                    return self.library_result(value);
+                    let result = self.library_result(value)?;
+                    if let (1.., Some(result)) = (unspent, &result) {
+                        self.input.pass_on(unspent, &result.datum);
+                    }
+                    return Ok(result);
                 }
                 let regex = regex
                     .map(|id| {

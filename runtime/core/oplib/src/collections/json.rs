@@ -41,17 +41,53 @@ pub fn parse_json(
     Ok(value)
 }
 
+/// Says which values of a document are read as text. A form is a place in the
+/// type that the document is read as.
+pub trait Forms {
+    /// Whether a value of this form is read as text.
+    fn is_text(&self, form: u32) -> bool;
+    /// The form of an array's element.
+    fn element(&self, form: u32, index: usize) -> Option<u32>;
+    /// The form of an object's field.
+    fn field(&self, form: u32, name: &[u16], fuel: &mut Fuel) -> Result<Option<u32>>;
+}
+
+/// A parsed document. JSON has no integer type, so an `Int` in `data` is the
+/// index in `texts` of a value that is read as text. The text is the one that
+/// [`stringify_json`] writes for the value.
+pub struct Document {
+    pub data: Data,
+    pub texts: Vec<Vec<u16>>,
+}
+
 /// Parses ECMAScript JSON. A failure carries the number of code units read
 /// before parsing stopped.
 pub fn read_json(units: &[u16], fuel: &mut Fuel) -> std::result::Result<Data, (Error, usize)> {
+    Ok(read_json_as(units, None, fuel)?.data)
+}
+
+/// Parses ECMAScript JSON as [`read_json`] does, and gives the values that
+/// `forms` names as text. `forms` comes with the form of the whole document.
+pub fn read_json_as(
+    units: &[u16],
+    forms: Option<(&dyn Forms, u32)>,
+    fuel: &mut Fuel,
+) -> std::result::Result<Document, (Error, usize)> {
     let mut parser = Parser {
+        length: units.len(),
         rest: units,
         fuel,
         output_bytes: 0,
+        forms: forms.map(|(forms, _)| forms),
+        texts: vec![],
     };
-    parser
-        .document()
-        .map_err(|error| (error, units.len() - parser.rest.len()))
+    match parser.document(forms.map(|(_, form)| form)) {
+        Ok(data) => Ok(Document {
+            data,
+            texts: parser.texts,
+        }),
+        Err(error) => Err((error, parser.read())),
+    }
 }
 
 /// Writes JSON as `JSON.stringify` does. An absent element is written as
@@ -63,18 +99,26 @@ pub fn stringify_json(value: Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
 }
 
 struct Parser<'a> {
+    length: usize,
     rest: &'a [u16],
     fuel: &'a mut Fuel,
     output_bytes: usize,
+    forms: Option<&'a dyn Forms>,
+    texts: Vec<Vec<u16>>,
 }
 
-impl Parser<'_> {
-    fn document(&mut self) -> Result<Data> {
+impl<'a> Parser<'a> {
+    /// The number of code units read so far.
+    fn read(&self) -> usize {
+        self.length - self.rest.len()
+    }
+
+    fn document(&mut self, form: Option<u32>) -> Result<Data> {
         if self.rest.len() > crate::text::MAX_STRING_UNITS {
             return Err(Fault::Range.into());
         }
         self.fuel.charge(self.rest.len().max(1) as u64)?;
-        let value = self.value(0)?;
+        let value = self.value(0, form)?;
         if !self.next().is_empty() {
             return Err(Fault::Syntax.into());
         }
@@ -104,14 +148,24 @@ impl Parser<'_> {
         Ok(self.fuel.charge(work)?)
     }
 
-    fn value(&mut self, depth: usize) -> Result<Data> {
+    fn value(&mut self, depth: usize, form: Option<u32>) -> Result<Data> {
         if depth > MAX_DEPTH {
             return Err(Fault::Range.into());
         }
         self.reserve(VALUE_HEADER, 8)?;
+        if let (Some(forms), Some(form)) = (self.forms, form)
+            && forms.is_text(form)
+        {
+            let mut text = vec![];
+            self.rewrite(depth, &mut text)?;
+            self.reserve(2 * text.len(), 0)?;
+            self.texts.push(text);
+            let index = self.texts.len() - 1;
+            return Ok(Data::Scalar(ScalarValue::Int(index as i64)));
+        }
         match self.next().first().copied() {
-            Some(91) => self.array(depth),
-            Some(123) => self.object(depth),
+            Some(91) => self.array(depth, form),
+            Some(123) => self.object(depth, form),
             Some(34) => self
                 .string()
                 .map(|units| Data::Scalar(ScalarValue::String(units))),
@@ -121,6 +175,60 @@ impl Parser<'_> {
             Some(45 | 48..=57) => self.number(),
             _ => Err(Fault::Syntax.into()),
         }
+    }
+
+    /// Reads a value and writes the text that [`stringify_json`] gives for it.
+    /// Only an object is held in parts, because its fields can change places.
+    fn rewrite(&mut self, depth: usize, out: &mut Vec<u16>) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Fault::Range.into());
+        }
+        match self.next().first().copied() {
+            Some(91) => {
+                let mut count = 0;
+                out.push(91);
+                self.entries(b']', &mut |parser| {
+                    count += 1;
+                    elements(count)?;
+                    if count > 1 {
+                        out.push(44);
+                    }
+                    parser.rewrite(depth + 1, out)
+                })?;
+                out.push(93);
+            }
+            Some(123) => {
+                let mut fields = Entries::new();
+                self.entries(b'}', &mut |parser| {
+                    let key = parser.string()?;
+                    parser.colon()?;
+                    let mut field = vec![];
+                    escape(&mut field, &key);
+                    field.push(58);
+                    parser.rewrite(depth + 1, &mut field)?;
+                    fields.insert(key, field, parser.fuel)
+                })?;
+                out.push(123);
+                for (index, (_, field)) in fields.ordered(self.fuel)?.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    self.fuel.charge(field.len() as u64 / 8)?;
+                    out.extend_from_slice(field);
+                }
+                out.push(125);
+            }
+            Some(34) => {
+                let units = self.string()?;
+                escape(out, &units);
+            }
+            Some(116 | 102 | 110 | 45 | 48..=57) => {
+                let value = self.value(depth, None)?;
+                write(value, out, self.fuel)?;
+            }
+            _ => return Err(Fault::Syntax.into()),
+        }
+        Ok(())
     }
 
     fn keyword(&mut self, literal: &[u8], value: Data) -> Result<Data> {
@@ -214,57 +322,94 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn array(&mut self, depth: usize) -> Result<Data> {
+    /// Reads the entries of an array or object after its opening bracket.
+    fn entries(&mut self, close: u8, entry: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
         self.take()?;
-        let mut values = Vec::new();
-        if !self.eat(b']') {
-            loop {
-                elements(values.len() + 1)?;
-                values.push(self.value(depth + 1)?);
-                if self.eat(b']') {
-                    break;
-                }
-                if !self.eat(b',') {
-                    return Err(Fault::Syntax.into());
-                }
+        if self.eat(close) {
+            return Ok(());
+        }
+        loop {
+            entry(self)?;
+            if self.eat(close) {
+                return Ok(());
+            }
+            if !self.eat(b',') {
+                return Err(Fault::Syntax.into());
             }
         }
+    }
+
+    fn colon(&mut self) -> Result<()> {
+        if self.eat(b':') {
+            Ok(())
+        } else {
+            Err(Fault::Syntax.into())
+        }
+    }
+
+    fn array(&mut self, depth: usize, form: Option<u32>) -> Result<Data> {
+        let mut values = Vec::new();
+        self.entries(b']', &mut |parser| {
+            elements(values.len() + 1)?;
+            let form = parser
+                .forms
+                .zip(form)
+                .and_then(|(forms, form)| forms.element(form, values.len()));
+            values.push(parser.value(depth + 1, form)?);
+            Ok(())
+        })?;
         Ok(Data::Array(values))
     }
 
-    fn object(&mut self, depth: usize) -> Result<Data> {
-        self.take()?;
-        let mut fields: Vec<(Vec<u16>, Data)> = Vec::new();
-        let mut positions = Positions::new();
-        if !self.eat(b'}') {
-            loop {
-                let key = self.string()?;
-                if !self.eat(b':') {
-                    return Err(Fault::Syntax.into());
-                }
-                let value = self.value(depth + 1)?;
-                // The search compares part of the key at each step, and the
-                // browser's table moves the keys after a new one.
-                let compared = steps(fields.len()) * (1 + key.len() as u64 / 8);
-                self.fuel.charge(compared + fields.len() as u64 / 16)?;
-                if let Some(&index) = positions.get(&key) {
-                    let field: &mut (Vec<u16>, Data) = &mut fields[index];
-                    field.1 = value;
-                } else {
-                    elements(fields.len() + 1)?;
-                    positions.insert(key.clone(), fields.len());
-                    fields.push((key, value));
-                }
-                if self.eat(b'}') {
-                    break;
-                }
-                if !self.eat(b',') {
-                    return Err(Fault::Syntax.into());
-                }
-            }
+    fn object(&mut self, depth: usize, form: Option<u32>) -> Result<Data> {
+        let mut fields = Entries::new();
+        self.entries(b'}', &mut |parser| {
+            let key = parser.string()?;
+            parser.colon()?;
+            let form = match parser.forms.zip(form) {
+                Some((forms, form)) => forms.field(form, &key, parser.fuel)?,
+                None => None,
+            };
+            let value = parser.value(depth + 1, form)?;
+            fields.insert(key, value, parser.fuel)
+        })?;
+        Ok(Data::Record(fields.ordered(self.fuel)?))
+    }
+}
+
+/// The fields of an object, whose later value for a name replaces the earlier.
+struct Entries<T> {
+    fields: Vec<(Vec<u16>, T)>,
+    positions: Positions<Vec<u16>>,
+}
+
+impl<T> Entries<T> {
+    fn new() -> Self {
+        Self {
+            fields: vec![],
+            positions: Positions::new(),
         }
-        order(&mut fields, self.fuel)?;
-        Ok(Data::Record(fields))
+    }
+
+    fn insert(&mut self, key: Vec<u16>, value: T, fuel: &mut Fuel) -> Result<()> {
+        // The search compares part of the key at each step, and the browser's
+        // table moves the keys after a new one.
+        let compared = steps(self.fields.len()) * (1 + key.len() as u64 / 8);
+        fuel.charge(compared + self.fields.len() as u64 / 16)?;
+        if let Some(&index) = self.positions.get(&key) {
+            self.fields[index].1 = value;
+        } else {
+            elements(self.fields.len() + 1)?;
+            self.positions.insert(key.clone(), self.fields.len());
+            self.fields.push((key, value));
+        }
+        Ok(())
+    }
+
+    /// Gives the fields in the order in which JavaScript enumerates them.
+    fn ordered(mut self, fuel: &mut Fuel) -> Result<Vec<(Vec<u16>, T)>> {
+        order(&mut self.fields, fuel)?;
+        Ok(self.fields)
     }
 }
 
@@ -273,7 +418,7 @@ pub fn steps(length: usize) -> u64 {
     1 + u64::from(usize::BITS - length.leading_zeros())
 }
 
-fn order(fields: &mut Vec<(Vec<u16>, Data)>, fuel: &mut Fuel) -> Result<()> {
+fn order<T>(fields: &mut [(Vec<u16>, T)], fuel: &mut Fuel) -> Result<()> {
     fuel.charge(fields.len() as u64 * steps(fields.len()))?;
     record::order(fields);
     Ok(())
@@ -294,8 +439,17 @@ fn ascii(out: &mut Vec<u16>, value: &str, fuel: &mut Fuel) -> Result<()> {
 }
 
 fn quote(out: &mut Vec<u16>, units: &[u16], fuel: &mut Fuel) -> Result<()> {
+    let start = out.len();
+    escape(out, units);
+    let bytes = (out.len() - start) * 2;
+    bytes_add(start * 2, bytes)?;
+    Ok(fuel.charge(bytes as u64)?)
+}
+
+/// Writes a string of JSON. An unpaired surrogate becomes an escape.
+fn escape(out: &mut Vec<u16>, units: &[u16]) {
     const HEX: &[u8] = b"0123456789abcdef";
-    ascii(out, "\"", fuel)?;
+    out.push(34);
     let mut units = units.iter().copied().peekable();
     while let Some(unit) = units.next() {
         let escape = match unit {
@@ -307,26 +461,23 @@ fn quote(out: &mut Vec<u16>, units: &[u16], fuel: &mut Fuel) -> Result<()> {
             34 => "\\\"",
             92 => "\\\\",
             0xd800..=0xdbff if units.peek().is_some_and(|u| (0xdc00..=0xdfff).contains(u)) => {
-                append(out, &[unit, units.next().unwrap()], fuel)?;
+                out.push(unit);
+                out.extend(units.next());
                 continue;
             }
             0..=31 | 0xd800..=0xdfff => {
                 let digit = |shift| u16::from(HEX[usize::from((unit >> shift) & 15_u16)]);
-                append(
-                    out,
-                    &[92, 117, digit(12), digit(8), digit(4), digit(0)],
-                    fuel,
-                )?;
+                out.extend([92, 117, digit(12), digit(8), digit(4), digit(0)]);
                 continue;
             }
             unit => {
-                append(out, &[unit], fuel)?;
+                out.push(unit);
                 continue;
             }
         };
-        ascii(out, escape, fuel)?;
+        out.extend(escape.bytes().map(u16::from));
     }
-    ascii(out, "\"", fuel)
+    out.push(34);
 }
 
 fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
