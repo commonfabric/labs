@@ -75,6 +75,8 @@ struct Lower<'a, 'b> {
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
+    /// The names that hold a copy of a stored collection's rows.
+    copies: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -367,6 +369,7 @@ pub(crate) fn build(
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
+            copies: Set::new(),
             sites,
             regions,
             lists,
