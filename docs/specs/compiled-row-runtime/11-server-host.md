@@ -324,10 +324,12 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   `open_space`, or an entry point that implies it, and never opens a space's
   database itself.
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
-  and no turn in progress, and has been idle for the configured time. Under
-  memory pressure the server first asks the core to drop relations nobody
-  reads, then parks the least recently used spaces that have no
-  subscription.
+  and no turn in progress, and has been idle for the configured time. An
+  upgrade under a follow counts as a turn in progress until it has finished
+  and removed the rows it replaced, although it lets other events run
+  between its pages. Under memory pressure the server first asks the core
+  to drop relations nobody reads, then parks the least recently used spaces
+  that have no subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are
@@ -642,11 +644,13 @@ relies on are taken outside the code they measure:
   for the others does not change, and the slow session receives a
   resynchronization when it reads again and then shows the current rows.
 - **T-SERVER-7. Parking.** An idle space parks after the configured time,
-  and memory for it returns to zero by measurement. A rule due in a parked
-  space fires at its time with no other space's file opened. One hundred
-  parked spaces wake in parallel on the configured workers. A crash between
-  a park and the directory's write, and a failure injected in the middle of
-  a wake, each leave a state from which the next open succeeds.
+  and memory for it returns to zero by measurement. A space whose followed
+  pattern is being upgraded does not park before the upgrade has ended. A
+  rule due in a parked space fires at its time with no other space's file
+  opened. One hundred parked spaces wake in parallel on the configured
+  workers. A crash between a park and the directory's write, and a failure
+  injected in the middle of a wake, each leave a state from which the next
+  open succeeds.
 - **T-SERVER-8. Containment.** A panic injected in the core for one space
   leaves other spaces' latencies and results unchanged. The space reopens at
   its last commit. The event that caused the panic is refused on its second

@@ -2,24 +2,31 @@
 //! A reviewed call and offline restore already own their destination.
 
 use super::*;
-use crate::directory::create::Turn;
+use crate::directory::create::{Lease, Turn};
 use commonfabric_core_store::binding::ReleaseMigration;
 
 pub(in crate::directory::follow) enum Destination<'a> {
     Held(&'a mut Live),
     Replay(&'a mut SpaceInstance, &'a mut BTreeMap<Hash, Stage>),
-    Automatic(Option<Turn>),
+    /// The turn is `None` while other writers run. The lease keeps the space
+    /// from parking then, which would abandon the migration.
+    Automatic(Option<Turn>, Lease),
 }
 
 impl Destination<'_> {
+    pub(super) fn automatic(dir: &Shared, turn: Turn) -> Self {
+        let awake = dir.lease(turn.id);
+        Self::Automatic(Some(turn), awake)
+    }
+
     pub(super) fn live(&mut self) -> HostResult<&mut Live> {
         match self {
             Self::Held(live) => Ok(live),
             Self::Replay(..) => Err("Merge owns the space writer".into()),
-            Self::Automatic(turn) => turn
+            Self::Automatic(turn, _) => turn
                 .as_mut()
                 .and_then(|t| t.slot.live.as_deref_mut())
-                .ok_or_else(|| "Space parked during migration".into()),
+                .ok_or_else(|| "Space closed during migration".into()),
         }
     }
 
@@ -34,12 +41,12 @@ impl Destination<'_> {
         match self {
             Self::Held(live) => Some(live.core.space_id()),
             Self::Replay(core, _) => Some(core.space_id()),
-            Self::Automatic(_) => None,
+            Self::Automatic(..) => None,
         }
     }
 
     fn interleave<T>(&mut self, dir: &Shared, work: impl FnOnce() -> T) -> HostResult<T> {
-        if let Self::Automatic(turn) = self {
+        if let Self::Automatic(turn, _) = self {
             let id = turn.take().ok_or("Missing migration turn")?.id;
             let result = work();
             *turn = Some(acquire_turn(dir, id)?);
@@ -59,7 +66,7 @@ impl Destination<'_> {
     }
 
     fn validate(&mut self, f: Follow, revision: u64, generation: u64) -> HostResult<()> {
-        if matches!(self, Self::Automatic(_)) {
+        if matches!(self, Self::Automatic(..)) {
             let live = self.live()?;
             if live.generation != generation
                 || !live.core.store().list_follows()?.contains(&f)
@@ -83,7 +90,7 @@ impl Destination<'_> {
         input: &UpgradeCheckInput<'_>,
         source: Option<&Source<'_>>,
     ) -> HostResult<Option<ReleaseMigration>> {
-        let generation = if matches!(self, Self::Automatic(_)) {
+        let generation = if matches!(self, Self::Automatic(..)) {
             self.live()?.generation
         } else {
             0
@@ -172,3 +179,58 @@ impl std::fmt::Display for Restage {
     }
 }
 impl std::error::Error for Restage {}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_space_parks_only_after_its_automatic_upgrade() {
+    use crate::directory::Directory;
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+
+    let (owner, space) = (
+        SigningKey::from_seed(&[11; 32]),
+        SigningKey::from_seed(&[12; 32]),
+    );
+    let root = tempfile::tempdir().unwrap();
+    // The directory's own sweep would run at a time of its own.
+    std::fs::write(
+        root.path().join("parking.json"),
+        r#"{"idle_ms":3600000,"sweep_ms":3600000}"#,
+    )
+    .unwrap();
+    let directory = Arc::new(Directory::open(root.path(), Default::default()).unwrap());
+    let shared = directory.shared.clone();
+    shared
+        .following
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
+        .unwrap();
+    let id = space.did().digest();
+    let mut genesis = Genesis {
+        space_id: id,
+        first_owner: owner.did().digest(),
+        created_at_ms: 1,
+        root: None,
+        space_key: vec![],
+        signature: vec![],
+    };
+    genesis.sign(&space).unwrap();
+    let created = directory.create(PrincipalId(genesis.first_owner), &genesis);
+    assert!(matches!(created.unwrap(), CreateResult::Created { .. }));
+
+    let host = directory.clone();
+    tokio::task::spawn_blocking(move || {
+        let park = || host.park_idle(Duration::ZERO).unwrap();
+        let turn = acquire_turn(&shared, id).unwrap();
+        let mut destination = Destination::automatic(&shared, turn);
+        assert_eq!(destination.interleave(&shared, park).unwrap(), 0);
+        assert!(destination.live().is_ok());
+        drop(destination);
+        assert_eq!(park(), 1);
+    })
+    .await
+    .unwrap();
+    directory.shutdown().await;
+}

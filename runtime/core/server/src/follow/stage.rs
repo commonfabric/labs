@@ -688,7 +688,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
             continue;
         };
-        let mut dest = Destination::Automatic(Some(turn));
+        let mut dest = Destination::automatic(dir, turn);
         let Ok(live) = dest.live() else {
             continue;
         };
@@ -769,7 +769,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
             live.publication_changed(installed)?;
         }
         compare::start(dir, live);
-        if installed && matches!(&dest, Destination::Automatic(Some(_))) {
+        if installed && matches!(&dest, Destination::Automatic(Some(_), _)) {
             dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
