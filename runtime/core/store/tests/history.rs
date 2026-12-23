@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
@@ -771,6 +771,41 @@ fn merge_replays_past_refusal() {
         b.events()[2].arguments
     );
     assert_eq!(get(&s, 1).unwrap().fields, row(1, 7).fields);
+}
+
+/// Makes a changed row write more than a commit may (STORE-83).
+fn limit_commits(path: &Path) {
+    let size = i64::from(binding::COMMIT_PAGES) * 4096;
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER large AFTER INSERT ON change_index BEGIN
+                 INSERT INTO padding VALUES(zeroblob({size}));
+             END;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_merge_whose_policy_changes_too_many_rows_replays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let before = LabelStore::open(&s).unwrap().policies()[&P].clone();
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    b.record(&mut s, event(2), writes(vec![row(1, 999)], &[]))
+        .unwrap();
+    b.tighten(&mut s, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    limit_commits(&path);
+    assert!(matches!(
+        merge_branch(&mut s, &b, input(3), |_, _| panic!()),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], before);
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 1).fields);
 }
 
 #[test]
@@ -1654,6 +1689,20 @@ fn rewind_before_retained_history_stops_at_the_floor() {
         (0, false, 5)
     );
     assert!(ids(&s).is_empty());
+}
+
+#[test]
+fn a_rewind_that_needs_too_many_pages_reports_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    limit_commits(&path);
+    assert!(matches!(
+        rewind_to_timestamp_ms(&mut s, 2500, 9000),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(ids(&s), [1, 2, 3, 4, 9]);
+    assert_eq!(get(&s, 9).unwrap().fields, row(9, 4).fields);
 }
 
 #[test]

@@ -214,7 +214,7 @@ fn commit(
         },
         options,
     )?;
-    Ok(report.durable.batch)
+    Ok(report.require_accepted()?.durable.batch)
 }
 
 /// Includes the policy dictionary in the same writer turn as the released report.
@@ -228,7 +228,7 @@ fn commit_event(
 ) -> Result<()> {
     overlay.plane_records = policy.records()?;
     let mut seq = Sequencer::open(store, BatchLimits::default())?;
-    let report = seq.submit_space(
+    seq.submit_space(
         event,
         overlay,
         BatchOptions {
@@ -237,10 +237,7 @@ fn commit_event(
             ..Default::default()
         },
         |_| Ok(result),
-    )?;
-    if report.accepted == 0 {
-        // The sequencer recorded the refusal (STORE-83).
-        return Err(crate::binding::Error::WalBudgetExceeded.into());
-    }
+    )?
+    .require_accepted()?;
     Ok(())
 }

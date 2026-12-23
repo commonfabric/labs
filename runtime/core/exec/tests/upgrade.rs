@@ -7,7 +7,7 @@ use commonfabric_core_exec::{Datum, Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, LabelDictionary};
 use commonfabric_core_store::{
-    binding::{Row, Store, Window},
+    binding::{self, Row, Store, Window},
     events::PrincipalId,
     instances::{Instance, Labeled, StateKey},
     labels::LabelStore,
@@ -406,7 +406,15 @@ fn finish(
     input: UpgradeCheckInput<'_>,
     event: UpgradeEvent<'_>,
 ) -> Result<UpgradeReport> {
-    let mut engine = UpgradeEngine::begin(space, input, event, Default::default())?;
+    drive(UpgradeEngine::begin(
+        space,
+        input,
+        event,
+        Default::default(),
+    )?)
+}
+
+fn drive(mut engine: UpgradeEngine<'_, '_>) -> Result<UpgradeReport> {
     while !engine.ready() {
         engine.wait_for_batch()?;
         engine.turn()?;
@@ -1497,6 +1505,52 @@ fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
     );
     assert_instances(&space, a.hash());
     assert!(space.history().is_empty());
+}
+
+/// STORE-83 bounds the commits of a migration and the one that publishes it.
+#[test]
+fn an_upgrade_with_a_commit_that_is_too_large_keeps_the_old_plan() {
+    let a = plan();
+    let b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let (old, new) = (lock(&[]), lock(&[POLICY]));
+    for (file, table) in [
+        ("live", "plans"),
+        ("live.upgrade-0000000000000002/rows", "change_index"),
+    ] {
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&a, 3);
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let engine = UpgradeEngine::begin(
+            &mut space,
+            check(&a, &b, &old, &new),
+            event(2),
+            Default::default(),
+        )
+        .unwrap();
+        let size = i64::from(binding::COMMIT_PAGES) * 4096;
+        rusqlite::Connection::open(fixture.0.join(file))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE padding(data BLOB);
+                 CREATE TRIGGER large AFTER INSERT ON {table} BEGIN
+                     INSERT INTO padding VALUES(zeroblob({size}));
+                 END;"
+            ))
+            .unwrap();
+        let refused = drive(engine);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Store(binding::Error::WalBudgetExceeded))
+            ),
+            "{table}"
+        );
+        assert_eq!(space.hash(), a.hash());
+        assert_instances(&space, a.hash());
+        assert!(space.history().is_empty());
+        assert!(!fixture.0.join("live.upgrade-0000000000000002").exists());
+    }
 }
 
 #[test]

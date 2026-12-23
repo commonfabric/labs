@@ -1654,14 +1654,9 @@ impl SpaceInstance {
                 compiled.files,
                 Some(receipt),
             )?;
-            let report = sequencer.save_source_with_provenance(
-                install.with_signer(signer),
-                None,
-                provenance,
-            )?;
-            if report.accepted == 0 {
-                return Err(Error::WalBudgetExceeded.into());
-            }
+            sequencer
+                .save_source_with_provenance(install.with_signer(signer), None, provenance)?
+                .require_accepted()?;
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
