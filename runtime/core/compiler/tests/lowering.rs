@@ -490,13 +490,6 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
     out
 }
 
-fn refused_with(request: &CompileRequest, message: &str, case: &str) {
-    let CompileResponse::Rejected(errors) = parity(request) else {
-        panic!("accepted {case}")
-    };
-    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
-}
-
 #[test]
 fn bytes_and_their_converters_say_how_to_use_them() {
     let direct = "call encode or decode on the new object directly";
