@@ -201,10 +201,12 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
-  accepts for each kind. The bound is 30 days where the configuration states
-  none. A statement is tested against the time of the event or the read it is
-  used for ([SERVER-16](11-server-host.md#sessions)), not against the time
-  the session opened.
+  accepts for each kind. For an `acts-for` delegation the bound is 30 days
+  where the configuration states none. The default for the other kinds is
+  [not ruled](#open-questions). A statement is tested against the time of the
+  event or the read it is used for
+  ([SERVER-16](11-server-host.md#sessions)), not against the time the session
+  opened.
 - **IDENT-30.** Every delegation except a control statement names one
   server, by the identity its deployment signs with
   ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
@@ -823,3 +825,6 @@ them: the owner has ruled on it (D37), and it is a row of
   the length of one request is a rule of
   [Effects and agents](10-effects-and-agents.md#open-questions) and of the
   specification.
+- **The lifetime a server accepts** for a `represents` or a `reads-for`
+  delegation is configuration, and its default is not ruled (Q18). The
+  default for an `acts-for` delegation is 30 days (IDENT-8).
