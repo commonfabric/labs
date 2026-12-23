@@ -340,14 +340,23 @@ pub(super) fn open<'a>(
             )
             .map_err(debug)?,
             Setup::Standalone(space) => {
+                let derived = source.names[&ScopeName::Export]
+                    .iter()
+                    .filter_map(|(path, &id)| path.starts_with("member:").then_some(InputId(id)))
+                    .collect();
                 let view = space
-                    .instantiate_event(
-                        founder.session,
-                        lineage,
-                        &bindings,
-                        false,
-                        START,
-                        Some((&event, position)),
+                    .instantiate_resolved(
+                        space::Creation {
+                            session: founder.session,
+                            lineage,
+                            bindings: &bindings,
+                            is_root: false,
+                            now_ms: START,
+                            operation: Some((&event, position)),
+                        },
+                        &derived,
+                        None,
+                        |_, _| Ok(None),
                     )
                     .map_err(|e| format!("instantiate: {e:?}"))?;
                 for (&id, binding) in &bindings {

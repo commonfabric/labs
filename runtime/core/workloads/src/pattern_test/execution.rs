@@ -459,6 +459,41 @@ impl Runner<'_> {
             for ((provider, interface), label) in edges {
                 self.project_instance(actor, index, &mut snap, provider, interface, label)?;
             }
+            let instance = &self.instances[index];
+            let reader = instance.declaration(instance.source.plans.len() - 1)?;
+            let prefix = format!("input:{}.", reader.name);
+            for (path, &number) in &reader.lock.exports.active {
+                let input = InputId(number);
+                let Some(name) = path.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some(slot) = reader.plan.inputs.get(&input) else {
+                    continue;
+                };
+                // Only required references have generated member parameters.
+                // Guarded optional reads use the handle in the row directly.
+                let TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } = reader.plan.types[slot.ty.0 as usize]
+                else {
+                    continue;
+                };
+                let Some((key, field)) = snap.world.inputs.get(&input) else {
+                    continue;
+                };
+                if let Some(value) = snap
+                    .world
+                    .rows
+                    .get(key)
+                    .and_then(|row| row.fields.get(field))
+                    && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
+                        *value.value
+                {
+                    reader
+                        .input_arguments(name, id, interface, &mut snap.world)
+                        .map_err(debug)?;
+                }
+            }
         }
         Ok(snap)
     }

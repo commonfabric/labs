@@ -256,8 +256,7 @@ fn visit(
         if let Some((_, restore)) = branch
             && !restore(child.id, input, &mut binding)?
         {
-            fits = false;
-            return Ok(false);
+            return Ok(true);
         }
         let Some(edge) = retained(moving, child, input, binding, row.get(6)?) else {
             return Ok(true);
@@ -331,7 +330,11 @@ impl Writer<'_> {
                     let Some(slot) = plan.inputs.get(&edge.input) else {
                         return Ok(false);
                     };
-                    target.interface = match plan.types.get(slot.ty.0 as usize) {
+                    let ty = match plan.types.get(slot.ty.0 as usize) {
+                        Some(TypeDef::Optional { value }) => *value,
+                        _ => slot.ty,
+                    };
+                    target.interface = match plan.types.get(ty.0 as usize) {
                         Some(TypeDef::Reference {
                             kind: RefKind::Instance { interface },
                         }) => interface.0,
