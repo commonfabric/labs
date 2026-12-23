@@ -196,21 +196,23 @@ impl Desk {
                 assert_eq!(unavailable, person != 3, "{person}: {reply:?}");
             }
         }
-        let mut stranger = self.tab(3).await;
-        for request in [page, describe] as [&dyn Fn([u8; 32]) -> Vec<u8>; 2] {
-            let withheld = exchange(&mut stranger, request(instance)).await;
-            let missing = exchange(&mut stranger, request([9; 32])).await;
-            assert_eq!(withheld, missing);
+        for request in [&page, &describe] as [&dyn Fn([u8; 32]) -> Vec<u8>; 2] {
+            let mut replies = Vec::new();
+            for asked in [instance, [9; 32]] {
+                let mut stranger = self.tab(3).await;
+                let reply = exchange(&mut stranger, request(asked)).await;
+                replies.push(format!("{:?}", ServerMessage::decode(&reply)));
+            }
+            assert_eq!(replies[0], replies[1]);
         }
     }
 
     /// Makes a branch that starts at the last batch.
     async fn branch(&mut self) -> u64 {
         let path = sharded_path(&self.dir.path().join("directory/data"), self.space.0);
-        let head = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))
-            .unwrap()
-            .head();
-        let at = one(head.batch.to_le_bytes());
+        let path = path.join("space.sqlite");
+        let read = commonfabric_core_store::binding::ParkedRead::open(path).unwrap();
+        let at = one(read.head().batch.to_le_bytes());
         let n = self.next();
         let fork = event(self.space, n, SpaceVerbId::Branch, at, None);
         let frame = invoke(&mut self.owner, fork).await;
@@ -406,9 +408,10 @@ async fn a_page_that_shows_a_refused_instance_keeps_its_own_state() {
     assert_value(&first, text("gone"));
     let n = desk.next();
     let copy = unit_event(&mut desk.owner, page, "copy", n).await;
+    // The handler gets the answer for an instance that was removed.
     let outcome = desk.outcome(&copy).await;
     assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
         "{outcome:?}"
     );
     let kept = rows(&mut desk.owner, page, copied, None).await;
@@ -475,6 +478,10 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let source = PAGE
         .replace("type PerSession}", "type PerSession,type Wish}")
         .replace("draft:", "alias?:Wish<string,\"space\",\"alias\">; draft:")
+        .replace(
+            "handler<void,State>",
+            "handler<void,{items:Default<{title:string}[],[]>}>",
+        )
         .replace("NAME", "neighbor f {s.alias}");
     let neighbor = desk.install(&source).await;
     let parent = desk.install(&PARENT.replace("NAME", "parent f")).await;
@@ -493,7 +500,11 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     // Nothing can show what a new version would change.
     let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
     assert_unavailable(&saved);
-    let saved = replace(&mut desk, &parent, &PARENT.replace("NAME", "new parent f")).await;
+    // The compiler needs a part that it can read, so the part changes as well.
+    let source = PARENT
+        .replace("NAME", "new parent f")
+        .replace("<b>{s.total}</b>", "<i>{s.total}</i>");
+    let saved = replace(&mut desk, &parent, &source).await;
     assert_unavailable(&saved);
     desk.works(&neighbor, 1).await;
 
@@ -546,7 +557,8 @@ async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch(
         desk.works(app, 0).await;
         assert_shown_unavailable(&desk.on_branch(app, branch).await);
     }
-    let saved = replace_on(&mut desk, &app, &source, Some(branch)).await;
+    let another = source.replace("corrected", "corrected again");
+    let saved = replace_on(&mut desk, &app, &another, Some(branch)).await;
     assert_unavailable(&saved);
     let remove = event(
         desk.space,
@@ -563,10 +575,10 @@ async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch(
         None,
     );
     for request in [
-        remove.encode_scoped(Some(branch)).unwrap(),
-        merge.encode_scoped(None).unwrap(),
+        ClientMessage::Event(remove).encode_scoped(Some(branch)),
+        ClientMessage::Event(merge).encode_scoped(None),
     ] {
-        let reply = exchange(&mut desk.owner, request).await;
+        let reply = exchange(&mut desk.owner, request.unwrap()).await;
         let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
         assert!(
             matches!(
@@ -636,6 +648,8 @@ async fn an_event_to_a_refused_plan_is_rejected_and_can_be_sent_again() {
     REFUSED.lock().unwrap().remove(&root.plan);
     desk = desk.repaired(refused.plan).await;
     for (app, (_, _, waiting)) in [&root, &refused].into_iter().zip(&events) {
+        // A session names the verbs of an instance only after it has seen it.
+        rows(&mut desk.owner, app.address, app.count, None).await;
         let outcome = desk.outcome(waiting).await;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         desk.works(app, 2).await;

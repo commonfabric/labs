@@ -14,6 +14,7 @@ use commonfabric_core_ir::{
     plan::{InputId, LineageId},
 };
 use commonfabric_core_store::{
+    binding::Error,
     instances::{Binding, Labeled, Source},
     log::{EventOutcome, LoggedArgument},
     schema::Value,
@@ -24,6 +25,14 @@ use std::collections::BTreeMap;
 type Result<T> = std::result::Result<T, AdminError>;
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
+}
+
+/// Keeps a failed read of the store apart from a refusal.
+fn unread(error: Box<dyn std::error::Error + Send + Sync>) -> AdminError {
+    AdminError::Store(match error.downcast() {
+        Ok(error) => *error,
+        Err(_) => Error::Format("Cannot read a plan"),
+    })
 }
 
 fn bytes(v: &Value) -> Result<&[u8]> {
@@ -293,7 +302,10 @@ impl Live {
                 let executable = executable.ok_or(ReasonClass::NotFound)?;
                 let store = self.core.store();
                 let plans = &self.application.plans;
-                if plans.plan(store, hash, &executable)?.is_none()
+                if plans
+                    .plan(store, hash, &executable)
+                    .map_err(unread)?
+                    .is_none()
                     && plans.refusal(hash).is_some()
                     && self
                         .core

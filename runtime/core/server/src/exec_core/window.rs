@@ -22,8 +22,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, RuleTrigger, ViewId,
-    ViewInput,
+    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use std::{
@@ -388,7 +387,7 @@ impl Window {
 /// A checked image before recipient-specific diffing, ID allocation and redaction.
 #[derive(Clone)]
 pub(crate) struct Rendered {
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,
@@ -499,21 +498,22 @@ pub(crate) enum DeliveryKind {
 }
 
 fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
-    commonfabric_core_exec::outbox::native::input(plan, rule).is_some_and(|input| {
-        plan.views
-            .get(&view)
-            .is_some_and(|slot| slot.inputs.contains(&ViewInput::Binding { input }))
-    })
+    plan.reply(rule).is_some()
+        && plan.views.get(&view).is_some_and(|slot| {
+            slot.inputs.contains(&ViewInput::Relation {
+                relation: RelationId(rule.0),
+            })
+        })
 }
 
 pub(super) fn response_relations(
     plan: &ExecutablePlan,
     view: ViewId,
 ) -> impl Iterator<Item = RelationId> {
-    plan.rules.iter().filter_map(move |(&id, rule)| {
-        (matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id))
-            .then_some(RelationId(id.0))
-    })
+    plan.rules
+        .keys()
+        .filter(move |&&id| reads_response(plan, view, id))
+        .map(|id| RelationId(id.0))
 }
 
 pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
@@ -525,9 +525,13 @@ pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
 pub(crate) fn retain_requests(
     plan: &ExecutablePlan,
     visited: impl Iterator<Item = ViewId> + Clone,
-    missing: &mut Vec<RuleId>,
+    missing: &mut Vec<crate::directory::application::Missing>,
 ) {
-    missing.retain(|&id| visited.clone().any(|view| reads_response(plan, view, id)));
+    missing.retain(|asked| {
+        visited
+            .clone()
+            .any(|view| reads_response(plan, view, asked.rule))
+    });
 }
 
 impl DeliveryKind {

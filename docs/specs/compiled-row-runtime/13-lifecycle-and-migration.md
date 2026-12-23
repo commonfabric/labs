@@ -60,7 +60,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
-| A field's type or meaning changes; a relation is split or merged | A migration function | The affected rows, in logged batches |
+| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
@@ -285,7 +285,9 @@ source with the plan.
   for each time the space is opened. A session that opens, describes or
   invokes an unavailable instance that it may see gets the reason
   `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
-  for an instance that does not exist.
+  for an instance that does not exist. To another instance that reads its
+  exports, it is as if it were removed: a view shows its fallback, and an
+  event that needs such an export is refused.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan

@@ -317,14 +317,16 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
     else {
         panic!()
     };
-    assert_eq!(r.read_row(&store, &ids, &query, &options), Some(row));
+    let runs = |plan| plan == root.plan;
+    assert_eq!(r.read_row(&store, |_| false, &ids, &query, &options), None);
+    assert_eq!(r.read_row(&store, runs, &ids, &query, &options), Some(row));
     assert_eq!(
-        r.read_row(&store, &ids, &query, &once(Some(vec![99]))),
+        r.read_row(&store, runs, &ids, &query, &once(Some(vec![99]))),
         None
     );
     for parameter in [reference(1), reference(2), b"items".to_vec()] {
         query.parameters = parameter;
-        assert_eq!(r.read_row(&store, &ids, &query, &options), None);
+        assert_eq!(r.read_row(&store, runs, &ids, &query, &options), None);
     }
     assert!(
         r.row(&store, &ids, *root.id.as_bytes(), row_id(0))

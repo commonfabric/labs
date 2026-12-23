@@ -1802,7 +1802,8 @@ fn branch_installation(
     let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
-    let (plan, hash) = commonfabric_core_ir::plan::decode_hashed_executable(&code.value)?;
+    let (plan, hash) = commonfabric_core_ir::plan::decode_hashed_executable(&code.value)
+        .map_err(|error| Error::Plan(error.rule))?;
     if hash.0 != event.plan_hash {
         return Err(INVALID);
     }

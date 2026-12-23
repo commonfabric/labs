@@ -680,6 +680,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),

@@ -2506,6 +2506,44 @@ async fn check_role_link(source: &str, mounted: bool) {
 }
 
 #[tokio::test]
+async fn a_view_that_makes_a_request_can_be_read_on_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {generateText, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+type State = {title:Default<string,"orchid">};
+export const Page = pattern((s: PatternState<State>) => {
+    const answer = generateText({prompt:s.title});
+    return {[UI]:<p>{s.title}: {answer.error ?? "waiting"}</p>};
+});
+"#;
+    let modules = [("main.tsx", source)];
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default()).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let position = subscribe(&mut owner, target, 9).await.positions.space;
+    let position = one(position.to_le_bytes());
+    let fork = event(target, 5, SpaceVerbId::Branch, position, None);
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    for scope in [None, Some(branch)] {
+        let mut reader = server.connect(1).await;
+        let rows = rows(&mut reader, app, view, scope).await;
+        // No payer is configured for the model.
+        assert_value(&rows, Value::Text("MissingPayer".into()));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

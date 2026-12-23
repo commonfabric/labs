@@ -1017,8 +1017,9 @@ impl Demand {
                 roles: &roles,
             };
             let ids = peer.ids.lock().ok()?;
-            let plans = &live.application.plans;
-            let direct = resolver.read_row(live.core.store(), plans, &ids, m, options);
+            let store = live.core.store();
+            let runs = |plan| live.application.plans.imports(store, plan).is_ok();
+            let direct = resolver.read_row(store, runs, &ids, m, options);
             match direct {
                 Some(row) => Some(row),
                 None => {
@@ -1027,7 +1028,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(live.core.store(), plans, &ids, m, options)?;
+                    let row = resolver.read_row(store, runs, &ids, m, options)?;
                     if !peer.verified.admits_read_label(&row.existence)
                         || row
                             .fields

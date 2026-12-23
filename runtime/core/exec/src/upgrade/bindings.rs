@@ -696,6 +696,7 @@ fn minimum_fits(
         bound,
         verbs: Default::default(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     let retain_columns =
@@ -720,12 +721,13 @@ fn minimum_fits(
                         return false;
                     }
                     columns.insert(key);
+                    contract.read.insert((view, key));
                 }
             }
             true
         };
     for field in minimum.outputs.values() {
-        if let Some(shape) = reader.array_result(field, provider) {
+        if let Some(shape) = reader.field_result(field, provider) {
             let optional = field.ty.optional
                 || matches!(
                     reader.types[field.ty.ty.0 as usize],
@@ -745,11 +747,15 @@ fn minimum_fits(
             }
             continue;
         }
+        let copies = reader.copies_field(field, provider);
         for (&view, output) in &bound.interface.outputs {
             if output.name.accepts(&field.name) {
                 for (&column, f) in &output.fields {
                     if f.name.accepts(&field.name) {
                         contract.views.entry(view).or_default().insert(column);
+                        if copies {
+                            contract.read.insert((view, column));
+                        }
                     }
                 }
             }
@@ -852,6 +858,7 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
         bound: old,
         verbs: a.exported_verb.into_iter().collect(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     contract.accepts(new)

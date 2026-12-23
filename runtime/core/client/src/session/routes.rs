@@ -159,7 +159,7 @@ impl Inbox {
             if self.routes.state.lock().unwrap().closed {
                 crate::ClientError::Unreachable("Session ended".into())
             } else {
-                crate::ClientError::Protocol("Subscription queue overflow".into())
+                crate::ClientError::SubscriptionOverflow
             }
         })?
     }

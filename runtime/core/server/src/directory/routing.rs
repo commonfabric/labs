@@ -3574,6 +3574,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3583,7 +3585,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;
@@ -13772,11 +13775,22 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
+            Self::install_in(3, directory, peer, code, edit).await
+        }
+
+        /// Installs the plan in the space of the key that `seed` makes.
+        async fn install_in(
+            seed: u8,
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            code: &str,
+            edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
+        ) -> HostResult<Self> {
             use commonfabric_core_compiler::{
                 CompileRequest, CompileResponse, LockMode, compile_in_process,
             };
             use commonfabric_core_ir::plan;
-            let (id, _) = create_space(directory, peer)?;
+            let (id, _) = create_seeded(directory, peer, seed)?;
             let request = CompileRequest {
                 entry: "main.tsx".into(),
                 modules: [("main.tsx".into(), code.into())].into(),
@@ -14270,7 +14284,11 @@ export const Marks=pattern((s:PatternState<State>)=>{
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let dir = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let policy = super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
 import {pattern,handler,once,type PatternState,type PerSpace,type Default} from "@commonfabric/pattern-language";
@@ -14296,7 +14314,7 @@ import {pattern,handler,type PatternState,type PerSpace,type Default} from "@com
 interface State {count:PerSpace<Default<number,0>>}
 const add=handler<void,State>((_,s)=>{s.count=s.count+1;});
 export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}));"#;
-        let source = RuleSpace::install(&directory, &first, code, |_| ()).await?;
+        let source = RuleSpace::install_in(5, &directory, &first, code, |_| ()).await?;
         let path = super::super::sharded_path(&dir.path().join("data"), source.id);
         let path = path.join("space.sqlite");
         let writer = RuleWriter::new(first.session.principal, None);
