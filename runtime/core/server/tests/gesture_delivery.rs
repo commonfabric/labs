@@ -2641,26 +2641,23 @@ async fn a_rule_stores_a_failure_and_drops_the_answer_of_an_edited_row() {
     assert_eq!(topics, ["<edited>", "<fine>", "<one more>", &error]);
 }
 
-#[tokio::test]
-async fn an_element_in_a_list_shows_the_answer_its_parent_requested() {
-    let source = r#"
-import {generateText,handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
-interface State { texts: Default<{text: string}[], []> }
-const fill = handler<void, State>((_, s) => {
-  for (const text of ["first", "second"]) s.texts.push({text});
-});
-const Card = pattern((s: PatternState<{topic: string}>) => ({[UI]: <p>{s.topic}</p>}));
-export default pattern((s: PatternState<State>) => ({
-  [UI]: <div>
-    <button onClick={fill(s)}>Fill</button>
-    {s.texts.map((row) => {
-      const answer = generateText({prompt: row.text});
-      return <Card topic={answer.result ?? answer.error ?? "pending"} />;
-    })}
-  </div>
-}));
-"#;
-    let compiled = compile(source);
+/// Installs a pattern whose `Card` elements show the answers that `view` asks
+/// for, adds two rows, and waits for each of `answers`.
+async fn elements_show_answers(view: &str, answers: &'static [&'static str]) {
+    let source = format!(
+        r#"
+import {{generateText,handler,pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface State {{ texts: Default<{{text: string}}[], []> }}
+const fill = handler<void, State>((_, s) => {{
+  for (const text of ["first", "second"]) s.texts.push({{text}});
+}});
+const Card = pattern((s: PatternState<{{topic: string}}>) => ({{[UI]: <p>{{s.topic}}</p>}}));
+export default pattern((s: PatternState<State>) => ({{
+  [UI]: <div><button onClick={{fill(s)}}>Fill</button>{view}</div>
+}}));
+"#
+    );
+    let compiled = compile(&source);
     let dir = Harness::seed(&compiled, &[1]);
     let DemandServer {
         ready,
@@ -2673,12 +2670,30 @@ export default pattern((s: PatternState<State>) => ({
     let server = (ready.address, ready.stop, task);
     let mut app = Harness::open(dir, compiled, &[1], server).await;
     app.fire(0, click("Fill")).await;
-    let shows = |text: &'static str| move |view: &View| view.all("p").any(|p| p.text == text);
-    app.wait(0, shows("<first>")).await;
-    app.wait(0, shows("<second>")).await;
+    for answer in answers {
+        app.wait(0, |view| view.all("p").any(|p| p.text == *answer))
+            .await;
+    }
     app.shutdown().await;
     service.abort();
-    assert_eq!(prompts.lock().unwrap().len(), 2);
+    assert_eq!(prompts.lock().unwrap().len(), answers.len());
+}
+
+#[tokio::test]
+async fn an_element_shows_the_answer_that_its_parent_requested() {
+    let view = r#"<Card topic={
+      generateText({prompt: s.texts.length > 0 ? "count" : ""}).result ?? "pending"
+    } />"#;
+    elements_show_answers(view, &["<count>"]).await;
+}
+
+#[tokio::test]
+async fn an_element_in_a_list_shows_the_answer_its_parent_requested() {
+    let view = r#"{s.texts.map((row) => {
+      const answer = generateText({prompt: row.text});
+      return <Card topic={answer.result ?? answer.error ?? "pending"} />;
+    })}"#;
+    elements_show_answers(view, &["<first>", "<second>"]).await;
 }
 
 #[tokio::test]
