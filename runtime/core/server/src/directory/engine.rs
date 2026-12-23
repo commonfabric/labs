@@ -464,7 +464,10 @@ impl LinkReads {
                 }
             },
         };
-        turn.slot.wake(directory, space).ok()?;
+        if turn.slot.wake(directory, space).is_err() {
+            self.remote.closed.insert(space);
+            return None;
+        }
         if let Some(head) = directory.heads.get(space)
             && let Some(prior) = self.observed.insert(space, head.clone())
             && !Arc::ptr_eq(&head, &prior)

@@ -535,9 +535,8 @@ impl<'a> Lower<'a, '_> {
                 });
             }
             let syncing = name == "isSyncing";
-            if syncing
-                || name == "isUnavailable"
-                    && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
+            if (syncing || name == "isUnavailable")
+                && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
             {
                 let source = match args[0].get_inner_expression() {
                     Expression::Identifier(id) => self

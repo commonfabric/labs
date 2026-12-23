@@ -546,6 +546,66 @@ async function installSystemRoot(
 }
 
 /**
+ * Adds a profile space to a persona's Home. Either space can still be moving
+ * or waking when it is asked for, so each request waits for its answer to
+ * settle.
+ */
+export async function registerProfile(
+  driver: Pick<RowDriver, "describe" | "event" | "invoke" | "resolve">,
+  homeAddress: string,
+  profileAddress: string,
+) {
+  const resolvedProfile = await resolveSettled(driver, profileAddress);
+  const resolvedHome = await resolveSettled(driver, homeAddress);
+  if (
+    resolvedProfile.kind !== "found" ||
+    resolvedProfile.target.kind !== "instance" ||
+    resolvedHome.kind !== "found" ||
+    resolvedHome.target.kind !== "instance"
+  ) {
+    throw new Error("Could not resolve persona profile or Home root");
+  }
+  const homeApi = await driver.describe(resolvedHome.entity);
+  const addProfile = homeApi.exports.find((e) =>
+    e.kind === "verb" && e.name === "addProfile"
+  );
+  if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
+    throw new Error("Home does not expose addProfile");
+  }
+  const targetField = addProfile.event.fields.find((f) =>
+    f.name === "target" && f.type.kind === "instance"
+  );
+  const rootField = addProfile.event.fields.find((f) => f.name === "root");
+  if (!targetField || !rootField) {
+    throw new Error("Home addProfile is missing required fields");
+  }
+  const w = new FrameWriter("payload");
+  w.u32(2);
+  w.u32(rootField.id);
+  w.u8(4);
+  w.text(profileAddress);
+  w.u32(targetField.id);
+  w.u8(29);
+  w.bytes(Uint8Array.fromHex(resolvedProfile.space));
+  w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
+  const added = await invokeSettled(
+    driver,
+    driver.event(
+      addProfile.id,
+      w.finish(),
+      crypto.getRandomValues(new Uint8Array(16)).toHex(),
+      {
+        instance: addProfile.origin?.instance ?? resolvedHome.entity,
+        planHash: addProfile.origin?.planHash ?? homeApi.planHash,
+      },
+    ),
+  );
+  if (added.kind !== "committed") {
+    throw new Error("Registering persona profile in Home failed");
+  }
+}
+
+/**
  * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
  * sets up its Home and default-public Profile space, issues an `IDENT-24`
  * `reads-for` delegation from the person's root key, and discards the persona key.
@@ -667,60 +727,11 @@ export async function mintPersona(
         profileConn.socket.close();
       }
       profileAddress = `cf://${deployment.base.host}/${profileDid}/~root`;
-      const resolvedProfile = await resolveSettled(
-        homeConn.driver,
-        profileAddress,
-      );
-      const resolvedHome = await resolveSettled(
+      await registerProfile(
         homeConn.driver,
         `cf://${deployment.base.host}/${principal}/~root`,
+        profileAddress,
       );
-      if (
-        resolvedProfile.kind !== "found" ||
-        resolvedProfile.target.kind !== "instance" ||
-        resolvedHome.kind !== "found" ||
-        resolvedHome.target.kind !== "instance"
-      ) {
-        throw new Error("Could not resolve persona profile or Home root");
-      }
-      const homeApi = await homeConn.driver.describe(resolvedHome.entity);
-      const addProfile = homeApi.exports.find((e) =>
-        e.kind === "verb" && e.name === "addProfile"
-      );
-      if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
-        throw new Error("Home does not expose addProfile");
-      }
-      const targetField = addProfile.event.fields.find((f) =>
-        f.name === "target" && f.type.kind === "instance"
-      );
-      const rootField = addProfile.event.fields.find((f) => f.name === "root");
-      if (!targetField || !rootField) {
-        throw new Error("Home addProfile is missing required fields");
-      }
-      const w = new FrameWriter("payload");
-      w.u32(2);
-      w.u32(rootField.id);
-      w.u8(4);
-      w.text(profileAddress);
-      w.u32(targetField.id);
-      w.u8(29);
-      w.bytes(Uint8Array.fromHex(resolvedProfile.space));
-      w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
-      const added = await invokeSettled(
-        homeConn.driver,
-        homeConn.driver.event(
-          addProfile.id,
-          w.finish(),
-          crypto.getRandomValues(new Uint8Array(16)).toHex(),
-          {
-            instance: addProfile.origin?.instance ?? resolvedHome.entity,
-            planHash: addProfile.origin?.planHash ?? homeApi.planHash,
-          },
-        ),
-      );
-      if (added.kind !== "committed") {
-        throw new Error("Registering persona profile in Home failed");
-      }
     } finally {
       homeConn.socket.close();
     }

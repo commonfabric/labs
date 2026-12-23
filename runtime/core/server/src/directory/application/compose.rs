@@ -613,7 +613,10 @@ impl Live {
                 }
             },
         };
-        turn.slot.wake(&directory, space).ok()?;
+        if turn.slot.wake(&directory, space).is_err() {
+            worker.remote.borrow_mut().closed.insert(space);
+            return None;
+        }
         Some((turn, reserved))
     }
 

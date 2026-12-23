@@ -4,6 +4,7 @@ import { FakeTime } from "@std/testing/time";
 import type { EventMessage, EventOutcome } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { DirectoryBusy } from "../src/row/device-identity.ts";
 import { invokeSettled, resolveSettled } from "../src/row/settle.ts";
 
 const clientEventId = "01".repeat(32);
@@ -154,6 +155,34 @@ describe("settle", () => {
         { at: 0, request: address },
         { at: 30, request: address },
       ]);
+    });
+
+    it("asks again while the server is too busy, then reports that", async () => {
+      using time = new FakeTime();
+      const busy = new DirectoryBusy();
+      let requests = 0;
+      const resolve = () =>
+        ++requests < 3 ? Promise.reject(busy) : Promise.resolve(missing);
+      const target = resolveSettled({ resolve }, address);
+      expect(await elapse(time, target)).toBe(missing);
+      expect(requests).toBe(3);
+
+      const refuse = () => Promise.reject(busy);
+      const failed = resolveSettled({ resolve: refuse }, address, 1_000)
+        .catch((error) => error);
+      expect(await elapse(time, failed)).toBe(busy);
+    });
+
+    it("passes on any other failure after one attempt", async () => {
+      let requests = 0;
+      const resolve = () => {
+        requests++;
+        return Promise.reject(new Error("Request refused"));
+      };
+      await expect(resolveSettled({ resolve }, address)).rejects.toThrow(
+        "Request refused",
+      );
+      expect(requests).toBe(1);
     });
 
     it("returns a missing address after one attempt", async () => {

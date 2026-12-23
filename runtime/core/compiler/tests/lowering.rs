@@ -4039,7 +4039,7 @@ export default pattern((s:PatternState<{xs:Entry[]; one:InstanceRef<{name:string
 fn system_wished_list_guards_its_own_query() {
     use commonfabric_core_ir::plan::Operator;
     let source = r#"
-import {pattern,UI,isReady,isUnavailable,isRefused,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,UI,isReady,isUnavailable,isRefused,isSyncing,type PatternState,type Wish} from "@commonfabric/pattern-language";
 interface Piece { name:string }
 interface Input { xs:Wish<Piece[],"home","favorites"> }
 export default pattern((s:PatternState<Input>)=>({[UI]:<div>
@@ -4059,7 +4059,7 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
         ),
         "PLAN-61",
     );
-    for guard in ["isUnavailable", "isRefused"] {
+    for guard in ["isUnavailable", "isRefused", "isSyncing"] {
         let (_, plan) = accepted(&request(
             &source.replace("isUnavailable(s.xs)", &format!("{guard}(s.xs)")),
         ));

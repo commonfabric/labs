@@ -208,10 +208,11 @@ pub enum RemoteLookup {
     Ready(Arc<ExportImage>),
     /// No image is held and a fetch could supply one.
     Pending,
-    /// The space's host refused the viewer. It gives no reason, so an absent
-    /// instance and a forbidden one look alike.
+    /// The space's host refused the viewer, or no server is known to hold the
+    /// space. It gives no reason, so an absent instance, a forbidden one and a
+    /// space that never existed look alike.
     Refused,
-    /// The space's host cannot be reached.
+    /// A server is known to hold the space, and it cannot be reached.
     Unavailable,
 }
 
@@ -345,6 +346,9 @@ pub(super) struct Pass {
     cuts: BTreeMap<SpaceId, (ImageKey, Cut)>,
     /// The instances that a later image can still show.
     awaited: BTreeSet<(SpaceId, Id)>,
+    /// The spaces that this server holds and could not open. One that never
+    /// existed or was deleted opens without an error.
+    pub closed: BTreeSet<SpaceId>,
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
@@ -398,7 +402,8 @@ impl Pass {
         busy: &BTreeSet<SpaceId>,
     ) -> UnavailableReason {
         let awaited = self.awaited.contains(&(target.space, target.instance));
-        if awaited || busy.contains(&target.space) && !directory.unlocated(target.space) {
+        let closed = self.closed.contains(&target.space);
+        if awaited || closed || busy.contains(&target.space) && !directory.unlocated(target.space) {
             UnavailableReason::Syncing
         } else {
             UnavailableReason::Refused
@@ -506,6 +511,7 @@ impl Pass {
         self.reads.extend(other.reads);
         self.cuts.extend(other.cuts);
         self.awaited.extend(other.awaited);
+        self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
     }

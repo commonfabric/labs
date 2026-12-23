@@ -1007,7 +1007,7 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
 }
 
 #[tokio::test]
-async fn a_view_tells_a_moving_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
+async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;
     let mut client = host.connect();
     let add = host.remote("addProfile", 1);
@@ -1019,6 +1019,16 @@ async fn a_view_tells_a_moving_space_from_one_that_nothing_shows_to_exist() -> H
     let space = did(&ELSEWHERE);
     host.gate.open(&space, 1);
     host.gate.seal(&space);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+
+    // This server serves the space now, but has never had it.
+    host.gate.open(&space, 2);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
+    let mut turn = host.directory.shared.turn(ELSEWHERE).await?;
+    turn.slot.fence(&crate::directory::fence::damage());
+    drop(turn);
     let mut viewer = host.connect();
     assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
     Ok(())

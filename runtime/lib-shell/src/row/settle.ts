@@ -2,7 +2,7 @@
 
 import type { EventMessage, EventOutcome } from "@commonfabric/client/protocol";
 
-import type { RowDriver } from "./device-identity.ts";
+import { DirectoryBusy, type RowDriver } from "./device-identity.ts";
 
 /**
  * How long a request is repeated. A server already waits up to five seconds
@@ -62,15 +62,30 @@ export function invokeSettled(
   );
 }
 
-/** Resolves an address, waiting while its space is moving or waking. */
-export function resolveSettled(
+/**
+ * Resolves an address, waiting while its space is moving or waking and while
+ * the server is too busy to look it up. Throws if the server is still too busy
+ * once the budget is spent.
+ */
+export async function resolveSettled(
   driver: Pick<RowDriver, "resolve">,
   address: string,
   budgetMs = BUDGET_MS,
 ): ReturnType<RowDriver["resolve"]> {
-  return settled(
-    () => driver.resolve(address),
-    (target) => target.kind === "unavailable" ? target.retryAfterMs : undefined,
+  const target = await settled(
+    () =>
+      driver.resolve(address).catch((error: unknown) => {
+        if (error instanceof DirectoryBusy) return error;
+        throw error;
+      }),
+    (target) =>
+      target instanceof DirectoryBusy
+        ? 0
+        : target.kind === "unavailable"
+        ? target.retryAfterMs
+        : undefined,
     budgetMs,
   );
+  if (target instanceof DirectoryBusy) throw target;
+  return target;
 }
