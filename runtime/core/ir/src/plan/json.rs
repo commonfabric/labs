@@ -784,6 +784,7 @@ fn simple(name: &Text) -> bool {
 fn kind(data: &Data) -> &'static str {
     match data {
         Data::Null => "null",
+        Data::Bytes(_) => "bytes",
         Data::Array(_) => "array",
         Data::Record(_) => "object",
         Data::Scalar(ScalarValue::Bool(_)) => "boolean",

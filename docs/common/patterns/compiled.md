@@ -366,6 +366,60 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Convert bytes and text
+
+Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
+convert that to text if it holds text.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { note: Default<string, "">; size: Default<number, 0> };
+
+const receive = handler<{ body: string }, State>(({ body }, state) => {
+  const bytes = Uint8Array.fromBase64(body, { alphabet: "base64url" });
+  state.note = new TextDecoder().decode(bytes);
+  state.size = bytes.length;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  note: state.note,
+  size: state.size,
+  receive: receive(state),
+}));
+```
+
+`Uint8Array.fromHex`, `bytes.toBase64()`, `bytes.toHex()` and
+`new TextEncoder().encode(text)` are the other conversions. Write the options in
+the call, as constants. `TextDecoder` reads UTF-8 only.
+
+`sha256(bytes)` gives the SHA-256 hash of a `Uint8Array` as another
+`Uint8Array`. Import it from `@commonfabric/pattern-language`. For the hash of a
+text as hexadecimal, write `sha256(new TextEncoder().encode(text)).toHex()`.
+
+Text that is not base64 or not hexadecimal refuses the event, as text that is
+not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
+and refuses the event instead with `{ fatal: true }`.
+
+One text holds at most 1,048,576 UTF-16 code units, which its `length` counts.
+That is 786,432 bytes as base64 and 524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
+the field receives all of its bytes. For a file that a person picks, use
+`BlobRef`.
+
+A handler can decode the longest text that an event carries. It can do less with
+the bytes afterwards: reading them as text and storing that text, as above, fits
+for roughly 400,000 characters of base64, and `sha256` for roughly 490,000
+bytes. For more, send several events.
+
+To compare two `Uint8Array` values or put one into `JSON.stringify`, convert
+them with `toHex()` or `toBase64()` first.
+
 ## Convert HTML to Markdown
 
 A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its

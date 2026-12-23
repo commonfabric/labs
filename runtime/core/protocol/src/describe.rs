@@ -36,6 +36,9 @@ pub struct Described {
     pub request_id: u32,
     pub lineage: LineageId,
     pub plan_hash: PlanHash,
+    /// The server supplies this plan and enforces rules of its own for its
+    /// verbs (READ-4). Any pattern can take the lineage of such a plan.
+    pub system: bool,
     pub exports: Vec<Export>,
     pub indexes: Vec<DeclaredIndex>,
 }
@@ -480,6 +483,7 @@ impl Described {
                 (!evidence.is_empty()).then_some(&evidence),
                 indexes.as_deref(),
                 inherited.as_deref(),
+                self.system.then_some(&[]),
             ],
         )
     }
@@ -501,10 +505,14 @@ impl Described {
             evidence,
             indexes,
             inherited,
+            system,
         ] = r.optional_fields().ok()?
         else {
             return None;
         };
+        if system.is_some_and(|content| !content.is_empty()) {
+            return None;
+        }
         let existence = match entry {
             Some(bytes) => Some(crate::outcome::decode_label(bytes)?),
             None => None,
@@ -586,6 +594,7 @@ impl Described {
             request_id: request(id)?,
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
+            system: system.is_some(),
             exports,
             indexes,
         })
@@ -1043,6 +1052,7 @@ mod tests {
             request_id: 3,
             lineage: LineageId([5; 32]),
             plan_hash: PlanHash([6; 32]),
+            system: true,
             exports: vec![
                 verb,
                 local.clone(),

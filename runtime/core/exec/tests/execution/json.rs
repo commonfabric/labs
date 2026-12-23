@@ -263,7 +263,7 @@ fn clearance(viewer: &str) -> Clearance {
     Clearance::new(&viewer, &[], MemoPosition::default())
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::Text(value.into())
 }
 
