@@ -153,7 +153,7 @@ export declare namespace JSX {
         event: { files: { file: BlobRef; name: string }[] },
       ) => void;
     };
-    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: BlobRef };
     audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
     video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
     "cf-space-act": {
@@ -166,6 +166,7 @@ export declare namespace JSX {
       bindings?: readonly { id: number; value: string | number | boolean }[];
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
+    "cf-space-view": { address: string };
     "cf-principal": { value: Principal };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;

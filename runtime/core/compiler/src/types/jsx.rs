@@ -394,10 +394,7 @@ impl<'a> Checker<'a, '_> {
             }
             if tag == "img" {
                 props.insert("alt".into(), Field::new(T::String));
-                props.insert(
-                    "src".into(),
-                    Field::new(T::Union(vec![T::String, T::Blob].into())),
-                );
+                props.insert("src".into(), Field::new(T::Blob));
             }
             if matches!(tag, "audio" | "video") {
                 props.insert("src".into(), Field::new(T::Blob));
@@ -452,6 +449,11 @@ impl<'a> Checker<'a, '_> {
                 special.insert("value", "number | string");
             }
         }
+        if tag == "cf-space-view" {
+            // The shell draws this element. A view supplies only the address.
+            props.retain(|name, _| name == "address");
+            special.clear();
+        }
         let mut supplied = Set::new();
         let mut choices = 1usize;
         for attr in &open.attributes {
@@ -490,7 +492,7 @@ impl<'a> Checker<'a, '_> {
                              other than `panel`, `k` or one that begins with `cf-`",
                         ));
                     }
-                    if k == "discloses" && !tag.is_empty() {
+                    if k == "discloses" && !matches!(tag, "" | "cf-space-view") {
                         let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
                         else {
                             return Err(c.error(a.span, "expected an array of disclosed values"));
@@ -645,7 +647,7 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        if tag == "cf-space-act" && !x.children.is_empty() {
+        if matches!(tag, "cf-space-act" | "cf-space-view") && !x.children.is_empty() {
             return Err(c.error(open.span, "space controls have no children"));
         }
         if tag == "cf-url-param" && !x.children.is_empty() {

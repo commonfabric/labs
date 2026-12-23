@@ -4,6 +4,11 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { TrustedValue } from "../src/mod.ts";
+import {
+  elementAttributes,
+  safeUrl,
+  writeAttribute,
+} from "../src/render/sinks.ts";
 import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
 describe("sinks", () => {
@@ -182,31 +187,19 @@ describe("sinks", () => {
     expect(paragraph.attributes.has("title")).toBe(false);
   });
 
-  it("allows only checked URL schemes and paths and clears rejected updates", () => {
-    const { root, renderer } = fixture();
-    renderer.registerTemplate(
-      key(1),
-      template(
-        element("img", [], [["src", { kind: "Hole", hole: 0 }]]),
-        [{ kind: "Url" }],
-      ),
-    );
-    expect(renderer.apply([mount(1, 1)])).toEqual([]);
-    const [link] = root.elements("img");
-    const allowed = [
-      "http://example.test",
-      "https://example.test",
-      "mailto:a@example.test",
-      "/relative",
-      "./child",
-      "../parent",
-      "#target",
-      "",
-    ];
-    for (const value of allowed) {
-      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
-      expect(link.attributes.get("src")).toBe(value);
-    }
+  it("checks the scheme and path of an address", () => {
+    for (
+      const value of [
+        "http://example.test",
+        "https://example.test",
+        "mailto:a@example.test",
+        "/relative",
+        "./child",
+        "../parent",
+        "#target",
+        "",
+      ]
+    ) expect(safeUrl(value), value).toBe(true);
     for (
       const value of [
         "javascript:alert(1)",
@@ -217,25 +210,40 @@ describe("sinks", () => {
         "//example.test",
         "/\\example.test",
         "relative",
-        {},
-        null,
       ]
-    ) {
-      expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, value)]))
-        .toEqual([
-          {
-            kind: "sink-violation",
-            changeIndex: 1,
-            templateKey: key(1),
-            hole: 0,
-          },
-        ]);
-      expect(link.attributes.has("src")).toBe(false);
-    }
-    expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, undefined)]))
-      .toEqual([]);
-    expect(link.attributes.has("src")).toBe(false);
+    ) expect(safeUrl(value), value).toBe(false);
   });
+
+  // An address in `src` is requested as soon as the view is drawn, and can
+  // carry row data to its host.
+  for (const tag of ["img", "audio", "video", "cf-avatar", "cf-file"]) {
+    it(`writes no address to src on <${tag}>`, () => {
+      const { root, renderer } = fixture();
+      const src = [["src", { kind: "Hole", hole: 0 }]] as const;
+      renderer.registerTemplate(
+        key(1),
+        template(
+          tag.startsWith("cf-")
+            ? {
+              kind: "Component",
+              component: tag,
+              properties: new Map(src),
+              children: [],
+              events: new Map(),
+            }
+            : element(tag, [], src),
+          [{ kind: "Url" }],
+        ),
+      );
+      renderer.apply([mount(1, 1)]);
+      for (const value of ["https://example.test/?q=note", "/relative"]) {
+        expect(renderer.apply([setHole(1, 0, value)])[0]?.kind).toBe(
+          "sink-violation",
+        );
+      }
+      expect(root.elements(tag)[0].attributes.has("src")).toBe(false);
+    });
+  }
 
   it("rejects executable attributes, URL sink bypasses, and HTML property writes", () => {
     const { root, renderer } = fixture();
@@ -635,6 +643,82 @@ describe("sinks", () => {
       expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");
       expect(root.childNodes).toEqual([]);
     }
+  });
+
+  it("shares one attribute list with the plan verifier (T-CLIENT-39)", async () => {
+    const list = await Deno.readTextFile(
+      new URL(
+        "../../core/verify/src/plan/element-attributes.txt",
+        import.meta.url,
+      ),
+    );
+    expect(list.trimEnd().split("\n").map((line) => line.split(" "))).toEqual(
+      [...elementAttributes].map(([tag, names]) => [tag, ...names]),
+    );
+  });
+
+  for (
+    const [tag, name, accepted] of [
+      ["button", "popover", false],
+      ["button", "popoverTarget", false],
+      ["button", "command", false],
+      ["button", "commandfor", false],
+      ["button", "autofocus", false],
+      ["area", "href", false],
+      ["area", "target", false],
+      ["img", "referrerpolicy", false],
+      ["img", "usemap", false],
+      ["video", "poster", false],
+      ["div", "inert", false],
+      ["div", "value", false],
+      ["cf-button", "popover", false],
+      ["cf-button", "commandfor", false],
+      ["cf-button", "lang", false],
+      ["cf-button", "aria-owns", false],
+      ["div", "class", true],
+      ["div", "aria-label", true],
+      ["div", "lang", true],
+      ["input", "dir", true],
+      ["img", "alt", true],
+      ["button", "type", true],
+      ["time", "dateTime", true],
+      ["cf-button", "class", true],
+    ] as const
+  ) {
+    it(`${accepted ? "writes" : "refuses"} \`${name}\` on <${tag}>`, () => {
+      const { root, renderer } = fixture();
+      const attributes = [[name, { kind: "Hole", hole: 0 }]] as const;
+      renderer.registerTemplate(
+        key(1),
+        template(
+          tag.includes("-")
+            ? {
+              kind: "Component",
+              component: tag,
+              properties: new Map(attributes),
+              children: [],
+              events: new Map(),
+            }
+            : element(tag, [], attributes),
+          [{ kind: "Attribute" }],
+        ),
+      );
+      const issues = renderer.apply([mount(1, 1), setHole(1, 0, "x")]);
+      expect(issues.length).toBe(accepted ? 0 : 1);
+      expect([...root.elements(tag)[0].attributes.values()]).toEqual(
+        accepted ? ["x"] : [],
+      );
+    });
+  }
+
+  it("clears an attribute whose presence turns it on when it is false", () => {
+    const input = fixture().document.createElement("input");
+    expect(writeAttribute(input, "readonly", true)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(true);
+    expect(writeAttribute(input, "readonly", false)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(false);
+    expect(writeAttribute(input, "aria-hidden", false)).toBe(true);
+    expect(input.getAttribute("aria-hidden")).toBe("false");
   });
 
   it("rejects pattern control over link browsing contexts", () => {

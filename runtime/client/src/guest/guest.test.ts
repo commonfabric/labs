@@ -1,3 +1,6 @@
+// deno-lint-ignore no-external-import
+import { createContext, runInContext } from "node:vm";
+
 import { expect } from "@std/expect";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -148,16 +151,63 @@ describe("guest", () => {
     );
     expect(scripts).toHaveLength(2);
     const [setup, inline] = scripts;
-    expect(inline).toBe('const tag="<\\/script>";\n');
+    expect(inline.endsWith('const tag="<\\/script>";\n')).toBe(true);
     const digest = (source: string) =>
       sha256(new TextEncoder().encode(source)).toBase64();
     expect(csp).toBe(
       `default-src 'none'; script-src 'sha256-${digest(inline)}' 'sha256-${
         digest(setup)
       }' ` +
-        "'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'",
+        "'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; webrtc 'block'",
     );
     expect(() => buildGuestDocument({ document, script })).toThrow();
+  });
+
+  it("removes WebRTC before a script whose declarations shadow globals", () => {
+    const remains = (script: string) => {
+      const { srcdoc } = buildGuestDocument({ document: "", script });
+      const text = srcdoc.slice(srcdoc.lastIndexOf("<script>") + 8, -9);
+      const context = createContext({
+        RTCError: 0,
+        RTCPeerConnection: 1,
+        other: 2,
+      });
+      runInContext(text, context);
+      return runInContext("typeof RTCPeerConnection + typeof other", context);
+    };
+    for (
+      const script of [
+        "42",
+        "function globalThis(){}",
+        "function Object(){}",
+        "var globalThis, Object, self, name",
+        "let globalThis, Object",
+        "'use strict';class Object{}",
+        // Strict code throws on deleting a function it declares.
+        "'use strict';function RTCError(){}",
+      ]
+    ) {
+      expect(remains(script), script).toBe("undefinednumber");
+    }
+  });
+
+  it("keeps the mode a guest script asks to run in", () => {
+    const mode = (script: string) => {
+      const { srcdoc } = buildGuestDocument({ document: "", script });
+      const text = srcdoc.slice(srcdoc.lastIndexOf("<script>") + 8, -9);
+      return runInContext(
+        text + "\n;(function(){return this===undefined})()",
+        createContext({}),
+      );
+    };
+    expect(mode("42")).toBe(false);
+    expect(mode("42;'use strict'")).toBe(false);
+    expect(mode("'use strict'")).toBe(true);
+    expect(mode("/**/".repeat(5000) + "42")).toBe(false);
+    expect(mode('// banner\n/* license\n */ "use strict";42')).toBe(true);
+    expect(mode("'use other';\"it's\" /**/\n'use strict';42")).toBe(true);
+    expect(mode("'use other'+'use strict'")).toBe(false);
+    expect(mode("#!/usr/bin/env node\n'use strict'")).toBe(true);
   });
 
   it("shares verified plan files and retries a mismatched script before mounting", async () => {
@@ -181,7 +231,7 @@ describe("guest", () => {
     valid = true;
     const [first, second] = await Promise.all([load(node), load(node)]);
     expect(first.srcdoc).toBe(second.srcdoc);
-    expect(first.srcdoc).toContain("<script>42</script>");
+    expect(first.srcdoc).toMatch(/42<\/script>$/);
     expect(reads).toEqual(["plan/index.html", "plan/main.js", "plan/main.js"]);
   });
 

@@ -505,6 +505,13 @@ pub fn language() -> Table {
         },
     );
     components.insert(
+        "cf-space-view",
+        Component {
+            element: "CFSpaceView",
+            attributes: Names::from([("address", "string")]),
+        },
+    );
+    components.insert(
         "cf-principal",
         Component {
             element: "CFPrincipal",
@@ -883,12 +890,7 @@ pub fn language() -> Table {
         (
             "cf-avatar",
             "CFAvatar",
-            vec![
-                ("src", "?string"),
-                ("name", "?string"),
-                ("alt", "?string"),
-                ("size", "?string"),
-            ],
+            vec![("name", "?string"), ("alt", "?string"), ("size", "?string")],
         ),
         (
             "cf-profile-badge",

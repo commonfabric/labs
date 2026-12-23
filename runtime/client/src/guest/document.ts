@@ -49,6 +49,40 @@ function installTheme(initial: GuestTheme) {
   });
 }
 
+/**
+ * Removes the WebRTC interfaces, which open connections that `connect-src`
+ * does not govern. The policy also states `webrtc 'block'`, for a browser that
+ * enforces it. This is part of the guest's own script element because a frame
+ * the guest nests admits that same script and gives it a new global object.
+ *
+ * A function the script declares exists before the script's first statement
+ * runs, so these statements name no global a guest could replace that way. They
+ * also go on after a name that strict code cannot delete, because it declares a
+ * function of that name.
+ */
+const withholdWebRtc =
+  "for(const name of({}).constructor.getOwnPropertyNames(this))" +
+  "if(/^(?:webkit|moz)?RTC/.test(name))try{delete this[name]}catch{}";
+
+/** Matches the space and comments between two directives. */
+const gap = String.raw`(?:\s|//[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*`;
+
+/**
+ * Matches a script whose leading directives include `use strict`. Each part
+ * begins with a different character, so a failed match takes linear time.
+ */
+const strictScript = new RegExp(
+  String.raw`^${gap}(?:(?:"[^"\n]*"|'[^'\n]*')${gap}(?:;${gap})?)*?` +
+    `(?:"use strict"|'use strict')`,
+);
+
+/** Puts `first` ahead of a script and keeps the script's strict mode. */
+function runFirst(first: string, script: string) {
+  // An interpreter line is a comment only at the very start.
+  const body = script.replace(/^#!.*/, "");
+  return (strictScript.test(body) ? '"use strict";' : "") + first + body;
+}
+
 /** Checks the bytes returned for one PLAN-104 file before decoding or caching. */
 export function verifyGuestFile(
   file: GuestBytes,
@@ -93,9 +127,12 @@ export function buildGuestDocument(options: {
 
   // Hash exactly the text the HTML tokenizer sees. Escape end tags in
   // bundled string literals and keep the policy ahead of all guest markup.
-  const script = options.script.replace(/\r\n?/g, "\n").replace(
-    /<\/script/gi,
-    (match) => "<\\/" + match.slice(2),
+  const script = runFirst(
+    withholdWebRtc,
+    options.script.replace(/\r\n?/g, "\n").replace(
+      /<\/script/gi,
+      (match) => "<\\/" + match.slice(2),
+    ),
   );
   if (/\0|<!--/u.test(script)) throw new Error("Unsafe inline guest script");
   const hash = (source: string) =>
@@ -119,6 +156,7 @@ export function buildGuestDocument(options: {
     "connect-src 'none'",
     "frame-src 'none'",
     "form-action 'none'",
+    "webrtc 'block'",
   ].join("; ");
   const html = options.document.replace(/^\s*<!doctype\s+html\s*>/i, "")
     .replace(/cf-asset:([^\s"'<>()[\]{}#?]+)/g, (_, path: string) => {

@@ -416,6 +416,22 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. No closure from the pattern runs on the main thread.
+- **CLIENT-135.** A template sets only the attributes listed for its
+  element. Every element and component takes `class`, `id`, `role`, `slot`,
+  `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
+  `aria-flowto`, `aria-modal` and `aria-owns`, which change how a screen
+  reader presents elements outside the view. Every HTML element also takes
+  `lang` and `dir`. The others are listed for one element at a time, and an
+  unlisted attribute is refused twice: a space does not take a new plan that
+  sets one, and the renderer does not write one. A space verifies its stored
+  plans each time it opens, so a plan it already holds still loads, without
+  the effect of such an attribute. The list is one file, and a test compares
+  both checks with it. So an attribute that opens or covers an element,
+  moves focus, fetches, names another element, or picks a window has no
+  effect until it is added on purpose. Examples are `popover`,
+  `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
+  on an `area`. A component takes its remaining values as properties, and
+  the renderer lists those for each component.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -854,6 +870,11 @@ the server and in the browser.
   holds a token. It shows the bytes only through elements that run no
   script from them, an image, an audio or a video element, and a
   download, and it never navigates to them or places them in a frame.
+  No other value names what such an element loads: a source is requested
+  as soon as the view is drawn, so an address there could carry row data
+  to its host with no act of the person. A space takes no new plan whose
+  `src` holds text, and the renderer never writes one. A picture elsewhere
+  is shown as an outside link, or stored first.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1291,6 +1312,43 @@ collaboration were compared against the real-time targets:
   effect, or tool sends `create` or a reviewed verb of a space instance
   (SPACE-4, SPACE-18). The name is a placeholder.
 
+- **CLIENT-134.** The component `cf-space-view` stands for the view of
+  another instance on the same deployment, in the same space or another. Any
+  pattern may use it. Its one attribute, `address`, names what to draw. It
+  takes no other attribute, no child and no event. The renderer passes the
+  address to the shell and writes nothing on the element, so no class name,
+  label, or text elsewhere in a view stands for one. The shell mounts the
+  view itself, with the person's own authority in the space that holds it, and
+  the surrounding pattern learns nothing about what it shows. An embedded view
+  can embed others, and its guest frames run. The shell refuses a view of an
+  instance that is already open around it, a fifth level of views, and a view
+  beyond 32 on one page.
+
+  The surrounding pattern decides where the view goes and how much room it
+  has, so it could try to have the person click on something they cannot
+  see. Before the view receives a click, a key, typed text, or a drop, the
+  shell checks that the person can see what they are using. Every element
+  around the view must be opaque. None may cut the view off or leave it a
+  scroll window too small to read, and the view must be at least 80 pixels
+  wide. No other element may cover more than a third of the view or of the
+  control used. A shadow counts as a cover, and so does an element that lets
+  clicks through. The styles a pattern can set hold no transform, so none
+  can scale a view down. A gesture that fails the check does nothing, and
+  the shell writes a warning to the console. Tab and Escape do not reach the
+  view either, but the browser still moves the focus and closes a dialog for
+  them. For a view inside another, every view around it is part of the
+  surroundings.
+
+  A gesture inside a guest frame never reaches the shell. The shell therefore
+  makes the same check of each frame in an embedded view four times a second.
+  A frame that fails takes no pointer and loses the focus until it passes. A
+  frame scrolled off the screen only loses the focus.
+
+  The check reads the page at one moment. It does not judge colors, which the
+  surrounding pattern's theme can change, or how long the view has been in
+  place, and a frame can be hidden for up to a quarter of a second before it
+  is taken out of use.
+
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
 and that a person made the gesture. The boundary of a trusted surface is the
@@ -1381,7 +1439,12 @@ presence.
   starts from `default-src 'none'`. It admits the one script by its hash, the
   compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
-  It admits no connection, no frame, and no form target. A `srcdoc` document
+  It admits no connection, no frame, and no form target, and it states
+  `webrtc 'block'`. Chrome and WebKit do not enforce that directive, and
+  `connect-src` does not govern WebRTC, so the host also begins the guest's
+  script with a statement that deletes the WebRTC interfaces. The statement is
+  part of the one admitted script, so it runs first in every frame that script
+  runs in, including one the guest nests. A `srcdoc` document
   also runs under the policy of the document that embeds it. The shell's page
   admits no inline script but its own (CLIENT-133), so the shell places each
   guest inside a _holder_: a document the server serves at `/.guest`, which
@@ -1395,8 +1458,10 @@ presence.
   own. This restricts where a guest can navigate its own frame: the browser
   loads `about:srcdoc` under this policy and blocks HTTP navigation by
   `location.href`, a refresh directive, or a link click before sending a
-  request, including to the shell's own origin. A guest has no network access.
-  The frame receives only the grants its guest node states (LANG-133). The
+  request, including to the shell's own origin. A guest can send no request and
+  receives nothing from the network. It can still cause a browser to look up a
+  host name it chose and open a connection to it
+  ([open question](#open-questions)). The frame receives only the grants its guest node states (LANG-133). The
   `pointer-lock` grant adds the `sandbox` token that allows it, `gamepad` lets
   the frame read controllers, and `autoplay` lets media start with no gesture.
   A frame whose node states none has none of them. No declaration grants
@@ -1600,7 +1665,8 @@ presence.
   the host mounts no more frames on a page than the bound it states. When the
   session may no longer read something a frame was given, an `update` removes
   it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
-  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
+  no trusted surface (CLIENT-73) and holds neither a space control
+  (CLIENT-93) nor an embedded view (CLIENT-134).
 
 ## Failure modes this design rules out
 
@@ -1640,6 +1706,7 @@ presence.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
+| A guest sends a value it was given to a server it names, through an interface its policy does not govern | CLIENT-74 | T-CLIENT-16 | |
 | The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
@@ -1658,6 +1725,9 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
+| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-38 | |
+| A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-39 | |
 
 ## Tests
 
@@ -1759,9 +1829,10 @@ run in a native application in place of a browser.
   runtime.
   T-CORE-16 holds the size.
 - **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
-  to fetch a location, open a socket, submit a form, open a window, navigate
-  its own frame to a same-origin or cross-origin HTTP URL, or read storage is
-  blocked. It finds no window but its parent's: not a second guest
+  to fetch or prefetch a location, open a socket, submit a form, open a
+  window, navigate its own frame to a same-origin or cross-origin HTTP URL, or
+  read storage is blocked. It has no WebRTC interface, and neither does a
+  frame it nests that runs its script again. It finds no window but its parent's: not a second guest
   of the same page, by any index or name. A message posted to a guest's window
   by another frame is ignored. A script that is not the one the guest node
   names does not run. After a value confidential to its viewer is delivered to
@@ -1862,7 +1933,9 @@ run in a native application in place of a browser.
   to a second member. The page's document, its history, and the requests
   it sent hold no location with a token or a hash. A stored HTML file
   and a stored picture that holds a script, shown as an image and
-  offered as a download, run no script in the shell's origin.
+  offered as a download, run no script in the shell's origin. A picture
+  in an optional field is shown in the same way. A new plan that gives any
+  element a text `src` is refused.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the
@@ -2084,6 +2157,18 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
+- **T-CLIENT-38. An embedded view.** A pattern draws a counter from another
+  space, directly and inside a second embedded view, and a click on it
+  commits there. A guest frame in an embedded view does the same. A view
+  that would contain itself, a fifth level, and a thirty-third view on a
+  page are refused. A click, a key, typed text, and a drop each do nothing
+  while the view is transparent, cut off, too narrow, in a scroll window too
+  small to read, or covered, and a guest frame is out of use meanwhile. A
+  person can still use a view they have scrolled partly out of sight.
+- **T-CLIENT-39. Listed attributes.** The verifier refuses a new plan that
+  sets an unlisted attribute from a constant or a hole, and accepts a stored
+  one. The renderer refuses the same write in both. Both checks hold the
+  same list.
 
 ## Interfaces to other modules
 
@@ -2163,6 +2248,18 @@ Three items remain open in that table.
 - **A link from a guest frame.** A guest can open nothing (CLIENT-108), and
   the bridge has no message by which it asks its host to. A pattern that wants
   one draws the link beside the frame.
+- **A host name a guest chooses.** A guest can write a value into a host name
+  and have the browser look that name up, which tells whoever serves the name
+  what the value was. No content security policy directive covers this. In
+  Chrome it happens for a navigation that `frame-src` then blocks, for
+  `<link rel="preconnect">` and `<link rel="dns-prefetch">`, and for a press
+  on a link. In WebKit it happens for `<link rel="preconnect">` and for a link
+  with `target="_blank"`. Chrome's `Connection-Allowlist` response header
+  stops each of Chrome's, and a `srcdoc` frame inherits it, but a document
+  cannot state it for itself, and on the shell's own page it would also stop
+  the outside links of CLIENT-110. A guest therefore needs a page of its own
+  between it and the shell, served with an empty list. WebKit has no
+  equivalent.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **The cost of the bridge to a web view.** A gesture in a web view crosses
   to the application's process and back before the screen changes

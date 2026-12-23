@@ -6083,7 +6083,9 @@ export default pattern((s: PatternState<State>) => ({
     // An installed plan can present an optional file as an address. Its space
     // still opens, and the display check refuses the file.
     optional.sink = SinkClass::Url;
-    verify_plan(&plan).unwrap();
+    let stored = verify_plan(&plan).unwrap();
+    // A new plan cannot.
+    assert!(stored.admit_new().is_err());
 
     for replacement in [
         "s.file.hash",
@@ -6103,6 +6105,10 @@ export default pattern((s: PatternState<State>) => ({
     for replacement in [
         "<a href={s.file}>Download</a>",
         "<cf-file src=\"javascript:foo\"/>",
+        "<img src=\"https://a.example/x.png\" alt=\"\"/>",
+        "<img src={`https://a.example/${s.file.size}`} alt=\"\"/>",
+        "<cf-avatar src=\"https://a.example/x.png\"/>",
+        "<cf-file src={undefined}/>",
         "<cf-file oncf-files={store(s)} />",
     ] {
         assert!(
@@ -6688,6 +6694,30 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
         assert!(
             matches!(
                 parity(&request(&control(element))),
+                CompileResponse::Rejected(_)
+            ),
+            "{element}"
+        );
+    }
+}
+
+#[test]
+fn space_views_take_only_an_address() {
+    let view = |element| COUNTER.replace("<span>{doubled}</span>", element);
+    accepted(&request(&view(
+        r#"<cf-space-view address="cf://a.example/x"/>"#,
+    )));
+    for element in [
+        r#"<cf-space-view/>"#,
+        r#"<cf-space-view address={s.count}/>"#,
+        r#"<cf-space-view address="cf://a.example/x">child</cf-space-view>"#,
+        r#"<cf-space-view address="cf://a.example/x" style="opacity:0"/>"#,
+        r#"<cf-space-view address="cf://a.example/x" className="x"/>"#,
+        r#"<cf-space-view address="cf://a.example/x" onClick={() => {}}/>"#,
+    ] {
+        assert!(
+            matches!(
+                parity(&request(&view(element))),
                 CompileResponse::Rejected(_)
             ),
             "{element}"

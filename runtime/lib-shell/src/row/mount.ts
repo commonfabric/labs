@@ -54,7 +54,11 @@ export function refusalMessage(reason: Reason): string {
 type MountCallbacks =
   & Pick<
     RendererOptions,
-    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange" | "urlParameters"
+    | "onOpenAddress"
+    | "onOpenExternalUrl"
+    | "onSpaceView"
+    | "onTitleChange"
+    | "urlParameters"
   >
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
@@ -226,6 +230,8 @@ export async function mountPattern(
           },
         },
         onSpaceAct,
+        onSpaceView: (element) =>
+          closed ? undefined : callbacks.onSpaceView?.(element),
         components: componentBindings,
         guests,
         files: sub.instance && sub.branch === undefined

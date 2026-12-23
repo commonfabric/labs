@@ -1528,6 +1528,18 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
+                if tag.index_key() == b"cf-space-view" {
+                    // The shell mounts another instance's view in this element.
+                    // Its address is the pattern's only contribution.
+                    require(
+                        !native
+                            && events.is_empty()
+                            && children.is_empty()
+                            && attributes.len() == 1
+                            && attributes.contains_key(&Text::from("address")),
+                        InvalidTemplate,
+                    )?;
+                }
                 if tag.index_key() == b"cf-url-param" {
                     // A link raises this event with no gesture, so its handler
                     // may change nothing outside the session.
@@ -1725,6 +1737,7 @@ impl Schema<'_> {
                         Attribute::Constant { value } => {
                             let value = self.attribute_constant(*value)?;
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
+                            self.list_attribute(listed_attribute(tag, name, None, native));
                         }
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
@@ -1776,6 +1789,12 @@ impl Schema<'_> {
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
                             )?;
+                            self.list_attribute(listed_attribute(
+                                tag,
+                                name,
+                                Some(&hole.sink),
+                                native,
+                            ));
                             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
                             {
                                 let mut ty = hole.ty;
@@ -2789,9 +2808,9 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
-        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
-        cf-vscroll cf-vstack
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-space-view
+        cf-submit-input cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea
+        cf-theme cf-url-param cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names
@@ -2947,6 +2966,51 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     }
     *sink == expected
         || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
+}
+
+/// Attributes a new template can set on an HTML element, one element to a line.
+/// The line `*` holds for every HTML element.
+/// The browser renderer checks each write against an equal list.
+///
+/// An attribute is absent unless a view needs it. Many of the others act
+/// outside the element: they open or cover it, move focus, fetch, or name
+/// another element or window.
+const ELEMENT_ATTRIBUTES: &str = include_str!("element-attributes.txt");
+
+/// Lists the attributes every element and component accepts.
+fn common_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"class" | b"id" | b"role" | b"slot" | b"style" | b"title"
+    ) || name.starts_with(b"aria-")
+        || name.starts_with(b"data-")
+}
+
+/// Whether a new plan may set this attribute, which `constant_sink` or
+/// `attribute_sink` has accepted. A constant has no `sink`.
+fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: bool) -> bool {
+    let key = name.index_key().to_ascii_lowercase();
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/53
+    // A `src` is loaded without a gesture, so it takes a stored file and never
+    // an address.
+    if key == b"src" {
+        return sink == Some(&SinkClass::BlobSource);
+    }
+    if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
+        return true;
+    }
+    if native {
+        return ELEMENT_ATTRIBUTES.lines().any(|line| {
+            let mut words = line.split_ascii_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w == "*" || w.as_bytes() == tag.index_key())
+                && words.any(|w| w.as_bytes() == key)
+        });
+    }
+    // A component receives a constant as a property.
+    (sink.is_none() && destination(name) == Some(SinkClass::Attribute))
+        || (tag.index_key(), name.index_key()) == (b"cf-markdown", b"content")
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {

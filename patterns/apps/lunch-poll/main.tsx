@@ -49,6 +49,9 @@ interface Participant {
 interface Option {
   title: string;
   addedBy: Principal;
+  image?: BlobRef;
+
+  /** Outside address of a picture, shown as a link. */
   imageUrl?: string;
 }
 
@@ -223,6 +226,7 @@ const setOptionDraft = handler<
   state.optionDraft = value;
 });
 
+/** Records an outside address, which the option shows as a link. */
 const saveImage = handler<
   { option: Option; url: string },
   Administration & Pick<Poll, "options">
@@ -230,14 +234,30 @@ const saveImage = handler<
   requireHost(state, issuer);
   if (!state.options.includes(option)) throw new Error("Option unavailable.");
   const candidate = url.trim();
-  if (
-    !/^https?:\/\/[^/\s]+[^\s]*$/i.test(candidate) &&
-    !/^data:image\/(png|jpeg|webp|gif|avif);base64,[a-z0-9+/]+=*$/i.test(
-      candidate,
-    )
-  ) throw new Error("Image URL is unsupported.");
+  if (!/^https?:\/\/[^/\s]+[^\s]*$/i.test(candidate)) {
+    throw new Error("Image URL is unsupported.");
+  }
   option.imageUrl = candidate;
 });
+
+/** Stores a picture for the option the host is editing. */
+const storeImage = handler<
+  { files: { file: BlobRef; name: string }[] },
+  Editor
+>(
+  ({ files }, state, { issuer }) => {
+    requireHost(state, issuer);
+    const option = state.editing;
+    const picked = files.find(({ file }) => file.type.startsWith("image/"));
+    if (option === undefined || !state.options.includes(option)) {
+      throw new Error("Option unavailable.");
+    }
+    if (picked === undefined) {
+      throw new Error("Choose an image file.");
+    }
+    option.image = picked.file;
+  },
+);
 
 const removeOption = handler<
   { option: Option },
@@ -449,6 +469,7 @@ export const LunchPoll = pattern(
       clear: clearHere,
       addOption: addHere,
       saveImage: saveImage(state),
+      storeImage: storeImage(state),
       removeOption: removeHere,
       reset: resetHere,
       logVisit: logVisit(state),
@@ -478,6 +499,10 @@ export const LunchPoll = pattern(
               <button type="button" onClick={cancelEdit(state)}>
                 Cancel edit
               </button>
+              <cf-file
+                aria-label="Option picture"
+                oncf-files={storeImage(state)}
+              />
               <button
                 type="button"
                 onClick={() => removeHere({ option: editing })}
@@ -509,8 +534,11 @@ export const LunchPoll = pattern(
           {ballots.map(({ option, green, yellow, red, current }) => (
             <article>
               <h2>{option.title}</h2>
-              {option.imageUrl !== undefined && (
-                <img alt="" src={option.imageUrl} />
+              {option.image !== undefined && (
+                <img alt={option.title} src={option.image} />
+              )}
+              {option.image === undefined && option.imageUrl !== undefined && (
+                <a href={option.imageUrl}>Picture</a>
               )}
               {joined &&
                 colors.map((color) => (

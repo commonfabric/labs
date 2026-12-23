@@ -607,6 +607,7 @@ async function browserRuntime(
                   }
                 },
               {
+                onSpaceView: history.onSpaceView,
                 urlParameters: sub.branch === undefined
                   ? urlParameters
                   : undefined,
@@ -702,7 +703,7 @@ async function browserRuntime(
               );
             },
           },
-          async (root, sub, address) => {
+          async (root, sub, address, onSpaceView) => {
             const active = await mountPattern(
               root,
               sub,
@@ -729,7 +730,7 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              viewCallbacks(),
+              { ...viewCallbacks(), onSpaceView },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();

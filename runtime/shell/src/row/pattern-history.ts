@@ -1,6 +1,6 @@
 /** Keeps the pattern mounted when the owner opens the timeline. */
 
-import type { ViewSubscription } from "@commonfabric/client";
+import type { RendererOptions, ViewSubscription } from "@commonfabric/client";
 import type { Described } from "@commonfabric/client/protocol";
 import { interfaceView, type RowDriver } from "@commonfabric/lib-shell/row";
 
@@ -49,7 +49,9 @@ export type Mount = (
   root: HTMLElement,
   sub: ViewSubscription,
   showTitle: (value: string | undefined) => void,
-  history: { preserve?(): void; changed(): void },
+  history:
+    & { preserve?(): void; changed(): void }
+    & Pick<RendererOptions, "onSpaceView">,
 ) => Promise<
   { close(): Promise<void>; whenSettled(): Promise<void> } | undefined
 >;
