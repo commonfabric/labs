@@ -2002,7 +2002,11 @@ async fn multiplex(
 /// sent to its client with the other streams of the same routed session. A
 /// refusal is the stream's last frame. The router renews and ends the
 /// client's session, so a session that ends here for any other reason ends
-/// the stream without a CRAB `closing`.
+/// the stream without a CRAB `closing`. The exception is a session with a
+/// delegation whose revocation is on record, whether it is open or refused
+/// here: the router knows no revocations, so the stream's last frame is
+/// `closing(authority)`, on which the router ends the client's session for
+/// good.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
@@ -2130,16 +2134,40 @@ pub(super) async fn routed(
             }
             Some((lease, routing))
         });
+    // Asked again when the session is refused or ends for want of authority,
+    // because either also happens while the records are unavailable, and the
+    // client must then be free to try again.
+    let revoked = || {
+        delegation.as_ref().is_some_and(|session| {
+            let policy = state.auth.deployment.config.delegations.as_ref();
+            policy.is_some_and(|policy| policy.on_record(session))
+        })
+    };
     let Some((lease, routing)) = opened else {
+        let last = revoked()
+            .then(|| closing(Closing::Authority).encode())
+            .flatten();
+        let reason = match last {
+            Some(_) => "delegation revoked",
+            None => "failed to open or register routed session",
+        };
         let router = router_identity.as_deref().unwrap_or("unknown");
         let space = crate::auth::redacted_space(&scope.space.digest());
         crate::auth::log_error(
             "Refused routed interconnect stream",
-            format!(
-                "router={router} space={space} reason=failed to open or register routed session (authority={authority:?})"
-            ),
+            format!("router={router} space={space} reason={reason} (authority={authority:?})"),
         );
-        let _ = send.reset(refused);
+        let told = match last {
+            Some(bytes) => write_frame(&mut send, &HostMsg::Crab(bytes).encode())
+                .await
+                .is_ok(),
+            None => false,
+        };
+        let _ = if told {
+            send.finish()
+        } else {
+            send.reset(refused)
+        };
         let _ = recv.stop(refused);
         return;
     };
@@ -2169,13 +2197,17 @@ pub(super) async fn routed(
             }
         };
         let writer = {
-            let (send, packets, scope) = (&mut send, &mut packets, &scope);
+            let (send, packets, scope, revoked) = (&mut send, &mut packets, &scope, &revoked);
             async move {
                 while let Some(packet) = packets.recv().await {
-                    if packet.end.is_some() {
+                    let last = packet.end.is_some();
+                    let lost = matches!(packet.end, Some(End::Session(Closing::Authority)));
+                    if !last || lost && revoked() {
+                        write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
+                    }
+                    if last {
                         break;
                     }
-                    write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
                 }
                 if let Some(refusal) = scope.refused.get() {
                     write_frame(send, &HostMsg::Refused(*refusal).encode()).await?;
