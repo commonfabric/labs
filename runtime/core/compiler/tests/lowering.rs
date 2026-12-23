@@ -256,9 +256,9 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
 fn a_union_that_can_be_absent_takes_a_value_of_one_of_its_types() {
     let source = |body: &str| {
         request(&format!(
-            r#"import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+            r#"import {{ handler, pattern, type Confidential, type Default, type PatternState }} from '@commonfabric/pattern-language';
 type Color = "green" | "yellow";
-type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string }};
+type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string; must: number | string; all: boolean | number | string; secret: Confidential<number, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}]> }};
 function pick(flag: boolean): number | string | undefined {{ if (flag) return 1.5; return "few"; }}
 function maybe(flag: boolean): number | undefined {{ if (flag) return 2; return undefined; }}
 const run = handler<{{ given?: number }}, State>(({{ given }}, s) => {{ {body} }});
@@ -293,8 +293,31 @@ export default pattern((s: PatternState<State>) => ({{ limit: s.limit, run: run(
     // A union with more types takes one with fewer.
     accepted(&source("s.mixed = s.limit;"));
     accepted(&source("s.mixed = s.on;"));
-    let refused = refused(&source("s.limit = s.on;"), "Type error");
-    assert!(refused.message.contains("not assignable"), "{refused:?}");
+    // A test shows that the value is there for a union that cannot be absent.
+    for (field, value) in [
+        ("must", "maybe"),
+        ("must", "spare"),
+        ("must", "limit"),
+        ("all", "spare"),
+        ("all", "limit"),
+        ("all", "mixed"),
+    ] {
+        accepted(&source(&format!(
+            "s.{field} = s.{value} !== undefined ? s.{value} : 2;"
+        )));
+        accepted(&source(&format!(
+            "if (s.{value} !== undefined) s.{field} = s.{value};"
+        )));
+    }
+    // The converted value keeps its readers.
+    for value in [
+        "s.secret",
+        "s.on ? s.secret : 'few'",
+        "s.secret > 0 ? 1.5 : 2",
+    ] {
+        let refused = refused(&source(&format!("s.limit = {value};")), "D18");
+        assert!(refused.message.contains("secret"), "{refused:?}");
+    }
 }
 
 #[test]
