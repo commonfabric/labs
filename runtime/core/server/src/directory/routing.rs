@@ -2434,7 +2434,11 @@ impl Shared {
                 };
                 entries.retain(|(space, _), weak| {
                     weak.upgrade().is_some_and(|p| {
-                        p.active() && p.subs.lock().unwrap().values().any(|v| v == space)
+                        // Only schedules a delivery, which checks authority
+                        // itself. The provider can block, and runtime workers
+                        // can wait for this lock through the registry's.
+                        p.registry.registered(&p.token)
+                            && p.subs.lock().unwrap().values().any(|v| v == space)
                     })
                 });
                 targets.extend(entries.keys().map(|(space, _)| *space));
@@ -5559,6 +5563,52 @@ pub(super) mod tests {
         assert!(peer.closed.is_cancelled());
         assert!(peer.active());
         assert!(!peer.accepts_demand());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
+        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Counted(AtomicUsize);
+        impl crate::lifecycle::chain::Revocations for Counted {
+            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(false)
+            }
+            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+                unreachable!()
+            }
+        }
+
+        // The graph holds the watcher lock, and the provider can block.
+        let provider = Arc::new(Counted::default());
+        let mut config = crate::lifecycle::SessionConfig::default();
+        config.delegations.as_mut().unwrap().revocations = provider.clone();
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let shared = &directory.shared;
+        let (source, consumer) = ([5; 32], [6; 32]);
+        peer.subs.lock().unwrap().insert(1, consumer.to_vec());
+        shared.watchers.lock().unwrap().insert(
+            source,
+            [((consumer, peer.id), Arc::downgrade(&peer))].into(),
+        );
+
+        let checks = provider.0.load(Ordering::Relaxed);
+        assert_ne!(checks, 0);
+        let (ranks, _) = shared.delivery_graph(source, false)?;
+        assert_eq!(ranks, [[(consumer, [source].into())].into()]);
+        assert_eq!(provider.0.load(Ordering::Relaxed), checks);
+
+        // A session that has ended watches nothing.
+        drop(lease);
+        assert!(shared.delivery_graph(source, false)?.0.is_empty());
+        assert!(shared.watchers.lock().unwrap()[&source].is_empty());
         Ok(())
     }
 
