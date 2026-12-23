@@ -2505,7 +2505,7 @@ fn migrate(
     for ddl in schema.create_indexes(table) {
         db.batch(&ddl)?;
     }
-    Ok(())
+    crate::labels::retire_bindings(db, key, previous, schema)
 }
 
 /// A stored field keeps its type and path until a migration function maps it.

@@ -254,16 +254,25 @@ impl LabelPosition {
         (tag << 32) | i64::from(id)
     }
 
-    /// Reports whether rows of `schema` have the encoded slot.
-    pub(crate) fn held_by(position: i64, schema: &crate::schema::Schema) -> bool {
-        use crate::schema::index_name;
+    /// Reports whether an encoded slot still holds the same label after a row
+    /// moves from `previous` to `schema`. An index can keep its number and
+    /// cover other fields.
+    pub(crate) fn kept(
+        position: i64,
+        previous: &crate::schema::Schema,
+        schema: &crate::schema::Schema,
+    ) -> bool {
         let id = position as u32;
+        let index = |index| {
+            let name = crate::schema::index_name(index);
+            let next = schema.indexes.get(&name);
+            next.is_some() && next == previous.indexes.get(&name)
+        };
         match position >> 32 {
-            5..=8 => schema.fields.contains_key(&id),
-            10 => schema
-                .indexes
-                .contains_key(&index_name(Index::Declared(id))),
-            11 => schema.indexes.contains_key(&index_name(Index::Inverse(id))),
+            5 => schema.fields.contains_key(&id),
+            6..=8 => schema.fields.get(&id).is_some_and(|field| field.reference),
+            10 => index(Index::Declared(id)),
+            11 => index(Index::Inverse(id)),
             _ => true,
         }
     }
@@ -972,6 +981,30 @@ fn class_entry<'a>(
     } else {
         staged.get(index - base.classes.len())
     }
+}
+
+/// Deletes the deadline bindings of slots that a new layout removes or
+/// redefines. They must stay until the layout is current.
+pub(crate) fn retire_bindings(
+    db: &Database,
+    relation: RelationKey,
+    previous: &crate::schema::Schema,
+    schema: &crate::schema::Schema,
+) -> Result<()> {
+    let positions = db.query(
+        "SELECT DISTINCT position FROM label_deadlines WHERE lineage = ? AND relation = ?",
+        params![relation.lineage.0, relation.relation.0],
+        |row| row.get::<_, i64>(0),
+    )?;
+    for position in positions {
+        if !LabelPosition::kept(position, previous, schema) {
+            db.execute(
+                "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND position = ?",
+                params![relation.lineage.0, relation.relation.0, position],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn row_label_positions(

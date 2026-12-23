@@ -2699,6 +2699,7 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
         })
         .unwrap();
     drop(s);
+    assert!(!replay.reclaim_release(LINEAGE, 1).unwrap(), "tables left");
     drop(replay);
     for path in [&f, &copy] {
         let reopened = path.open();

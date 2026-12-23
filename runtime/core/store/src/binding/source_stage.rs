@@ -19,12 +19,13 @@ impl Store {
         plan: &ExecutablePlan,
     ) -> Result<Option<ReleaseMigration>> {
         let lineage = plan.header.lineage;
+        // A stopped attempt or a failed cleanup can leave tables behind. The
+        // abandoned ones also record each later write.
+        self.reclaim_source(lineage)?;
         let changed = self.source_rewrites(plan)?;
         if changed.is_empty() {
             return Ok(None);
         }
-        // A crash can leave the tables of an earlier attempt.
-        self.reclaim_source(lineage)?;
         let work = changed.keys().map(|&r| (r, BTreeSet::from([r]))).collect();
         let mut stage = ReleaseMigration::begin(self, plan, work)?;
         let invalid = |_| Error::Format("Cannot load label dictionary");

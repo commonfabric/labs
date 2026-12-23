@@ -230,6 +230,15 @@ impl Reply<'_> {
     }
 
     fn diagnostic(&mut self, rule: &str, message: impl Into<String>) -> Option<Vec<u8>> {
+        self.classified(ReasonClass::Invalid, rule, message)
+    }
+
+    fn classified(
+        &mut self,
+        class: ReasonClass,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Option<Vec<u8>> {
         let error = wire::Diagnostic {
             file: self.entry.into(),
             line: 1,
@@ -239,7 +248,7 @@ impl Reply<'_> {
             severity: wire::Severity::Error,
         };
         self.failure(
-            ReasonClass::Invalid,
+            class,
             SaveResult::Rejected {
                 diagnostics: vec![error],
             },
@@ -257,7 +266,8 @@ impl Reply<'_> {
                 );
             }
             SaveRefusal::TooLarge => {
-                return self.diagnostic(
+                return self.classified(
+                    reason.class(),
                     "commit-pages",
                     "The save is larger than one commit can hold",
                 );

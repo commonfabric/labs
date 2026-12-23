@@ -340,6 +340,7 @@ impl PatternCommand {
                 };
                 match sequencer.save_source(install, core.pattern_image()) {
                     Ok(report) if report.refused > 0 => {
+                        // The refused event is still a batch of its own.
                         core.pattern_committed();
                         let _ = reply.send(Err(SaveError::TooLarge));
                     }

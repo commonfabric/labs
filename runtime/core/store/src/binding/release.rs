@@ -3,6 +3,7 @@
 //! until the last writer turn drains them and publishes the catalog.
 
 use super::*;
+use crate::labels::LabelPosition;
 use std::collections::VecDeque;
 
 type Id = [u8; 32];
@@ -275,10 +276,24 @@ impl ReleaseMigration {
                             db.query(sql, params![dest.lineage.0, dest.relation.0, id], |r| {
                                 Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
                             })?;
+                        let held: Vec<_> = sources
+                            .get(&dest.relation)
+                            .filter(|_| !deadlines.is_empty())
+                            .map(|row| crate::labels::row_label_positions(row).collect())
+                            .unwrap_or_default();
                         let row = transform(dest.relation, sources, &job.indexes, &mut additions)?;
                         for (class, position) in deadlines {
-                            // A removed field or index takes its labels along.
-                            if !crate::labels::LabelPosition::held_by(position, &job.schema) {
+                            // A removed slot takes its binding along, unless a
+                            // migration moved the label to another field.
+                            let moved = || {
+                                crate::labels::row_label_positions(&row).any(|(p, c)| {
+                                    c == class
+                                        && !matches!(p, LabelPosition::Visibility(_))
+                                        && !held.contains(&(p, c))
+                                })
+                            };
+                            let previous = job.sources.get(&dest).ok_or(STALE)?;
+                            if !LabelPosition::kept(position, previous, &job.schema) && !moved() {
                                 continue;
                             }
                             let preserved =
@@ -442,6 +457,7 @@ impl ReleaseMigration {
                 }
             }
             if let Some(old) = catalog.schemas.insert(key, schema.clone()) {
+                crate::labels::retire_bindings(db, key, &old, schema)?;
                 spare(db, key, &old)?;
             }
             db.execute(
