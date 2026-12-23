@@ -28,7 +28,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
-    binding::{self, Row, Store},
+    binding::{self, Began, Row, Store},
     events::{Admission, EventTarget, pending_internal},
     history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
@@ -3871,8 +3871,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
-    /// The people whose events began the chains that wait for the answer.
-    causes: Vec<PrincipalId>,
+    /// Who or what began the chains that wait for the answer.
+    causes: Vec<Began>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -4256,11 +4256,16 @@ impl Live {
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
             // first who may write of those who waited for it.
-            let writes =
-                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let person = reply.causes.iter().find(writes).or(reply.causes.first());
-            let person = person.copied().unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let causes = &reply.causes;
+            let role = |b: &Began| self.core.role(b.person).is_some_and(Role::can_write);
+            let began = (causes.iter().find(|b| !b.by_time && role(b)))
+                .or_else(|| causes.iter().find(|b| b.by_time))
+                .or(causes.first());
+            let began = began.copied().unwrap_or(Began {
+                person: reply.request.principal,
+                by_time: false,
+            });
+            self.application.response_writer = Some(RuleWriter::of_chain(began));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -4288,12 +4293,13 @@ impl Live {
                 let requests = commonfabric_core_exec::outbox::DerivedRequests::new(site, binding);
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                let staged = self.stage_issues(
+                let staged;
+                (self, staged) = self.stage_answer(
                     &reply.queued,
-                    (person, None),
-                    reply.target.instance,
-                    installed,
+                    began,
+                    (reply.target.instance, installed),
                     &mut overlay,
+                    settings,
                 )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
                 let report = requests.receive_with_firings(
@@ -4343,24 +4349,26 @@ impl Live {
             self = self.with_ingress()?;
             let mut staged = false;
             if let Some(plan) = &installed {
-                staged = self.stage_issues(
+                (self, staged) = self.stage_answer(
                     &reply.queued,
-                    (person, None),
-                    reply.target.instance,
-                    plan,
+                    began,
+                    (reply.target.instance, plan),
                     &mut prepared.0,
+                    settings,
                 )?;
             }
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
             {
-                staged |= self.stage_issues(
+                let other;
+                (self, other) = self.stage_answer(
                     &reply.queued,
-                    (person, None),
-                    *target,
-                    plan,
+                    began,
+                    (*target, plan),
                     &mut prepared.0,
+                    settings,
                 )?;
+                staged |= other;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()

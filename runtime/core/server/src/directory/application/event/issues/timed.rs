@@ -302,27 +302,31 @@ impl Live {
                 None => self.creator(instance)?.map(|(_, peer)| peer),
             };
             let person = person.as_deref().map(|p| (p.session.principal, Some(p)));
+            let targets = BTreeSet::from_iter(due.iter().map(|due| due.target.encode()));
             let mut scan = LocalScan {
                 batch: None,
                 time: Some(time),
                 retained: Some(DeferredScan {
                     writer: RuleWriter::new(user.unwrap_or(PrincipalId(instance)), None),
                     deadline: 0,
-                    targets: due.iter().map(|due| due.target.encode()).collect(),
+                    targets: targets.clone(),
                     failed: Default::default(),
                 }),
-                deferred: Default::default(),
-                unseen: Default::default(),
-                failed: Default::default(),
+                ..Default::default()
             };
+            let began = self.began_by_time(instance, user);
+            let chain = Chain { began, person };
             let (changed, retry);
             let place = (instance, &installed);
             (self, changed, retry) =
-                self.evaluate_issues(person, place, None, (Some(&mut scan), None), settings)?;
+                self.evaluate_issues(chain, place, None, (Some(&mut scan), None), settings)?;
             renewed = renewed.into_iter().chain(retry.map(|at| at as i64)).min();
             if changed {
-                self.publish_unasked(instance, user)?;
+                self.publish_unasked(instance, began)?;
             }
+            // A run over its allowance waits for a person's change.
+            let over = scan.deferred.into_iter();
+            restore::release_issues(self.core.store().path(), over.filter(|key| !targets.contains(key)))?;
         }
         let later = self.core.store().next_due_event(time)?;
         Ok((self, renewed.into_iter().chain(later).min()))

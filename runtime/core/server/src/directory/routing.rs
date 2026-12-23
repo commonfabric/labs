@@ -1098,6 +1098,9 @@ pub(super) struct RuleWriter {
     pub actor: PrincipalId,
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// Whether a time began the chain, which then counts as no act of `actor`.
+    #[serde(default)]
+    pub by_time: bool,
 }
 
 impl RuleWriter {
@@ -1112,6 +1115,15 @@ impl RuleWriter {
                 })
                 .map(|p| p.id),
             proof: peer.and_then(Peer::provenance),
+            by_time: false,
+        }
+    }
+
+    /// The writer of what a chain changes after an answer or at a time.
+    pub(super) fn of_chain(began: commonfabric_core_store::binding::Began) -> Self {
+        Self {
+            by_time: began.by_time,
+            ..Self::new(began.person, None)
         }
     }
 }

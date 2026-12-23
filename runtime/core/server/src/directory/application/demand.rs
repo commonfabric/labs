@@ -835,6 +835,17 @@ impl Requests {
         expiry
     }
 
+    pub(super) fn waiting(&self) -> BTreeSet<[u8; 32]> {
+        self.waiting.borrow().clone()
+    }
+
+    /// Leaves the requests in `others` to a later projection.
+    pub(super) fn leave(&self, others: &BTreeSet<[u8; 32]>) {
+        self.waiting.borrow_mut().retain(|id| !others.contains(id));
+        let mut missing = self.missing.borrow_mut();
+        missing.retain(|id, _| !others.contains(id.as_bytes()));
+    }
+
     pub(super) fn take_waiting(&self) -> BTreeSet<[u8; 32]> {
         self.waiting.take()
     }

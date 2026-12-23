@@ -12,7 +12,7 @@ pub use due::{DueEvent, next_due_at};
 pub(crate) use due::{event_sent, note_calls};
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
-pub use origins::EngineIntent;
+pub use origins::{Began, EngineIntent};
 mod parked;
 pub(crate) mod probe;
 #[cfg(all(

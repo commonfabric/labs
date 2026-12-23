@@ -4,7 +4,7 @@ use super::create::replace;
 use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
-    binding::{self, Error},
+    binding::{self, Began, Error},
     events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
     outbox::{self, Attempt, Outbox},
@@ -1326,17 +1326,38 @@ pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResu
     Ok(())
 }
 
-/// Records that a chain that `person` began waits for the answers to `requests`.
-/// `Store::request_causes` names their identifiers. The record is written before
-/// the commit that makes a request. If that fails, `person` waits for no answer.
+/// Gives up events that no commit holds. The next evaluation may send them.
+pub(super) fn release_issues(
+    database: &Path,
+    targets: impl Iterator<Item = Vec<u8>>,
+) -> HostResult<()> {
+    let mut targets = targets.peekable();
+    if targets.peek().is_none() {
+        return Ok(());
+    }
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    for target in targets {
+        tx.execute("DELETE FROM issue_writers WHERE target=?", [target])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Records that a chain waits for the answers to `requests`. `began` says who
+/// began it, and an act of that person counts more than a time that runs as them.
+/// `Store::request_causes` names the identifiers. The record is written before
+/// the commit that makes a request. If that fails, the chain waits for no answer.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    began: Began,
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
-        if !store.request_causes(request)?.contains(&person) {
+        let known = store.request_causes(request)?;
+        let covers = |b: &Began| b.person == began.person && (began.by_time || !b.by_time);
+        if !known.iter().any(covers) {
             new.push(request);
         }
     }
@@ -1347,8 +1368,9 @@ pub(super) fn record_causes(
     let tx = connection.transaction()?;
     for request in new {
         tx.execute(
-            "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
-            params![request, person.0],
+            "INSERT INTO request_causes(request,person,by_time) VALUES(?,?,?)
+             ON CONFLICT(request,person) DO UPDATE SET by_time=min(by_time,excluded.by_time)",
+            params![request, began.person.0, began.by_time],
         )?;
     }
     tx.commit()?;

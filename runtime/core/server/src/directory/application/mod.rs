@@ -91,6 +91,9 @@ pub(super) struct Worker {
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     pub(super) unevaluated: event::Unevaluated,
+    /// For each instance, the runs that were due and the requests that `agent`
+    /// calls waited for before the answer to a chain that a time began.
+    pub(super) due_before: BTreeMap<[u8; 32], std::collections::BTreeSet<[u8; 32]>>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -460,6 +463,7 @@ impl Worker {
             writer: Default::default(),
             issue_deadlines: Default::default(),
             unevaluated: Default::default(),
+            due_before: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),

@@ -65,6 +65,10 @@ impl Store {
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
             super::due::install(db)?;
+            let sql = "SELECT 1 FROM pragma_table_info('request_causes') WHERE name='by_time'";
+            if db.query(sql, [], |_| Ok(()))?.is_empty() {
+                db.batch(CAUSE_TIMES)?;
+            }
             if !db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",
@@ -110,14 +114,19 @@ impl Store {
             .pop())
     }
 
-    /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
-    /// or the random seed of the event of a call that made the request.
-    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
+    /// The chains that wait for the answer to a request, in the order in which
+    /// they came to it. `request` is the identifier of the stored response, or the
+    /// random seed of the event of a call that made the request.
+    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<Began>> {
         self.db.query(
-            "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
+            "SELECT person,by_time FROM request_causes WHERE request=? ORDER BY rowid",
             [request],
-            |r| r.get(0).map(PrincipalId),
+            |r| {
+                Ok(Began {
+                    person: PrincipalId(r.get(0)?),
+                    by_time: r.get(1)?,
+                })
+            },
         )
     }
 
@@ -145,6 +154,15 @@ impl Store {
             },
         )
     }
+}
+
+/// Who began a chain of events (VIEW-90).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Began {
+    /// The person whose event it was, or whom the event at a time ran as.
+    pub person: PrincipalId,
+    /// Whether a time began the chain, and no person's act.
+    pub by_time: bool,
 }
 
 /// The pre-commit position and opaque directory routing data.
@@ -238,6 +256,9 @@ fn interrupted_secure_scan_cleanup_resumes_before_schema_transition() -> Result<
     assert_eq!(store.take_work().transactions, 0);
     Ok(())
 }
+
+const CAUSE_TIMES: &str =
+    "ALTER TABLE request_causes ADD COLUMN by_time INTEGER NOT NULL DEFAULT 0;";
 
 const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS engine_intent(
