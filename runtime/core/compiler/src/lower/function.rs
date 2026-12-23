@@ -1710,11 +1710,13 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::StaticMemberExpression(m)
                 if m.property.name == "length"
-                    && !matches!(
-                        self.graph
-                            .checked(&f.file, m.object.get_inner_expression().span())?,
-                        Ty::Match(_)
-                    ) =>
+                    && let object = self
+                        .graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?
+                        .present()
+                    // A record can have a field with this name.
+                    && !matches!(object, Ty::Match(_) | Ty::Union(_))
+                    && object.fields().is_none() =>
             {
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })

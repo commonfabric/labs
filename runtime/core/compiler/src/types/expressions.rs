@@ -367,20 +367,23 @@ impl<'a> Checker<'a, '_> {
                     {
                         let v = self.expr(y, None)?;
                         self.refine(x, &v, yes == (b.operator.as_str() == "==="))?;
-                    } else if let Expression::ChainExpression(chain) = x {
+                    } else if let Expression::ChainExpression(chain) = x
+                        && matches!(
+                            y,
+                            Expression::Identifier(_)
+                                | Expression::NullLiteral(_)
+                                | Expression::StringLiteral(_)
+                                | Expression::NumericLiteral(_)
+                                | Expression::BooleanLiteral(_)
+                        )
+                    {
                         let v = self.expr(y, None)?;
-                        let absent = matches!(
-                            v,
-                            T::Undefined
-                                | T::Null
-                                | T::Optional(_)
-                                | T::Nullable(_)
-                                | T::Available(_)
-                                | T::Opaque
-                        );
-                        let equal = yes == (b.operator.as_str() == "===");
-                        if equal && !absent || !equal && v == T::Undefined {
-                            self.narrow_chain(chain)?;
+                        if yes == (b.operator.as_str() == "===") {
+                            if v.excludes_absence() {
+                                self.narrow_chain(chain, v.admits_null())?;
+                            }
+                        } else if v == T::Undefined {
+                            self.narrow_chain(chain, true)?;
                         }
                     }
                 }
@@ -429,7 +432,7 @@ impl<'a> Checker<'a, '_> {
             }
             Expression::ChainExpression(chain) => {
                 if yes {
-                    self.narrow_chain(chain)?;
+                    self.narrow_chain(chain, false)?;
                 }
             }
             _ => {
@@ -445,8 +448,9 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Narrows what an optional chain read, after a test that found a value:
-    /// the receivers of its `?.` and its last field.
-    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>) -> Result<()> {
+    /// the receivers of its `?.` and its last field. `null` says that this
+    /// value can be `null`.
+    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, null: bool) -> Result<()> {
         let (member, field) = match &chain.expression {
             ChainElement::CallExpression(call) => (call.callee.as_member_expression(), false),
             element => (element.as_member_expression(), true),
@@ -455,7 +459,7 @@ impl<'a> Checker<'a, '_> {
             return Ok(());
         };
         for link in crate::frontend::chain_links(member) {
-            if link.optional() {
+            if link.optional() && self.path(link.object()).is_some() {
                 self.narrow(link.object(), true)?;
             }
         }
@@ -465,9 +469,14 @@ impl<'a> Checker<'a, '_> {
         {
             let object = self.expr(member.object(), None)?;
             let ty = self.read_member(member, object, false)?;
-            if matches!(ty, T::Optional(_) | T::Nullable(_)) {
+            let found = if null {
+                ty.without_absence()
+            } else {
+                ty.present()
+            };
+            if found != ty {
                 fields.push(name.to_owned());
-                self.flow.facts.insert((root, fields), ty.present());
+                self.flow.facts.insert((root, fields), found);
             }
         }
         Ok(())
@@ -1000,7 +1009,8 @@ impl<'a> Checker<'a, '_> {
             {
                 Err(self.error(s, UNKNOWN))
             }
-            "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
+            // TypeScript accepts the test of a value that is always there.
+            "===" | "!==" if r == T::Undefined || self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" => {
                 let error = if a == b {
                     self.error(s, "compared literals have no overlap")
@@ -1058,9 +1068,15 @@ impl<'a> Checker<'a, '_> {
                 .regions
                 .insert((self.file.clone(), span.start), 1);
         }
-        self.facts
-            .expressions
-            .insert((self.file.clone(), span.start, span.end), ty.clone());
+        let mut record = |span: Span| {
+            let place = (self.file.clone(), span.start, span.end);
+            self.facts.expressions.insert(place, ty.clone());
+        };
+        record(span);
+        // An expression in parentheses is found with and without them.
+        if e.span() != span {
+            record(e.span());
+        }
         Ok(ty)
     }
     fn expression(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {

@@ -1711,6 +1711,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     and `const [whole, first] = m` read the same texts. The number is a
     constant, and the number of a group that the literal lacks is a compile
     error, as is the name of one.
+  - TypeScript declares `m.index` and `m.input` as optional for `text.match`
+    and not for `regexp.exec`. The compiler accepts both, and an editor asks
+    for `m.index ?? 0` after `text.match`.
   - The text of a group has the type `string` if the group takes part in every
     match of the literal. It has the type `string | undefined` if a match can
     leave it out, as in `/a(b)?/` and `/(a)|(b)/`. The same holds for the texts

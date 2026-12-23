@@ -15,7 +15,7 @@ use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
     collections::{self, Data, Error},
-    profile::{RegExp, operation},
+    profile::{RegExp, Shape, operation},
     value::ScalarValue,
 };
 
@@ -45,7 +45,39 @@ pub(crate) fn run(
         None => None,
     };
     let data = try_map(args, to_data)?;
-    from_data(op.run(data, regex, fuel).map_err(library_fault)?, label)
+    let found = op.run(data, regex, fuel).map_err(library_fault)?;
+    typed(found, op.result, label)
+}
+
+/// Gives a result the representation that its type has in a plan. The
+/// operation library names the parts of a match as JavaScript does, and a plan
+/// numbers them. A value that can be `null` has a tag.
+fn typed(data: Data, shape: Shape, label: &TimedLabel) -> Result<Value, RunFault> {
+    let datum = |value| Datum::new(value, label.clone());
+    Ok(match (shape, data) {
+        (Shape::Nullable(_), Data::Null) => Value::Union {
+            tag: 0,
+            payload: datum(Value::Null),
+        },
+        (Shape::Nullable(shape), data) => Value::Union {
+            tag: 1,
+            payload: datum(typed(data, *shape, label)?),
+        },
+        (Shape::Array(shape), Data::Array(items)) => Value::Array(try_map(items, |item| {
+            typed(item, *shape, label).map(datum)
+        })?),
+        (Shape::Record(shapes), Data::Record(parts)) => {
+            let parts = parts.into_iter().zip(shapes).enumerate();
+            Value::Record(crate::table(try_map(parts, |(id, ((_, part), shape))| {
+                Ok::<_, RunFault>((id as u32, datum(typed(part, *shape, label)?)))
+            })?))
+        }
+        (Shape::RegExpGroups, Data::Record(groups)) => Value::Record(crate::table(try_map(
+            groups.into_iter().enumerate(),
+            |(id, (_, text))| Ok::<_, RunFault>((id as u32, datum(from_data(text, label)?))),
+        )?)),
+        (_, data) => from_data(data, label)?,
+    })
 }
 
 /// Runs a JSON operation whose constant operand is the shape of its type.
@@ -188,5 +220,80 @@ mod tests {
                 Value::Record([(0, Datum::new(key, public.clone())), (1, item.clone())].into());
             assert_eq!(output, Value::Array(vec![Datum::new(pair, public.clone())]));
         }
+    }
+
+    #[test]
+    fn a_match_has_numbered_parts_and_a_tag_for_null() {
+        let public = LabelDictionary::new().public();
+        let datum = |value| Datum::new(value, public.clone());
+        let text = |text: &str| datum(Value::Text(text.into()));
+        let find = |op, input: &str, source: &str, global| {
+            let regex = Constant::Regex {
+                source: source.into(),
+                global,
+                ignore_case: false,
+                multiline: false,
+                dot_all: false,
+                unicode: false,
+            };
+            let arguments = [text(input)];
+            let fuel = &mut Fuel::new(65536);
+            run(
+                LibraryOpId(op as u32),
+                &arguments,
+                Some(&regex),
+                &public,
+                fuel,
+            )
+            .unwrap()
+        };
+        let found = |texts: Vec<Datum>, index, input, groups| {
+            let parts = [
+                datum(Value::Array(texts)),
+                datum(number(index)),
+                text(input),
+                groups,
+            ];
+            datum(Value::Record((0..).zip(parts).collect()))
+        };
+        let absent = || datum(Value::Undefined);
+        let named = Value::Record([(0, absent()), (1, text("b"))].into());
+        assert_eq!(
+            find(
+                BootstrapLibraryOp::RegExpMatch,
+                "xb",
+                "(?<first>a)?(?<last>b)",
+                false
+            ),
+            Value::Union {
+                tag: 1,
+                payload: found(vec![text("b"), absent(), text("b")], 1., "xb", datum(named)),
+            }
+        );
+        let null = Value::Union {
+            tag: 0,
+            payload: datum(Value::Null),
+        };
+        for (op, global) in [
+            (BootstrapLibraryOp::RegExpExec, false),
+            (BootstrapLibraryOp::RegExpMatch, false),
+            (BootstrapLibraryOp::RegExpMatchGlobal, true),
+        ] {
+            assert_eq!(find(op, "xb", "a", global), null);
+        }
+        assert_eq!(
+            find(BootstrapLibraryOp::RegExpMatchGlobal, "aba", "a", true),
+            Value::Union {
+                tag: 1,
+                payload: datum(Value::Array(vec![text("a"), text("a")])),
+            }
+        );
+        assert_eq!(
+            find(BootstrapLibraryOp::RegExpMatchAll, "aba", "a", true),
+            Value::Array(vec![
+                found(vec![text("a")], 0., "aba", absent()),
+                found(vec![text("a")], 2., "aba", absent()),
+            ])
+        );
     }
 }

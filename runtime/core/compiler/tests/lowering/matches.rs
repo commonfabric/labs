@@ -6,8 +6,9 @@ fn source(module: &str, body: &str) -> CompileRequest {
     request(&format!(
         r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
 type State = {{ text: Default<string, "">; size: Default<number, 0>; texts: Default<string[], []> }};
+type Note = {{ a?: string | null; b: number }};
 {module}
-const load = handler<{{ text: string; n: number }}, State>(({{ text, n }}, s) => {{ {body} }});
+const load = handler<{{ text: string; n: number; r?: Note; q: Note | null; l?: number[] }}, State>(({{ text, n, r, q, l }}, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.size, texts: s.texts, load: load(s) }}));"#
     ))
 }
@@ -28,13 +29,26 @@ function twice(n: number): number { return n * 2; }"#;
         "s.text = day(text);",
         r#"s.text = DAY.exec(text)?.[1] ?? "";"#,
         r#"s.text = text.match(DAY)?.at(3) ?? "";"#,
-        "const found = text.match(DAY); if (found !== null) s.size = found.index + found.length;",
+        "const found = DAY.exec(text); if (found !== null) s.size = found.index + found.length;",
         r#"const found = text.match(/(?<key>a)=(?<value>b)?/);
            s.text = (found?.groups?.key ?? "") + (found?.groups?.value ?? "") + (found?.input ?? "");"#,
         "const found = text.match(/(?<key>a)/); if (found?.groups) s.text = found.groups.key;",
         "const found = text.match(/(a)?b/); if (found?.[1] === \"a\") s.text = found[0];",
-        "const found = text.match(/(a)?b/); if (found?.at(1)) s.size = found.index;",
+        "const found = text.match(/(a)?b/); if (found?.at(1)) s.size = found.index ?? 0;",
+        // TypeScript narrows what an optional chain read, and its receiver.
+        "const found = text.match(/(a)?b/); if (!found?.[1]) return; s.text = found[1] + found[0];",
+        "const found = text.match(/(a)?b/); if (found?.[1] !== undefined) s.text = found[1] + found[0];",
+        r#"const found = text.match(/(a)?b/); s.text = found?.[1] ? found[1] + found[0] : "none";"#,
+        "if (r?.a === \"a\") s.text = r.a + String(r.b);",
+        "if (r?.a !== undefined) s.size = r.b;",
+        "if (q?.b === 1) s.size = q.b;",
+        "if (l?.length) s.size = l.length;",
         "s.texts = text.match(WORDS) || [];",
+        "s.texts = [...(text.match(WORDS) || []), text];",
+        // A test of a value that is always there, and a field named `length`.
+        "const found = text.match(DAY); if (found && found.index !== undefined) s.size = found.index;",
+        "if (n === undefined) return; s.size = n;",
+        "const part = { length: text.length }; s.size = part.length;",
         "s.texts = [...text.matchAll(/(a)(b)?/g)].map((found) => found[1] + (found[2] ?? found[0]));",
         "for (const found of text.matchAll(/(a)/g)) s.text += found[1];",
         "s.texts = text.split(/(,) */, 3);",
@@ -115,7 +129,20 @@ fn a_read_that_no_match_can_answer_is_refused_with_its_reason() {
             panic!("compiled: {body}");
         };
         assert!(found[0].message.contains(reason), "{body}: {found:?}");
-        assert_eq!(found[0].line, 4, "{body}: {found:?}");
+        assert_eq!(found[0].line, 5, "{body}: {found:?}");
+    }
+    // A test that also holds for an absent receiver says nothing about it.
+    for body in [
+        "const found = text.match(/(a)?b/); if (found?.[1] === undefined) s.text = found[0];",
+        "const found = text.match(/(a)?b/); if (found?.[1]) return; s.text = found[0];",
+        "if (r?.a === undefined) s.size = r.b;",
+        "if (r?.a === text || r?.b) s.size = r.b; else s.size = r.b;",
+        "if (r?.a !== text) s.size = r.b;",
+        // The value can still be `null`.
+        "if (r?.a !== undefined) s.text = r.a;",
+    ] {
+        let found = parity(&source("", body));
+        assert!(matches!(found, CompileResponse::Rejected(_)), "{body}");
     }
     let held = source("interface Held { found: RegExpMatchArray }", "");
     assert!(matches!(parity(&held), CompileResponse::Rejected(_)));
