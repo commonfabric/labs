@@ -12183,7 +12183,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             client_event_id: Some(vec![73; 32]),
             ..Default::default()
         };
-        let pool = CompilePool::new(crate::compile::CompileConfig {
+        let pool = crate::compile::CompilePool::new(crate::compile::CompileConfig {
             mode: crate::compile::CompileMode::InProcess,
             ..Default::default()
         })?;
@@ -12286,12 +12286,13 @@ export default pattern((s: PatternState<State>) => {{
             else {
                 panic!("the fixture compiles")
             };
-            let named = compiled.updated_lock.to_json()?;
+            let named = compiled.updated_lock.to_json().unwrap();
             let numbered = PlanLock::parse(
                 &named
                     .replace("/const:first/once:say", "/request/0")
                     .replace("/const:second/once:say", "/request/1"),
-            )?;
+            )
+            .unwrap();
             assert!(numbered.numbers_sites());
             compiled.updated_lock = numbered.clone();
             let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
@@ -12323,7 +12324,7 @@ export default pattern((s: PatternState<State>) => {{
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
                     modules: modules(source),
-                    lock: Some(lock.to_json()?.into_bytes()),
+                    lock: Some(lock.to_json().unwrap().into_bytes()),
                 },
                 lock_mode,
                 expected_plan_hash: first.then_some(*hash),
@@ -12509,7 +12510,7 @@ export default pattern((s: PatternState<State>) => {{
         let bundle = commonfabric_core_ir::bundle::SourceBundle {
             entry: "main.tsx".into(),
             modules: modules(&both),
-            lock: Some(space.1.to_json()?.into_bytes()),
+            lock: Some(space.1.to_json().unwrap().into_bytes()),
             debug_hash: None,
         };
         let merge = super::super::source::Work::Merge(1, vec![bundle]);
