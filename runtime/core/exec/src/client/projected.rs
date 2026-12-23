@@ -137,7 +137,9 @@ pub(crate) fn slot_text(
     counters: &mut EvalCounters,
 ) -> Result<Datum, Refusal> {
     let def = &eval.plan().views[&view];
-    let output = eval.query(def.query, &[], labels, BUDGET, counters)?;
+    let output = eval
+        .as_view()
+        .query(def.query, &[], labels, BUDGET, counters)?;
     let [row] = output.rows.as_slice() else {
         return Err(Refusal::Missing);
     };
