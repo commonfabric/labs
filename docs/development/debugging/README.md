@@ -25,7 +25,7 @@ address and first failing command with the report. Omit private keys.
    computation, and one page holds at most 32 compiled patterns, where each
    different sub-pattern counts as one. Whether a view reaches a limit can
    depend on rows that a viewer may not read, so the server and the browser name
-   it only to a viewer who may see every row the view was given
+   it only to a viewer who may see all contents of every row the view was given
    ([READ-20](../../specs/compiled-row-runtime/19-interface-and-reads.md)). When
    the page names no limit, test as a viewer who may read all of the view's
    rows. A failure in the browser for another reason shows only "Core ABI call

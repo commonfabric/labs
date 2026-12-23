@@ -9,7 +9,8 @@ The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
 name the bound that the page reached, as a limit name, a space and a decimal
 value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
 the other limits of an evaluation appear only when the viewer may see every row
-that the evaluation was given. Otherwise the detail is empty.
+that the evaluation was given, with all of its contents. Otherwise the detail is
+empty.
 
 ## Primitives
 

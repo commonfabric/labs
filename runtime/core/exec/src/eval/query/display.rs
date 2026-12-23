@@ -82,6 +82,17 @@ impl Read<'_, '_> {
         {
             let body = &plan.functions[function.0 as usize].body;
             self.charge(body.instructions.len())?;
+            // Shared values keep their normal checks, and so must meet the
+            // same restrictions as the function that uses them.
+            if let Operator::Project { arguments, .. } = &query.nodes[end].operator
+                && let Some(shared) = QueryArgument::shared_function(arguments)
+            {
+                let body = &plan.functions[shared.0 as usize].body;
+                self.charge(body.instructions.len())?;
+                if display_reads(body, &Default::default()).is_none() {
+                    return Ok(mask);
+                }
+            }
             mask.reads = display_reads(body, &holes).map(|slots| {
                 Rc::new(crate::runtime::DisplayReads {
                     slots,
@@ -196,7 +207,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
     for instr in prefix {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
         let affected = match &instr.operation {
-            Constant { .. } | OptionalNone => false,
+            Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
             If { condition, yes, no } => {
                 denied(condition) || yes.arguments.iter().chain(&no.arguments).any(denied)
@@ -261,7 +272,7 @@ fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Optio
         let mut used = |v: &ValueId| omit[v.0 as usize] = false;
         match &instruction.operation {
             RowGet { row, .. } | RowResolve { row, .. } => used(row),
-            Constant { .. } | OptionalNone => {}
+            Constant { .. } | OptionalNone | Null => {}
             Library { arguments, .. } => arguments.iter().for_each(used),
             OptionalSome { value }
             | OptionalGet { value }

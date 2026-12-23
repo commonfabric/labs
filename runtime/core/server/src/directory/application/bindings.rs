@@ -325,6 +325,17 @@ impl Live {
                 return None;
             }
             dependencies.insert(target.space);
+            let directory = self.application.directory.upgrade()?;
+            if directory.elsewhere(target.space) {
+                // The address cache keeps the cut that showed the target.
+                return self
+                    .application
+                    .observed
+                    .borrow()
+                    .contains_key(&target.space)
+                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .flatten();
+            }
             remote = self.source(target.space)?;
             (remote.slot.live.as_deref()?, *target.instance.as_bytes())
         } else {
@@ -739,7 +750,7 @@ pub(super) struct Destinations {
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
-    foreign: BTreeMap<[u8; 32], ([u8; 32], Weak<crate::exec_core::PublishedSpaceHead>)>,
+    foreign: BTreeMap<[u8; 32], ([u8; 32], crate::directory::remote::SourceCut)>,
     handles: BTreeSet<[u8; 32]>,
 }
 
@@ -938,7 +949,7 @@ impl Destinations {
                     if cached(id)
                         && let Some((space, old)) = self.foreign.get(id)
                         && let Some(head) = live.observe(*space)
-                        && old.ptr_eq(&Arc::downgrade(&head))
+                        && old.is_head(&head)
                     {
                         dependencies.insert(*space);
                         live.application
@@ -972,7 +983,7 @@ impl Destinations {
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
                             let observed = live.application.observed.borrow();
-                            foreign.insert(*id, (space, observed.get(&space)?.head.clone()));
+                            foreign.insert(*id, (space, observed.get(&space)?.cut.clone()));
                         }
                         next.0.insert(*id, address);
                     }
@@ -3098,21 +3109,35 @@ export const Links=pattern((s:PatternState<State>)=>({
             })
             .unwrap();
         let public = labels.public();
+        let nested = |label| {
+            let item = Datum::new(Value::Int(1), label);
+            Datum::new(Value::Array(vec![item]), public.clone())
+        };
         let failure = ReadFailure {
             cause: commonfabric_core_exec::Refusal::Limit,
             bound: Some((crate::protocol::call::Limit::Elements, 4096)),
         };
         for (existence, field, visible) in [
-            (public.clone(), public.clone(), true),
-            (public.clone(), hidden.clone(), false),
-            (hidden, public, false),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), public.clone()),
+                true,
+            ),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), hidden.clone()),
+                false,
+            ),
+            (public.clone(), nested(public.clone()), true),
+            (public.clone(), nested(hidden.clone()), false),
+            (hidden, Datum::new(Value::Int(1), public.clone()), false),
         ] {
             let mut world = World::default();
             world.rows.insert(
                 client::session_key([2; 32], RelationId(7), 3),
                 Row {
                     existence,
-                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                    fields: [(FieldId(0), field)].into(),
                 },
             );
             assert_eq!(failure.visible(&world, &display, &mut labels), visible);

@@ -14,11 +14,8 @@ import {
 } from "../src/mod.ts";
 
 import { FrameWriter } from "../src/protocol/binary.ts";
-import {
-  limits,
-  readResponse,
-  writeResponse,
-} from "../src/protocol/outcome.ts";
+import { limits } from "../src/protocol/limits.ts";
+import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
