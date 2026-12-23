@@ -641,10 +641,20 @@ impl<'a> Checker<'a, '_> {
         let mut optional = false;
         let mut null = false;
         let mut items = vec![];
-        for t in ts {
+        let mut pending = ts;
+        pending.reverse();
+        while let Some(t) = pending.pop() {
             match t {
                 T::Undefined => optional = true,
                 T::Null => null = true,
+                T::Optional(t) => {
+                    optional = true;
+                    pending.push((*t).clone())
+                }
+                T::Nullable(t) => {
+                    null = true;
+                    pending.push((*t).clone())
+                }
                 T::Union(xs) => {
                     self.budget.charge(&self.file, xs.len())?;
                     items.extend(xs.iter().cloned())
@@ -655,7 +665,12 @@ impl<'a> Checker<'a, '_> {
         let mut t = if items.len() == 1 {
             items.remove(0)
         } else if items.is_empty() {
-            T::Undefined
+            let empty = if null { T::Null } else { T::Undefined };
+            return Ok(if null && optional {
+                empty.optional()
+            } else {
+                empty
+            });
         } else {
             if !items.iter().all(|item| item.upper_bound().printable()) {
                 let Some(fields) = items[0].fields() else {
@@ -1248,7 +1263,10 @@ impl<'a> Checker<'a, '_> {
                 T::Null | T::Nullable(_) => {
                     return Err(c.error(
                         s,
-                        &format!("null in stored state at {name}; use | undefined"),
+                        &format!(
+                            "`null` in {name} is not supported yet. A stored field, an event \
+                             and an output use `| undefined`"
+                        ),
                     ));
                 }
                 T::Array(x, _) => {

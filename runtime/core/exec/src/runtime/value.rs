@@ -567,6 +567,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -602,6 +603,7 @@ impl Value {
         let child = |value: &Datum| value.value.to_literal();
         Some(match self {
             Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {

@@ -59,7 +59,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused | |
 
 - **LIFE-6.** A default supplied for old rows carries the declared label of
@@ -103,6 +103,10 @@ source with the plan.
   (LIFE-10), and the bundle's lock extends the lock of the bundle the
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
+  A save rewrites no row, so it also refuses a change that has to, such as a
+  tightened label or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs one too, although its author
+  writes no function.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.

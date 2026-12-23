@@ -458,6 +458,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -493,6 +494,7 @@ impl Value {
         let child = |value: &Datum| value.value.to_literal();
         Some(match self {
             Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {
@@ -596,4 +598,14 @@ fn optional_scalar_keys_agree_in_scans_and_indexes() {
     assert!(wrapped.same_key(&some(bare.clone())));
     assert!(!wrapped.same_key(&Value::Undefined));
     assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
+}
+
+#[test]
+fn null_and_absence_stay_apart_as_literals() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let null = Value::literal(&Literal::Null, &public);
+    assert!(matches!(null, Value::Null));
+    assert!(matches!(null.to_literal(), Some(Literal::Null)));
+    let absent = Value::literal(&Literal::None, &public);
+    assert!(matches!(absent.to_literal(), Some(Literal::None)));
 }

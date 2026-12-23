@@ -7188,3 +7188,66 @@ fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
         Err(InvalidNumericOperation)
     );
 }
+
+#[test]
+fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    });
+    let nullable = ty(TypeDef::Union {
+        cases: [(0, null), (1, STRING)].into(),
+    });
+    let nested = ty(TypeDef::Union {
+        cases: [(0, null), (1, nullable)].into(),
+    });
+    let either = ty(TypeDef::Union {
+        cases: [(0, NUMBER), (1, STRING)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let admits = |offset| JsonShape::Nullable {
+        value: ConstantId(base + offset),
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (nullable, admits(0)),
+            (NUMBER, JsonShape::Scalar),
+            (null, JsonShape::Scalar),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    for (ty, shape) in [
+        // The type holds no null.
+        (STRING, admits(0)),
+        (either, admits(0)),
+        // The other case has another type.
+        (nullable, admits(2)),
+        // A null would have two readings.
+        (nested, admits(1)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.constants.push(Constant::Json { ty, shape })
+        });
+    }
+    for (expected, ty, value) in [
+        (StoredNull(null), null, Literal::Null),
+        (
+            StoredNull(null),
+            nullable,
+            Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+        ),
+        (InvalidConstant, STRING, Literal::Null),
+    ] {
+        mutation(&plan, expected, |plan| {
+            plan.constants.push(Constant::Value { ty, value })
+        });
+    }
+}
