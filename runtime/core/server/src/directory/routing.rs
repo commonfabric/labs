@@ -3548,6 +3548,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3557,7 +3559,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;
@@ -13754,6 +13757,34 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     const QUERY_FUEL: u64 = 2048;
     const COPIES: u64 = 256;
 
+    fn compile_rules(
+        code: &str,
+    ) -> (
+        commonfabric_core_compiler::CompileRequest,
+        Box<commonfabric_core_compiler::CompiledPlan>,
+    ) {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), code.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let response = compile_in_process(&request);
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        (request, compiled)
+    }
+
     /// One instance of a compiled pattern whose rules fire in its commits.
     struct RuleSpace {
         id: [u8; 32],
@@ -13783,9 +13814,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             provider: Option<&RuleSpace>,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
-            use commonfabric_core_compiler::{
-                CompileRequest, CompileResponse, LockMode, compile_in_process,
-            };
             use commonfabric_core_exec::space_instance::admin::{
                 Creation, InitialState, instance_interface,
             };
@@ -13794,22 +13822,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 Binding, ExternalInstance, InstanceSource, Source,
             };
             let (id, _) = create_seeded(directory, peer, 3 + u8::from(provider.is_some()))?;
-            let request = CompileRequest {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), code.into())].into(),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            };
-            let response = compile_in_process(&request);
-            let CompileResponse::Analyzed {
-                executable: Some(mut compiled),
-                ..
-            } = response
-            else {
-                panic!("{response:?}")
-            };
+            let (request, mut compiled) = compile_rules(code);
             let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
             edit(&mut plan);
             let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -14873,6 +14886,136 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert!(actors.contains(&creator), "{n}");
             assert!(sent(&turn, true)?.is_empty(), "{n}");
         }
+        Ok(())
+    }
+
+    /// A sender adds a row, and the event of a `once` call asks a service about
+    /// it as the creator. The answer changes nothing.
+    #[tokio::test]
+    async fn an_answer_for_the_creator_starts_no_agent_for_a_sender() -> HostResult<()> {
+        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_ir::plan;
+        use commonfabric_core_store::{
+            labels::{Grant, LabelStore},
+            members::Subject,
+        };
+        struct Service(Arc<Mutex<usize>>);
+        impl Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                [7; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                *self.0.lock().unwrap() += 1;
+                Reply::Immediate(Ok(vec![]))
+            }
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, sender, _out_b) = connect_as(&host, AuthorityCase::Direct, 6);
+        let code = r#"
+import {pattern,handler,once,agent,fetch,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text})=>{fetch({method:"POST",url:"/save",body:text,sink:"save"});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))};
+});"#;
+        let plan = plan::decode_executable(&compile_rules(code).1.plan_bytes)?;
+        let mut effects = plan.effects.iter();
+        let (&effect, _) = effects.find(|(_, e)| e.sink == "save".into()).unwrap();
+        let asked = Arc::new(Mutex::new(0));
+        let mut registry = Registry::default();
+        registry.register(
+            SinkSpec {
+                sink_id: [7; 32],
+                ceiling: vec![],
+                integrity: vec![],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            },
+            Service(asked.clone()),
+            vec![SinkBinding {
+                plan: plan::executable_hash(&plan)?,
+                effect,
+                name: "save".into(),
+                site: commonfabric_core_ir::identity::SiteId([8; 32]),
+                grant: [9; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }],
+        )?;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.edit(shared, &mut turn, |store| {
+            store.set_member(
+                Subject::Principal(sender.session.principal),
+                Some(Role::Sender),
+            )?;
+            let user = crate::auth::did(&creator.session.principal.0);
+            LabelStore::open(store)?.write(store, |tx| {
+                tx.record_grant(Grant {
+                    id: [9; 32],
+                    kind: "send".into(),
+                    resource: [7; 32],
+                    grantee: commonfabric_core_kernel::Atom::User(user),
+                    deadline: None,
+                })
+            })?;
+            Ok(())
+        })?;
+        space.submit(shared, &mut turn, 1, &sender, "add")?;
+        let (mut suspended, mut next, mut deadline) = (None, None, None);
+        while turn.slot.live.as_ref().unwrap().application.pending {
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut suspended,
+                    std::task::Waker::noop(),
+                    &mut next,
+                    &mut deadline,
+                )
+            })?;
+        }
+        assert_eq!(*asked.lock().unwrap(), 1);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert!(
+            store
+                .reader()?
+                .read(commonfabric_core_store::events::pending_internal)?
+                .is_empty()
+        );
+        let sent = space.plan.rules.iter().map(|(rule, r)| {
+            let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+            Ok((
+                commonfabric_core_exec::firing::personal(&r.principal),
+                rows.len(),
+            ))
+        });
+        let sent = sent.collect::<HostResult<BTreeMap<_, _>>>()?;
+        assert_eq!(sent, BTreeMap::from([(false, 1), (true, 0)]));
         Ok(())
     }
 
