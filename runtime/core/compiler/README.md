@@ -70,6 +70,14 @@ total number of cases on success. It writes no plans and runs no steps. Use
 library's `check_types` alone cannot detect errors in lowering or plan
 verification.
 
+`commonfabric-compiler --compare BEFORE_DIR AFTER_DIR` lists the differences
+between two output directories of one entry as JSON, each with a kind from the
+fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
+the kinds that a reviewer looks at first. The later compile has to start from
+the lock that the earlier one wrote. `refused` lists the earlier plans that this
+build's verifier no longer accepts. `deno task compare-row-plans` runs it over
+every pattern of the base commit.
+
 ## Module exchange declarations
 
 `check_types` returns subject-independent templates in each defining module's
