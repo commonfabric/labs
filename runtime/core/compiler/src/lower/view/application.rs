@@ -613,8 +613,10 @@ impl<'a> Lower<'a, '_> {
                         "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
                     ));
                 };
-                let slot = &self.state[&source];
-                let relation = slot.relation;
+                if let Some(problem) = self.separate_rows(&app.target, &name, &source) {
+                    return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+                }
+                let relation = self.state[&source].relation;
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },

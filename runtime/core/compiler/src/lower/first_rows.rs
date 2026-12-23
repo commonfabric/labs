@@ -4,6 +4,7 @@
 //! IDs of the new instance's plan, so no executor needs that plan's source.
 use super::composition::Pattern;
 use super::*;
+use crate::ast_lib::AstKind;
 
 /// Where the columns of a row under construction are declared.
 #[derive(Clone, Copy)]
@@ -48,6 +49,41 @@ pub(super) fn collections(patterns: &Map<String, Pattern>) -> Map<String, Vec<sc
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Says why the input `name` of `target` does not take the rows of the
+    /// stored list `source`. Returns `None` if both name one relation.
+    pub(super) fn separate_rows(&self, target: &str, name: &str, source: &str) -> Option<String> {
+        let relation = self.state[source].relation;
+        let stored = |row: &&schema::Row| self.lock.relations.active[&row.path] == relation.0;
+        let input = self.collections[target]
+            .iter()
+            .find(|row| row.input.as_deref() == Some(name))?;
+        if stored(&input) {
+            return None;
+        }
+        let interface = |row: &schema::Row| {
+            let (file, symbol) = row.key.as_ref()?;
+            match self.graph.sources[file.as_str()].decls.get(symbol)? {
+                AstKind::TSInterfaceDeclaration(i) => Some(i.id.name),
+                _ => None,
+            }
+        };
+        let owner = self.collections.values().flatten().find(stored);
+        let reason = if input.collection.as_ref().is_some_and(|f| f.default) {
+            "it has a default".into()
+        } else {
+            match (interface(input), owner.and_then(interface)) {
+                (Some(own), Some(other)) => {
+                    format!("its rows are `{own}` and the rows of `{source}` are `{other}`")
+                }
+                _ => "the type of its rows is not an `interface`".into(),
+            }
+        };
+        let pattern = target.rsplit('#').next().unwrap_or(target);
+        Some(format!(
+            "the input `{name}` of `{pattern}` keeps rows of its own, because {reason}. To share the stored list `{source}`, declare both as lists of the same `interface`, and give the input no default"
+        ))
+    }
+
     /// Passes a collection of the creating pattern by reference (LANG-59).
     /// Both plans then name one relation, so the new instance's input has to
     /// declare the same row type and no default. Only an `interface` gives a
@@ -60,15 +96,8 @@ impl<'a> Lower<'a, '_> {
         source: &str,
         span: Span,
     ) -> Result<Value> {
-        let relation = self.state[source].relation;
-        let lends = self.collections[target].iter().any(|row| {
-            row.input.as_deref() == Some(name)
-                && self.lock.relations.active[&row.path] == relation.0
-        });
-        let problem = if !lends {
-            format!(
-                "`{name}` keeps rows of its own. To share `{source}`, declare `{name}` without a default, as a list of the same `interface` as `{source}`"
-            )
+        let problem = if let Some(problem) = self.separate_rows(target, name, source) {
+            problem
         } else if let Some(value) = f.slots.get(source) {
             return Ok(value.clone());
         } else {

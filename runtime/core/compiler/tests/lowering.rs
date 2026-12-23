@@ -13089,8 +13089,7 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             create("s.mine"),
             "PLAN-61",
-            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
-                .into(),
+            "the input `reviews` of `Bakery` keeps rows of its own, because it has a default".into(),
         ),
         (
             "Review[]",
@@ -13150,6 +13149,48 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let message = "a view passes a stored collection here";
     assert!(diagnostic.message.contains(message), "{diagnostic:?}");
     assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
+}
+
+#[test]
+fn a_view_shares_a_stored_list_only_with_a_child_that_names_its_interface() {
+    let page = |child: &str, own: &str| {
+        request(&format!(
+            r#"
+import {{pattern, UI, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Link {{ url: string }}
+interface Item {{ url: string }}
+type Alias = {{ url: string }};
+const List = pattern((s: PatternState<{{ links: {child} }}>) => ({{ [UI]: <p>{{s.links.length}}</p> }}));
+export const Page = pattern((s: PatternState<{{ saved: Default<{own}[], []> }}>) => ({{
+  [UI]: <div><List
+    links={{s.saved}}/></div>
+}}));
+"#
+        ))
+    };
+    accepted(&page("Link[]", "Link"));
+    let types = "the type of its rows is not an `interface`";
+    for (child, own, reason) in [
+        ("{ url: string }[]", "{ url: string }", types),
+        ("Alias[]", "Alias", types),
+        (
+            "Item[]",
+            "Link",
+            "its rows are `Item` and the rows of `saved` are `Link`",
+        ),
+        ("Default<Link[], []>", "Link", "it has a default"),
+    ] {
+        let diagnostic = refused(&page(child, own), "PLAN-61");
+        let message = format!(
+            "the input `links` of `List` keeps rows of its own, because {reason}. To share the stored list `saved`, declare both as lists of the same `interface`"
+        );
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(
+            (diagnostic.line, diagnostic.column),
+            (9, 12),
+            "{diagnostic:?}"
+        );
+    }
 }
 
 #[test]
