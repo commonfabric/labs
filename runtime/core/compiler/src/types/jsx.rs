@@ -13,8 +13,7 @@ impl<'a> Checker<'a, '_> {
                     let Some(x) = e.expression.as_expression() else {
                         continue;
                     };
-                    let shown = self.expr(x, None)?;
-                    let value = shown.present();
+                    let value = self.expr(x, None)?.present();
                     let mut inner = &value;
                     while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
                         inner = item;
@@ -31,15 +30,8 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(self.error(
                             x.span(),
-                            "A view cannot show a list that holds `null` yet. Write what to show \
+                            "A view cannot show a list that holds `null`. Write what to show \
                              for `null`, as in xs.map((x) => x === null ? \"\" : x)",
-                        ));
-                    }
-                    if shown.admits_null() && (matches!(value, T::Null) || value.printable()) {
-                        return Err(self.error(
-                            x.span(),
-                            "A view cannot show a value that can be `null` yet. Write what to \
-                             show for `null`, as in x === null ? \"\" : x",
                         ));
                     }
                 }

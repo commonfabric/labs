@@ -92,9 +92,7 @@ fn fixture() -> ExecutablePlan {
         TypeDef::Time,
         TypeDef::Number,
         TypeDef::String,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
+        TypeDef::Null,
     ];
     let relation = RelationDef {
         row_type: ROW,
@@ -483,101 +481,6 @@ fn regexp_literals_use_the_same_subset_and_limits_as_oplib() {
             });
         });
     }
-}
-
-#[test]
-fn null_is_confined_to_transient_values() {
-    let mut plan = query_fixture();
-    plan.functions[2]
-        .body
-        .instructions
-        .push(instruction(Some(NULL), Operation::Null));
-    mutation(&plan, StoredNull(NULL), |plan| {
-        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-            unreachable!()
-        };
-        fields.get_mut(&FIELD).unwrap().ty = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.inputs.get_mut(&InputId(0)).unwrap().ty = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries
-            .get_mut(&QUERY)
-            .unwrap()
-            .parameters
-            .push(Parameter {
-                id: ParameterId(0),
-                ty: NULL,
-                source: ParameterSource::Caller,
-            });
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries.get_mut(&QUERY).unwrap().output.row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.interface.outputs.get_mut(&VIEW).unwrap().row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries.get_mut(&QUERY).unwrap().nodes[1].row_type = NULL;
-    });
-}
-
-#[test]
-fn durable_effect_requests_reject_null_nested_in_records() {
-    let (mut plan, _) = Observation::Effect.fixture(0);
-    let record = TypeId(plan.types.len() as u32);
-    let signature = TypeId(record.0 + 1);
-    plan.types.extend([
-        TypeDef::Record {
-            fields: PlanTable::from([(0, field(UNIT))]),
-        },
-        TypeDef::Signature {
-            parameters: vec![],
-            result: record,
-        },
-    ]);
-    let producer = &mut plan.functions[2];
-    producer.signature = signature;
-    producer.body.instructions = vec![
-        instruction(
-            Some(UNIT),
-            Operation::Constant {
-                constant: ConstantId(2),
-            },
-        ),
-        instruction(
-            Some(record),
-            Operation::RecordNew {
-                fields: vec![RecordEntry {
-                    field: 0,
-                    value: ValueId(0),
-                }],
-            },
-        ),
-    ];
-    producer.body.exit = Exit::Return {
-        value: Some(ValueId(1)),
-    };
-    plan.functions[0].calls.insert(FunctionId(2));
-    plan.functions[0].body.instructions[0] = instruction(
-        Some(record),
-        Operation::Call {
-            function: FunctionId(2),
-            arguments: vec![],
-        },
-    );
-    required_mutation("LANG-96 nested durable request", || {
-        mutation(&plan, StoredNull(NULL), |plan| {
-            plan.types[record.0 as usize] = TypeDef::Record {
-                fields: PlanTable::from([(0, field(NULL))]),
-            };
-            plan.functions[2].body.instructions[0] = instruction(Some(NULL), Operation::Null);
-        });
-    });
 }
 
 #[test]
@@ -2432,6 +2335,76 @@ fn aggregate_values_and_predicates_carry_presence_to_the_view() {
         mutation(&plan, InvalidBinding, |plan| {
             plan.views.get_mut(&VIEW).unwrap().kept = Some(RelationId(2));
         });
+    }
+}
+
+#[test]
+fn a_record_that_groups_rows_has_no_nullable_field() {
+    let mut plan = fixture();
+    let schema = |plan: &ExecutablePlan, ty| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        schema.groups(ty).unwrap()
+    };
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    let nullable = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Union {
+        cases: [(0, null), (1, INT)].into(),
+    });
+    for (ty, groups) in [(INT, true), (null, false), (nullable, false)] {
+        assert_eq!(schema(&plan, ty), groups, "{ty:?}");
+        let record = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Record {
+            fields: [(0, field(INT)), (1, field(ty))].into(),
+        });
+        assert_eq!(schema(&plan, record), groups, "a record with {ty:?}");
+    }
+}
+
+#[test]
+fn an_index_key_can_be_null_and_an_order_cannot() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::Null);
+    let union = |cases: &[(u32, TypeId)]| TypeDef::Union {
+        cases: cases.iter().copied().collect(),
+    };
+    let record = ty(TypeDef::Record {
+        fields: [(0, field(INT))].into(),
+    });
+    let nullable = ty(union(&[(0, null), (1, INT)]));
+    let types = [
+        (INT, true, true),
+        (nullable, true, false),
+        (null, false, false),
+        (ty(union(&[(0, null), (1, record)])), false, false),
+        (ty(union(&[(0, null), (1, nullable)])), false, false),
+        (ty(union(&[(0, null), (1, INT), (2, INT)])), false, false),
+        (ty(union(&[(0, INT), (1, null)])), false, false),
+        (ty(union(&[(0, INT), (1, INT)])), false, false),
+    ];
+    for (key, indexed, ordered) in types {
+        let mut plan = plan.clone();
+        let row = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Row {
+            fields: [(FieldId(0), field(key))].into(),
+        });
+        let budget = schema::Budget::default();
+        let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
+        let keys = [
+            OrderColumn::Field { field: FieldId(0) },
+            OrderColumn::RowIdentity,
+        ]
+        .map(|column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        });
+        let checks = [schema.index_key(row, &keys), schema.order(row, &keys)];
+        assert_eq!(checks.map(|c| c.is_ok()), [indexed, ordered], "{key:?}");
     }
 }
 
@@ -4581,7 +4554,6 @@ const REQUIRED_SPEC_MUTATIONS: &[&str] = &[
     "CORE-50 library regexp operand",
     "CORE-50 regexp dialect",
     "LABEL-45 projected writable input",
-    "LANG-96 nested durable request",
     "LANG-96 nested durable collection",
     "PLAN-13 unsupported profile",
     "PLAN-25 collection field holder",
@@ -4612,8 +4584,6 @@ fn every_rejection_rule_has_a_mutation() {
         installation_recomputes_the_canonical_hash,
         encoding_bounds_and_noncanonical_numbers,
         regexp_literals_use_the_same_subset_and_limits_as_oplib,
-        null_is_confined_to_transient_values,
-        durable_effect_requests_reject_null_nested_in_records,
         durable_schemas_reject_nested_local_collections,
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
@@ -7211,9 +7181,7 @@ fn decode_reads_an_opaque_value_and_gives_two_records() {
     });
     // An unknown value covers every other value, so no choice contains it.
     let null = TypeId(plan.types.len() as u32);
-    plan.types.push(TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    });
+    plan.types.push(TypeDef::Null);
     for (other, shape) in [
         (null, JsonShape::Nullable { value: opaque }),
         (
@@ -7383,9 +7351,7 @@ fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
         plan.types.push(def);
         TypeId(plan.types.len() as u32 - 1)
     };
-    let null = ty(TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    });
+    let null = ty(TypeDef::Null);
     let nullable = ty(TypeDef::Union {
         cases: [(0, null), (1, STRING)].into(),
     });
@@ -7421,20 +7387,25 @@ fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
             plan.constants.push(Constant::Json { ty, shape })
         });
     }
-    for (expected, ty, value) in [
-        (StoredNull(null), null, Literal::Null),
+    mutation(&plan, InvalidConstant, |plan| {
+        let value = Literal::Null;
+        plan.constants.push(Constant::Value { ty: STRING, value })
+    });
+    for (ty, value) in [
+        (null, Literal::Null),
         (
-            StoredNull(null),
             nullable,
             Literal::Union {
                 tag: 0,
                 payload: Box::new(Literal::Null),
             },
         ),
-        (InvalidConstant, STRING, Literal::Null),
     ] {
-        mutation(&plan, expected, |plan| {
-            plan.constants.push(Constant::Value { ty, value })
-        });
+        plan.constants.push(Constant::Value { ty, value });
     }
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidConstant, |plan| {
+        let value = Literal::Unit;
+        plan.constants.push(Constant::Value { ty: null, value })
+    });
 }

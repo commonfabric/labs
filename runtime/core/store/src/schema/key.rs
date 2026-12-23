@@ -27,6 +27,12 @@ pub enum Kind {
     Compound,
 }
 
+/// The stored bytes of `-0` and of `0` in a field of type `number | null`. Such
+/// a value is the second case of a union.
+const NULLABLE_NEGATIVE_ZERO: &[u8] =
+    b"\x81\xa5Union\x92\x01\x81\xa7Present\x81\xa6Number\xcf\x80\0\0\0\0\0\0\0";
+const NULLABLE_ZERO: &[u8] = b"\x81\xa5Union\x92\x01\x81\xa7Present\x81\xa6Number\0";
+
 /// A value or byte sequence that does not match its column's encoding.
 #[derive(Debug)]
 pub struct InvalidKey;
@@ -114,11 +120,27 @@ impl Kind {
         }
     }
 
+    /// Returns the bytes that a key compares. The two zeros have equal keys.
     pub(crate) fn order_bytes(self, bytes: &[u8]) -> &[u8] {
-        if self == Self::Number && bytes.len() == 9 {
-            &bytes[..8]
-        } else {
-            bytes
+        match self {
+            Self::Number if bytes.len() == 9 => &bytes[..8],
+            Self::Compound if bytes == NULLABLE_NEGATIVE_ZERO => NULLABLE_ZERO,
+            _ => bytes,
+        }
+    }
+
+    /// Returns the SQL expression that computes `order_bytes` for a column.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(crate) fn order_expression(self, column: &str) -> String {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        match self {
+            Self::Number => format!("substr({column}, 1, 8)"),
+            Self::Compound => format!(
+                "CASE {column} WHEN x'{}' THEN x'{}' ELSE {column} END",
+                hex(NULLABLE_NEGATIVE_ZERO),
+                hex(NULLABLE_ZERO)
+            ),
+            _ => column.to_owned(),
         }
     }
 

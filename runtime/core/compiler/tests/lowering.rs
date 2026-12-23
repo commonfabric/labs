@@ -1761,7 +1761,7 @@ fn a_function_computes_with_null() {
 }
 
 #[test]
-fn a_view_says_what_to_show_for_null() {
+fn a_view_shows_no_text_for_null_and_refuses_a_list_that_holds_it() {
     let source = |shown: &str| {
         request(&format!(
             r#"
@@ -1778,18 +1778,17 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> 
         "nothing(s.text) === null ? 'none' : 'absent'",
         "[known(s.text)].map((x) => x === null ? '' : x)",
         "s.text === '' ? null : <b>some</b>",
+        "known(s.text)",
+        "nothing(s.text)",
+        "null",
     ] {
         accepted(&source(shown));
     }
-    for (shown, message) in [
-        ("known(s.text)", "can be `null` yet"),
-        ("nothing(s.text)", "can be `null` yet"),
-        ("null", "can be `null` yet"),
-        ("[known(s.text)]", "a list that holds `null` yet"),
-    ] {
-        let error = refused(&source(shown), "Type error");
-        assert!(error.message.contains(message), "{shown}: {error:?}");
-    }
+    let error = refused(&source("[known(s.text)]"), "Type error");
+    assert!(
+        error.message.contains("a list that holds `null`"),
+        "{error:?}"
+    );
 }
 
 #[path = "fixtures/composites.rs"]
@@ -3688,22 +3687,18 @@ fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
 }
 
 #[test]
-fn a_scalar_conditional_with_null_is_not_an_empty_view() {
+fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
     let source = r#"
         import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
         export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
             [UI]: <div>{s.ready ? "Ready" : null}</div>
         }));
     "#;
-    for source in [
-        source.to_string(),
-        source.replace(
-            "s.ready ? \"Ready\" : null",
-            "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
-        ),
-    ] {
-        let shown = refused(&request(&source), "Type error").message;
-        assert!(shown.contains("Write what to show for `null`"), "{shown}");
+    let helper = "const text = (x: boolean): string | null => x ? \"Ready\" : null;";
+    let called = source.replace("s.ready ? \"Ready\" : null", "text(s.ready)");
+    let called = called.replace("export const App", &format!("{helper} export const App"));
+    for source in [source.to_string(), called] {
+        accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
@@ -5095,12 +5090,17 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[test]
-fn connector_replies_reject_references_and_null() {
+fn connector_replies_reject_references_and_accept_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",
         "generateObject<Data>({prompt:s.path})",
     ] {
-        for ty in ["InstanceRef<{name:string}>", "string|null"] {
+        for (ty, accepted) in [
+            ("InstanceRef<{name:string}>", false),
+            ("string|null", true),
+            ("{name:string|null}[]", true),
+            ("InstanceRef<{name:string}>|null", false),
+        ] {
             let source = format!(
                 r#"import {{pattern,fetchJson,generateObject,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
             type Data={{item:{ty}}};
@@ -5109,10 +5109,9 @@ fn connector_replies_reject_references_and_null() {
                 return {{result:request.result}};
             }});"#
             );
-            assert!(matches!(
-                parity(&request(&source)),
-                CompileResponse::Rejected(_)
-            ));
+            let response = parity(&request(&source));
+            let analyzed = matches!(response, CompileResponse::Analyzed { .. });
+            assert_eq!(analyzed, accepted, "{call} {ty}: {response:?}");
         }
     }
 }
@@ -6322,6 +6321,20 @@ fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
             assert_eq!(event.prediction, Prediction::ConfirmedOnly);
         }
     }
+    let nullable = source.replace("title:string;", "title:string | null;");
+    let disclosed = nullable.replace("text:s.title", "text:\"\"");
+    let message = refused(&request(&disclosed), "LANG-122").message;
+    assert!(message.contains("cannot be `null`"), "{message}");
+    let text = nullable
+        .replace(
+            "const commit=",
+            "const shown=s.title === null ? \"none\" : s.title; const commit=",
+        )
+        .replace("[s.title]", "[shown]")
+        .replace("text:s.title", "text:shown")
+        .replace("{s.title}<", "{shown}<");
+    accepted(&request(&text));
+
     let fixed = source
         .replace("discloses={[s.title]}", "")
         .replace("text:s.title", r#"text:"saved""#);
@@ -7931,6 +7944,8 @@ fn t_lang_28_rejects_non_values_and_durable_presence_reads() {
         "Vector<'numbers'>",
         "PatternRef<{name:string},{name:string}>",
         "WriteAuthorizedBy<number,typeof drop>",
+        "number | null",
+        "{ x: number | null }",
         "{ nested: BlobRef }",
         "{ x: string[] }",
     ] {
@@ -8917,10 +8932,10 @@ export default pattern((s:PatternState<State>)=>({count:count(s)}));
 fn a_lookup_that_reads_every_row_gets_a_notice() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
-interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item; closed?:string|null; mark?:"a"|"b"|null; near:Item|null; size:number|"none"|null }
 interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
-interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
+interface Event { name:string; maybe?:string; closed:string|null; row:Item; other?:Item; kinds:Other }
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
@@ -8928,7 +8943,7 @@ const isOpen=(r:Item)=>!r.done;
 function isNamed(r:Item) { return r.name==='x'; }
 const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
 const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
-const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+const run=handler<Event,State>((e,s)=>{ const closed=e.closed, found=CALL; if (!found) throw new Error("None"); });
 export default pattern((s:PatternState<State>)=>({run:run(s)}));
 "#;
     let tests = "An index serves only fields compared by `===` with a value from outside the row.";
@@ -8981,6 +8996,30 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
+        (
+            "closed===null ? undefined : s.items.find((r)=>r.name===closed)",
+            None,
+        ),
+        // A callback does not narrow a field that is checked outside it.
+        (
+            "e.closed===null ? undefined : s.items.find((r)=>r.name===e.closed)",
+            Some(own_type),
+        ),
+        ("s.items.find((r)=>r.name===e.closed)", Some(own_type)),
+        ("s.items.find((r)=>r.closed===e.name)", None),
+        ("s.items.find((r)=>r.closed===e.closed)", None),
+        ("s.items.find((r)=>r.closed===null)", None),
+        ("s.items.find((r)=>null===r.closed)", None),
+        ("s.items.find((r)=>r.closed==='x')", None),
+        ("s.items.find((r)=>r.name===e.name&&r.closed===null)", None),
+        ("s.items.find((r)=>r.mark==='a')", None),
+        ("s.items.find((r)=>r.mark===e.kinds.first)", None),
+        ("s.items.find((r)=>r.mark===null)", None),
+        ("s.items.find((r)=>r.near===e.row)", None),
+        ("s.items.find((r)=>r.near===null)", None),
+        ("s.items.find((r)=>r.size===null)", Some(tests)),
+        ("s.items.find((r)=>r.closed===undefined)", Some(absent)),
+        ("s.items.find((r)=>r.closed===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
         ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
         ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),

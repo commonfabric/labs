@@ -278,11 +278,14 @@ impl Shapes<'_> {
             Ty::Bool | Ty::Boolean(_) => Shape::Bool,
             Ty::Int | Ty::IntLiteral(_) => Shape::Int,
             Ty::Undefined | Ty::Void => Shape::Undefined,
+            Ty::Null => Shape::Null,
             Ty::Principal => Shape::Principal,
             Ty::Blob => Shape::Blob,
             Ty::Instance(_) => Shape::Instance,
             Ty::Verb(e) => Shape::Verb(boxed(e)),
             Ty::Optional(t) => Shape::Optional(boxed(t)),
+            // The order of the cases in the plan.
+            Ty::Nullable(t) => Shape::Union(vec![Shape::Null, self.lower(t)]),
             Ty::Array(e, _) => Shape::Array(boxed(e)),
             Ty::Record(fs) | Ty::Row(_, fs) => {
                 let record = Shape::Record(

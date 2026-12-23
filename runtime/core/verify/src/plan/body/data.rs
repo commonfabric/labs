@@ -35,9 +35,7 @@ impl InstructionCheck<'_, '_, '_> {
                 value.provenance.origins
             }
             Operation::Null => {
-                self.result(&TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                })?;
+                self.result(&TypeDef::Null)?;
                 0
             }
             Operation::BlobType { value } | Operation::BlobSize { value } => {
