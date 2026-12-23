@@ -8,6 +8,7 @@
 
 use std::{cmp::Ordering, collections::HashSet};
 
+use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Number, Value};
 
 /// The keywords the check applies. A `$ref` is followed where it names a
@@ -26,6 +27,7 @@ const KEYWORDS: &[&str] = &[
     "maxItems",
     "minLength",
     "maxLength",
+    "pattern",
     "minimum",
     "maximum",
     "exclusiveMinimum",
@@ -62,6 +64,23 @@ const REFERENCE_DEPTH: u32 = 32;
 /// The schema that the reference `reference` names inside `root`.
 fn referenced<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     root.pointer(reference.strip_prefix('#')?)
+}
+
+/// The greatest size of a compiled `pattern`, in bytes. A search takes time
+/// in proportion to this size and to the length of the text, and the author
+/// of the schema may be a stranger to whoever runs the harness.
+const PATTERN_BYTES: usize = 64 * 1024;
+
+/// The regular expression of a `pattern`, which is found anywhere in a text.
+/// JSON Schema takes the syntax of ECMAScript. The part of it that a search
+/// in linear time has no form for, such as a back reference, is not
+/// supported, and neither is a pattern of more than `PATTERN_BYTES`. `\s` is
+/// the white space of ASCII.
+fn expression(value: &Value) -> Option<Regex> {
+    RegexBuilder::new(value.as_str()?)
+        .size_limit(PATTERN_BYTES)
+        .build()
+        .ok()
 }
 
 /// The first keyword of `schema` that the check does not apply, with where
@@ -152,6 +171,7 @@ fn well_formed(keyword: &str, value: &Value) -> bool {
         "minProperties" | "maxProperties" | "minItems" | "maxItems" | "minLength" | "maxLength" => {
             value.is_u64()
         }
+        "pattern" => expression(value).is_some(),
         "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
         "anyOf" | "oneOf" | "allOf" => value
             .as_array()
@@ -316,6 +336,11 @@ impl Check<'_> {
             if bound("maxLength").is_some_and(|maximum| length > maximum) {
                 found.push(format!("{place}: is longer than the greatest length"));
             }
+            if let Some(pattern) = object.get("pattern")
+                && !expression(pattern).is_some_and(|pattern| pattern.is_match(text))
+            {
+                found.push(format!("{place}: does not match the schema's `pattern`"));
+            }
         }
         if let Some(items) = value.as_array() {
             let length = items.len() as u64;
@@ -461,12 +486,12 @@ mod tests {
     fn a_keyword_the_check_does_not_apply_is_found() {
         let schema = json!({
             "type": "object",
-            "properties": { "name": { "type": "string", "pattern": "^a" } },
+            "properties": { "names": { "type": "array", "uniqueItems": true } },
         });
 
         assert_eq!(
             unsupported(&schema),
-            Some("/properties/name/pattern".into())
+            Some("/properties/names/uniqueItems".into())
         );
         assert_eq!(
             unsupported(&json!({ "description": "x", "format": "uri" })),
@@ -530,6 +555,43 @@ mod tests {
                 "/*/count: is not of the type `integer`"
             ]
         );
+    }
+
+    #[test]
+    fn a_text_is_held_to_its_pattern() {
+        let schema = json!({ "properties": {
+            "loaf": { "type": "string", "pattern": "^loaf:\\S+$" },
+            "color": { "pattern": "#[0-9a-f]{6}" },
+        } });
+        assert_eq!(unsupported(&schema), None);
+        // A pattern without anchors is found anywhere, and holds only a text.
+        for value in [
+            json!({ "loaf": "loaf:rye", "color": "crust #c08040" }),
+            json!({ "color": 7 }),
+        ] {
+            assert_eq!(check(&schema, &value), Ok(()), "{value}");
+        }
+        for loaf in ["loaf:", "loaf:rye bread", "a loaf:rye", "loaf:rye\n"] {
+            assert_eq!(
+                check(&schema, &json!({ "loaf": loaf })).unwrap_err(),
+                ["/loaf: does not match the schema's `pattern`"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_compiles_to_too_much_is_not_supported() {
+        for pattern in ["^sha256:[0-9a-f]{64}$", "^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$"] {
+            assert_eq!(unsupported(&json!({ "pattern": pattern })), None);
+        }
+        for pattern in ["(a{100}){100}", "((a{9}){9}){9}{9}"] {
+            // Each is a pattern that would compile without the limit.
+            assert!(Regex::new(pattern).is_ok(), "{pattern}");
+            assert_eq!(
+                unsupported(&json!({ "pattern": pattern })),
+                Some("/pattern: the keyword's value is not of its form".into())
+            );
+        }
     }
 
     #[test]
@@ -598,6 +660,9 @@ mod tests {
             json!({ "minLength": -1 }),
             json!({ "maxItems": 1.5 }),
             json!({ "minimum": "1" }),
+            json!({ "pattern": 1 }),
+            json!({ "pattern": "(" }),
+            json!({ "pattern": "(a)\\1" }),
             json!({ "items": 1 }),
             json!({ "$defs": { "a": 1 } }),
             json!({ "properties": { "a": { "anyOf": "bad" } } }),
