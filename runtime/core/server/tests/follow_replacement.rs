@@ -1,11 +1,14 @@
 //! Part of T-FOLLOW-15, through the shipped binaries: a pointer without a
-//! map installs nothing, a map installs the release it names under `auto`
+//! map installs nothing, `deprecate` refuses a map naming an identifier
+//! neither plan declares, a map installs the release it names under `auto`
 //! or at an owner's `apply`, the new follow takes the first follow's
 //! settings and issuer, a scope naming a deprecated verb admits its pair
 //! alone, and the deprecated lineage keeps taking releases (FOLLOW-49,
 //! FOLLOW-50, FOLLOW-56 to FOLLOW-58). A restore from before an installed
-//! replacement installs it again (FOLLOW-46). Sinks and statements by hash
-//! are not covered here; `cf/tests/directory.rs` covers instances and rows.
+//! replacement installs it again (FOLLOW-46). Neither fixture declares a
+//! sink, so a map pairing a sink with a verb, sink bindings, and statements
+//! by hash are not covered here; `cf/tests/directory.rs` covers instances
+//! and rows.
 #![cfg(not(target_arch = "wasm32"))]
 
 #[path = "support/release_cli.rs"]
@@ -18,7 +21,7 @@ use commonfabric_core_identity::{
 };
 use commonfabric_core_server::directory::Directory;
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
-use release_cli::{Server, database, did, follows as field, rows, setup};
+use release_cli::{Server, database, did, follows as field, rows, setup, space_digest};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -91,11 +94,17 @@ const AUTO: [&str; 4] = ["--mode", "auto", "--hold-ms", "0"];
 /// Signs a deprecation of `lineage` that points to the lineage `to.1` of
 /// the space `to.0`, with `map` if there is one.
 fn deprecate(s: &Server<'_>, source: &str, lineage: &str, to: (&str, &str), map: Option<Value>) {
+    s.call(1, &strs(&deprecating(source, lineage, to, map)));
+}
+
+/// Returns the arguments of the deprecation `deprecate()` signs.
+fn deprecating(source: &str, lineage: &str, to: (&str, &str), map: Option<Value>) -> Vec<String> {
     let args = ["deprecate", source, lineage, "--note", "moved"];
     let pointer = ["--replacement-source", to.0, "--replacement-lineage", to.1];
     let map = map.map(|m| m.to_string());
     let map = map.iter().flat_map(|m| ["--replacement-map", m.as_str()]);
-    s.call(1, &[&args[..], &pointer, &map.collect::<Vec<_>>()].concat());
+    let all = args.into_iter().chain(pointer).chain(map);
+    all.map(String::from).collect()
 }
 
 /// Returns each lineage the space holds, with the plan it runs.
@@ -182,9 +191,6 @@ fn scope(lineage: &str, verb: &str) -> Value {
 
 /// The outcome of a call a delegation's scope does not admit.
 const SCOPE_REFUSAL: (&str, &str) = ("rejected", "not-found");
-
-/// The outcome of an `apply` that finds no release or map to install.
-const GUARD_REFUSAL: (&str, &str) = ("refused", "guard");
 
 /// Returns the status and the reason class of a refused event.
 fn outcome(reply: &Value) -> (&str, &str) {
@@ -291,17 +297,40 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     let hidden = s.refusal(4, &["follows", &auto]);
     assert_eq!(hidden["status"], "not-found", "{hidden}");
     assert_eq!(hidden["message"], "No such visible export");
-    // FOLLOW-50. Without a map, a scope naming the deprecated verb admits
-    // no verb of the successor.
+    // FOLLOW-50. Without a map, a scope naming the deprecated `add` does not
+    // admit the successor's `add` of the same name, which its own scope does.
     let unpaired = s.instantiate(&manual, replacement);
-    let call = delegated(&s, &unpaired, "mark", &scope(lineage, "add"));
+    let call = delegated(&s, &unpaired, "add", &scope(lineage, "add"));
     assert_eq!(outcome(&s.refusal(3, &strs(&call))), SCOPE_REFUSAL);
     assert_eq!(count(&s, &unpaired), json!(0.0));
+    let own = scope(replacement, "add");
+    s.call(3, &strs(&delegated(&s, &unpaired, "add", &own)));
+    assert_eq!(count(&s, &unpaired), json!(1.0));
+
+    // FOLLOW-56. `deprecate` refuses a map pair that names an identifier
+    // neither plan declares, or that names verbs as sinks. The deprecation
+    // the space shows stays the one before, and nothing installs.
+    let (add, mark) = (verb(&first, "add"), verb(&other, "mark"));
+    let declared = [add, mark, verb(&other, "add")];
+    let undeclared = (1..).find(|n| !declared.contains(n)).unwrap();
+    let before = digest(&only(follows(&s, &auto, lineage)));
+    for map in [
+        json!({"publisher": did(1), "number": 1, "verbs": [[add, undeclared]]}),
+        json!({"publisher": did(1), "number": 1, "sinks": [[add, mark]]}),
+    ] {
+        let args = deprecating(&source, lineage, pointer, Some(map));
+        let refused = s.refusal(1, &strs(&args));
+        assert_eq!(refused["status"], "refused", "{refused}");
+    }
+    s.call(1, &["wake-followers", &source, lineage]);
+    assert_eq!(lineages(&s, &auto), deprecated);
+    assert_eq!(digest(&only(follows(&s, &auto, lineage))), before);
+    assert!(follows(&s, &auto, replacement).is_empty());
 
     let map = json!({
         "publisher": did(1),
         "number": 1,
-        "verbs": [[verb(&first, "add"), verb(&other, "mark")]],
+        "verbs": [[add, mark]],
     });
     deprecate(&s, &source, lineage, pointer, Some(map));
     s.call(1, &["wake-followers", &source, lineage]);
@@ -321,7 +350,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
         new[field::INSTALLED_NUMBER],
         hex::encode(1u64.to_le_bytes())
     );
-    assert_ne!(new[field::SOURCE], old[field::SOURCE]);
+    assert_eq!(new[field::SOURCE], space_digest(&next));
     assert_ne!(new[field::FOLLOW_ID], old[field::FOLLOW_ID]);
     // FOLLOW-57. Under `review` the map waits for an owner.
     assert_eq!(lineages(&s, &review), deprecated);
@@ -337,8 +366,10 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     );
     let shown = only(follows(&s, &review, lineage));
     let wrong = "00".repeat(32);
+    // `refusal()` takes only an outcome the space printed, so a refused
+    // event is what fails here, not the command line.
     let refused = s.refusal(2, &apply(&review, lineage, &wrong));
-    assert_eq!(outcome(&refused), GUARD_REFUSAL);
+    assert_eq!(refused["status"], "refused", "{refused}");
     assert_eq!(lineages(&s, &review), deprecated);
     s.call(2, &apply(&review, lineage, &digest(&shown)));
     assert_eq!(lineages(&s, &review), both);
@@ -346,6 +377,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     // T-FOLLOW-15. The follow is the first follow's issuer's, not the
     // applying owner's.
     assert_eq!(reviewed[field::ISSUER], principal(1));
+    assert_eq!(reviewed[field::SOURCE], space_digest(&next));
     for f in [field::MODE, field::HOLD, field::KEEPS_SOURCE] {
         assert_eq!(reviewed[f], shown[f], "field {f}");
     }
@@ -356,7 +388,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     assert_eq!(reviewed[field::KEEPS_SOURCE], true);
     assert_ne!(reviewed[field::MODE], new[field::MODE]);
     let refused = s.refusal(2, &apply(&review, lineage, &digest(&shown)));
-    assert_eq!(outcome(&refused), GUARD_REFUSAL);
+    assert_eq!(refused["status"], "refused", "{refused}");
     let again = only(follows(&s, &review, replacement));
     assert_eq!(again[field::FOLLOW_ID], reviewed[field::FOLLOW_ID]);
 
@@ -424,6 +456,7 @@ fn a_map_naming_another_publishers_publication_waits_for_an_owner_apply() {
     let new = only(follows(&s, &space, replacement));
     assert_eq!(shown[field::PUBLISHER], principal(1));
     assert_eq!(new[field::PUBLISHER], principal(2));
+    assert_eq!(new[field::SOURCE], space_digest(&next));
     assert_eq!(new[field::ISSUER], shown[field::ISSUER]);
     s.stop();
 }

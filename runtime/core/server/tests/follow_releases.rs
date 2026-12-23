@@ -30,7 +30,7 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
 use futures_util::SinkExt;
-use release_cli::{Server, database, did, setup};
+use release_cli::{Server, database, did, rows, setup};
 use serde_json::json;
 use std::{fs, path::Path};
 use tokio_tungstenite::tungstenite::Message;
@@ -209,12 +209,9 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
-    let fields: Vec<_> = read["edits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|edit| edit["op"] == "update")
-        .flat_map(|edit| edit["fields"].as_object().unwrap().values())
+    let fields: Vec<_> = rows(&read)
+        .into_iter()
+        .flat_map(|r| r.into_values())
         .collect();
     assert_eq!(fields, [expected], "{read}");
 }
@@ -1103,11 +1100,8 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
         let s = Server::start(root, &cli);
         let catalog = s.address(&catalog);
         let publications = s.call(9, &["publications", &catalog]);
-        let head = publications["edits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|edit| &edit["fields"])
+        let head = rows(&publications)
+            .into_iter()
             .find(|row| row["1"] == lineage)
             .unwrap();
         assert_eq!(head["4"], hex::encode(3u64.to_le_bytes()));
@@ -1239,13 +1233,7 @@ fn merge_release(delegated: bool) {
     s.wake(&source, lineage, &json!({"staged":1}));
     let fields = |server: &Server<'_>, space: &str| {
         let view = server.call(1, &["follows", space]);
-        view["edits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["op"] == "update")
-            .unwrap()["fields"]
-            .clone()
+        serde_json::Value::Object(rows(&view).into_iter().next().unwrap())
     };
     assert_eq!(fields(&s, &space)["17"], "staged");
     let merge = s.call(approver, &["merge", &space, &id.to_string()]);

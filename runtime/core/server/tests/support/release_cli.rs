@@ -202,16 +202,14 @@ impl<'a> Server<'a> {
     }
 }
 
+/// Returns the space ID of a space address, in hex, as a view shows it.
+pub fn space_digest(space: &str) -> String {
+    let did = space.rsplit('/').next().unwrap();
+    hex::encode(did.parse::<MlDsa65Did>().unwrap().digest())
+}
+
 pub fn database(root: &Path, space: &str) -> PathBuf {
-    let hash = hex::encode(
-        space
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .parse::<MlDsa65Did>()
-            .unwrap()
-            .digest(),
-    );
+    let hash = space_digest(space);
     root.join("spaces/data")
         .join(&hash[..2])
         .join(&hash[2..4])
