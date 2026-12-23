@@ -25,6 +25,8 @@ pub const TAGS: FieldId = FieldId(5);
 pub const DETAIL: FieldId = FieldId(6);
 pub const PARENT: FieldId = FieldId(7);
 pub const LIMIT: FieldId = FieldId(8);
+/// An optional field that also holds `null`.
+pub const DUE: FieldId = FieldId(9);
 
 pub const SIGNER: FieldId = FieldId(0);
 pub const SUBJECT: FieldId = FieldId(1);
@@ -77,6 +79,8 @@ pub struct Types {
     pub vector: TypeId,
     pub pair: TypeId,
     pub either: TypeId,
+    /// An integer or `null`.
+    pub nullable: TypeId,
     pub ints: TypeId,
     pub numbers: TypeId,
     pub texts: TypeId,
@@ -85,6 +89,7 @@ pub struct Types {
     pub text_ranks: TypeId,
     pub vector_ranks: TypeId,
     pub maybe_int: TypeId,
+    pub maybe_nullable: TypeId,
     pub maybe_number: TypeId,
     pub maybe_text: TypeId,
     pub maybe_vector: TypeId,
@@ -205,9 +210,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
     let choice = add(TypeDef::Enum {
         cases: [(0, "left".into()), (1, "right".into())].into(),
     });
-    let null = add(TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    });
+    let null = add(TypeDef::Null);
     let reason = add(TypeDef::UnavailableReason);
     let blob = add(TypeDef::Blob);
     let vector = add(TypeDef::Vector {
@@ -216,6 +219,9 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
     let pair = add(record([field(int), field(bool)]));
     let either = add(TypeDef::Union {
         cases: [(0, int), (1, bool)].into(),
+    });
+    let nullable = add(TypeDef::Union {
+        cases: [(0, null), (1, int)].into(),
     });
     let ints = add(TypeDef::Array { element: int });
     let numbers = add(TypeDef::Array { element: number });
@@ -231,6 +237,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
         element: vector_rank,
     });
     let maybe_int = add(TypeDef::Optional { value: int });
+    let maybe_nullable = add(TypeDef::Optional { value: nullable });
     let maybe_number = add(TypeDef::Optional { value: number });
     let maybe_text = add(TypeDef::Optional { value: text });
     let maybe_vector = add(TypeDef::Optional { value: vector });
@@ -256,6 +263,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
         field(pair),
         optional(item_ref),
         optional(int),
+        optional(nullable),
     ]));
     table.push(reference(RefKind::RowRef { row_type: item }));
     let mut add = |ty| intern(table, ty);
@@ -347,6 +355,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
         vector,
         pair,
         either,
+        nullable,
         ints,
         numbers,
         texts,
@@ -355,6 +364,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
         text_ranks,
         vector_ranks,
         maybe_int,
+        maybe_nullable,
         maybe_number,
         maybe_text,
         maybe_vector,

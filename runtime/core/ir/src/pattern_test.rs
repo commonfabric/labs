@@ -52,6 +52,7 @@ pub enum Shape {
     Principal,
     Blob,
     Undefined,
+    Null,
     Literal(String),
     Optional(Box<Self>),
     Array(Box<Self>),
@@ -145,6 +146,7 @@ pub enum Expect {
 #[derive(Debug)]
 pub enum Expr {
     Undefined,
+    Null,
     Bool(bool),
     Number(Number),
     String(String),

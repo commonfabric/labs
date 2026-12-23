@@ -226,7 +226,7 @@ impl<'a> Schema<'a> {
                     ty: self.ty(*value, next + 1)?,
                 },
             ]))),
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             scalar => Type::Scalar(format!("{scalar:?}").to_ascii_lowercase()),
         })
     }
