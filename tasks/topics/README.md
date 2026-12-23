@@ -112,8 +112,9 @@ What a person writes is a draft until a write of it is known to have landed. An
 editor shows the Markdown as it will read beside it, and warns when the body or
 title it edits changed on the board since the edit began. Saving runs `write`,
 one write at a time, while the browser stays usable. The draft records the
-write's invocation and exact arguments before the write is sent. A write that
-certainly did not commit gives its text back as a draft. One whose outcome is
+write's invocation and exact arguments before the write is sent. A Topic,
+comment or edit that certainly did not commit is a draft again, and any other
+write that did not, such as a link, is said to have failed. One whose outcome is
 unknown is kept for **File ▸ Unfinished writes**, which names the same
 invocation again, so it never writes twice; the browser offers such writes again
 when it next starts. A draft cannot be edited while its write is under way.

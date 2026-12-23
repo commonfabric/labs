@@ -130,5 +130,17 @@ describe("widgets", () => {
       ]);
       expect(canvas.at(9, 3).click).toBe("exit");
     });
+
+    it("draws a menu with no items as an empty frame", () => {
+      const canvas = new Canvas<string>(10, 3, [0, 0, 0]);
+      const rect = pullDown(canvas, 0, 0, {
+        label: "File",
+        hotkey: "F",
+        items: [],
+      }, 0);
+
+      expect(rect.height).toBe(2);
+      expect(canvas.paint().map(stripAnsi)[0].trimEnd()).toMatch(/^┌─*┐$/);
+    });
   });
 });

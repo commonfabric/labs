@@ -240,6 +240,19 @@ describe("watch", () => {
     expect(text).toContain("● mention removed");
   });
 
+  it("shows a line of a body that has gained another copy of it", async () => {
+    await started(ada);
+    feed.update({
+      ...ada,
+      body: "The fryer fails.\nThe fryer fails.",
+      lastActivityAt: NOW,
+    });
+    await until(() => screen().includes("● body rewritten"));
+    const text = screen(150, 80, NOW + 10_000);
+    expect(text).toContain("+ The fryer fails.");
+    expect(text).not.toContain("− The fryer fails.");
+  });
+
   it("tells of a Topic that comes into the list, by what its timestamps place after it was last listed", async () => {
     await started(ada);
     feed.update(

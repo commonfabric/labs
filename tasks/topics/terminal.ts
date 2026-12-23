@@ -75,24 +75,38 @@ export async function show(
   // Once the terminal hangs up, nothing written to it arrives.
   let hungUp = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const ended = Promise.withResolvers<void>();
+  const abandoned = Promise.withResolvers<void>();
+  let failure: { error: unknown } | undefined;
+  // What fails ends the view, which then waits for nothing.
+  const fail = (error: unknown) => {
+    failure ??= { error };
+    abandoned.resolve();
+    ended.resolve();
+  };
   const draw = () => {
     clearTimeout(timer);
-    if (given || hungUp) return;
-    const { columns, rows } = Deno.consoleSize();
-    const now = Date.now();
-    const frame = view.frame(columns, rows, now);
-    output(frame.filter((line, i) => line !== previous[i]).join(""));
-    previous = frame;
-    const next = view.nextFrame(now);
-    if (next !== undefined) timer = setTimeout(draw, next);
+    if (given || hungUp || failure !== undefined) return;
+    // A frame is drawn on a timer, a resize, or the view's asking as well
+    // as on input, so a frame that cannot be drawn ends the view here,
+    // where the terminal is still given back.
+    try {
+      const { columns, rows } = Deno.consoleSize();
+      const now = Date.now();
+      const frame = view.frame(columns, rows, now);
+      output(frame.filter((line, i) => line !== previous[i]).join(""));
+      previous = frame;
+      const next = view.nextFrame(now);
+      if (next !== undefined) timer = setTimeout(draw, next);
+    } catch (error) {
+      fail(error);
+    }
   };
   const view = make(draw);
   const resize = () => {
     previous = [];
     draw();
   };
-  const ended = Promise.withResolvers<void>();
-  const abandoned = Promise.withResolvers<void>();
   let closing = false;
   const end = () => {
     if (closing) abandoned.resolve();
@@ -102,7 +116,6 @@ export async function show(
     hungUp = true;
     end();
   };
-  let failure: { error: unknown } | undefined;
   let thrown: { error: unknown } | undefined;
   const input = Deno.stdin.readable.getReader();
   Deno.stdin.setRaw(true);
@@ -131,11 +144,7 @@ export async function show(
       // does not wait.
       abandoned.resolve();
       ended.resolve();
-    }, (error) => {
-      failure = { error };
-      abandoned.resolve();
-      ended.resolve();
-    });
+    }, fail);
     await ended.promise;
     closing = true;
     // The view finishes however the input ended.

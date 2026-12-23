@@ -53,6 +53,10 @@ describe("canvas", () => {
       canvas.put(0, 0, [span("ab日")], 3);
 
       expect(text(canvas)).toEqual(["ab  語"]);
+
+      canvas.put(-1, 0, [span("日本語")]);
+
+      expect(text(canvas)).toEqual([" 本語 "]);
     });
 
     it("answers what clicking a cell does and where it links, and forgets both under a shadow", () => {

@@ -163,9 +163,10 @@ export function pullDown<C>(
   selected: number,
 ): Rect {
   const items = menu.items;
-  const labelWidth = maxOf(
-    items.map((item) => item === "-" ? 0 : columns(item.label)),
-  );
+  const labelWidth = maxOf([
+    0,
+    ...items.map((item) => item === "-" ? 0 : columns(item.label)),
+  ]);
   const shortcutWidth = maxOf([
     0,
     ...items.map((item) =>

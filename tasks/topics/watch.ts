@@ -712,10 +712,17 @@ function bodyChange(before: string, after: string, width: number): Row[] {
     { from: before, other: after, mark: "−", fg: C.red, bg: C.delBg },
   ];
   return sides.flatMap(({ from, other, mark, fg, bg }) => {
-    const kept = new Set(other.split("\n"));
-    return from.split("\n").filter((line) =>
-      line.trim() !== "" && !kept.has(line)
-    ).map((line): Row => [
+    // Each line of the other side matches one line of this side, so a line
+    // the body has more or fewer copies of is shown too.
+    const kept = new Map<string, number>();
+    for (const line of other.split("\n")) {
+      kept.set(line, (kept.get(line) ?? 0) + 1);
+    }
+    return from.split("\n").filter((line) => {
+      const left = kept.get(line) ?? 0;
+      kept.set(line, left - 1);
+      return left === 0 && line.trim() !== "";
+    }).map((line): Row => [
       span(`${mark} `, { fg, bg, bold: true }),
       span(clip(line, width - 2), { fg: C.fg, bg }),
     ]);

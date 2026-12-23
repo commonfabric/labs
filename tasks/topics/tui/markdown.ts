@@ -465,10 +465,16 @@ function renderHtmlBlock(
     const visibleLines = stripRawHtmlContainer(block, rawTag).split("\n");
     return source.map((sourceLine, index) => {
       const visible = visibleLines[index] ?? "";
-      const line = singleStyledLine(
+      const styled = singleStyledLine(
         visible,
         rawTag === "pre" ? "string" : "plain",
       );
+      // What a pre element holds keeps its spacing, as a code block does,
+      // apart from the lines that held only its tags.
+      const line = rawTag === "pre" &&
+          (visible !== "" || sourceLine.trim() === "")
+        ? preformatted(styled)
+        : styled;
       return visible !== sourceLine
         ? { ...line, renderedSourceHidden: true }
         : line;

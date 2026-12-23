@@ -87,6 +87,15 @@ export class Canvas<C> {
           at = end;
           break;
         }
+        // A wide character the left edge cuts in half is blanked, as the
+        // right edge blanks one.
+        if (at < 0) {
+          for (let cut = 0; cut < at + wide; cut++) {
+            this.#set(cut, y, { char: " ", style });
+          }
+          at += wide;
+          continue;
+        }
         this.#set(at, y, { char, style, href: s.href, click: s.click });
         for (let more = 1; more < wide; more++) {
           this.#set(at + more, y, {
