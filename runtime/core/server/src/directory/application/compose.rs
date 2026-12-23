@@ -2311,6 +2311,13 @@ impl Child {
         }
         let mut inputs = BTreeMap::new();
         for (&input, v) in &bindings {
+            if matches!(*v.value, Value::Undefined) {
+                // An absent value has no stored form that could keep a label.
+                if v.label != labels.public() {
+                    return Err("Protected creation requires a labeled instance".into());
+                }
+                continue;
+            }
             let ty = provider.plan.inputs[&input].ty;
             let label = classes
                 .find_class(labels.resolve(&v.label)?)

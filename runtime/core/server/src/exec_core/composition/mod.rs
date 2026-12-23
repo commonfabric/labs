@@ -121,6 +121,14 @@ pub struct State {
     lent: BTreeSet<RelationId>,
 }
 
+/// The value that an optional column stores, which is its payload.
+fn payload(value: Datum) -> Datum {
+    match &*value.value {
+        Value::Some(inner) => inner.clone(),
+        _ => value,
+    }
+}
+
 impl State {
     /// Builds singleton bindings from trusted installation inputs and plan defaults.
     pub fn new(
@@ -146,7 +154,7 @@ impl State {
                 let col = rel.fields.get(&f).ok_or("Unknown state field")?;
                 let input = decl.input(name)?;
                 let value = if let Some(v) = inputs.remove(&input) {
-                    v
+                    payload(v)
                 } else if let Some(c) = col.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err("Bad default".into());
@@ -749,12 +757,7 @@ pub fn first_rows(
                 };
                 let mut row = PlanTable::new();
                 for (&field, value) in columns {
-                    // A stored optional column holds its payload.
-                    let stored = match &*value.value {
-                        Value::Some(inner) => inner,
-                        _ => value,
-                    };
-                    let mut stored = stored.clone();
+                    let mut stored = payload(value.clone());
                     stored.label = labels.public();
                     row.insert(FieldId(field), stored);
                 }

@@ -1706,6 +1706,61 @@ async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
     }
 }
 
+// An input that may be absent takes a value at a creation, and stays absent
+// when the creation leaves it out or writes `undefined`.
+#[tokio::test]
+async fn a_creation_gives_optional_inputs_a_value() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"type About = { text: string };
+type Inputs = {
+  title: Default<string, "Note">; by?: string; about?: About; tags?: string[];
+  rest?: string; open: About | undefined;
+};
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <div>
+    <p>{s.by ?? "no author"}</p>
+    <p>{s.about ? s.about.text : "no subject"}</p>
+    <p>{s.tags ? `${s.tags.length} tags` : "no tags"}</p>
+    <p>{s.rest ?? "no rest"}</p>
+    <p>{s.open ? s.open.text : "not open"}</p>
+  </div>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({
+    title: "New", by: "me", about: { text: "a subject" }, tags: ["a", "b"], open: undefined,
+  });
+  s.topics.push({ name: "New", piece });
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let [Value::Ref(instance)] = stored(dir.path(), &lock, "piece")[..] else {
+        panic!("The creation stored no reference");
+    };
+
+    // The page reads the stored inputs, not the state of the creating event.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let view = lock.views.active["entry#Note.[UI]"];
+    let space = installed::id(7).to_vec();
+    let (page, first) = socket::subscription(page, space, instance.to_vec(), false, view).await;
+    for text in ["me", "a subject", "2 tags", "no rest", "not open"] {
+        assert!(contains(&first.rows, text), "{text}: {first:?}");
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_refused_creation_leaves_no_rows_behind() {
     // An event creates at most one instance, so the second creation refuses
@@ -1747,6 +1802,9 @@ async fn a_private_value_refuses_a_creation_and_its_rows() {
         r#"lines: s.secret === "" ? [] : [{ text: "one" }]"#,
         "title: s.secret",
         "about: { text: s.secret }",
+        "by: s.secret",
+        r#"by: s.secret === "" ? "me" : undefined"#,
+        "maybe: { text: s.secret }",
     ] {
         let source = notes_with_lines(&format!(
             r#"  s.marks.push({{ mark: "early" }});
@@ -1759,7 +1817,7 @@ async fn a_private_value_refuses_a_creation_and_its_rows() {
             if arguments.starts_with("about") {
                 "lines: Default<Line[], []>; about: { text: string } };"
             } else {
-                "lines: Default<Line[], []> };"
+                "lines: Default<Line[], []>; by?: string; maybe?: { text: string } };"
             },
         )
         .replace(
