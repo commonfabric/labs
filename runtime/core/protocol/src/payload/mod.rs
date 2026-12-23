@@ -266,6 +266,20 @@ fn reason(input: &mut Reader) -> Result<UnavailableReason> {
     })
 }
 
+/// Reads whether an optional field wraps its value, and the value or the
+/// reason that it has none. A field with a reason has exactly one label.
+pub fn field_value(
+    input: &mut Reader,
+) -> Result<(bool, Option<UnavailableReason>, Option<schema::Value>)> {
+    let state = input.byte()?;
+    let (reason, value) = match state {
+        0 | 1 => (None, optional(input, |input| stored(input, 0))?),
+        2 => (Some(reason(input)?), None),
+        _ => return Err(Error::Encoding),
+    };
+    Ok((state == 1, reason, value))
+}
+
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
@@ -305,12 +319,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                     let fields = table(r, 5, |r| {
                         let key = r.u32()?;
                         let value = optional(r, |r| {
-                            let state = r.byte()?;
-                            let (reason, value) = match state {
-                                0 | 1 => (None, optional(r, |r| stored(r, 0))?),
-                                2 => (Some(reason(r)?), None),
-                                _ => return Err(Error::Encoding),
-                            };
+                            let (wrapped, reason, value) = field_value(r)?;
                             let labels = list(r, &mut label)?;
                             if reason.is_some() && labels.len() != 1 {
                                 return Err(Error::Encoding);
@@ -325,7 +334,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                                 Ok((id, RelationId(r.u32()?)))
                             })?;
                             Ok(F::from(Field {
-                                wrapped: state == 1,
+                                wrapped,
                                 reason,
                                 value,
                                 labels,
