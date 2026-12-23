@@ -94,9 +94,10 @@ fn check_private(
     }
     if opened.mode() & 0o077 != 0 {
         return Ok(Err(usage(&format!(
-            "Other users can access the key file {0}. Run `chmod 600 '{0}'`, and replace the key \
+            "Other users can access the key file {}. Run `chmod 600 {}`, and replace the key \
              if someone else could have read it.",
-            path.display()
+            path.display(),
+            shell_quoted(path)
         ))));
     }
     // Components still to follow, the next one last.
@@ -122,7 +123,7 @@ fn check_private(
                 if replaceable((holder.uid(), holder.mode()), entry.uid(), user) {
                     // Only the directory's owner can change its mode.
                     let chmod = if holder.uid() == user {
-                        format!("Run `chmod go-w '{}'`, or move", directory.display())
+                        format!("Run `chmod go-w {}`, or move", shell_quoted(&directory))
                     } else {
                         "Move".into()
                     };
@@ -148,6 +149,12 @@ fn check_private(
         }
     }
     Ok(Ok(()))
+}
+
+/// The path as one literal word of a shell command.
+#[cfg(unix)]
+fn shell_quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// Whether files of this owner are as safe as the user's own. The

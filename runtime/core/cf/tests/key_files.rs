@@ -95,6 +95,18 @@ fn a_key_another_user_can_access_is_refused_until_its_mode_is_fixed() {
         );
         assert!(message.contains(&format!("chmod 600 '{key}'")));
     }
+    let quoted = write(&dir, "o'wner $(id).key", &[7; 32]);
+    chmod(Path::new(&quoted), 0o644);
+    let message = refusal(Some(&quoted), None);
+    let command = message.split('`').nth(1).unwrap();
+    assert!(
+        Command::new("sh")
+            .args(["-c", command])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(identity(Some(&quoted), None).0.status.success());
     for mode in [0o600, 0o400] {
         chmod(Path::new(&key), mode);
         assert!(
