@@ -313,11 +313,25 @@ describe("row deliveries from the signed socket", () => {
     w.blob(Uint8Array.of(5));
     w.u8(4);
     w.blob(Uint8Array.of(1, 2, 3));
-    expect(projectionEdits(w.finish(), true, "review")).toEqual([{
-      view: 7,
-      template: 0,
-      edits: [{ kind: "existence", label: Uint8Array.of(5) }],
-    }]);
+    const bytes = w.finish();
+    for (const mode of ["review", "row"] as const) {
+      expect(projectionEdits(bytes, true, mode)).toEqual([{
+        view: 7,
+        template: 0,
+        edits: [{ kind: "existence", label: Uint8Array.of(5) }],
+      }]);
+    }
+  });
+
+  it("reads a delta that brings only what an event left in the tab", () => {
+    const { description, frame } = exportedFrame();
+    const w = new FrameWriter("payload");
+    w.u32(1);
+    w.u8(4);
+    w.blob(Uint8Array.of(1, 2, 3));
+    const deltas = [{ ...frame.deltas[0], delta: w.finish() }];
+    expect(decodeRows({ ...frame, deltas }, 1, description).edits)
+      .toEqual([]);
   });
 
   it("reads the reason of a column that has no value", () => {

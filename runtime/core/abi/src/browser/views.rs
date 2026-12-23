@@ -133,7 +133,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
     let input = &mut body;
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
-    let values = table(input, 9, |input| {
+    let values = ascending(input, 9, |input| {
         let slot = FieldUse {
             relation: RelationId(input.u32()?),
             field: FieldId(input.u32()?),
@@ -143,7 +143,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
         if reason.is_some() && labels.len() != 1 {
             return Err(Error::Encoding);
         }
-        let references = table(input, 36, |input| {
+        let references = ascending(input, 36, |input| {
             Ok((input.fixed()?, RelationId(input.u32()?)))
         })?;
         let value = Field {
@@ -151,7 +151,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
             reason,
             value,
             labels,
-            references,
+            references: references.into_iter().collect(),
         };
         Ok((slot, value))
     })?;
@@ -159,8 +159,21 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
     Ok(SessionResult {
         event,
         plan,
-        values: values.into_iter().collect(),
+        values,
     })
+}
+
+/// Reads entries whose keys strictly ascend, so a table has one encoding.
+fn ascending<K: Ord, V>(
+    input: &mut Reader,
+    min_bytes: usize,
+    entry: impl FnMut(&mut Reader) -> Result<(K, V)>,
+) -> Result<Vec<(K, V)>> {
+    let entries = payload::entries(input, min_bytes, entry)?;
+    if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(Error::Encoding);
+    }
+    Ok(entries)
 }
 
 #[test]
@@ -311,6 +324,30 @@ fn a_session_result_keeps_its_values_and_labels() {
     assert_eq!(read_session(&mut input).unwrap(), result);
     input.finish().unwrap();
     assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
+
+    // Each table has one order.
+    let mut turned = result.clone();
+    turned.values.reverse();
+    let mut out = Writer::payload();
+    write_session(&mut out, &turned, &Label::clone).unwrap();
+    assert!(matches!(
+        read_session(&mut Reader::payload(&out.finish())),
+        Err(Error::Encoding)
+    ));
+    let references = |ids: [u8; 2]| {
+        let mut out = Writer::payload();
+        out.u32(2).unwrap();
+        for id in ids {
+            out.bytes(&[id]).unwrap();
+        }
+        ascending(&mut Reader::payload(&out.finish()), 1, |input| {
+            Ok((input.byte()?, ()))
+        })
+        .is_ok()
+    };
+    assert!(references([1, 2]));
+    assert!(!references([2, 1]));
+    assert!(!references([1, 1]));
 
     // A reason has one label, like that of a field in a view.
     let mut failed = result.clone();

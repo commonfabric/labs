@@ -194,14 +194,23 @@ struct Peer {
 
 impl Peer {
     /// Returns `result` with the next frame of a subscription that shows
-    /// `instance`.
+    /// `instance`. The core finds the event by its identifier, so any of them
+    /// serves. A nested instance can be known only by its plan.
     fn give_back(&mut self, instance: [u8; 32], result: client::SessionResult) {
         let member = Id::from_bytes(instance);
-        if let Some((&sub, _)) = self.demand.iter().find(|(_, d)| {
-            d.subscription.instance == instance
-                || d.children.contains(&result.plan)
-                || d.applied.contains_key(&member)
-        }) {
+        let shown = self.demand.iter().filter_map(|(&sub, d)| {
+            let certainty = if d.subscription.instance == instance {
+                0
+            } else if d.applied.contains_key(&member) {
+                1
+            } else if d.children.contains(&result.plan) {
+                2
+            } else {
+                return None;
+            };
+            Some((certainty, sub))
+        });
+        if let Some((_, sub)) = shown.min() {
             self.returned.entry(sub).or_default().push(result);
         }
     }
