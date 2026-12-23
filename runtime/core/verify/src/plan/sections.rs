@@ -117,7 +117,9 @@ impl Schema<'_> {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
                 SubPlanMode::PerRow { query } => {
-                    let query = self.durable_query(query)?;
+                    // Each row mounts a child of its own, also in a listing.
+                    require(!self.reads_room(query)?, InvalidBinding)?;
+                    let query = self.query(query)?;
                     require(query.identity != ElementIdentity::Untraced, QueryIdentity)?;
                     Some(query.output.row_type)
                 }
@@ -679,6 +681,7 @@ impl Schema<'_> {
                                 | Operator::Project { .. }
                                 | Operator::Map { .. }
                                 | Operator::Filter { .. }
+                                | Operator::Sort { .. }
                         )
                     })
                     && query.nodes.get(node.0 as usize).is_some_and(|n| {
@@ -686,6 +689,29 @@ impl Schema<'_> {
                     }),
                 QueryRowSetMode,
             )?;
+            // A function may receive one row of the listing. An array of its
+            // rows would let the function count without the omitted ones.
+            let mut omits = vec![false; query.nodes.len()];
+            omits[node.0 as usize] = true;
+            for (index, node) in query.nodes.iter().enumerate() {
+                let (Operator::Window { from, .. }
+                | Operator::Map { from, .. }
+                | Operator::Filter { from, .. }
+                | Operator::Sort { from, .. }
+                | Operator::Project { from, .. }) = &node.operator
+                else {
+                    continue;
+                };
+                if let Operator::Project { sources, .. } = &node.operator {
+                    require(
+                        sources
+                            .iter()
+                            .all(|edge| omits.get(edge.node.0 as usize) == Some(&false)),
+                        QueryRowSetMode,
+                    )?;
+                }
+                omits[index] |= omits.get(from.node.0 as usize) != Some(&false);
+            }
         }
         for (&id, setters) in &interface.member_setters {
             let contract = self.interface(id)?;
@@ -842,7 +868,7 @@ impl Schema<'_> {
             }
         }
         for export in interface.queries.values() {
-            let query = self.query(export.query)?;
+            let query = self.strict_query(export.query)?;
             require(
                 !self.reads_room(export.query)?
                     && export.row_type == query.output.row_type

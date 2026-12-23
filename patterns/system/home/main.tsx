@@ -154,6 +154,19 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     agentNotices: state.agentNotices.map(
       (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
     ),
+    // Ended requests stay here until their requester removes them.
+    agentRuns: state.runs.map((r) => ({
+      queue: r.queue,
+      requestId: r.title,
+      space: r.space,
+      status: r.status === "Completed"
+        ? "completed"
+        : r.status === "Canceled"
+        ? "canceled"
+        : r.status === "In progress"
+        ? "claimed"
+        : "pending",
+    })),
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
     pendingSpaceActs: state.spaceActs.filter((row) =>
