@@ -197,15 +197,6 @@ impl EventOverlay {
             commit_decision,
         }
     }
-
-    /// Whether the event writes or removes a row.
-    pub fn changes_rows(&self) -> bool {
-        !(self.text.is_empty()
-            && self.upserts.is_empty()
-            && self.deletes.is_empty()
-            && self.owned.is_empty()
-            && self.remove_owned.is_empty())
-    }
 }
 
 /// Executes a handler against the accepted state of its predecessors.

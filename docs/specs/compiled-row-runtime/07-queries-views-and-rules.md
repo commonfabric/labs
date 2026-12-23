@@ -758,23 +758,25 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal of the user it fires for: the one whose commit caused it, or the
   one whose session's read caused it, in which case the firing is recorded with
   that session's principal as an event of that session is. An event of an
-  `agent` call (LANG-137) has the principal of the person whose commit started
-  the evaluation, or whose request was answered, because a run works for one
-  person. That holds as well where an event that ran as the creator made the
-  agent's event due in the same evaluation. An evaluation that a sender's
-  commit started sends no event of an `agent` call. An answer that changes no
-  row starts no evaluation. The record that fixes the principal (LABEL-99) is
-  the record of the instance's creation, or the causing event's own record,
-  beside which the firing is written (VIEW-65), so no party chooses it
-  afterwards. The check of VIEW-67 is made for that principal when the firing
-  runs. A person whose access ended between the write and the firing causes a
-  refusal, which is recorded. Where the instance's creator may no longer write
-  to the space or read the instance, an event that would run as the creator is
-  refused at the next evaluation that a person who may write causes and in
-  which the trigger has the event for that person. The call then reads as the
-  error `creator-lost-access`, labeled with the trigger. The error tells
-  whoever reads the call that its creator has lost access. It needs no label
-  for that, because everyone who reads the space may read its member list
+  `agent` call (LANG-137) has the principal of the person whose event began the
+  chain that made it due, because a run works for one person. The chain goes on
+  through the events and the requests that an event leads to, also through
+  those of the creator. The record of a request that a rule or one of its
+  events makes says who began the chain, so the answer makes `agent` calls due
+  for that person and not for the creator. The answer to a request that only a
+  view reads makes them due for the principal of the request. A chain that a
+  sender began sends no event of an `agent` call. The record that fixes the
+  principal (LABEL-99) is the record of the instance's creation, or the causing
+  event's own record, beside which the firing is written (VIEW-65), so no party
+  chooses it afterwards. The check of VIEW-67 is made for that principal when
+  the firing runs. A person whose access ended between the write and the firing
+  causes a refusal, which is recorded. Where the instance's creator may no
+  longer write to the space or read the instance, an event that would run as
+  the creator is refused at the next evaluation that a person who may write
+  causes and in which the trigger has the event for that person. The call then
+  reads as the error `creator-lost-access`, labeled with the trigger. The error
+  tells whoever reads the call that its creator has lost access. It needs no
+  label for that, because everyone who reads the space may read its member list
   (SPACE-16). As after every refusal, that key sends nothing more, and events
   under other keys are sent once the creator has access. An event that runs as
   the creator does not depend on the act that caused it: where it was held

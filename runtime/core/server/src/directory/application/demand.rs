@@ -50,6 +50,8 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
+    /// The person whose event led a rule to read them.
+    pub cause: Option<PrincipalId>,
 }
 
 impl<'a> Reader<'a> {
@@ -61,6 +63,7 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
+            cause: None,
         })
     }
 
@@ -693,6 +696,11 @@ impl Live {
                     subject: did,
                 };
                 if reader.reads() {
+                    if let Some(person) = reader.cause {
+                        outbox
+                            .store_mut()
+                            .record_cause(&queued.random_seed, person)?;
+                    }
                     let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();

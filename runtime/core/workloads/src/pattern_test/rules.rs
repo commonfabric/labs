@@ -20,7 +20,7 @@ use commonfabric_core_store::{
     events::{EventTarget, PrincipalId},
     labels::LabelStore,
     log::EventOutcome,
-    outbox::{Outbox, Request},
+    outbox::{Outbox, Request, RequestId},
     schema::{RelationKey, Value as Field},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
@@ -41,6 +41,8 @@ pub(super) struct Rules {
     held: Map<(usize, Id), Held>,
     /// When a cause whose rules have a request over the rate runs them again.
     asking: Map<Causing, i64>,
+    /// The session whose act led to each request that has no answer.
+    pub(super) causes: Map<RequestId, usize>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
@@ -319,8 +321,17 @@ impl Runner<'_> {
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
 
-    /// As `fire`, for the member that a response's request belongs to.
-    pub(super) fn fire_for(&mut self, principal: PrincipalId, index: usize) -> Result<()> {
+    /// As `fire`, for the member whose act led to the request that was answered.
+    /// A request that a view reads belongs to nobody's act.
+    pub(super) fn fire_for(
+        &mut self,
+        request: RequestId,
+        principal: PrincipalId,
+        index: usize,
+    ) -> Result<()> {
+        if let Some(actor) = self.rules.causes.remove(&request) {
+            return self.fire(actor, index, None);
+        }
         let actor = self
             .session_principals
             .iter()
@@ -363,7 +374,8 @@ impl Runner<'_> {
     }
 
     /// Repeats until no rule sends an event. `held` names the events that were
-    /// waiting, whose commit sends only them and what they cause.
+    /// waiting, whose commit sends only them and what they cause. What the answer
+    /// to a request makes due works for the person whose act led to the request.
     fn run_rules(
         &mut self,
         cause: Causing,
@@ -383,9 +395,13 @@ impl Runner<'_> {
                 self.run_rule(cause, rule, &mut passes, held)?;
             }
             if !passes.advance() {
-                return Ok(());
+                break;
             }
         }
+        for request in self.store.0.ready().map_err(debug)? {
+            self.rules.causes.entry(request).or_insert(cause.0);
+        }
+        Ok(())
     }
 
     /// The session in which the events of a rule that `cause` started run

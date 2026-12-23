@@ -1350,7 +1350,7 @@ impl Live {
                         }
                         staged_issues = self.stage_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             instance,
                             &installed,
                             &mut overlay.0,
@@ -1360,7 +1360,7 @@ impl Live {
                         {
                             staged_issues |= self.stage_issues(
                                 &queued,
-                                Some(peer),
+                                (actor, Some(peer)),
                                 *target,
                                 plan,
                                 &mut overlay.0,
@@ -1368,7 +1368,7 @@ impl Live {
                         }
                         staged_issues |= self.stage_created_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             &overlay.2,
                             &mut overlay.0,
                         )?;
@@ -1379,7 +1379,7 @@ impl Live {
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
-                                &queued,
+                                (&queued, actor),
                                 instance,
                                 id,
                                 crate::connectors::NOTICE,
@@ -3856,6 +3856,9 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
+    /// The person whose event began the chain that led to the request. What the
+    /// answer makes due works for them.
+    cause: PrincipalId,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -3917,8 +3920,10 @@ impl Response {
                 admitted_at_ms: 0,
                 random_seed,
             };
+            let cause = outbox.store().request_cause(&source.random_seed)?;
             replies.push(Self {
                 queued,
+                cause: cause.unwrap_or(request.principal),
                 target,
                 result,
                 request,
@@ -4231,8 +4236,7 @@ impl Live {
         for mut reply in replies {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
-            let requester = PrincipalId(reply.queued.principal);
-            self.application.response_writer = Some(RuleWriter::new(requester, None));
+            self.application.response_writer = Some(RuleWriter::new(reply.cause, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -4262,7 +4266,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (reply.cause, None),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4314,16 +4318,10 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            // An answer that changes nothing makes nothing due. Its requester can
-            // be the instance's creator, who must start no agent for the person
-            // whose change led to the request.
-            let changes = prepared.0.changes_rows();
-            if let Some(plan) = &installed
-                && changes
-            {
+            if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (reply.cause, None),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4331,9 +4329,14 @@ impl Live {
             }
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
-                && changes
             {
-                staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
+                staged |= self.stage_issues(
+                    &reply.queued,
+                    (reply.cause, None),
+                    *target,
+                    plan,
+                    &mut prepared.0,
+                )?;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -4346,7 +4349,7 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 self.stage_internal(
-                    &reply.queued,
+                    (&reply.queued, reply.request.principal),
                     queue,
                     reply.request.request_id,
                     crate::connectors::CANCEL_NOTICE,

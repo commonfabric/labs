@@ -607,7 +607,7 @@ impl Runner<'_> {
                     .map_err(debug)?;
                     self.advance_dialog((index, RuleId(effect.0)))?;
                 }
-                self.fire_for(req.principal, index)?;
+                self.fire_for(id, req.principal, index)?;
             }
             self.rules.waits(waits);
             if !answered {
