@@ -6440,6 +6440,10 @@ mod null;
 #[path = "execution/lookups.rs"]
 mod lookups;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
+
 #[path = "execution/authorship.rs"]
 mod authorship;
 
