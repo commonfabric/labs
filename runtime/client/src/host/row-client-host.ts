@@ -202,6 +202,8 @@ interface Subscription {
   positions?: Positions;
   render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
+  /** The request ID of the last answered `subscribe`. */
+  answeredSubscribe?: number;
   cancelRetry?: () => void;
   retryAt?: number;
   loading: boolean;
@@ -1392,9 +1394,11 @@ export class RowClientHost {
         ? message
         : undefined;
     if (response) {
+      // The end of a subscription can follow a baseline that is still queued.
+      const busy = response.kind === "refusal" && response.reason === "busy";
       if (
         !this.#matchesRequest(response) ||
-        this.#recoveryReplies.has(response.subId)
+        !busy && this.#recoveryReplies.has(response.subId)
       ) return;
       if (
         this.#recoveringSubs.has(response.subId) &&
@@ -1494,7 +1498,18 @@ export class RowClientHost {
   #matchesRequest(reply: SubscriptionReply): boolean {
     const request = this.#subscriptions.get(reply.subId)?.request;
     return request?.requestId === reply.requestId &&
-      (reply.kind !== "first" || request.kind === "subscribe");
+        (reply.kind !== "first" || request.kind === "subscribe") ||
+      reply.kind === "refusal" && this.#endsSubscription(reply);
+  }
+
+  /**
+   * Matches a `busy` that names an answered `subscribe`. The server has ended
+   * that subscription, unless a newer `subscribe` has replaced it.
+   */
+  #endsSubscription(reply: RefusalMessage): boolean {
+    const sub = this.#subscriptions.get(reply.subId);
+    return reply.reason === "busy" && sub?.request?.kind !== "subscribe" &&
+      sub?.answeredSubscribe === reply.requestId;
   }
 
   /** Matches a subscribe reply that continues a held image (SERVER-18). */
@@ -2050,13 +2065,17 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
-  #request(sub: Subscription, kind: Request["kind"]): void {
+  #request(
+    sub: Subscription,
+    kind: Request["kind"],
+    retryAt?: number,
+  ): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
-    const retryAt = kind === "subscribe" &&
-        (this.#restoringConnection || this.#recoveringSubs.has(subId))
-      ? sub.retryAt
-      : undefined;
+    if (
+      kind === "subscribe" &&
+      (this.#restoringConnection || this.#recoveringSubs.has(subId))
+    ) retryAt ??= sub.retryAt;
     this.#cancelRequest(sub);
     if (!this.#connected) {
       this.#setLoading(sub, true);
@@ -2088,8 +2107,14 @@ export class RowClientHost {
 
   #refusal(message: RefusalMessage): void {
     const sub = this.#subscriptions.get(message.subId);
-    const request = sub?.request;
-    if (!sub || !request || request.requestId !== message.requestId) return;
+    if (!sub) return;
+    if (message.reason === "busy" && this.#endsSubscription(message)) {
+      const retryAt = this.#clock.now() + message.retryAfterMs;
+      this.#request(sub, "subscribe", retryAt);
+      return;
+    }
+    const request = sub.request;
+    if (!request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
       this.#cancelRequest(sub);
       if (request.kind === "subscribe") {
@@ -2120,6 +2145,10 @@ export class RowClientHost {
       sub.cancelRetry = undefined;
       if (sub.request !== request || !this.#connected || this.#closing) return;
       sub.retryAt = undefined;
+      // A delta can advance the view during the wait.
+      if (request.kind === "subscribe" && request.positions) {
+        sub.request = request = { ...request, positions: sub.positions };
+      }
       this.#send(request);
     });
   }
@@ -2139,7 +2168,11 @@ export class RowClientHost {
   }
 
   #completeRequest(sub: Subscription): void {
-    sub.confirmedWindow = sub.request?.window;
+    const { request } = sub;
+    sub.confirmedWindow = request?.window;
+    if (request?.kind === "subscribe") {
+      sub.answeredSubscribe = request.requestId;
+    }
     this.#cancelRequest(sub);
     this.#syncWindow(sub);
   }

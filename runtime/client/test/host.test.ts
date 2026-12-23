@@ -2246,6 +2246,239 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    describe("a busy view that is on screen", () => {
+      const busy = (
+        seq: bigint,
+        requestId: number,
+        retryAfterMs = 10,
+      ): KnownServerMessage => ({
+        kind: "refusal",
+        seq,
+        subId: 1,
+        requestId,
+        reason: "busy",
+        retryAfterMs,
+      });
+      const shown = () => {
+        const f = fixture();
+        f.show();
+        return { f, request: f.transport.subscriptions()[0]! };
+      };
+
+      it("subscribes again at the deadline and shows the new baseline", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.paint();
+        expect(f.text()).toBe("confirmed");
+        expect(f.loading.at(-1)).toEqual([1, true]);
+        f.scheduler.advance(9);
+        expect(f.transport.subscriptions()).toEqual([request]);
+        f.scheduler.advance(1);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        const again = f.transport.subscriptions()[1]!;
+        expect(again.requestId).not.toBe(request.requestId);
+        expect(again.positions).toEqual({ space: 10n, user: 1n });
+        f.stage([setHole(1, 0, "moved")]);
+        f.transport.receive(first(again, 3n));
+        f.scheduler.paint();
+        expect(f.text()).toBe("moved");
+        expect(f.loading.at(-1)).toEqual([1, false]);
+        expect(f.scheduler.timers.size).toBe(0);
+      });
+
+      it("subscribes again after each end of the subscription", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.advance(10);
+        const second = f.transport.subscriptions()[1]!;
+        f.transport.receive(frame(3n, [], [{
+          subId: 1,
+          requestId: second.requestId,
+          positions: { space: 11n },
+          delta: empty,
+        }]));
+        expect(f.loading.at(-1)).toEqual([1, false]);
+        f.transport.receive(busy(4n, second.requestId));
+        f.scheduler.advance(10);
+        expect(f.transport.subscriptions()).toHaveLength(3);
+        expect(f.transport.subscriptions()[2]!.positions).toEqual({
+          space: 11n,
+        });
+      });
+
+      it("keeps one deadline when the same refusal arrives twice", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.advance(5);
+        f.transport.receive(busy(3n, request.requestId));
+        f.scheduler.advance(5);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+      });
+
+      it("ignores an old refusal once a newer subscribe is open or answered", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.advance(10);
+        f.transport.receive(busy(3n, request.requestId));
+        f.transport.receive(first(f.transport.subscriptions()[1]!, 4n));
+        f.transport.receive(busy(5n, request.requestId));
+        expect(f.loading.at(-1)).toEqual([1, false]);
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+      });
+
+      it("waits again when the new subscribe is busy too", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.advance(10);
+        const again = f.transport.subscriptions()[1]!;
+        f.transport.receive(busy(3n, again.requestId, 20));
+        f.scheduler.advance(19);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        f.scheduler.advance(1);
+        expect(f.transport.subscriptions()).toEqual([request, again, again]);
+      });
+
+      it("continues from a delta that arrives during the wait", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.stage([setHole(1, 0, "delta")]);
+        f.transport.receive(frame(3n, [], [{
+          subId: 1,
+          positions: { space: 12n },
+          delta: empty,
+        }]));
+        f.scheduler.paint();
+        expect(f.text()).toBe("delta");
+        expect(f.loading.at(-1)).toEqual([1, true]);
+        f.scheduler.advance(10);
+        expect(f.transport.subscriptions()[1]!.positions).toEqual({
+          space: 12n,
+        });
+      });
+
+      it("replaces an open window request with a subscribe for that window", () => {
+        const { f, request } = shown();
+        const wider = { cursor: Uint8Array.of(1), count: 80 };
+        f.host.window(1, wider);
+        const window = f.transport.sent.at(-1)!;
+        if (window.kind !== "window") throw new Error("Expected a window");
+        f.transport.receive(busy(2n, request.requestId));
+        // The server no longer has a subscription for the window to extend.
+        f.transport.receive({
+          kind: "refusal",
+          seq: 3n,
+          subId: 1,
+          requestId: window.requestId,
+          reason: "refused",
+        });
+        f.scheduler.advance(10);
+        const again = f.transport.subscriptions()[1]!;
+        expect(again.window).toEqual(wider);
+        f.transport.receive(first(again, 4n));
+        expect(f.transport.sent.at(-1)).toEqual(again);
+        expect(f.loading.at(-1)).toEqual([1, false]);
+      });
+
+      it("recognizes the subscribe after a window change was answered", () => {
+        const { f, request } = shown();
+        f.host.window(1, { cursor: Uint8Array.of(1), count: 80 });
+        const window = f.transport.sent.at(-1)!;
+        if (window.kind !== "window") throw new Error("Expected a window");
+        f.transport.receive(frame(2n, [], [{
+          subId: 1,
+          requestId: window.requestId,
+          positions: { space: 11n },
+          delta: empty,
+        }]));
+        f.transport.receive(busy(3n, window.requestId));
+        f.scheduler.advance(10);
+        expect(f.transport.subscriptions()).toHaveLength(1);
+        f.transport.receive(busy(4n, request.requestId));
+        f.scheduler.advance(10);
+        expect(f.transport.subscriptions()[1]?.window).toEqual(window.window);
+      });
+
+      it("asks for a window chosen during the wait after the new baseline", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        const wider = { cursor: Uint8Array.of(1), count: 80 };
+        f.host.window(1, wider);
+        expect(f.transport.sent).toEqual([request]);
+        f.scheduler.advance(10);
+        f.transport.receive(first(f.transport.subscriptions()[1]!, 3n));
+        expect(f.transport.sent.at(-1)).toMatchObject({
+          kind: "window",
+          window: wider,
+        });
+      });
+
+      it("sends nothing after an unmount during the wait", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.host.unmount(1);
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toEqual([request]);
+        expect(f.scheduler.timers.size).toBe(0);
+      });
+
+      it("sends nothing after the session closes during the wait", async () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        await f.host.close();
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toEqual([request]);
+      });
+
+      it("keeps the deadline across a reconnect and subscribes once", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId, 30));
+        f.transport.setConnected(false);
+        f.scheduler.advance(10);
+        f.transport.setConnected(true);
+        f.scheduler.advance(19);
+        expect(f.transport.subscriptions()).toHaveLength(1);
+        f.scheduler.advance(1);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+      });
+
+      it("subscribes again when the refusal follows a queued baseline", async () => {
+        for (const recovering of [false, true]) {
+          const f = fixture();
+          if (recovering) {
+            f.show();
+            // A gap in the sequence starts recovery on the same connection.
+            f.transport.receive(frame(5n));
+          } else f.open();
+          const request = f.transport.subscriptions().at(-1)!;
+          const count = f.transport.subscriptions().length;
+          const inFlight = Promise.withResolvers<Bytes>();
+          const refusal = Promise.withResolvers<void>();
+          f.onDeliver((message) => {
+            if (message.kind === "first") return inFlight.promise;
+            if (message.kind === "refusal") refusal.resolve();
+            return success();
+          });
+          const seq = recovering ? 6n : 1n;
+          f.transport.receive(first(request, seq));
+          f.transport.receive(busy(seq + 1n, request.requestId));
+          f.scheduler.advance(0);
+          expect(f.deliveries.at(-1)?.kind).toBe("first");
+          inFlight.resolve(success());
+          await inFlight.promise;
+          f.scheduler.advance(0);
+          await refusal.promise;
+          f.scheduler.advance(10);
+          expect(f.transport.subscriptions()).toHaveLength(count + 1);
+          expect(f.errors).toEqual([]);
+        }
+      });
+    });
+
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
       const f = fixture();
       f.show();
