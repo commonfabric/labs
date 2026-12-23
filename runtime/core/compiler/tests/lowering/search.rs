@@ -301,3 +301,25 @@ fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
         }
     }
 }
+
+/// SEARCH-40. A search whose hits a function computes with reads all rows.
+#[test]
+fn a_search_inside_a_function_is_reported_with_its_reason() {
+    let filters = |n| format!("s.items{}", ".filter(r=>!r.done)".repeat(n));
+    for (rows, reason) in [
+        ("s.items".to_owned(), "larger computation"),
+        (filters(32), "larger computation"),
+        (filters(33), "more than 32"),
+        ("s.items.slice(0,3)".to_owned(), "sliced"),
+    ] {
+        let (compiled, _) = accepted(&request(&format!(
+            "{STATE}export default pattern((s:PatternState<State>)=>({{
+                found:searchText({rows},\"alpha\",{{fields:r=>[r.title]}}).length>s.least
+            }}));"
+        )));
+        let [notice] = recomputes(&compiled)[..] else {
+            panic!("{rows}: {:?}", compiled.diagnostics)
+        };
+        assert!(notice.message.contains(reason), "{rows}: {notice:?}");
+    }
+}

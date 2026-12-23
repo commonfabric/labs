@@ -1015,9 +1015,12 @@ pub(super) fn visible_pins(
 }
 
 /// The classes of the rows that a page of hits comes from, which are not
-/// loaded. It keeps each label that the search asked for.
+/// loaded. It keeps each label that the search asked for. A label beyond the
+/// limit of a delegated reader refuses the search, as it does when the rows
+/// are loaded.
 struct StoredClasses<'a> {
     store: &'a LabelStore,
+    peer: &'a Peer,
     found: RefCell<BTreeMap<u32, TimedLabel>>,
 }
 
@@ -1028,7 +1031,11 @@ impl Classes for StoredClasses<'_> {
             return Some(label.clone());
         }
         let shape = super::cursor::resolved_class(self.store, class)?;
-        let label = labels.intern(super::bindings::portable(shape)?).ok()?;
+        let label = super::bindings::portable(shape)?;
+        if !self.peer.verified.admits_label(&label) {
+            return None;
+        }
+        let label = labels.intern(label).ok()?;
         found.insert(class, label.clone());
         Some(label)
     }
@@ -1127,6 +1134,7 @@ impl Projection {
         );
         let classes = StoredClasses {
             store: &self.classes,
+            peer,
             found: Default::default(),
         };
         let result = live

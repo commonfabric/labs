@@ -215,7 +215,8 @@ struct Compared {
     scanned: usize,
 }
 
-type Hits = Vec<(commonfabric_core_ir::identity::Id, Option<Datum>)>;
+/// Each hit with the label of its record and the record's values.
+type Hits = Vec<(commonfabric_core_ir::identity::Id, TimedLabel, Vec<Datum>)>;
 
 impl Fixture {
     fn new() -> Self {
@@ -417,9 +418,13 @@ impl Fixture {
                             compared.scanned += 1;
                         }
                         let output = output.ok()?;
-                        // The record of an exported row names the export.
+                        // The two exports of a search number their fields
+                        // differently, in the same order.
                         let hit = |row: OutputRow| match &*row.record.value {
-                            Value::Record(fields) => (row.id, fields.values().next().cloned()),
+                            Value::Record(fields) => {
+                                let fields = fields.values().cloned().collect();
+                                (row.id, row.record.label.clone(), fields)
+                            }
                             value => panic!("{value:?}"),
                         };
                         Some((output.rows.into_iter().map(hit).collect(), output.existence))

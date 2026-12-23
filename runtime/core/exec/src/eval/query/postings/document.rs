@@ -10,7 +10,7 @@ use crate::{World, client};
 use commonfabric_core_ir::{identity::key_bytes, plan::ComputedTextSearch};
 use commonfabric_core_store::image;
 
-/// A row's functions share the budget that one handler has. The scan
+/// All functions of a row together have the budget of one handler. The scan
 /// evaluator charges a query for all of its rows from a larger one.
 const BUDGET: u64 = 1_048_576;
 
@@ -226,6 +226,8 @@ struct RowRun<'a> {
     labels: LabelDictionary,
     session: cfc::Session,
     reads: PlanKeys<FieldId>,
+    /// What is left of the row's budget.
+    budget: u64,
 }
 
 impl<'a> RowRun<'a> {
@@ -287,6 +289,7 @@ impl<'a> RowRun<'a> {
             labels,
             session,
             reads: PlanKeys::new(),
+            budget: BUDGET,
         })
     }
 
@@ -304,8 +307,9 @@ impl<'a> RowRun<'a> {
             function,
             vec![Datum::new(row, self.labels.public())],
             &mut self.labels,
-            BUDGET,
+            self.budget,
         )?;
+        self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
         run.result.map_err(|_| Refusal::Refused)

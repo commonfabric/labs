@@ -271,13 +271,17 @@ impl ExecutablePlan {
         only.then_some((relation, &search.operator))
     }
 
-    /// Recognizes a text search over filtered or mapped rows that a posting
-    /// index can answer. The caller checks that the functions read only a row.
+    /// Recognizes a text search over filtered or mapped rows of a stored
+    /// collection that a posting index can answer. The caller checks that the
+    /// functions read only a row.
     pub fn computed_text_search<'a>(
         &'a self,
         query: &'a QueryDef,
     ) -> Option<ComputedTextSearch<'a>> {
         let (relation, search) = self.scanned_search(query)?;
+        if self.relations[&relation].source != RelationSource::Stored {
+            return None;
+        }
         let Operator::IndexedSearch {
             sources,
             target,
@@ -314,8 +318,10 @@ impl ExecutablePlan {
         })
     }
 
-    /// Recognizes a text search that one stored scan feeds and nothing else
-    /// reads around. Any other search runs on the recomputing evaluator.
+    /// Recognizes a text search over columns as they are stored, that one scan
+    /// feeds and nothing else reads around. A search that neither this nor
+    /// [`Self::computed_text_search`] recognizes runs on the recomputing
+    /// evaluator.
     pub fn stored_text_search<'a>(&'a self, query: &'a QueryDef) -> Option<StoredTextSearch<'a>> {
         let plan = self;
         let (relation, search) = plan.scanned_search(query)?;

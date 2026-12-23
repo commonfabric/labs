@@ -140,7 +140,11 @@ impl<'a> Lower<'a, '_> {
     ) {
         let mut reason = COMPUTED;
         let mut source = rows;
-        for _ in 0..MAX_STAGES {
+        let mut stages = 0;
+        loop {
+            if self.graph.budget.charge(&f.file, 1).is_err() {
+                return;
+            }
             let call = match self.list_initializer(&f.file, source) {
                 Expression::CallExpression(call) => call,
                 Expression::ArrayExpression(array) => {
@@ -161,7 +165,11 @@ impl<'a> Lower<'a, '_> {
                 return;
             };
             reason = match method.as_str() {
-                "map" | "filter" => reason,
+                "map" | "filter" if stages == MAX_STAGES => STAGES,
+                "map" | "filter" => {
+                    stages += 1;
+                    reason
+                }
                 other => unindexed(other),
             };
             let Some(member) = call.callee.as_member_expression() else {
