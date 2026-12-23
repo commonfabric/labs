@@ -349,6 +349,19 @@ impl Shared {
         Some(Err(spaces))
     }
 
+    /// After how many seconds the peer can repeat a request that `spaces` could
+    /// not answer. A fenced space answers when it has reopened. A delegated
+    /// session learns nothing about a space that it does not cover.
+    pub(crate) fn retry_after(
+        &self,
+        peer: &Peer,
+        spaces: impl IntoIterator<Item = SpaceId>,
+    ) -> u32 {
+        let covered = spaces.into_iter().filter(|id| peer.verified.covers(id));
+        let fenced = covered.filter_map(|id| self.fenced_for_ms(id)).max();
+        fenced.map_or(1, |ms| ms.div_ceil(1000))
+    }
+
     /// Evaluates the value at `at` for the peer and reads the file it holds,
     /// which can belong to another space (EFFECT-59). `sources` are the turns
     /// that the caller holds besides `turn`.

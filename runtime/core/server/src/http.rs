@@ -2025,16 +2025,8 @@ async fn open_turn(
     (!directory.fenced(space)).then_some(turn)
 }
 
-/// Tells an HTTP client to repeat a request that needs `spaces`, and when. A
-/// fenced space cannot answer before it tries to reopen.
-fn unavailable(
-    directory: &crate::directory::Shared,
-    spaces: impl IntoIterator<Item = [u8; 32]>,
-) -> Response {
-    let fenced = spaces
-        .into_iter()
-        .filter_map(|id| directory.fenced_for_ms(id));
-    let seconds = fenced.max().map_or(1, |ms| ms.div_ceil(1000));
+/// Tells an HTTP client to repeat its request after so many seconds.
+fn unavailable(seconds: u32) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
@@ -2074,7 +2066,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Some(turn) = open_turn(&directory, space).await else {
-        return unavailable(&directory, [space]);
+        return unavailable(directory.retry_after(&peer, [space]));
     };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
@@ -2136,10 +2128,10 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     };
     let space = decode(&request.space)?;
     let directory = &state.directory.shared;
-    let read = directory.read_file(&state.lookups, space, peer, at);
+    let read = directory.read_file(&state.lookups, space, peer.clone(), at);
     let (media, bytes) = match read.await? {
         Ok(file) => file,
-        Err(spaces) => return Some(unavailable(directory, spaces)),
+        Err(spaces) => return Some(unavailable(directory.retry_after(&peer, spaces))),
     };
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
@@ -2205,7 +2197,7 @@ async fn bootstrap(
     };
     let directory = state.directory.shared.clone();
     let Some(turn) = open_turn(&directory, id).await else {
-        return unavailable(&directory, [id]);
+        return unavailable(directory.retry_after(&peer, [id]));
     };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),

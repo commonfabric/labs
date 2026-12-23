@@ -106,6 +106,18 @@ const choose = handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
 export default pattern((s:PatternState<State>)=>({choose:choose(s), picture:s.picture}));
 "#;
 
+/// A cover that takes its picture from another cover.
+const ALBUM: &str = r#"
+import {pattern, handler, type BlobRef, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {cover:InstanceRef<{picture?:BlobRef}>};
+type State = {covers:Default<Entry[],[]>};
+const add = handler<Entry,State>(({cover},s)=>{s.covers.push({cover});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), picture:s.covers.at(0)?.cover.picture
+}));
+"#;
+
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
@@ -357,7 +369,7 @@ impl Host {
             arrivals: Default::default(),
         });
         let policy = CreationPolicy {
-            default: Some(2),
+            default: Some(4),
             max_file_bytes: 1024,
             max_pending_file_bytes: 1024,
             upload_lifetime_ms: 60_000,
@@ -759,12 +771,13 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
             ..profile("Ada", 1)
         })
     };
+    let reader = host.plan.verified().hash();
     let key = |space, instance| ImageKey {
         space,
         instance: Id::from_bytes(instance),
         viewer: PrincipalId([1; 32]),
         authority: [2; 32],
-        reader: host.plan.verified().hash(),
+        reader,
         interface: InterfaceId(0),
     };
     let first = image([0x99; 32], 1);
@@ -1166,15 +1179,57 @@ async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<
     held.slot.fence(&std::io::Error::other("test fault"));
     drop(held);
     assert_eq!(waiting.await, Some(Err([host.home, cover.home].into())));
-    shared.reopen_fenced(shared.available(cover.home)?);
+    shared.reopen_fenced(shared.turn(cover.home).await?);
     let picture = ("image/png".to_owned(), b"picture".to_vec());
     assert_eq!(read().await, Some(Ok(picture)));
     Ok(())
 }
 
 #[tokio::test]
+async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
+    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let shelf = host.open(&client, 4, COVER).await?;
+    let file = host.upload(&client, b"picture").await?;
+    let choose = host.event("choose", file, 1);
+    committed(host.settle(&mut client, choose).await?);
+    let cover = host.open(&client, 5, ALBUM).await?;
+    let link = host.link("add", cover.home, cover.people, 2);
+    committed(host.settle(&mut client, link).await?);
+    let inner = host.open(&client, 6, ALBUM).await?;
+    let link = host.link("add", inner.home, inner.people, 3);
+    committed(host.settle(&mut client, link).await?);
+    let outer = std::mem::replace(&mut host.place, shelf);
+    let link = host.link("add", outer.home, outer.people, 4);
+    committed(host.settle(&mut client, link).await?);
+    let at = host.locate(&mut client, "pictures").await?;
+    let shared = &host.directory.shared;
+    shared.hold_fences.store(true, Relaxed);
+    let fetch = async || -> HostResult<Fetched> {
+        let mut page = shared.turn(host.home).await?;
+        Ok(shared.fetch(&mut page, Default::default(), &client.peer, &at))
+    };
+    let needs_inner = |fetched| match fetched {
+        Fetched::Needs(spaces) => assert!(spaces.contains(&inner.home), "{spaces:?}"),
+        other => panic!("the fetch named no space: {other:?}"),
+    };
+    let fetched = fetch().await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    let mut inner_turn = shared.turn(inner.home).await?;
+    needs_inner(fetch().await?);
+    inner_turn.slot.fence(&crate::directory::fence::damage());
+    drop(inner_turn);
+    needs_inner(fetch().await?);
+
+    let seconds = |space| shared.retry_after(&client.peer, [host.home, space]);
+    assert_eq!((seconds(inner.home), seconds(cover.home)), (30, 1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_file_that_another_server_names_is_not_fetched() -> HostResult<()> {
-    let mut host = Host::with(SHELF, RemoteLookup::Pending).await?;
+    let host = Host::with(SHELF, RemoteLookup::Pending).await?;
     let mut client = host.connect();
     host.upload(&client, b"picture").await?;
     let named = Value::Blob(Box::new(host.file(b"picture")));

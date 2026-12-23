@@ -585,7 +585,7 @@ async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
         let Message::Binary(reply) = socket.next().await.unwrap().unwrap() else {
             continue;
         };
-        if let Ok(message) = ResolvedMessage::decode(&reply) {
+        if let Some(message) = ResolvedMessage::decode(&reply) {
             break message.result;
         }
     };
@@ -757,7 +757,7 @@ async fn t_effect_20_a_reference_gives_no_right_to_a_file_of_another_space() {
 }
 
 #[tokio::test]
-async fn t_effect_20_a_file_of_another_space_keeps_its_own_readers() {
+async fn t_effect_20_a_files_label_keeps_its_page_and_bytes_from_other_readers() {
     let dir = tempfile::tempdir().unwrap();
     let (shelf, cover) = (gesture::compile(SHELF), gesture::compile(COVER));
     seed(dir.path(), 8, &cover);
@@ -784,7 +784,7 @@ async fn t_effect_20_a_file_of_another_space_keeps_its_own_readers() {
     site.task.await.unwrap().unwrap();
 }
 
-/// Lets only `readers` read the files of `space`, and returns their number.
+/// Lets only `readers` read the files of `space`. Returns how many it holds.
 fn restrict(path: &std::path::Path, space: u8, readers: &[u8]) -> usize {
     use commonfabric_core_kernel::{Atom, Label};
     use commonfabric_core_store::labels::LabelStore;

@@ -4266,12 +4266,21 @@ async fn a_read_that_waits_long_for_a_space_holds_no_other() {
     let root = tempfile::tempdir().unwrap();
     let (directory, spaces) = two_spaces(root.path());
     let shared = &directory.shared;
-    let spaces = BTreeSet::from(spaces);
-    let held = shared.turn(*spaces.last().unwrap()).await.unwrap();
+    let spaces = std::collections::BTreeSet::from(spaces);
+    let (&first, &last) = (spaces.first().unwrap(), spaces.last().unwrap());
+    let second = std::time::Duration::from_secs(1);
+    let held = shared.turn(last).await.unwrap();
     let mut read = std::pin::pin!(shared.ordered_turns(&spaces));
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), &mut read).await;
-    assert!(waited.is_err());
-    assert!(shared.available(*spaces.first().unwrap()).is_ok());
+    assert!(tokio::time::timeout(second, &mut read).await.is_err());
+    assert!(shared.available(first).is_ok());
+
+    // The read keeps its place before a later writer.
+    let mut writer = std::pin::pin!(shared.turn(last));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
     drop(held);
-    assert!(read.await.unwrap().keys().eq(&spaces));
+    let turns = read.await.unwrap();
+    assert!(turns.keys().eq(&spaces));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
+    drop(turns);
+    assert!(writer.await.is_ok());
 }
