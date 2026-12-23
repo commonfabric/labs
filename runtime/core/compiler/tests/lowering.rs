@@ -1666,6 +1666,48 @@ fn child_verb_captures_only_the_compacted_handler_arguments() {
     );
 }
 
+/// XSPACE-56. A handler that only stores the reference reads no member.
+#[test]
+fn a_handler_takes_only_the_instance_members_that_it_reads() {
+    use commonfabric_core_ir::plan::InputId;
+    let (app, plan) = linked(&request(
+        r#"
+        import {pattern,handler,type Default,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+        type Board={note:string;count:number};
+        type State={board:InstanceRef<Board>;total:Default<number,0>;kept:Default<{board:InstanceRef<Board>}[],[]>};
+        function record(s:PatternState<State>,extra:number):void { s.total=s.board.count+extra; }
+        const touch=handler<{},State>((_,s)=>{s.total+=1;});
+        const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
+        const copy=handler<{},State>((_,s)=>{if(s.total===0) s.total=s.board.count;});
+        const add=handler<{extra:number},State>(({extra},s)=>{record(s,extra);});
+        const both=handler<{},State>((_,s)=>{s.total=s.board.count+s.board.note.length;});
+        export const App=pattern((s:PatternState<State>)=>({
+            touch:touch(s), keep:keep(s), copy:copy(s), add:add(s), both:both(s)
+        }));
+    "#,
+    ));
+    let member = |name: &str| {
+        InputId(app.updated_lock.exports.active[&format!("member:entry#App.board.{name}")])
+    };
+    for (verb, expected) in [
+        ("touch", vec![]),
+        ("keep", vec![]),
+        ("copy", vec!["count"]),
+        ("add", vec!["count"]),
+        ("both", vec!["note", "count"]),
+    ] {
+        let verbs = plan.interface.verbs.values();
+        let export = verbs
+            .clone()
+            .find(|v| v.name.current == verb.into())
+            .unwrap();
+        let state = &plan.handlers[&export.handler].state;
+        let read = ["note", "count"].map(|name| state.values().any(|&id| id == member(name)));
+        let expected = ["note", "count"].map(|name| expected.contains(&name));
+        assert_eq!(read, expected, "{verb}");
+    }
+}
+
 #[test]
 fn two_named_slots_keep_their_ids_when_reordered() {
     let mut req = request(

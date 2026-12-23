@@ -621,7 +621,10 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Keeps the event, authored arguments and explicit bindings. Only an
-    /// implicit reference to an initialized state column can be omitted.
+    /// implicit reference to an initialized state column, or a member of a
+    /// referenced instance, can be omitted. An event is refused when one of
+    /// its handler's inputs is unavailable, so a handler that does not read a
+    /// member must not take it (XSPACE-56).
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
         let mut candidates = Set::new();
         for (name, value) in &f.slots {
@@ -641,6 +644,13 @@ impl<'a> Lower<'a, '_> {
                 && input.requires_integrity.is_none()
                 && column.storage == StorageClass::Column
                 && (column.default.is_some() || column.ty.optional)
+            {
+                candidates.insert(value.id);
+            }
+        }
+        for ((source, label), input) in &self.projections {
+            if self.plan.inputs[input].requires_integrity.is_none()
+                && let Some(value) = f.slots.get(&format!("{source}.{label}"))
             {
                 candidates.insert(value.id);
             }
