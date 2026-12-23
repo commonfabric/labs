@@ -105,7 +105,7 @@ impl Store {
 
     /// Whether an event that `batch` caused has not been sent.
     pub fn holds_issues(&self, batch: u64) -> Result<bool> {
-        let held = self.db.query(
+        let held: Vec<bool> = self.db.query(
             "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE source=?)",
             [batch as i64],
             |r| r.get(0),
