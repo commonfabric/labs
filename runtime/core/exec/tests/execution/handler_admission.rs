@@ -9,7 +9,7 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_exec::runtime::RunFault;
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 
 struct Handler {
     root: String,
@@ -77,6 +77,22 @@ function read(s: State): number { return lookup(s); }
 function save(s: State, value: number): void { s.visible = value; }
 const run = handler<void, State>((_, s) => { BODY });"#;
         Self::new(&declaration.replace("POLICY", policy).replace("BODY", body))
+    }
+
+    /// Installs the plan as another compiler could write it, with `claim` in
+    /// place of each statement about what a write depends on.
+    fn claimed(&self, claim: &LabelExpr) -> Result<InstalledPlan, PlanRejection> {
+        let mut plan = self.installed.verified().executable().clone();
+        for (target, label) in &mut plan.labels {
+            if matches!(
+                target,
+                LabelTarget::SinkValue { .. } | LabelTarget::SinkBranch { .. }
+            ) {
+                label.clone_from(claim);
+            }
+        }
+        let hash = executable_hash(&plan).unwrap();
+        InstalledPlan::from_executable(plan, hash)
     }
 
     #[track_caller]
@@ -487,7 +503,14 @@ fn a_write_in_every_pass_depends_on_the_reads_of_all_passes() {
             WriteRefused,
         ),
     ] {
-        Handler::guarded_by("Confidential", body).check_mixed(closed, WriteRefused, one);
+        let mut handler = Handler::guarded_by("Confidential", body);
+        handler.check_mixed(closed, WriteRefused, one);
+        // The engine refuses the same runs without the word of the compiler.
+        let public = LabelExpr::Join { terms: vec![] };
+        let refused = handler.claimed(&public).err();
+        assert_eq!(refused, Some(PlanRejection::UnderivableFlow), "{body}");
+        handler.installed = handler.claimed(&LabelExpr::Dynamic).unwrap();
+        handler.check_mixed(closed, WriteRefused, one);
     }
 }
 
