@@ -214,6 +214,16 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Reports an event that changes the view only once the server answers.
+    fn unpredicted(&mut self, f: &Frame, span: Span) {
+        self.notice(
+            &f.file,
+            span,
+            "CLIENT-50",
+            "The server confirms this event before the view updates.",
+        );
+    }
+
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
             || self.plan.field_actions(id).next().is_some()
@@ -560,6 +570,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
                 }
+                self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -577,6 +588,7 @@ impl<'a> Lower<'a, '_> {
                     Ty::Instance(_)
                 )
             {
+                self.unpredicted(f, e.span());
                 return self.member_event(f, p, m, invocation.map(|v| &**v));
             }
         }
@@ -671,12 +683,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if prediction == Prediction::ConfirmedOnly {
-            self.notice(
-                &f.file,
-                e.span(),
-                "CLIENT-50",
-                "The server confirms this event before the view updates.",
-            );
+            self.unpredicted(f, e.span());
         }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },

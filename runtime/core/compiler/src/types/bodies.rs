@@ -82,14 +82,26 @@ impl<'a> Checker<'a, '_> {
                 if c.active.contains(&key) {
                     return Err(c.bad(s, "write an explicit return type for recursion"));
                 }
-                match c.source().decls.get(&id).copied() {
+                c.once(|c| match c.source().decls.get(&id).copied() {
                     Some(AstKind::Function(func)) => c.function(func),
                     Some(AstKind::VariableDeclarator(v)) => c.variable(v),
                     _ => Err(c.bad(s, "unresolved value declaration")),
-                }
+                })
             }),
             _ => Err(self.bad(s, "expected a value export")),
         }
+    }
+    /// Checks a declaration at its first use. The result serves every use, so
+    /// it depends on nothing that is known at this one, and errors are final.
+    pub(super) fn once(&mut self, check: impl FnOnce(&mut Self) -> Result<Ty>) -> Result<Ty> {
+        let flow = std::mem::take(&mut self.flow);
+        let loops = std::mem::take(&mut self.loops);
+        let comparisons = std::mem::take(&mut self.comparisons);
+        let ty = check(self);
+        self.flow = flow;
+        self.loops = loops;
+        self.comparisons = comparisons;
+        ty
     }
     fn bind(&mut self, p: &'a BindingPattern<'a>, ty: Ty) -> Result<()> {
         self.step(|c| {
@@ -389,9 +401,12 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<(Ty, Option<(Effect, Span)>)> {
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
-        for ((key, path), ty) in &prior.facts {
-            if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
-                self.flow.facts.insert((key.clone(), vec![]), ty.clone());
+        for (path, ty) in prior.facts.iter() {
+            let (root, fields) = path;
+            if fields.is_empty() && self.sources[root.0.as_str()].stable.contains(&root.1)
+                || self.in_event(path)
+            {
+                self.flow.facts.insert(path.clone(), ty.clone());
             }
         }
         let mut results = vec![];
@@ -404,11 +419,9 @@ impl<'a> Checker<'a, '_> {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
-        let flow = std::mem::replace(&mut self.flow, prior);
-        let write = flow
-            .first_write
-            .map(|span| (Effect::State, span))
-            .or_else(|| flow.first_local.map(|span| (Effect::Local, span)));
+        let write = std::mem::replace(&mut self.flow, prior).effect;
+        // A callback can assign the variables of the code around it.
+        self.forget_assigned(body.span);
         if !ends {
             results.push(T::Undefined)
         }
@@ -454,6 +467,15 @@ impl<'a> Checker<'a, '_> {
             ends |= self.statement(st, expected, results)?
         }
         Ok(ends)
+    }
+    /// Checks the condition that decides whether a loop goes on.
+    fn test_round(&mut self, test: &'a Expression<'a>) -> Result<()> {
+        self.expr(test, None)?;
+        let facts = self.flow.facts.clone();
+        self.narrow(test, false)?;
+        arrive(&mut self.breaks, &self.flow.facts);
+        self.flow.facts = facts;
+        self.narrow(test, true)
     }
     fn declaration(&mut self, d: &'a Declaration<'a>) -> Result<()> {
         use Declaration::*;
@@ -555,7 +577,14 @@ impl<'a> Checker<'a, '_> {
                     c.expr(&t.argument, None)?;
                     return Ok(true);
                 }
-                BreakStatement(_) | ContinueStatement(_) => return Ok(true),
+                BreakStatement(_) => {
+                    arrive(&mut c.breaks, &c.flow.facts);
+                    return Ok(true);
+                }
+                ContinueStatement(_) => {
+                    arrive(&mut c.continues, &c.flow.facts);
+                    return Ok(true);
+                }
                 IfStatement(i) => {
                     let reads = c.session_reads;
                     c.expr(&i.test, None)?;
@@ -575,7 +604,7 @@ impl<'a> Checker<'a, '_> {
                         if b {
                             c.flow.facts = yes
                         } else {
-                            c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
+                            meet(&mut c.flow.facts, &yes)
                         }
                     }
                     c.session_guard = guard;
@@ -588,7 +617,8 @@ impl<'a> Checker<'a, '_> {
                         _ => vec![t],
                     };
                     let orig = c.flow.facts.clone();
-                    let mut ends = true;
+                    let breaks = c.breaks.take();
+                    let mut ended = true;
                     for case in &sw.cases {
                         c.flow.facts = orig.clone();
                         if let Some(test) = &case.test {
@@ -598,12 +628,17 @@ impl<'a> Checker<'a, '_> {
                         } else {
                             left.clear()
                         }
-                        ends &= c.block(&case.consequent, expected, results)?;
+                        ended = c.block(&case.consequent, expected, results)?;
                     }
-                    c.flow.facts.clear();
                     if !left.is_empty() {
                         return Err(c.error(sw.span, "non-exhaustive switch"));
                     }
+                    let mut after = std::mem::replace(&mut c.breaks, breaks);
+                    if !ended {
+                        arrive(&mut after, &c.flow.facts);
+                    }
+                    let ends = after.is_none();
+                    c.flow.facts = after.unwrap_or_default();
                     return Ok(ends);
                 }
                 ForOfStatement(f) => {
@@ -614,11 +649,19 @@ impl<'a> Checker<'a, '_> {
                     let ForStatementLeft::VariableDeclaration(v) = &f.left else {
                         return Err(c.bad(f.span, "declare a loop variable"));
                     };
-                    for d in &v.declarations {
-                        c.bind(&d.id, t.clone())?
-                    }
-                    c.statement(&f.body, expected, results)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    c.repeat(
+                        f.span,
+                        |c| {
+                            results.truncate(known);
+                            arrive(&mut c.breaks, &c.flow.facts);
+                            for d in &v.declarations {
+                                c.bind(&d.id, t.clone())?
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |_| Ok(()),
+                    )?;
                 }
                 ForStatement(f) => {
                     if let Some(init) = &f.init {
@@ -630,24 +673,46 @@ impl<'a> Checker<'a, '_> {
                             c.expr(x, None)?;
                         }
                     }
-                    if let Some(e) = &f.test {
-                        c.expr(e, None)?;
-                    }
-                    c.statement(&f.body, expected, results)?;
-                    if let Some(e) = &f.update {
-                        c.expr(e, None)?;
-                    }
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    c.repeat(
+                        f.span,
+                        |c| {
+                            results.truncate(known);
+                            if let Some(e) = &f.test {
+                                c.test_round(e)?;
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |c| {
+                            if let Some(e) = &f.update {
+                                c.expr(e, None)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
                 WhileStatement(w) => {
-                    c.expr(&w.test, None)?;
-                    c.statement(&w.body, expected, results)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    c.repeat(
+                        w.span,
+                        |c| {
+                            results.truncate(known);
+                            c.test_round(&w.test)?;
+                            c.statement(&w.body, expected, results)
+                        },
+                        |_| Ok(()),
+                    )?;
                 }
                 DoWhileStatement(w) => {
-                    c.statement(&w.body, expected, results)?;
-                    c.expr(&w.test, None)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    c.repeat(
+                        w.span,
+                        |c| {
+                            results.truncate(known);
+                            c.statement(&w.body, expected, results)
+                        },
+                        |c| c.test_round(&w.test),
+                    )?;
                 }
                 DebuggerStatement(_)
                 | ForInStatement(_)
