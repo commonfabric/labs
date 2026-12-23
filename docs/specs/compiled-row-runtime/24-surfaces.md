@@ -202,13 +202,19 @@ description is missing, invalid or names another deployment, the run
 fails without falling back to another client. The model loop gets its
 tools from the target's `described` interface.
 
-| Run setting | Environment default | Meaning on a row session |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
-| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
-| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
-| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
+A profile lists the session as a built-in `fabric` provider, whose trust is
+`mediator` and whose mediator is `server`. These are its settings, and the
+harness reads none of them from the environment:
+
+| Setting | Meaning on a row session |
+| --- | --- |
+| `target` | The address of the target instance, a bound name, `~root` or `~space`. Its authority is the server the harness connects to. |
+| `deployment` | The deployment identifier. A run without a person present must verify which deployment it reached. |
+| `identity` | The path of the agent's own signing key, in the form written by `cf keygen`. |
+| `delegation` | The paths of the `acts-for` chain from the person to the agent, in issuer order. |
+| `journal` | A private directory for the session's journal. |
+
+The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 
 | Need | Served by | How |
 | --- | --- | --- |

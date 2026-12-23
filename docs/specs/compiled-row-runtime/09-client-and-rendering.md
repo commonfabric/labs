@@ -377,7 +377,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;

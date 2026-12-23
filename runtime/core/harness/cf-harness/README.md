@@ -184,6 +184,39 @@ worker that follows Home and is stopped at that moment does not see the row
 again after it restarts, because Home lists only active requests. The stored run
 then stays in flight and does nothing.
 
+## A Fabric provider
+
+A profile reaches one instance of a deployment through the built-in `fabric`
+provider. `cf dev --agent` writes such an entry for the root of the local home,
+and it goes in the profile's `providers`:
+
+```json
+{
+  "name": "fabric",
+  "trust": "mediator",
+  "mediator": "server",
+  "required": true,
+  "tools": ["fabric_describe", "fabric_read", "fabric_call"],
+  "source": {
+    "built_in": {
+      "provider": "fabric",
+      "settings": {
+        "target": "cf://127.0.0.1:8090/did:peer:3zQmHome/~root",
+        "deployment": "did:peer:3zQmServer",
+        "identity": "/home/ada/.cf/agent.key",
+        "delegation": ["/home/ada/.cf/agent.link"],
+        "journal": "/home/ada/.cf/agent-journal"
+      }
+    }
+  }
+}
+```
+
+`delegation` holds the link files in issuer order. The profile's `ceiling`
+bounds what the session reads. To read the person's own data, its
+confidentiality names that person. The entry can also allow the target's own
+exports by name. The harness reads these settings from the profile alone.
+
 ## Who may give a command
 
 The right to give a direct command belongs to the connection (RUN-26).
