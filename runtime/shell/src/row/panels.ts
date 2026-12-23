@@ -376,7 +376,7 @@ export async function displayPanels(
       .href;
   const app = element("main");
   if (state.panel) app.className = "row-panel";
-  const notices = element("section");
+  let notices = element("section");
   const notify = (message: string) => {
     if (notices.isConnected) notices.append(element("output", message));
   };
@@ -404,13 +404,15 @@ export async function displayPanels(
       instance,
     );
   const connecting = connect(did);
-  const { nav, menu, list, title, identities, historyLink } = spaceNavigation(
+  const navigation = spaceNavigation(
     state.panel,
     did === principal,
     url(root(principal)),
     create,
     (panel) => url(panel === "history" ? state.address : root(did), panel),
   );
+  const { nav, menu, title, identities, historyLink } = navigation;
+  let { list } = navigation;
   if (identitiesControl) {
     identities.append(element("h2", "Acting as"));
     const primaryLabel = principal === device.rootPrincipal
@@ -507,14 +509,32 @@ export async function displayPanels(
   };
   await showProposals(connection);
 
+  /** Empties both lists. A read that still runs fills the old ones. */
+  function clearSidebar() {
+    const [spaces, messages] = [element("div"), element("section")];
+    list.replaceWith(spaces);
+    notices.replaceWith(messages);
+    list = spaces;
+    notices = messages;
+  }
+
+  /** Fills both lists once the space is registered, unless they were cleared. */
+  async function registeredSidebar(recordVisit: boolean) {
+    const mine = notices;
+    if (await registrationReady() && mine === notices) {
+      await populateSidebar(recordVisit);
+    }
+  }
+
   /** Returns whether recovery could have changed access to this address. */
   async function populateSidebar(recordVisit: boolean) {
+    const [rows, messages] = [list, notices];
     let pendingHere = false;
     try {
       const personal = await directory();
       if (!state.embed && self === top) {
         for (const pending of await personal.pendingSpaceActs()) {
-          action(notices, "Resume space action", async () => {
+          action(messages, "Resume space action", async () => {
             await resumeSpaceAct(device, connect, personal, pending);
             location.reload();
           });
@@ -523,7 +543,7 @@ export async function displayPanels(
       const pending = await personal.pending();
       pendingHere = pending.some((run) => run.did === did);
       for (const run of pending) {
-        if (!notices.isConnected) return pendingHere;
+        if (!messages.isConnected) return pendingHere;
         try {
           const status = await resumeRun(
             personal,
@@ -531,7 +551,7 @@ export async function displayPanels(
             run.id,
           );
           if (status === "needs-secret") {
-            notices.append(
+            messages.append(
               element(
                 "p",
                 "Join pending. Reopen the original invitation link for " +
@@ -540,12 +560,13 @@ export async function displayPanels(
             );
           }
         } catch (error) {
-          notices.append(
+          messages.append(
             element("p", run.kind + " pending · " + String(error)),
           );
         }
       }
       const spaces = await personal.spaces();
+      if (!messages.isConnected) return pendingHere;
       const showSpace = (space: typeof spaces[number]) => {
         const line = element("p");
         const destination = link("", url(root(space.did)));
@@ -571,11 +592,11 @@ export async function displayPanels(
           await leaveRowSpace(await target(space.did, instance), personal);
           location.assign(url(root(principal)));
         });
-        list.append(line);
+        rows.append(line);
       };
       spaces.forEach(showSpace);
       if (
-        recordVisit && !state.embed && self === top && notices.isConnected &&
+        recordVisit && !state.embed && self === top && messages.isConnected &&
         !pendingHere && !spaces.some((space) => space.did === did)
       ) {
         // Access through everyone alone has no membership identifier for
@@ -583,13 +604,13 @@ export async function displayPanels(
         try {
           const visited = await target(did, await driver.spaceInstance());
           const entry = await visited.me();
-          if (notices.isConnected && entry && entry.role !== "sender") {
+          if (messages.isConnected && entry && entry.role !== "sender") {
             await joinRowSpace(visited, personal);
             const saved = (await personal.spaces()).find((s) => s.did === did);
-            if (saved) showSpace(saved);
+            if (saved && messages.isConnected) showSpace(saved);
           }
         } catch (error) {
-          notices.append(
+          messages.append(
             element("p", "Could not list this space · " + String(error)),
           );
         }
@@ -614,10 +635,10 @@ export async function displayPanels(
           await personal.dismiss(offer.delivery);
           line.remove();
         });
-        notices.append(line);
+        messages.append(line);
       }
     } catch (error) {
-      notices.append(element("p", String(error)));
+      messages.append(element("p", String(error)));
     }
     return pendingHere;
   }
@@ -704,10 +725,11 @@ export async function displayPanels(
             inline?.retry();
             titles.disconnect();
             currentLink = undefined;
-            list.replaceChildren();
-            notices.replaceChildren();
-            await showProposals(connection);
-            if (await registrationReady()) await populateSidebar(deferSidebar);
+            clearSidebar();
+            await Promise.all([
+              showProposals(connection),
+              registeredSidebar(deferSidebar),
+            ]);
           },
         },
         async close() {
@@ -779,9 +801,8 @@ export async function displayPanels(
   } finally {
     // Let the session resume journaled actions without waiting for Home.
     if (deferSidebar) {
-      registrationReady().then((ready) => {
-        if (ready) return populateSidebar(true);
-      }).catch(() => notify("Could not load the sidebar."));
+      registeredSidebar(true)
+        .catch(() => notify("Could not load the sidebar."));
     }
   }
 }

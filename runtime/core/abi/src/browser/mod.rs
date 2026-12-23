@@ -6,11 +6,13 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, SessionFields,
+        Settlement,
     },
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_protocol::MAX_SESSION_VALUES;
 use commonfabric_core_store::image;
 
 use crate::{
@@ -162,12 +164,7 @@ impl Core {
             read.finish()?;
             let mut edits = Vec::new();
             for (sub, values) in self.browser.resume_session() {
-                // Values that the message cannot hold stay in this tab alone.
-                let mut values = session_values(&values, &Default::default()).unwrap_or_default();
-                if values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
-                    values.clear();
-                }
-                edits.push((sub, values));
+                edits.push((sub, resumed_values(values)?));
             }
             self.browser.reconnect();
             let mut output = Writer::success();
@@ -989,10 +986,26 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn session_values(
-    values: &commonfabric_core_exec::client::SessionFields,
-    causes: &Causes,
-) -> Result<Vec<u8>> {
+/// Encodes the values that a new session gets. One that the message cannot hold
+/// stays in this tab alone.
+fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+    let encode = |values: &SessionFields| session_values(values, &Default::default());
+    let mut room = MAX_SESSION_VALUES;
+    let mut kept = SessionFields::new();
+    for (slot, value) in values {
+        let one = SessionFields::from([(slot.clone(), value.clone())]);
+        if let Ok(bytes) = encode(&one)
+            && bytes.len() <= room
+        {
+            // Counts the length of the list once for each value.
+            room -= bytes.len();
+            kept.insert(slot, value);
+        }
+    }
+    encode(&kept)
+}
+
+fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
     let mut output = Writer::payload();
     if !values.is_empty() {
         count(&mut output, values.len())?;

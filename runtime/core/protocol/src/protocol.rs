@@ -1011,11 +1011,25 @@ impl ServerMessage {
 impl RowMessage {
     /// Decodes a complete message in either direction, skipping unknown kinds.
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
-        match decode(bytes, |r, kind| match kind {
-            0..=3 | 12 => read_client(r, kind).map(Self::Client),
-            _ => read_server(r, kind).map(Self::Server),
-        }) {
-            Ok(message) => Ok(Some(message)),
+        let mut session_values = Vec::new();
+        match decode_extended(
+            bytes,
+            |r, kind| match kind {
+                0..=3 | 12 => read_client(r, kind).map(Self::Client),
+                _ => read_server(r, kind).map(Self::Server),
+            },
+            &mut Vec::new(),
+            &mut None,
+            &mut None,
+            &mut Vec::new(),
+            &mut session_values,
+        ) {
+            Ok((mut message, _)) => {
+                if let Self::Client(ClientMessage::Subscribe(m)) = &mut message {
+                    m.session_values = session_values;
+                }
+                Ok(Some(message))
+            }
             Err(DecodeError::Unknown { .. }) => Ok(None),
             Err(DecodeError::Invalid(error)) => Err(error),
         }
@@ -1448,6 +1462,10 @@ mod tests {
         let subscribe = ClientMessage::Subscribe(message);
         let bytes = subscribe.encode().unwrap();
         assert_eq!(ClientMessage::decode(&bytes).unwrap(), subscribe);
+        assert_eq!(
+            RowMessage::decode(&bytes).unwrap(),
+            Some(RowMessage::Client(subscribe))
+        );
         // Without values the message is the one that an older server knows.
         // With them it has a single field more: a tag, a length and 3 bytes.
         assert_eq!(bytes.len(), plain.len() + 8);

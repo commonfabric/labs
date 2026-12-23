@@ -903,6 +903,44 @@ describe("RowDriver", () => {
     }
   });
 
+  it("stops waiting to look up an outcome when the session ends", {
+    ignore,
+  }, async () => {
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const { requestId } = decodeOutcomeQuery(new Uint8Array(data));
+          socket.send(encodeMessage({
+            kind: "refusal",
+            seq: 1n,
+            subId: 0,
+            requestId,
+            reason: "busy",
+            retryAfterMs: 2 ** 31 - 1,
+          }));
+          socket.close();
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const { driver } = signedDirectory(socket, new SigningKey());
+    try {
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance: "02".repeat(32),
+      });
+      await expect(driver.queryOutcome(event)).rejects.toThrow();
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
   it("routes every branch request without narrowing its unsigned ID", {
     ignore,
   }, async () => {

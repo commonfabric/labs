@@ -800,7 +800,29 @@ export class RowDriver {
     while (true) {
       const answer = await this.#askOutcome(event);
       if (answer.kind !== "busy") return answer;
-      await new Promise((resolve) => setTimeout(resolve, answer.retryAfterMs));
+      await this.#pause(answer.retryAfterMs);
+    }
+  }
+
+  /** Waits for `ms`, and throws as soon as the session ends. */
+  async #pause(ms: number) {
+    let over = false;
+    const elapsed = Promise.withResolvers<void>();
+    // A longer delay would end at once. The next answer states the rest.
+    const timer = setTimeout(() => {
+      over = true;
+      elapsed.resolve();
+    }, Math.min(ms, 2 ** 31 - 1));
+    try {
+      while (!over) {
+        if (this.#transcript.failure) throw this.#transcript.failure;
+        await Promise.race([
+          elapsed.promise,
+          this.#transcript.changed.promise,
+        ]);
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 

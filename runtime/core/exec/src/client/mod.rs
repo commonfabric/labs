@@ -1692,7 +1692,7 @@ impl BrowserCore {
                     }),
                     session_writes: handler
                         .or(remote.filter(|_| !projected))
-                        .map(|id| session_writes(&verified, &verified.handlers[&id], &world))
+                        .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
                     args,
                     session_values,
@@ -2515,31 +2515,41 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
 }
 
 /// Returns the session fields that the handler can write, directly or through
-/// a bound state parameter.
-fn session_writes(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> PlanKeys<FieldUse> {
+/// its state. The state is known by its type, since a page can lack an input
+/// that only the server binds.
+fn session_writes(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<FieldUse> {
     let effects = &def.effects;
-    let bound = effects
-        .writes_through_parameters
-        .keys()
-        .filter_map(|param| {
-            let (row, field) = world.inputs.get(def.state.get(param)?)?;
-            Some(FieldUse {
-                relation: row.relation,
-                field: *field,
-            })
-        });
-    effects
-        .writes
-        .iter()
-        .cloned()
-        .chain(bound)
+    let mut writes = effects.writes.iter().cloned().collect::<Vec<_>>();
+    for (param, fields) in &effects.writes_through_parameters {
+        let input = def.state.get(param).and_then(|id| plan.inputs.get(id));
+        let Some(TypeDef::Reference {
+            kind: RefKind::Writable { row_type, .. } | RefKind::RowRef { row_type },
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
+        else {
+            continue;
+        };
+        for (&relation, target) in &plan.relations {
+            if target.row_type == *row_type {
+                writes.extend(fields.iter().map(|&field| FieldUse { relation, field }));
+            }
+        }
+    }
+    writes
+        .into_iter()
         .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
         .collect()
 }
 
 fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> bool {
+    let effects = &def.effects;
     let session_row = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-    writes_to(&def.effects, session_row) || !session_writes(plan, def, world).is_empty()
+    writes_to(effects, session_row)
+        || effects.writes_through_parameters.keys().any(|param| {
+            def.state
+                .get(param)
+                .and_then(|input| world.inputs.get(input))
+                .is_some_and(|(row, _)| session_row(&row.relation))
+        })
 }
 
 /// CLIENT-50 leaves durable reads to the server. A committed receipt can
@@ -2982,6 +2992,50 @@ mod tests {
         let steady = core.tick_composed(1.).unwrap();
         assert!(steady.changes.is_empty() && steady.children.is_empty());
         assert_eq!(core.counters.query_evaluations, 4);
+    }
+
+    #[test]
+    fn a_handler_writes_the_session_fields_of_its_state_whether_or_not_a_page_binds_them() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        let (input, param) = (InputId(0), ParameterId(1));
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: fixture::ROW,
+                field: fixture::COUNT,
+            },
+        });
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty,
+                kind: InputKind::Reference {
+                    reads: Default::default(),
+                    writes: [fixture::COUNT].into(),
+                },
+                default: None,
+                requires_integrity: None,
+                wish: None,
+                scope: None,
+            },
+        );
+        let def = plan.handlers.get_mut(&fixture::HANDLER).unwrap();
+        def.state.insert(param, input);
+        def.effects = EffectSummary {
+            writes_through_parameters: [(param, [fixture::COUNT].into())].into(),
+            ..Default::default()
+        };
+        let writes =
+            |plan: &ExecutablePlan| session_writes(plan, &plan.handlers[&fixture::HANDLER]);
+        assert!(writes(&plan).is_empty());
+        plan.relations.get_mut(&fixture::REL).unwrap().scope = Scope::PerSession;
+        let count = FieldUse {
+            relation: fixture::REL,
+            field: fixture::COUNT,
+        };
+        assert_eq!(writes(&plan), [count].into());
     }
 
     #[test]
