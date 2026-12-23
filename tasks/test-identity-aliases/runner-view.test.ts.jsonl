@@ -1,0 +1,1 @@
+{"date":"2026-12-22","from":{"k":"unit","s":"dashboard","n":"runner-view > showController() > shows its name behind a green dot while all is well, and the last pass and its notes when pointed at"},"to":{"k":"unit","s":"dashboard","n":"runner-view > showController() > shows its name behind a green dot while all is well, and the time of the last pass when pointed at"}}
