@@ -198,6 +198,10 @@ cf read "$app/count"
   the signed `/.well-known/cf-server` description and the session welcome.
   `--deployment DID` or `CF_DEPLOYMENT` pins the expected server identity.
   Plain WebSocket traffic is unencrypted even with a pin.
+  The signed description may place the session socket on another host, such as
+  `wss://ws.example.com/ws` for `--server wss://example.com`. Without a pin,
+  that host must be the server's own or a subdomain of it. A `wss://` server
+  cannot move its socket to an unencrypted one.
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
