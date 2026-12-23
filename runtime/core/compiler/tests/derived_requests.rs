@@ -131,14 +131,46 @@ fn rejects_non_repeatable_or_demand_disabled_at_the_exact_call() {
 
 #[test]
 fn freshness_is_an_executable_input_and_offsets_are_debug_only() {
-    let source = SOURCE.replace("text: s.query", "text: s.query, freshness_interval_ms: 250");
+    let source = SOURCE.replace(
+        "text: s.query",
+        "text: s.query, freshness_interval_ms: 60000",
+    );
     let plan = accepted(&source);
     assert_ne!(plan.plan_hash, accepted(SOURCE).plan_hash);
     assert_eq!(plan.plan_hash, accepted(&format!("\n\n{source}")).plan_hash);
-    let CompileResponse::Rejected(errors) = compile(&source.replace("250", "0")) else {
-        panic!()
-    };
-    assert_eq!(errors[0].rule, "EFFECT-27");
+}
+
+#[test]
+fn a_freshness_interval_has_at_least_one_minute() {
+    let generate = SOURCE
+        .replace(
+            "embed({ sink: \"encoder\", text: s.query })",
+            "generateText({ prompt: s.query })",
+        )
+        .replace("embed", "generateText");
+    for source in [SOURCE, &generate] {
+        for (value, admitted) in [
+            ("60000", true),
+            ("59999", false),
+            ("0", false),
+            ("60000.5", false),
+            ("s.query.length", false),
+        ] {
+            let request = format!("s.query, freshness_interval_ms: {value} }})");
+            let source = source.replace("s.query })", &request);
+            let refused = match compile(&source) {
+                CompileResponse::Rejected(errors) => Some(errors),
+                _ => None,
+            };
+            assert_eq!(refused.is_none(), admitted, "{value}: {refused:?}");
+            let Some(errors) = refused else { continue };
+            let line = source.lines().nth(3).unwrap();
+            let column = 1 + line.find(value).unwrap();
+            assert_eq!(errors[0].rule, "EFFECT-27", "{errors:?}");
+            assert_eq!((errors[0].line, errors[0].column), (4, column), "{line}");
+            assert!(errors[0].message.contains("one minute"), "{errors:?}");
+        }
+    }
 }
 
 #[test]
