@@ -16396,6 +16396,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             generation: 1,
             position: 1,
             stages: Default::default(),
+            compared: Default::default(),
             consumers: vec![],
             engine: None,
             subscribers: Default::default(),

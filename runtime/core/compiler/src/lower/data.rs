@@ -49,6 +49,9 @@ impl<'a> Lower<'a, '_> {
         let reason_is = |f: &mut Frame, reason| {
             f.push(boolean, Operation::ReasonIs { value, reason }, Trace::new())
         };
+        if name == "isSyncing" {
+            return Ok(reason_is(f, UnavailableReason::Syncing));
+        }
         let mut missing = reason_is(f, UnavailableReason::Refused);
         if name == "isRefused" {
             return Ok(missing);
