@@ -118,7 +118,8 @@ all five visitors, the first included. This stops every pattern that is shared b
 
 **Confirm.**
 - [ ] `1-new-visitors/main.tsx`: six new people open the page one after another, then all reload. Nobody is refused.
-- [ ] `1-new-visitors/profile-wish/`: the same with six people, three with a profile and three without.
+- [ ] `profile-wish/` with `picture?: BlobRef` added to its profile: the same with six people, three with a profile and three
+  without. The unchanged page belongs to item 23.
 - [ ] The server is restarted and all twelve open their page again.
 - [ ] Bar 42 without the script that stores values for people first: six new people get in.
 - [ ] One person's `PerUser` value is not visible to another in the page or with `cf read`.
