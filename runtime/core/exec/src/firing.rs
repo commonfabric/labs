@@ -1,5 +1,5 @@
-//! What a firing of a rule that runs as its writer costs and records. The
-//! server and the pattern test runner host these rules and share this code.
+//! Who the events of `once` and `agent` run as, and what each costs and records.
+//! The server and the pattern test runner host their rules and share this code.
 use crate::{
     Refusal, World,
     outbox::native,

@@ -14060,7 +14060,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             lines.retain(|line| line.starts_with("Rule "));
             assert_eq!(lines.len(), reports, "{n} {name} {lines:?}");
             let report = |line: &String| {
-                line.starts_with("Rule left out rows of its list for a writer in ")
+                line.starts_with("Rule left out rows of its list for one principal in ")
                     && line.contains(" failed: for some rows, it ")
             };
             assert!(lines.iter().all(report), "{lines:?}");
@@ -14660,10 +14660,29 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 // The second writer's commit finds both events. One of them
                 // uses up what the rule may send in this interval.
                 let error = Value::text(&"creator-lost-access".into());
-                assert_eq!(
-                    new.fields[&11],
-                    Value::Record([(0, error), (1, Value::Bool(false))].into())
-                );
+                let error = Value::Record([(0, error), (1, Value::Bool(false))].into());
+                assert_eq!(new.fields[&11], error);
+                // With access again, the other member's commit sends an event
+                // that was not refused, and the refused one stays refused.
+                turn.slot.update(|mut live| {
+                    let mut store = live.core.into_store()?;
+                    store.set_member(Subject::Principal(creator), Some(Role::Writer))?;
+                    live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                    shared.policy.configure(&mut live.core);
+                    live.application.issue_time = Some(at + 2_000);
+                    Ok(live)
+                })?;
+                submit(&mut turn, 4, &second, "y")?;
+                let live = turn.slot.live.as_ref().unwrap();
+                let later = live.core.store().read(|s| s.scan_relation(markers))?;
+                let sent = later.iter().find(|m| rows.iter().all(|row| row.id != m.id));
+                let sent = sent.expect("The creator's event should have been sent");
+                let returned =
+                    Value::Record([(1, Value::Bool(false)), (2, Value::Bool(true))].into());
+                assert_eq!(sent.fields[&11], returned);
+                assert_eq!(sent.fields[&7], Value::Bytes(creator.0.to_vec()));
+                let refused = later.iter().find(|row| row.id == new.id).unwrap();
+                assert_eq!(refused.fields[&11], error);
                 return Ok(());
             }
             assert_ne!(new.id, key[36..]);

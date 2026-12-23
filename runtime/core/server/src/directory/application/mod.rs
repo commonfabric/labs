@@ -61,8 +61,8 @@ pub(super) use subscription::{Fanout, Preview, Released};
 
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
-/// A rule of an instance, its writer, and whether the writer's own session
-/// ran it. Work without that session can load less.
+/// A rule of an instance, the principal it runs as, and whether that
+/// principal's own session ran it. Work without that session can load less.
 pub(super) type RuleRun = (
     [u8; 32],
     RuleId,

@@ -477,7 +477,7 @@ impl Live {
     }
 
     /// Tells the operator that a rule, or some rows of its list, did not run for
-    /// this writer (VIEW-95). A later commit can evaluate the same query with
+    /// this principal (VIEW-95). A later commit can evaluate the same query with
     /// the same result, so only a new cause is logged.
     fn report_trigger(
         &mut self,
@@ -513,7 +513,7 @@ impl Live {
             "Rule did not run"
         };
         crate::auth::log_error(
-            &format!("{outcome} for a writer in {space}"),
+            &format!("{outcome} for one principal in {space}"),
             format!(
                 "The trigger query of {site} in plan {} failed: {}",
                 crate::auth::hex(&installed.hash.0),
@@ -696,9 +696,9 @@ impl Live {
                 })?;
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
-                        "the rows could not be loaded for the writer"
+                        "the rows could not be loaded for the principal it runs as"
                     } else {
-                        "the rows could not be loaded without the writer's own session"
+                        "the rows could not be loaded without the person's own session"
                     };
                     failed(&mut self, &cause);
                     continue;
@@ -807,7 +807,8 @@ impl Live {
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    // The creator may find events that this person cannot.
+                    if settles && !checking_withdrawal && !runner.stopped {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
