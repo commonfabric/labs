@@ -2017,10 +2017,10 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
         })
         .collect::<Vec<_>>();
     assert_eq!(members.len(), 3);
-    for (name, title, expected) in [
-        ("Note", "Heading", text("North entrance")),
-        ("Poll", "Which entrance?", number(4.)),
-        ("LinkCard", "Map", text("https://example.org/")),
+    for (name, expected) in [
+        ("Note", text("North entrance")),
+        ("Poll", number(4.)),
+        ("LinkCard", text("https://example.org/")),
     ] {
         assert!(!before.iter().any(|c| matches!(c,
             render::Command::Render(render::Change::SetHole{value,..}) if *value.value==expected
@@ -2053,11 +2053,7 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             },
         );
         let sender = HandlerId(app.lock.handlers.active["entry#reveal"]);
-        let args = vec![
-            app.value(app.record(vec![])),
-            handle,
-            rendered(&before, text(title)).clone(),
-        ];
+        let args = vec![app.value(app.record(vec![])), handle];
         let staged = Evaluator::new(
             &reader,
             &app.world,
