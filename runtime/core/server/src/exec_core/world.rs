@@ -1290,11 +1290,12 @@ impl Projection {
                 .ok_or("Invalid collection binding")?;
         } else {
             headers.extend(singletons.map(header));
-            // A row that is not loaded can still be stored. Only a loaded
-            // relation shows that the reader has none.
-            let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+            // The relations of the inputs are loaded before a view is read. For
+            // any other one, a missing row can still be stored.
+            let mut defaults = viewer.user_defaults(plan, policy, labels, |r| {
                 !self.loaded.contains(&r) || headers.iter().any(|row| row.relation == r)
             })?;
+            restore(&mut defaults)?;
             self.register(&defaults)?;
             headers.extend(defaults.iter().map(header));
             changed.extend(defaults);
