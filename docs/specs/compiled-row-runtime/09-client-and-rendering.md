@@ -348,7 +348,7 @@ states what a committed outcome and a refusal carry:
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
 | `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
-| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the
@@ -398,6 +398,14 @@ A template holds:
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different
   values read different columns.
+  Text, an attribute and the value of a native control receive the scalar a
+  person sees: a string literal union gives the name of its case, and a union
+  of scalars gives the value it holds. The client gives a component property
+  the same scalar from the names its hole carries, except that a union with a
+  principal keeps its case number. A reviewed action discloses those same
+  characters (CLIENT-65), and a pattern test reads them in text and in
+  accessible names (LIFE-81). The row keeps its typed value for event
+  arguments and region selectors.
 - **CLIENT-28.** A template has no placeholder. A JSX expression the compiler
   cannot lower, an event attribute it does not support, an attribute value of
   a type the component does not accept, and a component it cannot resolve are

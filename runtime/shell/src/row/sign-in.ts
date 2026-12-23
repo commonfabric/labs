@@ -423,7 +423,11 @@ export function deviceLogin(
   ) {
     let connection: DeviceConnection | undefined;
     try {
-      const current = await DeviceIdentity.restore(localStorage, now);
+      const current = await DeviceIdentity.restore(
+        localStorage,
+        now,
+        server.identity,
+      );
       const renewing = !!current && pending.kind === "absent";
       if (renewing && !current.needsRenewal) {
         return { device: current, connection };
@@ -439,6 +443,7 @@ export function deviceLogin(
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        server.identity,
         { lifetimeMs: browserGrantLifetimeMs },
         record,
         now,
@@ -477,7 +482,11 @@ export function deviceLogin(
       remember = { server, record };
       const signed = await signIn(server, record, end, firstView);
       if (signed) return signed;
-      const device = await DeviceIdentity.restore(localStorage, now);
+      const device = await DeviceIdentity.restore(
+        localStorage,
+        now,
+        server.identity,
+      );
       if (!device) throw new Error("Sign-in canceled");
       return { device, connection: undefined };
     },

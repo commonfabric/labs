@@ -85,23 +85,34 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours and on manual dispatch. The two jobs keep their results for 90 days.
+hours and on manual dispatch. One job takes every timing on one machine, because
+the report names one processor and carries one machine calibration. It keeps its
+results for 90 days.
 
-- The dashboard job runs `deno bench --json` over selected benchmarks in
+- The job runs `deno bench --json` over selected benchmarks in
   `base/collections`, `base/js-values` and `dashboard` on `ubuntu-32-core`. Its
   `bench-results` artifact contains JSON stdout and a copy of stderr.
   The key tile tracks cache hits and deep equality of dense object arrays.
-  The job then times the Topics page in Chrome, on a generated board of 4,800
+- The job runs the
+  [Topics workload](../../runtime/core/workloads/topics/README.md) in release
+  mode, and `tasks/add-topics-engine-benchmarks.ts` adds 20 of its timings to the
+  same report. They are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=topics%20engine`. Use these charts to see
+  movements over weeks. A single run can differ much from the one before it with
+  no code change, so they are not a check. The `compiled-row-bench-results`
+  artifact contains `topics-figures.jsonl`, which has every timing with its
+  rows, pages and syncs. Each run starts with metadata followed by the workload's
+  measurements.
+- The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
   `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
   and reloading the board use the demo client, not the web shell.
-- The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
-  in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
-  contains `topics-figures.jsonl`. Each run starts with metadata followed by
-  the workload's measurements. The dashboard reads only `bench-results`.
+
+The dashboard reads only `bench-results`. The job saves its Rust dependencies in
+a build cache for later runs.
 
 ## The nightly comparison of the Topics page
 

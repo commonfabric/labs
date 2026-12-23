@@ -80,6 +80,7 @@ impl Peer {
         let link = Delegation::issue(
             &owner,
             agent.did().clone(),
+            Some(server.did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now() - 1000,

@@ -3416,7 +3416,7 @@ impl Shared {
         slot: &mut SpaceSlot,
         permit: &mut Option<WritePermit>,
         peer: &Arc<Peer>,
-        request: Request,
+        mut request: Request,
         extensions: Options,
         compiled: super::source::Compilations,
         admission: Admission,
@@ -3578,6 +3578,7 @@ impl Shared {
             return Ok(());
         }
         let mut invocation = None;
+        let mut upgraded = None;
         if branch.is_none()
             && let Request::View(message, options) = &request
         {
@@ -3614,6 +3615,15 @@ impl Shared {
                         {
                             peer.verified.mark_ui_dispatch(event);
                         }
+                    }
+                    if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
+                        upgraded = super::engine::upgraded_plan(
+                            live,
+                            peer,
+                            event,
+                            &self.policy,
+                            invocation.is_some(),
+                        )?;
                     }
                     invocation.is_none()
                 }
@@ -3659,31 +3669,9 @@ impl Shared {
                 }
                 let mut message = message.clone();
                 if let ClientMessage::Event(event) = &mut message
-                    && !crate::exec_core::is_refresh(event)
-                    && let Some(previous) = event.plan
-                    && let Ok(instance) = event.instance.as_slice().try_into()
-                    && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
-                    && let Some(current) = live.instance_plan(peer, instance, None)
-                    && let Some(bytes) = live
-                        .core
-                        .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?
-                    && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
-                    && let Some(verb) = old
-                        .handlers
-                        .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
-                        .and_then(|h| h.exported_verb)
-                    && crate::describe::same_call(&old, &current.plan, verb)
-                    && !self
-                        .policy
-                        .requires_review(&current, current.plan.interface.verbs[&verb].handler)
-                    && !current
-                        .plan
-                        .interface
-                        .opened_handlers
-                        .contains(&current.plan.interface.verbs[&verb].handler)
+                    && let Some(hash) = upgraded
                 {
-                    event.plan = Some(current.hash.0);
-                    event.handler = current.plan.interface.verbs[&verb].handler.0;
+                    event.plan = Some(hash.0);
                 }
                 if let ClientMessage::Subscribe(m) = &mut message
                     && (options.generation.is_some_and(|g| g != live.generation)
@@ -3714,6 +3702,11 @@ impl Shared {
                 }
                 return Ok(());
             }
+        }
+        if let Some(hash) = upgraded
+            && let Request::View(ClientMessage::Event(event), _) = &mut request
+        {
+            event.plan = Some(hash.0);
         }
         // Row clients and browser mounts resolve the same viewer-dependent
         // classes, including on the first one-shot read by a new member.
@@ -4866,6 +4859,11 @@ impl Live {
                         // and the snapshot used when a writer disconnects.
                         (Some(read), Publication::Removed(instance))
                             if demand.branch == branch && read.dependencies.contains(instance) => {}
+                        // A compatible provider upgrade keeps the reader's
+                        // plan hash, but can change every projected value.
+                        (Some(read), Publication::Space | Publication::Private)
+                            if !read.dependencies.is_empty()
+                                && read.current(self, &peer, demand.branch).is_some() => {}
                         (Some(read), Publication::Space | Publication::Removed(_))
                             if read.overlay.is_some()
                                 || read.mounted_membership
@@ -5472,6 +5470,7 @@ pub(super) mod tests {
             let grant = Delegation::issue(
                 &owner,
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 start,
@@ -5515,6 +5514,7 @@ pub(super) mod tests {
             let grant = ReadDelegation::issue(
                 &SigningKey::from_seed(&[issuer; 32]),
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 ReadsFor,
                 Scope {
                     spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),

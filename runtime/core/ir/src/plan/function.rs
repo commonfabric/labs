@@ -256,7 +256,7 @@ impl Block {
         })
     }
 
-    pub fn contains_op(&self, test: impl Fn(&Operation) -> bool) -> bool {
+    pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {
@@ -324,7 +324,7 @@ impl ExecutablePlan {
         self.interface
             .requires
             .values()
-            .any(|contract| !contract.outputs.is_empty())
+            .any(|contract| !contract.outputs.is_empty() || contract.has_member_queries())
             && self.functions.iter().any(|f| {
                 f.body.contains_op(|op| {
                     matches!(
@@ -333,7 +333,7 @@ impl ExecutablePlan {
                             if matches!(
                                 op.member_parts(),
                                 Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE,
+                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_QUERY,
                                     _,
                                     _,
                                 ))
@@ -401,6 +401,7 @@ tagged! {
         10 => IntNegate { [value: ValueId] },
         11 => DecimalNegate { [value: ValueId] },
         12 => Convert { from: NumericType, to: NumericType, value: ValueId, loss: ConversionLoss },
+        // `regex` names the constant operand: a regular expression, or a JSON shape.
         13 => Library { [op: LibraryOpId] arguments: Vec<ValueId>, regex: Option<ConstantId> },
         14 => RecordNew { fields: Vec<RecordEntry> },
         15 => RecordGet { [record: ValueId, field: u32] },
@@ -658,22 +659,28 @@ impl LibraryOpId {
     pub const MEMBER_VIEW: u8 = 0xf3;
     pub const MEMBER_UNAVAILABLE: u8 = 0xf4;
     pub const VIEW_UNAVAILABLE: u8 = 0xf5;
+    pub const MEMBER_QUERY: u8 = 0xf6;
     pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
     pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
+
+    /// Reads a string as JSON of the type that its constant operand describes.
+    pub const JSON_PARSE: Self = Self(0xffff_0108);
+    /// Writes a value of the type that its constant operand describes.
+    pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the
     /// contract and field, so a handle cannot select its own contract.
     pub fn member(kind: u8, interface: TypeId, field: ExportFieldId) -> Option<Self> {
-        ((Self::MEMBER_VALUE..=Self::VIEW_UNAVAILABLE).contains(&kind)
+        ((Self::MEMBER_VALUE..=Self::MEMBER_QUERY).contains(&kind)
             && interface.0 < 4096
             && field.0 < 4096)
             .then_some(Self(((kind as u32) << 24) | (interface.0 << 12) | field.0))
     }
     pub fn member_parts(self) -> Option<(u8, TypeId, ExportFieldId)> {
         let kind = (self.0 >> 24) as u8;
-        (Self::MEMBER_VALUE..=Self::VIEW_UNAVAILABLE)
+        (Self::MEMBER_VALUE..=Self::MEMBER_QUERY)
             .contains(&kind)
             .then_some((
                 kind,

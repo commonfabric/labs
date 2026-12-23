@@ -384,7 +384,7 @@ pub(super) fn open<'a>(
         }
         instances.push(Instance {
             source,
-            plan: installed.pop().unwrap(),
+            plan: std::rc::Rc::new(installed.pop().unwrap()),
             children: children::Children::new(source, installed)?,
             id: *instance_id.as_bytes(),
             creator: founder.key.did().as_str().into(),
