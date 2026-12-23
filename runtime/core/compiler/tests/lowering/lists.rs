@@ -46,7 +46,7 @@ const LISTS: [&str; 45] = [
     "s.items.filter(()=>myRole()===\"owner\").map(i=>i.text)",
     "s.items.filter(i=>i.done&&myRole()===\"owner\").length",
     "s.items.map(i=>({text:i.text,people:members().length}))",
-    "s.items.map(i=>({text:i.text,owned:owned()}))",
+    "s.items.map(i=>({text:i.text,people:people()}))",
     "s.items.map(i=>({text:i.text,ready:isReady(s.notes)}))",
     "s.items.map(i=>isUnavailable(s.notes)?\"\":i.text)",
     "s.items.some(i=>i.done&&isReady(s.notes))",
@@ -73,7 +73,7 @@ interface State {{
   limit:Default<number,20>;
   notes?:Wish<{{title:string}}[],"space","notes">;
 }}
-const owned=()=>myRole()==="owner";
+const people=()=>members().length;
 const shout=(text:string)=>text.toUpperCase();
 const line=(item:Item)=>item.text;
 function positive(n:number):number{{if(n<0)throw new Error("negative");return n;}}
@@ -199,7 +199,8 @@ fn a_list_takes_a_declared_label_with_and_without_a_value_beside_it() {
     for statement in ["", "const other=s.name.trim();"] {
         let source = format!(
             r#"
-import {{pattern,type Confidential,type Default,type PatternState,type Private}} from '@commonfabric/pattern-language';
+import {{pattern,type Confidential,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type Private=readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}];
 interface State {{items:Default<{{text:string}}[],[]>; name:Default<string,"">}}
 export const Main=pattern<State,{{list:Confidential<string[],Private>}}>((s:PatternState<State>)=>{{
   {statement}
