@@ -129,8 +129,9 @@ struct Session {
     /// The number of the newest connection.
     newest: watch::Sender<u64>,
     /// Advances whenever a request of the host finds the deployment reachable.
-    /// A follow that opens a connection does not advance it, since follows that
-    /// a server keeps dropping would then wake each other without end.
+    /// Starting a follow is such a request. A follow that replaces a lost
+    /// connection by itself does not advance it, since follows that a server
+    /// keeps dropping would then wake each other without end.
     reached: watch::Sender<u64>,
     /// The newest connection when an attempt to replace it last failed.
     unreplaced: Cell<Option<u64>>,
