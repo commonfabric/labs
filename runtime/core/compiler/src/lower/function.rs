@@ -1672,10 +1672,13 @@ impl<'a> Lower<'a, '_> {
                     return Ok(result);
                 }
                 Ok(match self.plan.types[v.ty.0 as usize] {
-                    TypeDef::Array { .. } => self.array_length(f, v),
-                    TypeDef::String => self.library(f, Op::StringLength, TypeDef::Number, vec![v]),
                     // A field can have this name too.
-                    _ => self.member(f, v, "length", s)?,
+                    TypeDef::Row { .. }
+                    | TypeDef::Reference { .. }
+                    | TypeDef::Record { .. }
+                    | TypeDef::Union { .. } => self.member(f, v, "length", s)?,
+                    TypeDef::String => self.library(f, Op::StringLength, TypeDef::Number, vec![v]),
+                    _ => self.array_length(f, v),
                 })
             }
             Expression::CallExpression(c)
