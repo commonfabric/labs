@@ -634,10 +634,10 @@ impl Routing {
                 let auth = &self.peer.verified;
                 let now = crate::lifecycle::now();
                 let render = verified.review.as_ref().and_then(|r| {
-                    auth.renders
-                        .lock()
-                        .ok()?
+                    let renders = auth.renders.lock().ok()?;
+                    renders
                         .resolve(&event, r, now, auth.validity)
+                        .or_else(|| renders.mounted(&event, r, now, auth.validity))
                 });
                 let stale = !recorded
                     && event.evidence.is_some()

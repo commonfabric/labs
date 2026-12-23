@@ -36,17 +36,103 @@ program chooses under CONN-22 and uses none of this module.
 
 ### Where the implementation stands
 
-The branch `compiled-row/v2` holds these parts, which this module builds on
-or replaces.
+The native engine implements a subset of the design below. Its rendered
+mounts share a session with rows-format reads. The native store can keep
+the signed server description, verified plans, confirmed output windows
+and explicitly prepared ordinary calls across a restart. Both the deployment and the
+device must enable output retention. A stored window confers no authority
+to submit a gesture.
+
+The store keeps an output window only when each label in it, including the
+labels of existence, has no confidentiality or only clauses of a single
+expiry (LABEL-4). It keeps no window with a redacted enforcer or a field
+without a label. The earliest expiry and the lifetime of CONN-5 limit how
+long it keeps a window. A delivery that makes a window ineligible removes the
+copy.
+
+Only the contents of records are encrypted, and not the pages that REPLICA-42
+names. Query identifiers, plan hashes, sizes, generations, positions and
+deadlines can be read from the file. Over the budget, the store removes
+windows that no running client shows: first those too large to fit, then the
+least recently used. When live windows alone fill the budget, it does not
+keep a new or growing window.
+
+The server uses `replica` only to permit output retention. It serves no kind
+of hold, extent, flag `held` or message `released`, and its `welcome` states
+no bounds on holding or on the queue. The client applies bounds of its own to
+the queue: 32 calls, including failures that the person has not dismissed,
+and 1 MiB or the replica's budget, whichever is smaller. It puts no bound on
+the age of a queued call. The permission to queue a verb while disconnected
+lasts as long as the retention lifetime.
+
+A reader can keep the public server description even when the deployment
+offers no output retention. The client checks the signature, deployment,
+origin and original lifetime on each offline lookup. The writer can skip
+this copy under load and discards it before evicting output windows.
+A new session always discovers the deployment again.
+
+Within a native reader's rendering core, subscriptions to the same space,
+instance, plan and partition can share immutable row data. Each subscription
+keeps its own membership, support roles, class dictionary, order, deadlines
+and positions. The core checks a complete frame before publishing changed
+rows. Two rows with the same identity but different values or field labels
+can coexist. This sharing applies to confirmed in-memory render snapshots.
+Named data windows and on-disk holds use separate storage.
 
 | Part | Where | State |
 | --- | --- | --- |
-| The client core's state: label dictionary, plans by hash, one snapshot per subscription with confirmed rows, support rows, and positions, and pending events | `runtime/core/exec/src/client/` | In memory only. No function writes it out or reads it back, and the WebAssembly exports have no such entry |
-| Unsettled events kept across a page load | `runtime/row-client/src/host/pending-events.ts`, `records.ts` | Kept in IndexedDB, per deployment, principal, and tab |
-| Rows and positions kept across sessions | `runtime/row-client/src/boot/retention.ts` | In memory, and used by its own test only. Each page load starts with new rows and positions |
+| The client core's state: label dictionary, plans by hash, one snapshot per subscription with confirmed rows, support rows, and positions, and pending events | `runtime/core/exec/src/client/` | The native client can save and reverify static plan graphs. The core keeps snapshots, predictions and session authority in memory. The WebAssembly exports have no replica entry |
+| Unsettled events kept across a page load | `runtime/client/src/host/pending-events.ts`, `records.ts` | Kept in IndexedDB, per deployment, principal, and tab |
+| Browser rows and positions kept across sessions | `runtime/client/src/boot/retention.ts` | In memory, and used by its own test only. Each page load starts with new rows and positions |
 | A subscription that states positions | `runtime/core/server/src/queue/worker.rs`, `exec_core/projection.rs` | The server rebuilds the window as it was at the stated positions from the batch log and sends the difference. It sends a whole `first` where the positions are below a floor, of another generation, or ahead of the store, and for a view of a collaborative text, the member list, a wish, or a control |
 | The refresh after a commit | `runtime/core/server/src/directory/routing.rs` | A held view is computed again only when it reads the written instance or depends on it |
-| A journal of sent events on disk | `runtime/core/client/src/journal.rs` | A directory with mode `0700` per principal. This crate is a row client and runs no plan |
+| A journal of sent events on disk | `runtime/core/client/src/journal.rs` | A directory with mode `0700` per principal. Ordinary row clients need no engine |
+| Native output windows | `runtime/core/client/src/replica.rs`, `runtime/core/store/src/replica.rs` | SQLite stores encrypted labeled output per deployment and reader. A bounded one-shot preload can supply a smaller window offline. The native engine can also reconstruct a single public text-only notice from a verified layout and one complete row |
+| Reopening a named export | `runtime/core/server/src/directory/routing.rs` | The server can confirm an unchanged complete window with fresh dictionaries and an empty delta. A restore gap that needs reporting requires a full first delivery |
+| Native queued calls | `runtime/core/client/src/journal/queued.rs` | One sender checks the recorded outcome of uncertain calls and confirms dependency receipts in the same generation before sending. Reviewed actions stay online |
+
+For retained outputs the session registers each subscription before sending
+its request. The writer applies a delivery to its own confirmed windows.
+It commits the eligible images, their positions and withdrawals in one
+SQLite transaction. Deliveries wait for the writer in memory, up to 16 MiB.
+A delivery over that limit removes the stored copies of the windows that it
+updates, and those windows stay online until their next subscription. A
+hidden view or a full host inbox does not delay a withdrawal. A one-shot
+preload has no live subscription.
+
+Native clients sharing a reader's database register live output windows.
+An offline read registers its window in the read transaction. The writer
+publishes changes to the set of live subscriptions before processing their
+deliveries. Under pressure, it can reclaim dormant windows and the claims
+of exited processes. A claim never extends a label deadline or prevents a
+withdrawal. The lock slot used for this purpose lasts only for the open
+database.
+
+The native host implements the removal notice of REPLICA-56 through the
+SQLite change counter. A session that uses the replica watches the original
+login across reconnects. Sign-out ends the session even if another client
+immediately creates a new login with the same key. Retiring an output epoch
+leaves the login intact.
+
+The application can also observe pending calls and undismissed failures for
+this login. Each observer samples the change counter independently and
+rereads the list on a change, an expiry or a clock rollback. An update
+replaces the list and exposes only event IDs, addresses, statuses and
+prerequisite IDs. A successful receipt can arrive between samples. The
+list cannot establish the outcome of a missing event. Durable instance
+identities and individual hold and event notices remain design work.
+
+The native web host can save an encrypted archive under a mounted root's
+plan hash, including its static imports. The root comes from a live
+interface lookup. The receiving core verifies the complete graph against
+the expected hashes before advertising held plans in a subscription.
+It can skip the archive under pressure. No saved window or queued call
+depends on these bytes. Dynamic child mounts still require a live release.
+
+The native store does not persist private relation inputs. A changed output gets a new baseline. Weak demand, local evaluation
+and offline prediction over input holds remain design requirements.
+See the [native host guide](../../../scripts/native-ui/README.md#replica-integration)
+for the supported client surface.
 
 ## Design
 
@@ -489,7 +575,7 @@ client hold anything.
   | Committed | Applies it. Predicted identifiers are replaced by the server's (CLIENT-46) |
   | Refused | Removes the event and each event that depends on it (CLIENT-48), returns session-scope writes (CLIENT-54), and adds each to the list of REPLICA-37 |
   | `plan-changed` | The handler is gone or no longer accepts the arguments (LIFE-14), or its verb runs through another handler (CALL-8). As for a refusal, after loading the new plan (CLIENT-26) |
-  | `busy` | Waits and sends again in order (CLIENT-24). The rate of SERVER-24 paces a long queue |
+  | `busy` | Keeps the event as uncertain, because it may have committed (CALL-7). Waits and sends again in order (CLIENT-24). The rate of SERVER-24 paces a long queue |
   | `fault` | As for a refusal |
 
   An edit of a text field stated against a version older than the store
@@ -531,11 +617,15 @@ client hold anything.
   | A delta removes a row the reader may no longer read (REPLICA-22) | The row |
   | A `refusal` for a hold other than for a bound (SPACE-15, LABEL-33) | The hold and its rows |
   | `closing` with the reason `authority` (IDENT-20) | The whole replica of that reader, apart from its unsettled events |
+  | The server refuses the reader's session for its authentication, its authority or its features (CONN-7), or a new session offers no retention that covers the kept rows (CONN-5) | The whole replica of that reader, apart from its unsettled events |
   | The principal is removed from the device, or the person signs out | The whole replica and its key |
   | No session has confirmed a hold for longer than the lifetime `welcome` last stated | The hold and its rows |
   | The space's generation changed (REPLICA-20) | Every hold of the space |
 
-  The fifth row bounds how long a device that is never connected again
+  No other failure to connect removes a row. A server that is unreachable,
+  busy or unavailable has said nothing about the reader's access.
+
+  The sixth row bounds how long a device that is never connected again
   shows rows after a revocation it could not be told of. The lifetime is
   measured by the device's clock.
 - **REPLICA-41.** The replica protects against two things: another reader,

@@ -65,6 +65,11 @@ const DIRS = [
   "runtime/ui",
   "skills",
   "scripts/implementation-progress",
+  "scripts/native-ui/authored",
+  "scripts/native-ui/client",
+  "scripts/native-ui/headless",
+  "scripts/native-ui/lamp",
+  "scripts/native-ui/render-host",
   "scripts/pattern-evals",
   "tasks",
 ];
@@ -72,6 +77,7 @@ const DIRS = [
 // Paths reached by pattern rather than named outright.
 const GLOBS = [
   "scripts/*.ts",
+  "scripts/native-ui/*.ts",
   "base/static/*.ts",
 ];
 

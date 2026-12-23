@@ -112,6 +112,11 @@ export class PendingDisplays {
     });
   }
 
+  /** The native bridge retains only gestures with a checked display. */
+  captured(event: RenderEvent): boolean {
+    return this.#origins.has(event);
+  }
+
   /** Shows a dispatched gesture and adopts its event ID when the core replies. */
   start(event: RenderEvent, id?: string) {
     const capture = this.#origins.get(event);

@@ -3,16 +3,8 @@
 use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::schema::outcome::ReasonClass;
 
-use super::{Member, Members, PrincipalId, ReviewSurface, Role, SpaceInstance, Subject};
-use crate::roles::SpaceRoles;
-
-/// Resolves the stronger of the two entries under one relation lock.
-/// RULING-PENDING(SPACE-11). RULING-PENDING(SPACE-12).
-/// RULING-PENDING(SPACE-14). RULING-PENDING(SPACE-15).
-pub fn role(members: &Members, principal: PrincipalId, sender_role_enabled: bool) -> Option<Role> {
-    crate::roles::role(principal, &SpaceRoles::new(members))
-        .filter(|&r| r != Role::Sender || sender_role_enabled)
-}
+use super::{Member, PrincipalId, ReviewSurface, Role, SpaceInstance, Subject};
+pub use crate::roles::member_role as role;
 
 /// Message classes grouped by the minimum role in SPACE-10.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

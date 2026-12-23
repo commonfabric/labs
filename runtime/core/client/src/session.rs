@@ -43,6 +43,7 @@ use tokio_tungstenite::{
 mod routes;
 use crate::{ClientError, ClientResult, Failure, Id, Journal, Json, Result, json, random, usage};
 use routes::Routes;
+pub use routes::{EngineDelivery, EngineMount, EngineStream};
 pub(crate) use routes::{Inbox, Key};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -54,6 +55,8 @@ pub struct ClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub ca_roots: Vec<Vec<u8>>,
+    /// Negotiate the native engine profile for a host that links the core.
+    pub engine: bool,
 }
 
 impl Default for ClientConfig {
@@ -62,6 +65,7 @@ impl Default for ClientConfig {
             connect_timeout: TIMEOUT,
             request_timeout: TIMEOUT,
             ca_roots: Vec::new(),
+            engine: false,
         }
     }
 }
@@ -119,10 +123,15 @@ pub struct Client {
     pub(crate) busy_hook: Option<crate::retry::BusyHook>,
     pub(crate) generations: Arc<std::sync::Mutex<BTreeMap<Id, u64>>>,
     pub(crate) interaction: Option<commonfabric_core_protocol::interaction::Session>,
+    challenge: (u64, Instant),
     commands: mpsc::Sender<Command>,
     routes: Arc<Routes>,
     session: u32,
     reads_for: Option<ReadDelegation>,
+    #[cfg(feature = "replica")]
+    retention_ms: Option<u64>,
+    #[cfg(feature = "replica")]
+    discovery: Option<Arc<crate::replica::Discovery>>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
     pub(crate) auto_reconnect: bool,
@@ -198,6 +207,8 @@ where
         let message = format!("Server returned {}", response.status());
         return Err(if response.status() == hyper::StatusCode::NOT_FOUND {
             ClientError::NotFound(message)
+        } else if response.status().is_server_error() {
+            ClientError::Unreachable(message)
         } else {
             ClientError::Refused {
                 class: Some(response.status().to_string()),
@@ -223,23 +234,32 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
     let request = Request::get("/.well-known/cf-server")
         .header("host", authority)
         .body(Full::default())?;
-    let mut body = response_json(http(authority, tls, config, request).await?).await?;
+    let body = response_json(http(authority, tls, config, request).await?).await?;
     // A deployment that requires a feature this client lacks may sign its
     // description in a form the client cannot read, so the requirement is
     // checked first, as the deployment would check the client's `open`
     // (CONN-7).
     let requires: Vec<String> = serde_json::from_value(body["requires"].clone())
         .map_err(|_| "Invalid description requirements")?;
-    let absent = missing(&requires, &UNDERSTANDS.map(String::from));
+    let absent = missing(&requires, &understands(config.engine));
     if !absent.is_empty() {
         return Err(refusal(Refused::UpdateRequired, absent, None).into());
     }
-    verify_description(authority, &mut body)?;
+    // The verifier consumes the envelope. Keep it for offline verification.
+    verify_description(authority, &mut body.clone())?;
     Ok(body)
 }
 
 /// The features this client lists as understood in every `open`.
 const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+
+fn understands(engine: bool) -> Vec<String> {
+    let mut features = UNDERSTANDS.map(String::from).to_vec();
+    if engine && cfg!(feature = "replica") {
+        features.push("replica".into());
+    }
+    features
+}
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
     Failure(json!({
@@ -305,16 +325,11 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
     }
 }
 
-async fn discover_endpoint(
-    endpoint: &str,
-    credentials: &Credentials,
-    config: &ClientConfig,
-) -> Result<(Uri, Authority, MlDsa65Did, Json)> {
+pub(crate) fn discovery_origin(endpoint: &str) -> Result<(Uri, Authority)> {
     let uri: Uri = endpoint
         .parse()
         .map_err(|_| usage("Expected a WebSocket origin"))?;
-    let scheme = uri
-        .scheme_str()
+    uri.scheme_str()
         .filter(|s| matches!(*s, "ws" | "wss"))
         .ok_or_else(|| usage("Expected ws or wss"))?;
     let host = uri
@@ -326,7 +341,20 @@ async fn discover_endpoint(
         })
         .ok_or_else(|| usage("Expected a WebSocket origin"))?;
     let authority = Authority::new(host.host(), host.port_u16())?;
-    let host = host.as_str();
+    Ok((uri, authority))
+}
+
+async fn discover_endpoint(
+    endpoint: &str,
+    credentials: &Credentials,
+    config: &ClientConfig,
+) -> Result<(Uri, Authority, MlDsa65Did, Json)> {
+    let (uri, authority) = discovery_origin(endpoint)?;
+    let host = uri
+        .authority()
+        .ok_or("Missing deployment authority")?
+        .as_str();
+    let scheme = uri.scheme_str().ok_or("Missing deployment scheme")?;
     let body = discover(host, scheme == "wss", config).await?;
     let deployment: MlDsa65Did = body["identity"]
         .as_str()
@@ -424,6 +452,29 @@ impl Client {
         .await
     }
 
+    /// Opens a signed engine lease for projected reads and rendered mounts.
+    /// The host coordinates recovery of the whole lease after a disconnect.
+    pub async fn connect_engine(
+        endpoint: &str,
+        credentials: Arc<Credentials>,
+        journal: Journal,
+        branch: Option<u64>,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            endpoint,
+            credentials,
+            journal,
+            branch,
+            None,
+            Arc::new(ClientConfig {
+                engine: true,
+                ..Default::default()
+            }),
+            None,
+        )
+        .await
+    }
+
     /// Applies one deadline to discovery, TLS, and signed session opening.
     pub async fn connect_with_config(
         endpoint: &str,
@@ -486,6 +537,8 @@ impl Client {
     ) -> Result<Self> {
         timeout(config.connect_timeout, async {
             let tls = config.tls()?;
+            #[cfg(feature = "replica")]
+            let observed = crate::now();
             let (uri, authority, deployment, body) =
                 discover_endpoint(endpoint, &credentials, &config).await?;
             if pinned.is_some_and(|d| d != &deployment) {
@@ -517,7 +570,24 @@ impl Client {
                 branch,
             )
             .await?;
+            #[cfg(feature = "replica")]
+            {
+                let advertised = serde_json::from_value::<Vec<String>>(body["offers"].clone())
+                    .ok()
+                    .and_then(|names| session::retention_ms(&names));
+                if client.retention_ms != advertised {
+                    client.retention_ms = None;
+                }
+            }
             client.system_patterns = body.get("system_patterns").cloned().map(Arc::new);
+            #[cfg(feature = "replica")]
+            if client.config.engine {
+                client.discovery = Some(Arc::new(crate::replica::Discovery {
+                    observed,
+                    origin: format!("{scheme}://{host}"),
+                    body,
+                }));
+            }
             Ok(client)
         })
         .await?
@@ -534,7 +604,7 @@ impl Client {
         let (commands, ready) = Connection::start(
             socket,
             host,
-            destination.config.request_timeout,
+            &destination.config,
             destination.deployment.clone(),
             credentials.clone(),
             reads_for.clone(),
@@ -580,7 +650,12 @@ impl Client {
             branch,
             reads_for,
             session: ready.session,
+            #[cfg(feature = "replica")]
+            retention_ms: ready.retention_ms,
+            #[cfg(feature = "replica")]
+            discovery: None,
             interaction: Some(ready.interaction),
+            challenge: ready.challenge,
             space_keys: Default::default(),
             generations: Default::default(),
             busy: Default::default(),
@@ -589,12 +664,12 @@ impl Client {
             routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
-            config,
+            config: config.clone(),
             cache: Default::default(),
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
-            auto_reconnect: true,
+            auto_reconnect: !config.engine,
             lock_edits: ready.lock_edits,
             system_patterns: None,
         }
@@ -628,7 +703,12 @@ impl Client {
         // The server waits for an `open` once it is asked for a session, so a
         // delegation it would refuse is found before asking.
         for_server(&credentials, reads_for.as_ref(), &self.deployment)?;
-        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
+        let (opening, ready) = Opening::new(
+            credentials.clone(),
+            reads_for.clone(),
+            true,
+            self.config.engine,
+        );
         let ready = timeout(self.config.request_timeout, async {
             self.commands
                 .send(Command::Further(Box::new(opening)))
@@ -652,6 +732,12 @@ impl Client {
             reads_for,
             None,
         );
+        #[cfg(feature = "replica")]
+        if client.retention_ms != self.retention_ms {
+            client.retention_ms = None;
+        }
+        #[cfg(feature = "replica")]
+        client.discovery.clone_from(&self.discovery);
         client.system_patterns.clone_from(&self.system_patterns);
         client.busy_retry = self.busy_retry;
         client.busy_hook.clone_from(&self.busy_hook);
@@ -666,6 +752,13 @@ impl Client {
     /// Connection-local number. Session zero uses untagged messages.
     pub fn session(&self) -> u32 {
         self.session
+    }
+
+    /// Estimate deployment time at the gesture using the same monotonic
+    /// clock as lease expiry. The server still checks the render and age.
+    pub fn gesture_time_ms(&self) -> u64 {
+        let (time, started) = self.challenge;
+        time.saturating_add(started.elapsed().as_millis() as u64)
     }
 
     pub fn principal(&self) -> &MlDsa65Did {
@@ -705,7 +798,10 @@ fn disconnected() -> std::io::Error {
 mod tests;
 
 struct Ready {
+    #[cfg(feature = "replica")]
+    retention_ms: Option<u64>,
     interaction: commonfabric_core_protocol::interaction::Session,
+    challenge: (u64, Instant),
     lock_edits: bool,
     session: u32,
     principal: MlDsa65Did,
@@ -725,6 +821,7 @@ struct Opening {
     credentials: Arc<Credentials>,
     reads_for: Option<ReadDelegation>,
     further: bool,
+    engine: bool,
     reply: oneshot::Sender<Result<Ready>>,
     proof: Option<Proof>,
 }
@@ -747,6 +844,7 @@ impl Opening {
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
         further: bool,
+        engine: bool,
     ) -> (Self, oneshot::Receiver<Result<Ready>>) {
         let (reply, ready) = oneshot::channel();
         (
@@ -754,6 +852,7 @@ impl Opening {
                 credentials,
                 reads_for,
                 further,
+                engine,
                 reply,
                 proof: None,
             },
@@ -808,8 +907,15 @@ impl Opening {
         let client_nonce = random()?;
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
-            kind: ClientKind::Row,
-            understands: UNDERSTANDS.map(String::from).into(),
+            kind: if self.engine {
+                ClientKind::Engine(session::CoreSupport {
+                    formats: vec![1],
+                    profiles: vec![commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE.0],
+                })
+            } else {
+                ClientKind::Row
+            },
+            understands: understands(self.engine),
             requires: if requires_write_bound {
                 vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
@@ -911,15 +1017,15 @@ impl Connection {
     fn start(
         socket: Socket,
         host: String,
-        request_timeout: Duration,
+        config: &ClientConfig,
         deployment: MlDsa65Did,
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
     ) -> (mpsc::Sender<Command>, oneshot::Receiver<Result<Ready>>) {
-        let (opening, ready) = Opening::new(credentials, reads_for, false);
+        let (opening, ready) = Opening::new(credentials, reads_for, false, config.engine);
         let (tx, rx) = mpsc::channel(16);
         let mut connection = Self {
-            request_timeout,
+            request_timeout: config.request_timeout,
             socket,
             host,
             deployment,
@@ -1139,7 +1245,10 @@ impl Connection {
                 self.limit = route.max_sessions.or(self.limit);
                 let routes = Arc::new(Routes::default());
                 let ready = Ready {
+                    #[cfg(feature = "replica")]
+                    retention_ms: session::retention_ms(&offers),
                     interaction,
+                    challenge: (proof.time, proof.started),
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
                     session: id,
                     principal: proof.principal.clone(),

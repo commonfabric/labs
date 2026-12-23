@@ -30,6 +30,8 @@ pub mod names;
 pub mod outbox;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod park;
+#[cfg(all(feature = "replica", not(target_arch = "wasm32")))]
+pub mod replica;
 pub mod schema;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod search;

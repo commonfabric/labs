@@ -428,7 +428,7 @@ mod event {
             surface: match r.byte().ok()? {
                 1 => ReviewSurface::Shell,
                 2 => ReviewSurface::Terminal,
-                // RULING-PENDING(SPACE-25) Q22 covers native space verbs only.
+                // A native host's own control can attest to a gesture (D55).
                 3 => ReviewSurface::Native,
                 _ => return None,
             },

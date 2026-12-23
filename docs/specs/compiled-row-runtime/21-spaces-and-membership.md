@@ -263,7 +263,7 @@ struct MembershipChange {
   of the `abi` crate, the client event identifier, the per-space event
   sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
   kind of surface that showed the arguments. The tags are 1 for `shell`, 2
-  for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
+  for `terminal`, and 3 for `native` (D55). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
   `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
   open pattern burst seals standalone before `cf-space-act` sends its
@@ -541,7 +541,7 @@ built as this module proposes behind a marker that names the requirement.
 | Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
 | No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
-| Evidence for a verb with no template | SPACE-25 signs the verb and its arguments and counts a terminal prompt and a host's native control (pending Q22) as surfaces | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
+| Evidence for a verb with no template | SPACE-25 signs the verb and its arguments and counts a terminal prompt and a host's native control as surfaces | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |

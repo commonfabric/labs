@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+  package="dev.commonfabric.bridgebench">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+  <application android:label="Fabric bridge" android:allowBackup="false"
+    android:debuggable="true"
+    android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name=".Bench" android:exported="true"
+      android:configChanges="orientation|screenSize|smallestScreenSize" />
+  </application>
+</manifest>

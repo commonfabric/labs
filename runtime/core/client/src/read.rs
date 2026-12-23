@@ -30,6 +30,23 @@ use crate::{
 
 pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
+#[derive(Default)]
+struct Storage {
+    retained: Option<Arc<Retained>>,
+    #[cfg(feature = "replica")]
+    hold: Option<crate::replica::Hold>,
+    #[cfg(feature = "replica")]
+    output: Option<(Arc<crate::replica::Tracking>, crate::replica::LiveOutput)>,
+}
+
+pub(crate) struct Retained {
+    pub positions: commonfabric_core_protocol::protocol::Positions,
+    pub generation: u64,
+    pub projection: Vec<u8>,
+    pub plan: String,
+    pub address: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Read {
     pub count: Option<u32>,
@@ -354,6 +371,132 @@ impl Client {
         })
     }
 
+    /// Binds named arguments and the returned window to the same resolved
+    /// export. The first delivery is the entire result for a one-time read.
+    pub async fn read_export(
+        &mut self,
+        address: &Address,
+        args: &Json,
+        options: Read,
+        once: bool,
+    ) -> ClientResult<FollowHandle> {
+        if !options.parameters.is_empty() {
+            return Err(ClientError::Usage("Supply named arguments only".into()));
+        }
+        #[cfg(feature = "replica")]
+        let hold = crate::replica::Hold::new(self, address, args, &options)
+            .await
+            .map_err(ClientError::classify)?;
+        #[cfg(feature = "replica")]
+        let retained = match &hold {
+            Some(h) if !once && self.config.engine => h.resume().await.map(Arc::new),
+            _ => None,
+        };
+        #[cfg(not(feature = "replica"))]
+        let retained = None;
+        let mut outage = self.outage(if once {
+            BusyKind::Read
+        } else {
+            BusyKind::Follow
+        });
+        let mut retained = retained;
+        loop {
+            // Retry the resolution and its subscription as one operation.
+            // Only the first attempt may offer the original retained image.
+            let result = self
+                .open_export(
+                    address,
+                    args,
+                    options.clone(),
+                    once,
+                    Storage {
+                        retained: retained.take(),
+                        #[cfg(feature = "replica")]
+                        hold: hold.clone(),
+                        #[cfg(feature = "replica")]
+                        output: None,
+                    },
+                )
+                .await;
+            let Err(error) = &result else { break result };
+            if !error.is_busy() || !outage.wait(error.retry_after_ms().unwrap_or(0)).await {
+                #[cfg(feature = "replica")]
+                if let Some(hold) = &hold {
+                    hold.open_failed(error);
+                }
+                break result;
+            }
+        }
+    }
+
+    /// Follow an exported row window with pre-encoded protocol parameters.
+    /// A composed presentation takes a cursor, while its presenter's local
+    /// function expects the resolved provider record.
+    #[cfg(feature = "replica")]
+    pub async fn follow_output(
+        &self,
+        address: &Address,
+        options: Read,
+    ) -> ClientResult<FollowHandle> {
+        let hold = crate::replica::Hold::new(self, address, &Json::Null, &options)
+            .await
+            .map_err(ClientError::classify)?;
+        self.follow_tracked(address, options, hold).await
+    }
+
+    #[cfg(feature = "replica")]
+    pub(crate) async fn follow_tracked(
+        &self,
+        address: &Address,
+        options: Read,
+        hold: Option<crate::replica::Hold>,
+    ) -> ClientResult<FollowHandle> {
+        let mut handle = self
+            .outage(BusyKind::Follow)
+            .retrying(|| async {
+                let storage = Storage {
+                    hold: hold.clone(),
+                    ..Default::default()
+                };
+                let target = self.target(address, false).await?;
+                self.open_target(target, options.clone(), false, storage)
+                    .await
+            })
+            .await
+            .map_err(ClientError::classify)
+            .inspect_err(|error| {
+                if let Some(hold) = &hold {
+                    hold.open_failed(error);
+                }
+            })?;
+        handle.require_binding = true;
+        Ok(handle)
+    }
+
+    async fn open_export(
+        &mut self,
+        address: &Address,
+        args: &Json,
+        mut options: Read,
+        once: bool,
+        storage: Storage,
+    ) -> ClientResult<FollowHandle> {
+        let target = self
+            .target(address, false)
+            .await
+            .map_err(ClientError::classify)?;
+        options.parameters = self
+            .parameters(&target.address, &target.export, args)
+            .await
+            .map_err(ClientError::classify)?;
+        let mut handle = self
+            .open_target(target, options, once, storage)
+            .await
+            .map_err(ClientError::classify)?;
+        handle.require_binding = true;
+        Ok(handle)
+    }
+
     pub async fn read(&mut self, address: &Address, options: Read) -> Result<Json> {
         Ok(self.read_labeled(address, options).await?.json)
     }
@@ -453,16 +596,37 @@ impl Client {
         read: Read,
         once: bool,
     ) -> Result<FollowHandle> {
+        self.open_window(address, instance, view, read, once, Storage::default())
+            .await
+    }
+
+    async fn open_window(
+        &self,
+        address: &Address,
+        instance: Id,
+        view: u32,
+        read: Read,
+        once: bool,
+        storage: Storage,
+    ) -> Result<FollowHandle> {
+        let mut storage = storage;
         let (id, inbox, first) = self
-            .start_read(address, instance, view, &read, once)
+            .start_read(address, instance, view, &read, once, &storage)
             .await?;
+        storage.retained = None;
         Ok(FollowHandle {
+            #[cfg(feature = "replica")]
+            hold: if once { storage.hold.take() } else { None },
+            storage,
             address: address.clone(),
             id,
             inbox,
             first: Some(first),
             export: None,
             plan: None,
+            require_binding: false,
+            instance_existence: None,
+            stream: Arc::new(()),
             cache: self.cache.clone(),
             timeout: self.config.request_timeout,
             client: self.clone(),
@@ -482,7 +646,9 @@ impl Client {
         view: u32,
         read: &Read,
         once: bool,
+        storage: &Storage,
     ) -> Result<(u32, Inbox, hyper::body::Bytes)> {
+        let retained = &storage.retained;
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
@@ -500,26 +666,38 @@ impl Client {
                 count,
             },
             held_plan_hashes: vec![],
-            positions: None,
+            positions: retained.as_ref().map(|r| r.positions),
             include_changes: false,
         };
         let bytes = request.encode_scoped(
             &ReadOptions {
                 once,
+                rows: self.config.engine,
                 projection: read.projection.clone(),
-                ..Default::default()
+                generation: retained.as_ref().map(|r| r.generation),
+                row_image: retained
+                    .as_ref()
+                    .map(|r| commonfabric_core_identity::sha256(&r.projection)),
             },
             self.branch,
         )?;
         let (inbox, first) = timeout(self.config.request_timeout, async {
+            #[cfg(feature = "replica")]
+            let mut inbox = if let Some((output, _)) = &storage.output {
+                let hold = storage.hold.as_ref().ok_or("Missing output hold")?;
+                self.start_output(id, bytes, output.subscribe(hold, retained.clone()))
+                    .await?
+            } else {
+                self.start_request(Key::Request(id), bytes, !once).await?
+            };
+            #[cfg(not(feature = "replica"))]
             let mut inbox = self.start_request(Key::Request(id), bytes, !once).await?;
             let first = inbox.receive().await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inbox, first))
         })
         .await??;
-        if let (ServerMessage::First(_), Some(generation)) =
-            ServerMessage::decode_positioned(&first)?
-        {
+        let (first, generation) = restore_first(id, first, retained.as_deref())?;
+        if let Some(generation) = generation {
             self.generations
                 .lock()
                 .unwrap()
@@ -535,15 +713,37 @@ impl Client {
         once: bool,
     ) -> Result<FollowHandle> {
         let target = self.target(address, false).await?;
+        self.open_target(target, options, once, Storage::default())
+            .await
+    }
+
+    async fn open_target(
+        &self,
+        target: Target,
+        options: Read,
+        once: bool,
+        storage: Storage,
+    ) -> Result<FollowHandle> {
+        let mut storage = storage;
+        #[cfg(feature = "replica")]
+        if !once && let Some(hold) = &storage.hold {
+            storage.output = Some(hold.tracking(&target)?);
+        }
+        storage.retained = storage.retained.filter(|r| {
+            r.address == target.address.to_string()
+                && r.plan == hex::encode(target.description.plan_hash.0)
+        });
         let mut handle = self
-            .open_read(
+            .open_window(
                 &target.address,
                 target.instance,
                 target.export.id,
                 options,
                 once,
+                storage,
             )
             .await?;
+        handle.instance_existence = target.description.existence.map(|entry| entry.label);
         handle.plan = Some(target.description.plan_hash);
         handle.export = Some(target.export);
         Ok(handle)
@@ -608,12 +808,18 @@ impl Client {
 
 /// Owns one subscription. Dropping the handle queues an unsubscribe.
 pub struct FollowHandle {
+    storage: Storage,
     address: Address,
     id: u32,
     inbox: Inbox,
     first: Option<hyper::body::Bytes>,
     export: Option<Export>,
     plan: Option<PlanHash>,
+    require_binding: bool,
+    pub(crate) instance_existence: Option<crate::Label>,
+    pub(crate) stream: Arc<()>,
+    #[cfg(feature = "replica")]
+    pub(crate) hold: Option<crate::replica::Hold>,
     cache: Cache,
     timeout: std::time::Duration,
     /// What it subscribed to, on which lease: to subscribe again when the
@@ -628,24 +834,27 @@ pub struct FollowHandle {
 impl FollowHandle {
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
-        let packet = self.packet().await.map_err(ClientError::classify)?;
-        // A plan can change between resolution and subscription, or while
-        // following. Never name a field using a different plan's interface.
-        if let Some(plan) = self.plan
-            && let Some(binding) = packet.binding
-            && binding.plan_hash != plan
-        {
-            self.cache.lock().unwrap().clear();
-            return Err(ClientError::Refused {
-                class: Some("plan-changed".into()),
-                message: "Plan changed. Reopen the subscription.".into(),
-            });
-        }
+        let packet = self.checked_packet().await.map_err(ClientError::classify)?;
         let export = self
             .export
             .as_ref()
             .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
         TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+    }
+
+    async fn checked_packet(&mut self) -> Result<Packet> {
+        let packet = self.packet().await?;
+        if let Err(error) = check_binding(
+            packet.binding,
+            &self.address,
+            self.plan,
+            self.export.as_ref().map(|e| e.id),
+            self.require_binding,
+        ) {
+            self.cache.lock().unwrap().clear();
+            return Err(error);
+        }
+        Ok(packet)
     }
 
     /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.
@@ -656,17 +865,10 @@ impl FollowHandle {
             .map_err(ClientError::classify)
     }
 
-    async fn labeled(&mut self) -> Result<Delivery> {
-        let packet = self.packet().await?;
-        delivery(
-            &self.address,
-            self.id,
-            &packet.rows,
-            packet.delta,
-            packet.positions,
-            packet.generation,
-            &packet.dictionaries,
-        )
+    /// Receive one labeled delivery with its subscription and review metadata.
+    pub async fn labeled(&mut self) -> Result<Delivery> {
+        let packet = self.checked_packet().await?;
+        packet.labeled(&self.address, self.id, self.require_binding)
     }
 
     /// The next delivery. When the deployment ends the subscription as
@@ -690,7 +892,16 @@ impl FollowHandle {
         }
     }
 
+    #[cfg(all(feature = "replica", feature = "engine"))]
+    pub(crate) fn output_hold(&self) -> Option<&crate::replica::Hold> {
+        self.storage.hold.as_ref()
+    }
+
     async fn resubscribe(&mut self) -> Result<()> {
+        #[cfg(feature = "replica")]
+        if let Some(hold) = &mut self.storage.hold {
+            hold.restart();
+        }
         let (id, inbox, first) = self
             .client
             .start_read(
@@ -699,6 +910,7 @@ impl FollowHandle {
                 self.view,
                 &self.read,
                 self.once,
+                &self.storage,
             )
             .await?;
         // The old inbox unsubscribes from a subscription already ended.
@@ -714,42 +926,168 @@ impl FollowHandle {
             Some(bytes) => bytes,
             None => self.inbox.receive().await?,
         };
-        let (message, generation) = ServerMessage::decode_positioned(&bytes)?;
-        match message {
-            ServerMessage::First(m) if m.sub_id == self.id && m.request_id == self.id => {
-                Ok(Packet {
-                    binding: row_binding(
-                        &m.dictionaries.identifiers,
-                        std::iter::once(m.sub_id),
-                        self.id,
-                    )
-                    .map_err(|_| "Invalid row binding")?,
-                    rows: m.rows,
-                    delta: false,
-                    positions: m.positions,
-                    generation,
-                    dictionaries: m.dictionaries,
-                })
+        Packet::decode(self.id, &bytes, initial)
+    }
+}
+
+fn restore_first(
+    id: u32,
+    first: hyper::body::Bytes,
+    retained: Option<&Retained>,
+) -> Result<(hyper::body::Bytes, Option<u64>)> {
+    let (mut incoming, generation) = ServerMessage::decode_positioned(&first)?;
+    let first = if let Some(held) = retained
+        && matches!(incoming, ServerMessage::Frame(_))
+    {
+        restore_message(id, &mut incoming, generation, held)?;
+        commonfabric_core_protocol::protocol::with_restore(incoming.encode()?, held.generation, 0)?
+            .into()
+    } else {
+        first
+    };
+    Ok((first, generation))
+}
+
+pub(crate) fn restore_message(
+    id: u32,
+    message: &mut ServerMessage,
+    generation: Option<u64>,
+    held: &Retained,
+) -> Result<()> {
+    if let ServerMessage::Frame(frame) = message {
+        let [part] = frame.deltas.as_slice() else {
+            return Err("Invalid resumed window".into());
+        };
+        if part.sub_id != id
+            || part.request_id != Some(id)
+            || !part.delta.is_empty()
+            || part.positions != held.positions
+            || generation != Some(held.generation)
+        {
+            return Err("Unexpected resumed window".into());
+        }
+        *message = ServerMessage::First(commonfabric_core_protocol::protocol::FirstMessage {
+            seq: frame.seq,
+            sub_id: id,
+            request_id: id,
+            positions: part.positions,
+            dictionaries: std::mem::take(&mut frame.dictionaries),
+            rows: held.projection.clone(),
+            support_rows: vec![],
+            changes: None,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_binding(
+    binding: Option<RowBinding>,
+    address: &Address,
+    plan: Option<PlanHash>,
+    view: Option<u32>,
+    require_binding: bool,
+) -> Result<()> {
+    // A plan can change between resolution and subscription, or while
+    // following. Never name a field using a different plan's interface.
+    if let Some(plan) = plan
+        && let Some(binding) = binding
+        && binding.plan_hash != plan
+    {
+        return Err(ClientError::Refused {
+            class: Some("plan-changed".into()),
+            message: "Plan changed. Reopen the subscription.".into(),
+        }
+        .into());
+    }
+    if require_binding
+        && !binding.is_some_and(|b| {
+            address.entity() == Some(&Entity::Row(b.instance)) && view == Some(b.view)
+        })
+    {
+        return Err(ClientError::Protocol("Unexpected export binding".into()).into());
+    }
+    Ok(())
+}
+
+impl Packet {
+    pub(crate) fn labeled(
+        self,
+        address: &Address,
+        id: u32,
+        require_binding: bool,
+    ) -> Result<Delivery> {
+        let packet = self;
+        let mut result = delivery(
+            address,
+            id,
+            &packet.rows,
+            packet.delta,
+            packet.positions,
+            packet.generation,
+            &packet.dictionaries,
+        )?;
+        result.json["render_seq"] = json!(packet.seq);
+        if let Some(binding) = packet.binding {
+            result.json["has_more"] = json!(binding.has_more);
+            if require_binding {
+                result.json["view"] = json!(binding.view);
+                result.json["plan"] = json!(hex::encode(binding.plan_hash.0));
             }
+        }
+        Ok(result)
+    }
+
+    fn decode(id: u32, bytes: &[u8], initial: bool) -> Result<Self> {
+        let (mut message, generation) = ServerMessage::decode_positioned(bytes)?;
+        let mut packet = Self::take_rows(id, &mut message, generation, initial)?;
+        packet.dictionaries = match message {
+            ServerMessage::First(m) => m.dictionaries,
+            ServerMessage::Frame(m) => m.dictionaries,
+            _ => return Err("Unexpected subscription message".into()),
+        };
+        Ok(packet)
+    }
+
+    // Keep the complete list of IDs in place while taking each projection.
+    // Bindings in a mixed frame use the original delivery order. Only a
+    // live receipt needs the dictionary bytes after binding.
+    pub(crate) fn take_rows(
+        id: u32,
+        message: &mut ServerMessage,
+        generation: Option<u64>,
+        initial: bool,
+    ) -> Result<Self> {
+        match message {
+            ServerMessage::First(m) if m.sub_id == id && m.request_id == id => Ok(Packet {
+                binding: row_binding(&m.dictionaries.identifiers, std::iter::once(m.sub_id), id)
+                    .map_err(|_| "Invalid row binding")?,
+                seq: m.seq,
+                rows: std::mem::take(&mut m.rows),
+                delta: false,
+                positions: m.positions,
+                generation,
+                dictionaries: Dictionaries::default(),
+            }),
             ServerMessage::Frame(m) if !initial => {
                 let binding = row_binding(
                     &m.dictionaries.identifiers,
                     m.deltas.iter().map(|d| d.sub_id),
-                    self.id,
+                    id,
                 )
                 .map_err(|_| "Invalid row binding")?;
                 let d = m
                     .deltas
-                    .into_iter()
-                    .find(|d| d.sub_id == self.id)
+                    .iter_mut()
+                    .find(|d| d.sub_id == id)
                     .ok_or("Missing subscription delta")?;
                 Ok(Packet {
                     binding,
-                    rows: d.delta,
+                    seq: m.seq,
+                    rows: std::mem::take(&mut d.delta),
                     delta: true,
                     positions: d.positions,
                     generation,
-                    dictionaries: m.dictionaries,
+                    dictionaries: Dictionaries::default(),
                 })
             }
             _ => Err("Unexpected subscription message".into()),
@@ -758,7 +1096,8 @@ impl FollowHandle {
 }
 
 pub(crate) struct Packet {
-    binding: Option<RowBinding>,
+    pub(crate) binding: Option<RowBinding>,
+    seq: u64,
     pub rows: Vec<u8>,
     pub delta: bool,
     pub positions: commonfabric_core_protocol::protocol::Positions,

@@ -5,9 +5,11 @@
 
 use commonfabric_core_client::{
     Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
-    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Replica, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
+    space,
 };
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::lifecycle::SessionConfig;
 use serde_json::{Value as Json, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
@@ -338,6 +340,154 @@ async fn cache_tracks_upgrades_and_visibility() {
             );
         }
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_pattern_update_refuses_only_the_queued_calls_whose_arguments_it_changed() {
+    const VERBS: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: PerSpace<Default<{ title: string }[],[]>> };
+const push = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+const tag = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+const rate = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:push(s), tag:tag(s), rate:rate(s), items:s.items.map(i=>i.title)
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = SessionConfig::default();
+    config
+        .features
+        .offers
+        .extend(["replica".into(), "retain-output-v1:60000".into()]);
+    let server = Server::start_with(dir.path(), None, 99, config).await;
+    let mut editor = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, lock) = setup_source(&mut editor, VERBS).await;
+    let replica = Replica::open(
+        &dir.path().join("replica"),
+        &credentials(1, 99),
+        None,
+        [7; 32],
+        65536,
+    )
+    .unwrap();
+    let mut client = Client::connect_engine(
+        &format!("ws://{}", server.addr),
+        credentials(1, 99),
+        Journal(dir.path().join("offline")),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(client.attach_replica(replica.clone()).unwrap());
+    let calls = [("add", 11), ("tag", 12), ("rate", 13)];
+    for (verb, id) in calls {
+        let verb = export(&app, verb);
+        client.prepare_offline_call(&verb).await.unwrap();
+        replica
+            .enqueue_call(&verb, &json!({"title":"Kept"}), [id; 32])
+            .unwrap();
+    }
+
+    // The update changes the body of `add`, adds an optional field that
+    // `tag` could still encode, and a required field that `rate` lacks.
+    let updated = VERBS
+        .replace(
+            "({title},s)=>{s.items.push({title});});\nconst tag",
+            "({title},s)=>{s.items.push({title:title + \"!\"});});\nconst tag",
+        )
+        .replace(
+            "tag = handler<{title:string}",
+            "tag = handler<{title:string,color?:string}",
+        )
+        .replace(
+            "rate = handler<{title:string}",
+            "rate = handler<{title:string,stars:number}",
+        );
+    let base = Address::new(
+        app.authority().clone(),
+        app.space().map(str::to_owned),
+        None,
+        vec![],
+    )
+    .unwrap();
+    let before = client.describe(&app).await.unwrap()["plan_hash"].clone();
+    install(&mut editor, &base, Some(lock), &updated).await;
+    // The first native call after a save can fault the space if nothing has
+    // read from it since. The read keeps that out of this test.
+    let items = export(&app, "items");
+    editor.handle().read(&items, Read::default()).await.unwrap();
+    client.handle().clear_cache();
+    assert_ne!(client.describe(&app).await.unwrap()["plan_hash"], before);
+
+    for ((_, id), expected) in calls
+        .iter()
+        .zip(["committed", "plan-changed", "plan-changed"])
+    {
+        let sent = client.send_queued().await.unwrap().unwrap();
+        assert_eq!(sent.json["event"], hex::encode([*id; 32]));
+        assert_eq!(sent.json["status"], expected, "{sent:?}");
+    }
+    let rows = editor.handle().read(&items, Read::default()).await.unwrap();
+    let rows = format!("{rows:?}");
+    assert_eq!(rows.matches("Kept").count(), 1, "{rows}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_view_mounts_again_under_the_new_plan_after_a_pattern_update() {
+    const CARD: &str = r#"
+import { Default, handler, pattern, PatternState, PerSpace, UI } from "@commonfabric/pattern-language";
+type State = { items: PerSpace<Default<{ title: string }[],[]>> };
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const Card = pattern((s:PatternState<State>)=>({
+    add:append(s), items:s.items.map(i=>i.title), [UI]:<div>{s.items.length}</div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut editor = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, lock) = setup_source(&mut editor, CARD).await;
+    let mut client = Client::connect_engine(
+        &format!("ws://{}", server.addr),
+        credentials(1, 99),
+        Journal(dir.path().join("reader")),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut deliveries = client.engine_deliveries().unwrap();
+    let before = client.mount_view(&app, Read::default()).await.unwrap();
+    deliveries.next().await.unwrap();
+    assert!(before.refusal().is_none());
+
+    let base = Address::new(
+        app.authority().clone(),
+        app.space().map(str::to_owned),
+        None,
+        vec![],
+    )
+    .unwrap();
+    let updated = CARD.replace("<div>{s.items.length}</div>", "<p>{s.items.length}</p>");
+    install(&mut editor, &base, Some(lock), &updated).await;
+
+    // The update ends the sessions that show the pattern.
+    let ended = async {
+        loop {
+            if let Err(error) = deliveries.next().await {
+                break error;
+            }
+        }
+    };
+    let ended = timeout(Duration::from_secs(20), ended).await.unwrap();
+    assert!(matches!(ended, ClientError::Unreachable(_)), "{ended:?}");
+    client.reconnect().await.unwrap();
+    let mut deliveries = client.engine_deliveries().unwrap();
+    let after = client.mount_view(&app, Read::default()).await.unwrap();
+    deliveries.next().await.unwrap();
+    assert!(after.refusal().is_none());
+    assert_ne!(after.plan(), before.plan());
     server.stop().await;
 }
 

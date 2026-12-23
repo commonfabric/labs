@@ -9,17 +9,32 @@ use crate::{
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::schema::Value as Stored;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Output {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output<R = Row> {
     pub existence: Label,
-    pub rows: Vec<Row>,
-    pub support: crate::runtime::RowTable<Row>,
-    pub(super) members: crate::runtime::RowTable<Row>,
+    pub rows: Vec<R>,
+    pub support: crate::runtime::RowTable<R>,
+    pub(super) members: crate::runtime::RowTable<R>,
+}
+
+impl<R> Default for Output<R> {
+    fn default() -> Self {
+        Self {
+            existence: Label::default(),
+            rows: Vec::new(),
+            support: Default::default(),
+            members: Default::default(),
+        }
+    }
 }
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
-pub type Image = PlanTable<Slot, Output>;
+pub type Image<R = Row> = PlanTable<Slot, Output<R>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type ClientImage = Image<Rc<Row>>;
+#[cfg(target_arch = "wasm32")]
+pub(super) type ClientImage = Image;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
 
@@ -871,15 +886,18 @@ fn application_fields(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
 
 /// Validate support separately from the projection. These rows may satisfy
 /// captured references but must never extend a parent scan or handler image.
-pub(super) fn restore_support(
+pub(super) fn restore_support<R: std::borrow::Borrow<Row>>(
     plan: &ExecutablePlan,
-    image: &Image,
+    image: &PlanTable<Slot, Output<R>>,
     sub: &Subscription,
     labels: &mut LabelDictionary,
 ) -> Result<crate::runtime::RowTable<crate::Row>, Refusal> {
     let mut rows = crate::runtime::RowTable::default();
     for (key, row) in image.values().flat_map(|o| &o.support) {
-        rows.insert(key.clone(), restore_row(plan, key, row, sub, labels)?);
+        rows.insert(
+            key.clone(),
+            restore_row(plan, key, row.borrow(), sub, labels)?,
+        );
     }
     Ok(rows)
 }
@@ -927,11 +945,11 @@ pub fn restore(
 
 /// Carry the decoded records of untouched keys across window moves. Several
 /// views can publish to one query slot, so only reuse unambiguous outputs.
-pub(super) fn restore_delta(
+pub(super) fn restore_delta<R: std::borrow::Borrow<Row>>(
     plan: &ExecutablePlan,
-    image: &Image,
+    image: &Image<R>,
     labels: &mut LabelDictionary,
-    previous: Option<(&Image, &Delivered, &Changes)>,
+    previous: Option<(&Image<R>, &Delivered, &Changes)>,
 ) -> Result<Delivered, Refusal> {
     let mut outputs = PlanTable::new();
     let mut sources = PlanTable::new();
@@ -974,6 +992,7 @@ pub(super) fn restore_delta(
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
+            let row = row.borrow();
             if let Some((old, changed)) = &prior
                 && !changed.contains_key(&row.id)
                 && let Some(index) =
@@ -1343,7 +1362,33 @@ fn diff_support(
 // support owned by the provider rather than a relation in the parent plan.
 const MEMBER: u32 = 1 << 31;
 
+// Native snapshots share immutable rows. Staging an edit must detach the
+// changed row before writing, even when the previous image is still mounted.
+pub(super) trait Editable: std::borrow::Borrow<Row> + From<Row> {
+    fn edit(&mut self) -> &mut Row;
+}
+
+impl Editable for Row {
+    fn edit(&mut self) -> &mut Row {
+        self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Editable for Rc<Row> {
+    fn edit(&mut self) -> &mut Row {
+        Rc::make_mut(self)
+    }
+}
+
 pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal> {
+    apply_rows(image, changes)
+}
+
+pub(super) fn apply_rows<R: Editable + Clone>(
+    image: &mut PlanTable<Slot, Output<R>>,
+    changes: &Changes,
+) -> Result<(), Refusal> {
     for (&view, edits) in changes {
         let output = image.entry((view.0, view.1 & !MEMBER)).or_default();
         let support_rows = if view.1 & MEMBER == 0 {
@@ -1363,13 +1408,13 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
             &mut output.members
         };
         let rows = &mut output.rows;
-        let mut order = crate::map_vec(&*rows, |r| r.id);
+        let mut order = crate::map_vec(&*rows, |r| r.borrow().id);
         // Track positions independently of the payloads so taking a row
         // leaves a reusable slot and never shifts other rows.
         let mut positions = crate::positions(rows.len());
         let mut by_id = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
-            let i = crate::position(&mut positions, row.id, by_id.len());
+            let i = crate::position(&mut positions, row.borrow().id, by_id.len());
             if i == by_id.len() {
                 by_id.push(None);
             }
@@ -1417,7 +1462,8 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                                 id: *id,
                                 label: label.clone(),
                                 fields: values,
-                            },
+                            }
+                            .into(),
                         );
                     } else if !fields.is_empty() || support_rows.remove(&key).is_none() {
                         return Err(Refusal::InvalidInput);
@@ -1436,12 +1482,16 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     let slot = &mut by_id[i];
                     let row = match slot {
                         Some(row) => row,
-                        None => slot.insert(Row {
-                            id: *id,
-                            label: label.clone().ok_or(Refusal::InvalidInput)?,
-                            fields: Default::default(),
-                        }),
-                    };
+                        None => slot.insert(
+                            Row {
+                                id: *id,
+                                label: label.clone().ok_or(Refusal::InvalidInput)?,
+                                fields: Default::default(),
+                            }
+                            .into(),
+                        ),
+                    }
+                    .edit();
                     if let Some(label) = label {
                         row.label = label.clone();
                     }

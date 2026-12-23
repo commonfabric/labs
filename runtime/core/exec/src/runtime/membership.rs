@@ -237,7 +237,7 @@ impl MemberSnapshot {
         let actor = PrincipalId(
             commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Refused)?,
         );
-        let role = crate::space_instance::role(store.members(), actor, true).ok_or(Refused)?;
+        let role = crate::roles::member_role(store.members(), actor, true).ok_or(Refused)?;
         if store
             .admin_changes(0)
             .map_err(|_| Refused)?

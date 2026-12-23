@@ -705,8 +705,10 @@ none (D6).
   subject to §8.15.9. The handler that writes must be authorized. The
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
-  (CLIENT-66) for a reviewed binding of that handler, in a template of
-  the handler's plan admitted by the deployment policy (CLIENT-70). The
+  (CLIENT-66) for a reviewed binding of that handler, in a template
+  admitted by the deployment policy (CLIENT-70). The template belongs to
+  the handler's plan, or to a [presentation](09-client-and-rendering.md#native-presentations-proposal)
+  that the deployment's operator installed for the handler's instance. The
   instance and the owning row in the evidence's record are the ones the
   event runs on (CLIENT-80).
   The commit consumes the evidence (CLIENT-69, LABEL-77), so one gesture
@@ -1325,7 +1327,7 @@ proposed.
 | A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
 | A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry, whereas §4.9.3 resolves `acl[principal] ?? acl["*"]` (taking an explicit entry first and falling back to `"*"` only when absent). How the two combine when an explicit entry is lower than `everyone` has to be ruled. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
-| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts a terminal prompt and a host's native control (pending Q22) as surfaces. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether either control gives the assurance a policy asks for is open. The record distinguishes `terminal`, `shell`, and `native`, so a policy can refuse any surface it does not accept. |
+| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts a terminal prompt and a host's native control as surfaces. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. [D55](README.md#decisions) rules that a native control can attest to a gesture. The specification still has to define that surface, and whether a terminal prompt gives the assurance a policy asks for is open. The record distinguishes `terminal`, `shell`, and `native`, so a policy can refuse any surface it does not accept. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |

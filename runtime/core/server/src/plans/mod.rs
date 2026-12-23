@@ -7,7 +7,6 @@ use commonfabric_core_identity::{MlDsa65Did, cose, verify_cose, verify_signature
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::binding::{Result, Store};
-use sha2::{Digest, Sha256};
 
 /// A reader-backed member cache that travels with the exclusive writer.
 pub type ReaderPlans = Plans<Box<dyn FnMut(PlanHash) -> Result<Option<Vec<u8>>> + Send>>;
@@ -42,9 +41,9 @@ impl SessionCrypto for ReviewCrypto {
     }
 
     fn disclosure_digest(&self, values: &Values) -> String {
-        let pairs = values.iter().collect::<Vec<_>>();
-        let bytes = serde_json::to_vec(&pairs).expect("string pairs serialize");
-        crate::auth::hex(&Sha256::digest(bytes))
+        crate::auth::hex(&commonfabric_core_protocol::interaction::disclosure_digest(
+            values,
+        ))
     }
 }
 

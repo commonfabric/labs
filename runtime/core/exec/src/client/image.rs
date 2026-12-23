@@ -14,7 +14,7 @@ use commonfabric_core_store::{
 use crate::{Datum, Reference, Refusal, Row, RowKey, Value, World};
 
 /// One confirmed row in a plan-local stored relation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmedRow {
     pub relation: RelationId,
     pub row: image::Row,
@@ -124,8 +124,31 @@ pub enum RowEdit {
     Remove { relation: RelationId, id: [u8; 32] },
 }
 
+// Both targets stage and publish the same columnar image. Between frames a
+// native mount can park its validated rows in the reader's immutable pool.
+enum Storage {
+    Columns(image::SubscriptionImage),
+    #[cfg(not(target_arch = "wasm32"))]
+    Shared {
+        rows: Residents,
+        staged: Option<Box<Batch>>,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Key = (RelationId, [u8; 32]);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type Residents = BTreeMap<Key, std::rc::Rc<ConfirmedRow>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Batch {
+    keys: PlanSet<Key>,
+    columns: Confirmed,
+}
+
 pub(super) struct Confirmed {
-    image: image::SubscriptionImage,
+    storage: Storage,
     relations: Vec<RelationId>,
     principals: PlanSet<(RelationId, u32)>,
     lineage: LineageId,
@@ -177,17 +200,51 @@ impl Confirmed {
             loaded.push((relation_key, spec, rows));
         }
         Ok(Self {
-            image: image::SubscriptionImage::load(loaded).map_err(|_| Refusal::InvalidInput)?,
+            storage: Storage::Columns(
+                image::SubscriptionImage::load(loaded).map_err(|_| Refusal::InvalidInput)?,
+            ),
             relations,
             principals,
             lineage: plan.header.lineage,
         })
     }
 
-    pub fn stage(&mut self, edits: Vec<RowEdit>) -> Result<(), Refusal> {
-        if self.image.batch() == u64::MAX {
-            return Err(Refusal::Limit);
+    pub fn stage(
+        &mut self,
+        #[cfg(not(target_arch = "wasm32"))] plan: &ExecutablePlan,
+        edits: Vec<RowEdit>,
+    ) -> Result<(), Refusal> {
+        if edits.is_empty() {
+            return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Storage::Shared { rows, staged } = &mut self.storage {
+            if staged.is_some() {
+                return Err(Refusal::InvalidInput);
+            }
+            // Edits replace whole rows. The portable image normalizes all
+            // versions of each edited key together, including a delete and
+            // reinsert. References leave that image as IDs, never local slots.
+            let keys: PlanSet<_> = edits
+                .iter()
+                .map(|edit| match edit {
+                    RowEdit::Put(row) | RowEdit::PutSupport(row) => (row.relation, row.row.id),
+                    RowEdit::Remove { relation, id } => (*relation, *id),
+                })
+                .collect();
+            let prior = keys
+                .iter()
+                .filter_map(|key| rows.get(key))
+                .map(|r| (**r).clone());
+            let mut columns = Self::new(plan, prior)?;
+            columns.stage_columns(edits)?;
+            *staged = Some(Box::new(Batch { keys, columns }));
+            return Ok(());
+        }
+        self.stage_columns(edits)
+    }
+
+    fn stage_columns(&mut self, edits: Vec<RowEdit>) -> Result<(), Refusal> {
         let changes = crate::map_vec(edits, |edit| match edit {
             RowEdit::Put(row) | RowEdit::PutSupport(row) => {
                 let ConfirmedRow { relation, mut row } = *row;
@@ -208,11 +265,62 @@ impl Confirmed {
                 id,
             },
         });
-        self.image.stage(changes).map_err(|_| Refusal::InvalidInput)
+        match &mut self.storage {
+            Storage::Columns(image) if image.batch() == u64::MAX => Err(Refusal::Limit),
+            Storage::Columns(image) => image.stage(changes).map_err(|_| Refusal::InvalidInput),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Shared { .. } => unreachable!(),
+        }
     }
 
-    pub fn finish(&mut self, committed: bool) {
-        self.image.finish(committed);
+    pub fn finish(
+        &mut self,
+        committed: bool,
+        #[cfg(not(target_arch = "wasm32"))] shared: &super::shared::Shared,
+    ) {
+        match &mut self.storage {
+            Storage::Columns(image) => image.finish(committed),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Shared { rows, staged } => {
+                let Some(mut batch) = staged.take() else {
+                    return;
+                };
+                batch.columns.finish(committed, shared);
+                if committed {
+                    for key in batch.keys {
+                        rows.remove(&key);
+                    }
+                    shared.inputs(rows, batch.columns.rows(&[]));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn intern(&mut self, shared: &super::shared::Shared) {
+        let mut rows = Residents::new();
+        shared.inputs(&mut rows, self.rows(&[]));
+        self.storage = Storage::Shared { rows, staged: None };
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn resident(&self) -> &Residents {
+        match &self.storage {
+            Storage::Shared { rows, .. } => rows,
+            Storage::Columns(_) => panic!("expected a published image"),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn staged_len(&self) -> usize {
+        let Storage::Shared {
+            staged: Some(batch),
+            ..
+        } = &self.storage
+        else {
+            panic!("expected staged inputs")
+        };
+        batch.columns.rows(&[]).len()
     }
 
     #[cfg(test)]
@@ -221,9 +329,13 @@ impl Confirmed {
             relation,
             lineage: self.lineage,
         };
-        self.image
-            .relation(key)
-            .is_some_and(|r| r.slot(id.as_bytes()).is_some())
+        match &self.storage {
+            Storage::Columns(image) => image
+                .relation(key)
+                .is_some_and(|r| r.slot(id.as_bytes()).is_some()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Shared { rows, .. } => rows.contains_key(&(relation, *id.as_bytes())),
+        }
     }
 
     pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
@@ -232,27 +344,45 @@ impl Confirmed {
         let changes = row_edits(edits);
         let mut changes = changes.into_iter().peekable();
         let mut rows = Vec::new();
-        for &relation in &self.relations {
-            let key = RelationKey {
-                relation,
-                lineage: self.lineage,
-            };
-            if let Some(image) = self.image.relation(key) {
-                for slot in image.slots() {
-                    let Some(row) = image.row(slot) else { continue };
-                    let key = (relation, row.id);
-                    while let Some((_, edit)) = changes.next_if(|(id, _)| *id < key) {
-                        if let Some(row) = edit {
-                            rows.push(row.clone());
+        let mut push = |row: ConfirmedRow| {
+            let key = (row.relation, row.row.id);
+            while let Some((_, edit)) = changes.next_if(|(id, _)| *id < key) {
+                if let Some(row) = edit {
+                    rows.push(row.clone());
+                }
+            }
+            if let Some((_, edit)) = changes.next_if(|(id, _)| *id == key) {
+                if let Some(row) = edit {
+                    rows.push(row.clone());
+                }
+            } else {
+                rows.push(row);
+            }
+        };
+        match &self.storage {
+            Storage::Columns(columns) => {
+                for &relation in &self.relations {
+                    let key = RelationKey {
+                        relation,
+                        lineage: self.lineage,
+                    };
+                    if let Some(image) = columns.relation(key) {
+                        for slot in image.slots() {
+                            if let Some(row) = image.row(slot) {
+                                push(ConfirmedRow { relation, row });
+                            }
                         }
                     }
-                    if let Some((_, edit)) = changes.next_if(|(id, _)| *id == key) {
-                        if let Some(row) = edit {
-                            rows.push(row.clone());
-                        }
-                    } else {
-                        rows.push(ConfirmedRow { relation, row });
-                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Shared {
+                rows: shared,
+                staged,
+            } => {
+                debug_assert!(staged.is_none());
+                for row in shared.values() {
+                    push((**row).clone());
                 }
             }
         }
@@ -436,11 +566,16 @@ impl Decoded {
                         relation,
                         lineage: confirmed.lineage,
                     };
-                    let image = confirmed.image.relation(key).ok_or(Refusal::InvalidInput)?;
-                    let old = image
-                        .slot(&id)
-                        .and_then(|s| image.row(s))
-                        .ok_or(Refusal::InvalidInput)?;
+                    let old = match &confirmed.storage {
+                        Storage::Columns(columns) => columns
+                            .relation(key)
+                            .and_then(|image| image.slot(&id).and_then(|s| image.row(s))),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        Storage::Shared { rows, .. } => {
+                            rows.get(&(relation, id)).map(|r| r.row.clone())
+                        }
+                    }
+                    .ok_or(Refusal::InvalidInput)?;
                     for class in row_classes(&old) {
                         let count = index.classes.get_mut(&class).ok_or(Refusal::InvalidInput)?;
                         *count -= 1;
@@ -1053,7 +1188,7 @@ fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
     )])
     .unwrap();
     let confirmed = Confirmed {
-        image,
+        storage: Storage::Columns(image),
         relations: vec![relation],
         principals: Default::default(),
         lineage,
@@ -1120,14 +1255,28 @@ fn removing_a_target_revalidates_unchanged_references() {
         .decode(&policy, &plan, &mut labels, &classes)
         .unwrap();
     let mut confirmed = Confirmed::new(&plan, initial).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    let shared = super::shared::Shared::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    confirmed.intern(&shared);
     let edits = vec![RowEdit::Put(Box::new(referenced(1)))];
     let next = first
         .refresh(&confirmed, &edits)
         .unwrap()
         .decode(&policy, &plan, &mut labels, &classes)
         .unwrap();
-    confirmed.stage(edits).unwrap();
-    confirmed.finish(true);
+    confirmed
+        .stage(
+            #[cfg(not(target_arch = "wasm32"))]
+            &plan,
+            edits,
+        )
+        .unwrap();
+    confirmed.finish(
+        true,
+        #[cfg(not(target_arch = "wasm32"))]
+        &shared,
+    );
     let remove = RowEdit::Remove {
         relation: fixture::REL,
         id: [2; 32],

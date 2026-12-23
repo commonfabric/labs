@@ -114,7 +114,7 @@ fn empty_scan() {
 #[path = "../../exec/tests/client/list.rs"]
 mod list;
 
-fn slots() {
+fn slots(bootstrap: bool, mut record: impl FnMut(Vec<u8>)) {
     let (plan, first) = list::list();
     let verified = verify_plan(&plan).unwrap();
     let release = Release {
@@ -122,10 +122,10 @@ fn slots() {
         policy: &first.policy,
         session: &first.session,
     };
-    let initial = release.first(&first, &[], &[], true).unwrap();
+    let initial = release.first(&first, &[], &[], bootstrap).unwrap();
     let mut recipient = Recipient::new(first.session.clone());
     recipient.admit(&initial).unwrap();
-    emit(encode_first(&initial).unwrap());
+    record(encode_first(&initial).unwrap());
     for sequence in 2..=4 {
         let frame = list::reorder(first.policy.clone(), sequence);
         let releases = [(
@@ -138,7 +138,7 @@ fn slots() {
         )]
         .into();
         let checked = CheckedFrame::check(&frame, &[], &recipient, &releases).unwrap();
-        emit(encode_frame(&checked).unwrap());
+        record(encode_frame(&checked).unwrap());
         recipient = checked.into_recipient();
     }
 }
@@ -289,7 +289,18 @@ fn main() {
         return source();
     }
     if std::env::args().nth(1).as_deref() == Some("--slots") {
-        return slots();
+        return slots(true, emit);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(mode @ ("--native-slots" | "--native-slots-bootstrap")) =
+        std::env::args().nth(1).as_deref()
+    {
+        let mut core = commonfabric_core_abi::Core::default();
+        return slots(mode == "--native-slots-bootstrap", |bytes| {
+            core.native_deliver(&bytes).unwrap();
+            emit(bytes);
+            emit(core.native_tick(1, 0.).unwrap().expect("visible changes"));
+        });
     }
     component();
     empty_scan();

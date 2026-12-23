@@ -79,6 +79,7 @@ fn shared_subscribe_vectors() {
                     once: true,
                     projection: Some(vec![0, 4]),
                     rows: false,
+                    row_image: None,
                 }
             );
             assert_eq!(
@@ -623,6 +624,60 @@ async fn the_opening_address_is_single_bounded_utf8_and_engine_only() {
     ] {
         let (_, reply) = server.open(kind, 1, &fields).await;
         assert!(matches!(reply, Control::Refused { .. }));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_retained_export_only_saves_the_rows_of_an_identical_release() {
+    let server = Server::start(plan(), 1, None).await;
+    let mut socket = server.connect().await;
+    let mut request = server.request(1);
+    let bytes = exchange(
+        &mut socket,
+        request.encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let (ServerMessage::First(first), Some(generation)) =
+        ServerMessage::decode_positioned(&bytes).unwrap()
+    else {
+        panic!("Expected a positioned baseline");
+    };
+    drop(socket);
+    let digest = commonfabric_core_identity::sha256(&first.rows);
+    let mut options = ReadOptions {
+        rows: true,
+        generation: Some(generation),
+        row_image: Some(digest),
+        ..Default::default()
+    };
+    assert!(request.encode_read(&options).is_err());
+    request.positions = Some(first.positions);
+    for (key, epoch, hit) in [
+        (digest, generation, true),
+        ([0; 32], generation, false),
+        (digest, generation + 1, false),
+    ] {
+        options.row_image = Some(key);
+        options.generation = Some(epoch);
+        let mut reader = server.connect_kind(engine_kind()).await;
+        let reply = exchange(&mut reader, request.encode_read(&options).unwrap()).await;
+        let (packet, actual) = ServerMessage::decode_positioned(&reply).unwrap();
+        assert_eq!(actual, Some(generation));
+        match packet {
+            ServerMessage::Frame(frame) if hit => {
+                assert_eq!(frame.deltas.len(), 1);
+                assert!(frame.deltas[0].delta.is_empty());
+                assert_eq!(frame.deltas[0].request_id, Some(request.request_id));
+                assert_eq!(frame.deltas[0].positions, first.positions);
+                assert_eq!(
+                    frame.dictionaries.identifiers,
+                    first.dictionaries.identifiers
+                );
+            }
+            ServerMessage::First(replacement) if !hit => assert_eq!(replacement.rows, first.rows),
+            _ => panic!("Unexpected resume response for epoch {epoch}"),
+        }
     }
     server.stop().await;
 }

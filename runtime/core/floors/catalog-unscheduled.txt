@@ -5,10 +5,10 @@
 # Queries, views, and rules: a warning before a bound.
 T-VIEW-29
 
-# Client and rendering: native host, web views that only draw, and widgets.
+# Client and rendering: physical device measurements and web view prediction.
+# N.1 in docs/specs/compiled-row-runtime/14-verification.md covers widget isolation.
 T-CLIENT-33
 T-CLIENT-34
-T-CLIENT-35
 
 # Client and rendering: a parameter of the URL. Written with CLIENT-132 in
 # runtime/shell/test/row-shell-browser.test.ts, outside any package.

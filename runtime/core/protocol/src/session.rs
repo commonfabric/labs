@@ -615,3 +615,41 @@ impl Control {
         Ok(bytes)
     }
 }
+
+/// A deployment authorizes output storage by advertising both the replica
+/// contract and a single bounded lifetime. This grants no input rows.
+pub fn retention_ms(offers: &[String]) -> Option<u64> {
+    if !offers.iter().any(|f| f == "replica") {
+        return None;
+    }
+    let mut bounds = offers
+        .iter()
+        .filter_map(|f| f.strip_prefix("retain-output-v1:"));
+    let bound = bounds.next()?;
+    let ms = bound.parse::<u64>().ok()?;
+    ((1..=86_400_000).contains(&ms) && ms.to_string() == bound && bounds.next().is_none())
+        .then_some(ms)
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::retention_ms;
+    #[test]
+    fn retention_needs_both_the_feature_and_one_explicit_bound() {
+        let offer = "retain-output-v1:60000".to_string();
+        assert_eq!(retention_ms(&[]), None);
+        assert_eq!(retention_ms(std::slice::from_ref(&offer)), None);
+        let mut selected = vec!["replica".into()];
+        assert_eq!(retention_ms(&selected), None);
+        selected.push(offer);
+        assert_eq!(retention_ms(&selected), Some(60_000));
+        selected.push("retain-output-v1:1".into());
+        assert_eq!(retention_ms(&selected), None);
+        for text in ["0", "86400001", "-1", "true", "+5", "01"] {
+            assert_eq!(
+                retention_ms(&["replica".into(), format!("retain-output-v1:{text}")]),
+                None
+            );
+        }
+    }
+}

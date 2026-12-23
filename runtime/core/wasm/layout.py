@@ -4,8 +4,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# Leave room in the deflate window for changes in call index widths.
-CLUSTER_BYTES = 31 * 1024
+# Adjacent runs of similar bodies can span two 32 KiB deflate windows.
+# Each merge puts the matching bodies near the boundary between runs.
+CLUSTER_BYTES = 64 * 1024
 HEADER = b"\0asm\1\0\0\0"
 
 
@@ -349,7 +350,7 @@ def features(body):
 
 
 def neighbors(bodies):
-    """Scores pairs by their fraction of shared byte strings."""
+    """Weights the number of shared byte strings by their fraction of both bodies."""
     index = defaultdict(list)
     sizes = []
     for i, body in enumerate(bodies):
@@ -363,25 +364,33 @@ def neighbors(bodies):
         common = Counter()
         for key in features(body):
             # Ubiquitous instruction sequences would generate quadratic work.
-            if len(index[key]) <= 64:
+            if len(index[key]) <= 128:
                 common.update(index[key])
         for j, matches in common.items():
             if j < i:
-                scores.append((matches / (sizes[i] + sizes[j]), i, j))
+                scores.append((matches * matches / (sizes[i] + sizes[j]), i, j))
     return sorted(scores, reverse=True)
 
 
 def layout(refs, bodies):
-    """Greedily joins the closest groups that fit in one compression window."""
+    """Greedily joins the closest groups at the ends nearest the matching pair."""
     groups = [[i] for i in range(len(bodies))]
-    sizes = [len(leb(len(body))) + len(body) for body in bodies]
+    widths = [len(leb(len(body))) + len(body) for body in bodies]
+    sizes = widths.copy()
+
+    def offset(group, member):
+        return sum(widths[k] for k in group[:group.index(member)])
+
     for _, i, j in neighbors(bodies):
         left, right = groups[i], groups[j]
         size = sizes[i] + sizes[j]
         if left is right or size > CLUSTER_BYTES:
             continue
-        if left[0] > right[0]:
-            left, right = right, left
+        # Compare the center of each framed body with its group's midpoint.
+        if 2 * offset(left, i) + widths[i] < sizes[i]:
+            left.reverse()
+        if 2 * offset(right, j) + widths[j] > sizes[j]:
+            right.reverse()
         group = left + right
         for member in group:
             groups[member] = group

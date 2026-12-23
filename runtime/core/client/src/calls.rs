@@ -28,6 +28,17 @@ pub(crate) enum Gesture {
 /// Called with the exact terms the person is asked to authorize.
 pub type Confirmation<'a> = &'a mut dyn FnMut(&Json) -> Result<bool>;
 
+/// Checks the independently installed UI declaration before showing a
+/// review or asking the signer to attest to its activation.
+pub fn matches_reviewed_ui(spec: &Json, shown: &Json) -> bool {
+    spec["version"] == 2
+        && ["action", "surface", "integrity"].iter().all(|key| {
+            spec[*key]
+                .as_str()
+                .is_some_and(|name| !name.is_empty() && name.trim() == name && shown[*key] == name)
+        })
+}
+
 impl Client {
     /// A fresh space uses an independent genesis signer. A home space uses the
     /// principal's own signing key.
@@ -179,9 +190,10 @@ impl Client {
 
     /// Submits without a gesture against the declaring plan. Use the plan hash
     /// from `Described::origin` for an inherited verb and `Described::plan_hash`
-    /// for a local verb. A `busy` reply means the server did not admit the call,
-    /// so the client retries within the outage budget. For any other incomplete
-    /// outcome the caller can check the journal before deciding to replay.
+    /// for a local verb. The client resends a `busy` call under the same ID
+    /// within the outage budget. A call that is still `busy` may have run
+    /// (SERVER-65). For that or any other incomplete outcome, use
+    /// [`outcome`](Self::outcome) or [`replay`](Self::replay) with the same ID.
     pub async fn call_pinned(
         &mut self,
         address: &Address,
@@ -253,7 +265,23 @@ impl Client {
             return Err(usage("Expected a reviewed space verb").into());
         }
         let (event, instances) = if reserved {
-            let arguments = values::reserved(&t.export, &args)?;
+            let mut references = Vec::new();
+            let arguments = values::reserved_at(&t.export, &args, Some(address), &mut references)?;
+            let mut instances = Vec::new();
+            for reference in references {
+                let (_, instance, kind) = self.lookup(&reference).await?;
+                if !matches!(
+                    kind,
+                    commonfabric_core_protocol::resolve::Kind::Instance { .. }
+                ) || !matches!(reference.entity(), Some(Entity::Row(id)) if *id == instance)
+                {
+                    return Err(Failure(
+                        json!({"status":"not-found","address":reference.to_string()}),
+                    )
+                    .into());
+                }
+                instances.push(reference.to_string());
+            }
             let evidence = if let (Some(verb), Gesture::AsNeeded(surface)) = (reviewed, gesture) {
                 let surface = surface.unwrap_or(Surface::Terminal);
                 let evidence = self
@@ -292,7 +320,7 @@ impl Client {
                     owning_row: None,
                     dependencies: vec![],
                 },
-                vec![],
+                instances,
             )
         } else {
             values::event(
@@ -372,6 +400,166 @@ impl Client {
             true,
         )
         .await
+    }
+
+    /// Trusted shell entry point. The local host supplies the
+    /// exact reviewed descriptor and receipt after activation in its own UI.
+    /// The client sends the gesture once. After a `busy` reply it may have run
+    /// (SERVER-65), so the host calls [`replay`](Self::replay) with the same ID.
+    /// The status `fresh-gesture-required` then shows that it did not run, and
+    /// the host can accept another activation.
+    pub async fn mounted_gesture(
+        &mut self,
+        address: &Address,
+        id: Id,
+        msg: &Json,
+        pin: &Json,
+    ) -> Result<Json> {
+        use commonfabric_core_identity::sha256;
+        use commonfabric_core_kernel::trusted::interaction::{
+            Binding, Review, discloses_digest, snapshot_digest,
+        };
+        use commonfabric_core_protocol::interaction::{
+            Action, Authority, Body, Event, Invocation, Signed, Target,
+        };
+        let activated = self.gesture_time_ms();
+        let t = self.target(address, true).await?;
+        let raw = msg["manifest"].as_str().ok_or("Missing template")?;
+        let spec: Json = serde_json::from_str(raw)?;
+        let hash = sha256(raw.as_bytes());
+        let shown = &msg["shown"];
+        let grant = &pin["grant"];
+        let provider = hex::encode(t.instance);
+        let plan = t.description.plan_hash.0;
+        let presenter = shown["presenter"].as_str().ok_or("Missing presenter")?;
+        if self.branch.is_some()
+            || msg["locked"] != false
+            || pin["template"] != raw
+            || shown["template"] != hex::encode(hash)
+            || shown["slot"] != pin["slot"]
+            || spec["slot"] != pin["slot"]
+            || !matches_reviewed_ui(&spec, shown)
+            || spec["verb"] != t.export.name
+            || pin["verbs"][&t.export.name] != address.to_string()
+            || shown["verb"].as_str() != Some(t.export.id.to_string().as_str())
+            || shown["provider"] != provider
+            || shown["plan"] != hex::encode(plan)
+            || grant["providerPlan"] != shown["plan"]
+            || grant["plan"] != shown["wrapper"]
+            || grant["address"]
+                .as_str()
+                .and_then(|s| s.rsplit_once("cfrow1:"))
+                .map(|p| p.1)
+                != Some(presenter)
+            || msg["user_position"] != Json::Null
+        {
+            return Err("Unapproved mounted action".into());
+        }
+        let (mut m, instances) = values::event(
+            self,
+            address,
+            t.instance,
+            t.description.plan_hash,
+            &t.export,
+            id,
+            &json!({}),
+        )
+        .await?;
+        m.created_at_ms = activated as f64;
+        let position = msg["position"].as_u64().ok_or("Missing position")?;
+        let sub: u32 = serde_json::from_value(msg["sub_id"].clone())?;
+        let view: u32 = shown["view"].as_str().ok_or("Missing view")?.parse()?;
+        let values: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(shown.clone())?;
+        let digest = hex::encode(commonfabric_core_protocol::interaction::disclosure_digest(
+            &values,
+        ));
+        let payload = json!({
+            "plan_hash": shown["plan"],
+            "template_hash": shown["contract"],
+            "action_node": shown["action"],
+            "instance": provider,
+            "owning_row": shown["owner"],
+            "positions": {"space": position},
+            "disclosed_digest": digest,
+            "user_inputs": {},
+            "nonce": hex::encode(id),
+            "gesture_time": m.created_at_ms as u64
+        })
+        .to_string();
+        let mut path = sub.to_le_bytes().to_vec();
+        path.extend(view.to_le_bytes());
+        path.extend(payload.as_bytes());
+        let instance = hex::decode(presenter)?;
+        let holes = values
+            .iter()
+            .map(|(k, v)| Binding {
+                name: k.as_bytes(),
+                value: v.as_bytes(),
+                label: &[],
+                provenance: &instance,
+                threshold: &plan,
+            })
+            .collect::<Vec<_>>();
+        let review = Review {
+            template_hash: hash,
+            action_node: 0,
+            path,
+            snapshot_digest: snapshot_digest(&holes, sha256).ok_or("Invalid snapshot")?,
+            discloses_digest: discloses_digest(&holes, sha256).ok_or("Invalid disclosure")?,
+            inputs_digest: discloses_digest(&[], sha256).ok_or("Invalid inputs")?,
+            instance_handle: instance,
+            row_handle: t.instance.to_vec(),
+            rendered_positions: position.to_le_bytes().to_vec(),
+            render_seq: msg["render_seq"].as_u64().ok_or("Missing delivery")?,
+        };
+        let binding = self.interaction.as_ref().ok_or("Missing signing session")?;
+        let request_id = self.request_id()?;
+        let mut signed = Signed {
+            request_id,
+            session_slot: binding.session_slot,
+            space: self
+                .space_key(&space(address)?)?
+                .ok_or("Missing space key")?,
+            body: Body::Invoke(Invocation {
+                branch: None,
+                client_event_id: id.to_vec(),
+                created_at_ms: m.created_at_ms as u64,
+                event_seq: request_id.into(),
+                action: Action::Event(Box::new(Event {
+                    target: Target {
+                        instance: t.instance,
+                        handler: t.export.id,
+                        owning_row: None,
+                    },
+                    plan_hash: plan,
+                    arguments: m.arguments.clone(),
+                    authority: Authority::Reviewed(Box::new(review)),
+                    session_scope_values: m.session_values.clone(),
+                    dependencies: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+            signature: vec![],
+        };
+        let payload = signed
+            .payload(binding.session_anchor, None, sha256)
+            .map_err(|_| "Invalid review")?;
+        signed.signature = self.credentials.signer.try_sign_cose(&payload)?.to_vec();
+        m.evidence = Some(signed.encode().map_err(|_| "Invalid proof")?);
+        let bytes = ClientMessage::Event(m).encode_scoped(None)?;
+        Ok(self
+            .submit_once(
+                id,
+                &t.address,
+                &t.export.name,
+                (json!({}), instances),
+                bytes,
+                false,
+            )
+            .await?
+            .json)
     }
 
     async fn review(

@@ -5,11 +5,16 @@
   "fmt": {
     "exclude": ["pattern-evals/*/*prompt*.md"]
   },
+  "compilerOptions": {
+    "jsxImportSource": "@commonfabric/native-ui"
+  },
   "imports": {
+    "@commonfabric/native-ui/jsx-runtime": "./native-ui/jsx-runtime.ts",
     "@viz-js/viz": "npm:@viz-js/viz@3.26.0",
     "htmlparser2": "npm:htmlparser2@^12.0.0",
     "marked": "npm:marked@^18.0.6",
-    "playwright-core": "npm:playwright-core@1.66.1"
+    "playwright-core": "npm:playwright-core@1.66.1",
+    "typescript": "npm:typescript@6.0.3"
   },
   "tasks": {
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../tasks/run-member-tests.ts deno-test",

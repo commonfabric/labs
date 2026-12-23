@@ -1,5 +1,5 @@
 //! Readings of the source of every crate of the harness (T-AGENT-1). They
-//! read files and run nothing.
+//! inspect source files and the dependency graph without running the harness.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -57,46 +57,51 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
 
 #[test]
 fn t_tool_6_no_engine_implementation_in_the_harness_dependency_graph() {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::{collections::BTreeSet, process::Command};
 
-    // Walk the locked graph, including dev dependencies. Merge versions
-    // of a dependency conservatively, since the ban applies to every one.
-    let mut graph = BTreeMap::<_, Vec<_>>::new();
-    for package in include_str!("../../../Cargo.lock")
-        .split("[[package]]")
-        .skip(1)
-    {
-        let name = package
-            .lines()
-            .find_map(|l| l.strip_prefix("name = \""))
-            .unwrap()
-            .trim_end_matches('"');
-        let dependencies = package
-            .lines()
-            .filter_map(|l| l.strip_prefix(" \""))
-            .map(|s| s.split(['"', ' ']).next().unwrap());
-        graph.entry(name).or_default().extend(dependencies);
-    }
     // RUN-19 keeps the reader independent of the harness that wrote the records.
-    let linked: Vec<_> = graph["harness-audit"]
-        .iter()
-        .copied()
+    let audit = include_str!("../../../Cargo.lock")
+        .split("[[package]]")
+        .find(|p| p.trim_start().starts_with("name = \"harness-audit\""))
+        .unwrap();
+    let linked: Vec<_> = audit
+        .lines()
+        .filter_map(|line| line.strip_prefix(" \""))
+        .map(|s| s.split(['\"', ' ']).next().unwrap())
         .filter(|name| name.starts_with("harness-"))
         .collect();
     assert_eq!(linked, ["harness-records"]);
-    let mut pending: Vec<_> = graph
-        .keys()
-        .copied()
-        .filter(|n| n.starts_with("harness-"))
+
+    // Cargo.lock includes optional edges enabled by unrelated clients.
+    // Resolve all harness features together on every target, including
+    // build and dev dependencies, so even an indirect engine edge fails.
+    let tree = Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--locked",
+            "--package",
+            "harness-*",
+            "--all-features",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let output = String::from_utf8(tree.stdout).unwrap();
+    let seen: BTreeSet<_> = output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
         .collect();
-    let mut seen = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if seen.insert(name) {
-            pending.extend(&graph[name]);
-        }
-    }
     assert!(seen.contains("harness-fabric") && seen.contains("commonfabric-core-client"));
     for name in [
+        "commonfabric-core-abi",
         "commonfabric-core-server",
         "commonfabric-core-exec",
         "commonfabric-core-compiler",

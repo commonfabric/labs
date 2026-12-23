@@ -543,6 +543,30 @@ impl Renders {
         }
     }
 
+    // This checks only the receipt, which can name any delivery in the
+    // validity window (CLIENT-68). Admission must also validate the installed
+    // presenter edge and independently recompute the provider disclosure. A
+    // later delivery that changed what the person saw fails that comparison.
+    pub(crate) fn mounted(
+        &self,
+        event: &EventMessage,
+        r: &Review,
+        now: u64,
+        validity: u64,
+    ) -> Option<Render> {
+        if r.instance_handle == event.instance
+            || r.row_handle != event.instance
+            || event.owning_row.is_some()
+            || r.action_node != 0
+        {
+            return None;
+        }
+        let mut presenter = event.clone();
+        presenter.instance = r.instance_handle.clone();
+        presenter.owning_row = Some(r.row_handle.clone());
+        self.resolve(&presenter, r, now, validity)
+    }
+
     pub(crate) fn resolve(
         &self,
         event: &EventMessage,
@@ -569,4 +593,51 @@ impl Renders {
             && now.checked_sub(render.at)? <= validity)
             .then(|| render.clone())
     }
+}
+
+#[test]
+fn a_mounted_review_can_name_an_earlier_delivery_of_its_view() {
+    let (presenter, provider) = (vec![2; 32], vec![3; 32]);
+    let shown = |at| Render {
+        view: 9,
+        positions: Positions {
+            space: 7,
+            user: None,
+        },
+        at,
+    };
+    let renders = Renders {
+        subscriptions: [(4, (vec![1; 32], presenter.clone(), 9))].into(),
+        history: [((10, 4), shown(1_000)), ((11, 4), shown(2_000))].into(),
+    };
+    let mut review = Review {
+        template_hash: [0; 32],
+        action_node: 0,
+        path: [4u32.to_le_bytes(), 9u32.to_le_bytes()].concat(),
+        instance_handle: presenter,
+        row_handle: provider.clone(),
+        rendered_positions: 7u64.to_le_bytes().to_vec(),
+        render_seq: 10,
+        snapshot_digest: [0; 32],
+        discloses_digest: [0; 32],
+        inputs_digest: [0; 32],
+    };
+    let event = EventMessage {
+        client_event_id: vec![5; 32],
+        space: vec![1; 32],
+        instance: provider,
+        plan: None,
+        handler: 0,
+        created_at_ms: 2_500.0,
+        owning_row: None,
+        arguments: vec![],
+        session_values: vec![],
+        dependencies: vec![],
+        evidence: None,
+    };
+    let mounted = |r: &Review, now| renders.mounted(&event, r, now, 60_000).map(|r| r.at);
+    assert_eq!(mounted(&review, 3_000), Some(1_000));
+    assert_eq!(mounted(&review, 61_001), None);
+    review.render_seq = 12;
+    assert_eq!(mounted(&review, 3_000), None);
 }

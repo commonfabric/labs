@@ -1114,6 +1114,22 @@ impl Subscription {
         let plan = installed.plan.as_ref();
         let mut windows = windows::Windows::new(installed);
         let browser = self.browser.is_some();
+        let native = if browser {
+            None
+        } else {
+            super::native::arguments(
+                live,
+                peer,
+                request,
+                installed,
+                &mut projection,
+                dependencies,
+            )?
+        };
+        // A worker page lacks the provider projection needed by a native binding.
+        if native.is_some() && projection.page.is_some() {
+            return None;
+        }
         let saved = if let Some(mount) = &self.browser {
             apply_controls(
                 &mount.controls,
@@ -1248,13 +1264,17 @@ impl Subscription {
             if let Some(members) = &members {
                 eval.query_bindings = Some(members.bindings());
             }
-            let image = projection
-                .mounted
-                .image(live, request, &eval, &display, labels, project, None)?
-                .inspect_err(|&error| {
-                    *failure = Some((error, error.visible(world, &display, labels)))
-                })
-                .ok()?;
+            let image = if let Some(args) = &native {
+                args.image(&eval, request, &display, labels)?
+            } else {
+                projection
+                    .mounted
+                    .image(live, request, &eval, &display, labels, project, None)?
+                    .inspect_err(|&error| {
+                        *failure = Some((error, error.visible(world, &display, labels)))
+                    })
+                    .ok()?
+            };
             windows.origins = projection.origins;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
@@ -1335,6 +1355,9 @@ impl Subscription {
         }
         if !browser && !subscription::admits_image(peer, &image) {
             return None;
+        }
+        if let Some(args) = &native {
+            args.check_mount(&image, request.view)?;
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -1436,7 +1459,9 @@ impl Subscription {
             positions,
             image,
             rows,
-            mounted_membership: windows.reads_membership,
+            // A widget loses public access even when its owner can still read.
+            mounted_membership: windows.reads_membership
+                || native.as_ref().is_some_and(|args| args.widget),
             plans: windows.plans,
             providers: windows.providers,
         })

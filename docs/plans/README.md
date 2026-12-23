@@ -18,6 +18,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   bytes, dates and parsers for outside data.
 - [Model requests for one tab](session-model-requests.md) proposes a way to
   ask a model about a draft without sharing it across tabs or saving it.
+- [Native engine host and mixed presentations](native-engine-host.md) covers
+  native data access, web views, trusted controls and the offline replica.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
   the Topics transfer and work to finish after the merge.
 - [Publish compiled patterns from main](compiled-row-index-publishing.md)

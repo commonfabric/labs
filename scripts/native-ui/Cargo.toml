@@ -1,0 +1,6 @@
+[workspace]
+members = ["host", "terminal"]
+resolver = "3"
+
+[profile.dev.package.fips204]
+opt-level = 2

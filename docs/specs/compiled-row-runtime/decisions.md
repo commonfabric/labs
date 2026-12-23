@@ -22,6 +22,8 @@ These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
+| A native control can attest to a gesture | The owner. D55, CLIENT-133, SPACE-25 | The application names the UI it implements and vouches for what it showed. The host and server retain the checks on the rendered state, action and write. |
+| A native presentation may wrap the pattern that provides its verbs, reviewed ones included, with verification of its publisher to follow | The owner. LABEL-103 | Until that verification exists the operator installs each such presentation and accepts its wording. |
 | The system mints every identity | D5, DATA-17 | An address holds an identifier the engine minted. No address holds a key an author built |
 | A reference designates and carries no rights | D6, DATA-10, DATA-60 | An address grants nothing, and a string becomes a reference only at a declared reference position |
 | The server host is its own process, and services that are not about spaces are reached as connectors | D15 | Nothing about blobs, webhooks, or model services is added to the engine |
@@ -168,7 +170,6 @@ and an implementer does not settle one silently.
 | Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
-| Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
 | Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |

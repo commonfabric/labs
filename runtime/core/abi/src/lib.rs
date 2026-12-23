@@ -15,6 +15,10 @@ pub use commonfabric_core_protocol::administration;
 #[cfg(feature = "tooling")]
 mod batch;
 mod browser;
+#[cfg(not(target_arch = "wasm32"))]
+pub use browser::{GuestAsset, MountedEvent};
+#[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_exec::client::{PassiveView, ReviewTerms, TextPart, VerifiedArchive};
 #[cfg(not(feature = "tooling"))]
 mod browser_install;
 #[cfg(feature = "tooling")]

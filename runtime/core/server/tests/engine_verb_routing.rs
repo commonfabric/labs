@@ -11,6 +11,8 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
+#[path = "support/mounted_export.rs"]
+mod mounted_export;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -978,6 +980,60 @@ async fn subscribe_view(
 }
 
 #[tokio::test]
+async fn one_engine_session_survives_switching_between_queue_and_directory_views() {
+    use commonfabric_core_server::protocol::UnsubscribeMessage;
+    let (dir, hash, lock, _) = seed_board();
+    let source = r#"
+import {
+  pattern, UI, type InstanceRef, type PatternState, type Wish,
+} from "@commonfabric/pattern-language";
+type InboxState = {
+  profile?: Wish<InstanceRef<{ name: string }>, "home", "profile">;
+};
+export const Inbox = pattern((s: PatternState<InboxState>) => ({
+  [UI]: <span>{s.profile === undefined ? "Anonymous" : s.profile.name}</span>
+}));
+"#;
+    let (_, inbox, other) = install_inbox_source(dir.path(), source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let board = lock.views.active["entry#Topics.[UI]"];
+    let view = inbox.views.active["entry#Inbox.[UI]"];
+    let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, board).await;
+    let root = browser.instance;
+    let bytes = |first| ServerMessage::First(first).encode().unwrap();
+    let mut core = Core::default();
+    core.native_deliver(&bytes(first)).unwrap();
+
+    // Keep the queued draft mounted while the directory resolves the Inbox wish.
+    let sibling = subscribe_view(&mut browser, other, view, 2, 10).await;
+    core.native_deliver(&bytes(sibling)).unwrap();
+    for sub_id in [1, 2] {
+        let retire = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id });
+        browser
+            .send(Message::Binary(retire.encode().unwrap().into()))
+            .await
+            .unwrap();
+        core.native_retire(sub_id);
+    }
+    let next = subscribe_view(&mut browser, other, view, 3, 10).await;
+    core.native_deliver(&bytes(next)).unwrap();
+
+    // A second connection from the same signer cannot supply this sibling.
+    let (mut separate, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let mut unrelated = subscribe_view(&mut separate, root, board, 4, 10).await;
+    Core::default()
+        .native_deliver(&bytes(unrelated.clone()))
+        .unwrap();
+    let valid = subscribe_view(&mut browser, root, board, 4, 10).await;
+    unrelated.seq = valid.seq;
+    assert!(core.native_deliver(&bytes(unrelated)).is_err());
+    core.native_deliver(&bytes(valid)).unwrap();
+    drop((browser, separate));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() {
     let (dir, root_hash, root_lock, _) = seed_board();
     let (hash, lock, other) = install_inbox(dir.path());
@@ -1217,7 +1273,32 @@ export const Topics = pattern((s:PatternState<Board>)=>({
         ],
     };
     let path = dir.path().join("parent.plan");
-    fs::write(&path, encode_executable(&parent).unwrap()).unwrap();
+    let parent_bytes = encode_executable(&parent).unwrap();
+    // The parent alone cannot satisfy its static import. A canceled
+    // reservation leaves space for the next live subscription.
+    let entry = |hash: PlanHash, bytes: &[u8]| {
+        [
+            hash.0.as_slice(),
+            &(bytes.len() as u32).to_le_bytes(),
+            bytes,
+        ]
+        .concat()
+    };
+    let root = executable_hash(&parent).unwrap();
+    let mut saved = entry(root, &parent_bytes);
+    use commonfabric_core_abi::VerifiedArchive;
+    assert!(VerifiedArchive::verify(root.0, &saved).is_none());
+    saved.extend(entry(hash, &fs::read(&child_path).unwrap()));
+    let mut receiver = commonfabric_core_abi::Core::default();
+    for id in 1..=35 {
+        let owner = std::sync::Arc::new(());
+        let archive = VerifiedArchive::verify(root.0, &saved).unwrap();
+        let hashes = receiver.native_stage(id, root.0, archive, &owner).unwrap();
+        assert_eq!(hashes.len(), 2);
+        assert!(hashes.contains(&hash.0));
+        assert!(receiver.native_held(root.0).is_none());
+    }
+    fs::write(&path, parent_bytes).unwrap();
     installed::seed(
         dir.path(),
         7,
@@ -1278,6 +1359,626 @@ export const Topics = pattern((s:PatternState<Board>)=>({
         rows[0].fields[&lock.fields[&relation].active["title"]],
         Stored::text(&"Closed".into())
     );
+}
+
+#[tokio::test]
+async fn signed_discovery_survives_without_a_row_retention_offer() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, Replica, parse_lenient};
+    let source = BOARD.replace("file: file(s),", "file: file(s), title: s.title,");
+    let (dir, _, _, _) = seed_source(&source, false);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let credentials = |who| {
+        std::sync::Arc::new(Credentials {
+            signer: socket::key(who),
+            chain: vec![],
+            scope: None,
+            deployment: Some(socket::key(99).did().clone()),
+        })
+    };
+    let endpoint = format!("ws://{addr}");
+    let mut client = Client::connect_engine(
+        &endpoint,
+        credentials(1),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    let open = |who| {
+        Replica::open(
+            &dir.path().join("replica"),
+            &credentials(who),
+            None,
+            [9; 32],
+            65536,
+        )
+        .unwrap()
+    };
+    let replica = open(1);
+    assert!(client.cache_server_description(&open(2)).is_err());
+    client.cache_server_description(&replica).unwrap();
+    replica.flush().unwrap();
+    let address = parse_lenient(
+        &format!("cf://{addr}/{}/~root/title", socket::key(7).did()),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !client
+            .preload_export(
+                &address,
+                &serde_json::json!({}),
+                Read {
+                    count: Some(1),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let root = parse_lenient(&format!("cf://{addr}/{}/~root", socket::key(7).did()), None).unwrap();
+    let mut stream = client.engine_deliveries().unwrap();
+    let mut core = commonfabric_core_abi::Core::default();
+    let mounted = client.mount_view(&root, Read::default()).await.unwrap();
+    core.native_deliver(&stream.next().await.unwrap().bytes)
+        .unwrap();
+    let (hash, bytes) = core.native_archive(mounted.id()).unwrap();
+    use commonfabric_core_abi::VerifiedArchive;
+    assert!(VerifiedArchive::verify([0; 32], &bytes).is_none());
+    assert!(VerifiedArchive::verify(hash, &bytes[..bytes.len() - 1]).is_none());
+    let mut corrupt = bytes.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(VerifiedArchive::verify(hash, &corrupt).is_none());
+    assert!(VerifiedArchive::verify(hash, &[bytes.as_slice(), &bytes].concat()).is_none());
+    client.remember_plan(&mounted, &core);
+    replica.flush().unwrap();
+    mounted.unmount().await.unwrap();
+    drop((stream, client, core, replica));
+
+    // A new session and an empty receiving core have no rows, mounts or
+    // authority until the fresh first. Only plan bytes can be omitted.
+    for warm in [true, false] {
+        let fresh = Client::connect_engine(
+            &endpoint,
+            credentials(1),
+            Journal(dir.path().join("journal")),
+            None,
+        )
+        .await
+        .unwrap();
+        let store = if warm {
+            open(1)
+        } else {
+            Replica::open(
+                &dir.path().join("cold"),
+                &credentials(1),
+                None,
+                [9; 32],
+                65536,
+            )
+            .unwrap()
+        };
+        fresh.cache_server_description(&store).unwrap();
+        let mut stream = fresh.engine_deliveries().unwrap();
+        let core = std::cell::RefCell::new(commonfabric_core_abi::Core::default());
+        let mount = fresh
+            .mount_with_core(
+                &root,
+                Read::default(),
+                &core,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let mut core = core.into_inner();
+        let id = mount.id();
+        assert!(core.native_held(hash).is_none());
+        assert!(core.native_archive(id).is_none());
+        let first = stream.next().await.unwrap();
+        mount.unmount().await.unwrap();
+        let mut empty = commonfabric_core_abi::Core::default();
+        assert_eq!(empty.native_deliver(&first.bytes).is_err(), warm);
+        if warm {
+            // A bad view is rejected after the core has looked up the plan.
+            // The valid retry still needs that plan at the same ordinal.
+            let ServerMessage::First(mut bad) = ServerMessage::decode(&first.bytes).unwrap() else {
+                panic!("Expected a first delivery");
+            };
+            let metadata = &mut bad.dictionaries.identifiers;
+            let view = metadata
+                .windows(hash.len())
+                .position(|entry| entry == hash)
+                .unwrap()
+                + hash.len();
+            metadata[view..view + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(
+                core.native_deliver(&ServerMessage::First(bad).encode().unwrap())
+                    .is_err()
+            );
+            assert!(core.native_held(hash).is_none());
+        }
+        core.native_deliver(&first.bytes).unwrap();
+        assert_eq!(core.native_archive(id).unwrap().1, bytes);
+        assert!(
+            core.native_tick(id, commonfabric_core_client::now() as f64)
+                .unwrap()
+                .is_some()
+        );
+        core.native_retire(id);
+        let sibling = fresh.mount_view(&root, Read::default()).await.unwrap();
+        core.native_deliver(&stream.next().await.unwrap().bytes)
+            .unwrap();
+        assert!(core.native_archive(sibling.id()).is_some());
+        sibling.unmount().await.unwrap();
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let stored = open(1).server_description(&endpoint).unwrap().unwrap();
+    assert_eq!(stored.body["identity"], socket::key(99).did().as_str());
+    assert!(
+        !stored.body["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "replica")
+    );
+    assert!(open(2).server_description(&endpoint).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn native_engine_keeps_rendered_and_exported_deliveries_on_one_lease() {
+    use commonfabric_core_client::{
+        Client, Credentials, Journal, OutputWindow, Read, Replica, parse_lenient,
+    };
+    use commonfabric_core_server::{auth::Auth, http::serve_directory, lifecycle::SessionConfig};
+    let source = BOARD.replace("file: file(s),", "file: file(s), title: s.title,");
+    let (dir, _, _, _) = seed_source(&source, true);
+    let mut config = SessionConfig {
+        valid_for_ms: 600_000,
+        ..SessionConfig::default()
+    };
+    config
+        .features
+        .offers
+        .extend(["replica".into(), "retain-output-v1:60000".into()]);
+    let auth = Auth::new(socket::key(99), config).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    fs::create_dir_all(dir.path().join("public")).unwrap();
+    let task = tokio::spawn(serve_directory(
+        listener,
+        dir.path().join("public"),
+        auth,
+        dir.path().join("spaces"),
+        Default::default(),
+        commonfabric_core_server::compile::CompileConfig {
+            mode: commonfabric_core_server::compile::CompileMode::InProcess,
+            ..Default::default()
+        },
+        async {
+            let _ = done.await;
+        },
+    ));
+    let base = format!("cf://{addr}/{}/~root", socket::key(7).did());
+    let export = |suffix: &str| parse_lenient(&format!("{base}{suffix}"), None).unwrap();
+    let credentials = Credentials {
+        signer: socket::key(1),
+        chain: vec![],
+        scope: None,
+        deployment: Some(socket::key(99).did().clone()),
+    };
+    let credentials = std::sync::Arc::new(credentials);
+    let offline = || {
+        Replica::open(
+            &dir.path().join("replica"),
+            &credentials,
+            None,
+            [7; 32],
+            65536,
+        )
+        .unwrap()
+    };
+    let mut client = Client::connect_engine(
+        &format!("ws://{addr}"),
+        credentials.clone(),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    let replica = offline();
+    let extent = || Read {
+        count: Some(3),
+        ..Default::default()
+    };
+    let args = serde_json::json!({});
+    let title = export("/title");
+    assert!(
+        !client
+            .preload_export(&title, &args, extent())
+            .await
+            .unwrap()
+    );
+    assert!(client.attach_replica(replica.clone()).unwrap());
+    assert!(
+        client
+            .preload_export(&title, &args, Read::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .preload_export(&title, &args, extent())
+            .await
+            .unwrap()
+    );
+    let mut stream = client.engine_deliveries().unwrap();
+    let mount = client
+        .mount_view(&export(""), Read::default())
+        .await
+        .unwrap();
+    let first = stream.next().await.unwrap();
+    let mut core = Core::default();
+    core.native_deliver(&first.bytes).unwrap();
+    let clock = || commonfabric_core_client::now() as f64;
+    let paint = core.native_tick(mount.id(), clock()).unwrap().unwrap();
+    assert!(paint.starts_with(b"CRAB\x01\x00"), "{paint:?}");
+    assert!(core.native_tick(mount.id(), clock()).unwrap().is_none());
+    let mut rows = client
+        .read_export(&title, &args, Read::default(), false)
+        .await
+        .unwrap();
+    let mut window = OutputWindow::default();
+    let baseline = window.next(&mut rows).await.unwrap();
+    assert_eq!(baseline["first"], true);
+    assert_eq!(baseline["hasMore"], false);
+    let page = replica
+        .load_window(&title, &args, &extent(), 0, 1)
+        .unwrap()
+        .unwrap();
+    for key in ["rows", "existence", "instanceExistence", "after", "hasMore"] {
+        assert_eq!(page.snapshot[key], baseline[key], "{key}");
+    }
+    // An unchanged release can omit the rows. Reconstruct the full image
+    // and keep following its deltas beside the live rendered mount.
+    replica.flush().unwrap();
+    rows.unfollow().await.unwrap();
+    rows = client
+        .read_export(&title, &args, Read::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(window.next(&mut rows).await.unwrap(), baseline);
+    // Leave a second extent entirely unpolled. Both outputs belong to the
+    // same server frame, including when the host hides the second pane.
+    let hidden_extent = || Read {
+        count: Some(2),
+        ..Read::default()
+    };
+    let hidden = client
+        .read_export(&title, &args, hidden_extent(), false)
+        .await
+        .unwrap();
+    // An encoded follow has its own hold key. Leave this handle unpolled too.
+    let encoded = Read {
+        parameters: commonfabric_core_protocol::argument::encode_parameters(&[]).unwrap(),
+        count: Some(4),
+        ..Read::default()
+    };
+    let direct = client.follow_output(&title, encoded.clone()).await.unwrap();
+    let reply = client
+        .call(
+            &export("/file"),
+            serde_json::json!({}),
+            [9; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply:?}");
+    let frame = stream.next().await.unwrap();
+    core.native_deliver(&frame.bytes).unwrap();
+    let paint = core.native_tick(mount.id(), clock()).unwrap().unwrap();
+    assert!(
+        paint.windows(10).any(|w| w == b"F\0i\0l\0e\0d\0"),
+        "{paint:?}"
+    );
+    let filed = window.next(&mut rows).await.unwrap();
+    assert_eq!(filed["first"], false);
+    replica.flush().unwrap();
+    for (params, options) in [
+        (&args, Read::default()),
+        (&args, hidden_extent()),
+        (&serde_json::Value::Null, encoded),
+    ] {
+        let stored = replica.load(&title, params, &options).unwrap().unwrap();
+        for key in [
+            "rows",
+            "position",
+            "userPosition",
+            "generation",
+            "existence",
+        ] {
+            assert_eq!(stored.snapshot[key], filed[key], "{key}");
+        }
+    }
+    direct.unfollow().await.unwrap();
+    hidden.unfollow().await.unwrap();
+    // The mounted Close handler and the exported file verb share a numeric ID.
+    // Submit the actual event from the core to exercise both namespaces.
+    let gesture = native_click(1);
+    let other = client
+        .mount_view(&export(""), Read::default())
+        .await
+        .unwrap();
+    core.native_deliver(&stream.next().await.unwrap().bytes)
+        .unwrap();
+    assert!(core.native_tick(other.id(), clock()).unwrap().is_some());
+    let time = clock();
+    assert!(core.native_gesture(other.id(), time, &gesture).is_err());
+    assert!(core.native_preview(mount.id(), time, &gesture).is_err());
+    let (_, event) = core.native_gesture(mount.id(), time, &gesture).unwrap();
+    let event = event.unwrap();
+    assert!(!event.is_preview());
+    assert!(event.review().is_none());
+    assert!(client.check_mounted_event(&other, &event).is_err());
+    core.native_retire(other.id());
+    other.unmount().await.unwrap();
+    let message = client.check_mounted_event(&mount, &event).unwrap();
+    let id = commonfabric_core_identity::sha256(&message.client_event_id);
+    let receipt = client.submit_gesture(&mount, &event).await.unwrap();
+    assert_eq!(receipt.json["status"], "committed", "{:?}", receipt.json);
+    let frame = stream.next().await.unwrap();
+    core.native_deliver(&frame.bytes).unwrap();
+    let current = window.next(&mut rows).await.unwrap();
+    assert_eq!(current["first"], false);
+    let paint = core.native_tick(mount.id(), clock()).unwrap().unwrap();
+    assert!(
+        paint.windows(12).any(|w| w == b"C\0l\0o\0s\0e\0d\0"),
+        "{paint:?}"
+    );
+    let mut once = client
+        .read_export(&title, &args, Read::default(), true)
+        .await
+        .unwrap();
+    let latest = once.labeled().await.unwrap();
+    assert_eq!(latest.json["has_more"], false);
+    assert!(latest.json["edits"].to_string().contains("Closed"));
+    let settled = client.outcome(id).await.unwrap();
+    assert_eq!(settled["status"], "committed", "{settled:?}");
+    rows.unfollow().await.unwrap();
+    core.native_retire(mount.id());
+    assert!(core.native_gesture(mount.id(), clock(), &gesture).is_err());
+    mount.unmount().await.unwrap();
+    replica.flush().unwrap();
+    let verb = export("/file");
+    assert!(replica.enqueue_call(&verb, &args, [10; 32]).is_err());
+    client.prepare_offline_call(&verb).await.unwrap();
+    drop(stream);
+    drop(once);
+    drop(client);
+    drop(replica);
+    let description = offline()
+        .server_description(&format!("ws://{addr}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(description.body["identity"], socket::key(99).did().as_str());
+    assert_eq!(
+        description.expires_ms - description.observed_ms,
+        description.body["validFor"].as_u64().unwrap()
+    );
+    let stored = offline()
+        .load(&title, &args, &Read::default())
+        .unwrap()
+        .unwrap_or_else(|| panic!("Expected a retained title: {current}"));
+    assert_eq!(stored.snapshot["status"], "stored");
+    assert_eq!(stored.snapshot["rows"], current["rows"]);
+    assert!(stored.snapshot["rows"].to_string().contains("Closed"));
+
+    // Only the mounted read followed changes. The explicit, wider one-shot
+    // window remains a stored baseline after closing the session.
+    let page = offline()
+        .load_window(&title, &args, &extent(), 0, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.snapshot["status"], "stored");
+    assert_eq!(page.snapshot["rows"], baseline["rows"]);
+    assert_ne!(page.snapshot["rows"], current["rows"]);
+
+    // Enqueue without a client. A second process opening the same reader
+    // must send the queued action with its original ID exactly once.
+    let event = [10; 32];
+    let queued = offline().enqueue_call(&verb, &args, event).unwrap();
+    assert_eq!(queued["status"], "waiting");
+    assert!(offline().enqueue_call(&verb, &args, event).is_err());
+    let child = [11; 32];
+    offline()
+        .enqueue_call_after(&verb, &args, child, &[event])
+        .unwrap();
+    let storage = offline();
+    assert_eq!(
+        storage.queued_calls().unwrap()[0]["event"],
+        hex::encode(event)
+    );
+    let mut next = Client::connect_engine(
+        &format!("ws://{addr}"),
+        credentials.clone(),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(next.attach_replica(storage.clone()).unwrap());
+    let progress = next.queued_outcome(event).await.unwrap().unwrap();
+    assert_eq!(progress.json["status"], "waiting");
+    let committed = next.send_queued().await.unwrap().unwrap();
+    assert_eq!(committed.json["status"], "committed", "{committed:?}");
+    assert_eq!(committed.json["event"], hex::encode(event));
+    let recovered = next.queued_outcome(event).await.unwrap().unwrap();
+    assert_eq!(recovered.json["status"], "committed");
+    assert_eq!(recovered.result_label, committed.result_label);
+    let dependent = next.send_queued().await.unwrap().unwrap();
+    assert_eq!(dependent.json["status"], "committed");
+    assert_eq!(dependent.json["event"], hex::encode(child));
+
+    // A scalar call refused during revalidation must never release a
+    // dependent onto the wire. An unrelated queued call still proceeds.
+    let refused = [12; 32];
+    let blocked = [13; 32];
+    let independent = [14; 32];
+    storage
+        .enqueue_call(&verb, &serde_json::json!({"unknown":true}), refused)
+        .unwrap();
+    storage
+        .enqueue_call_after(&verb, &args, blocked, &[refused])
+        .unwrap();
+    storage.enqueue_call(&verb, &args, independent).unwrap();
+    assert_eq!(
+        next.send_queued().await.unwrap().unwrap().json["status"],
+        "refused"
+    );
+    let notice = next.queued_outcome(blocked).await.unwrap().unwrap();
+    assert_eq!(notice.json["status"], "dependency-refused");
+    assert_eq!(notice.json["dependency"], hex::encode(refused));
+    let reply = next.send_queued().await.unwrap().unwrap();
+    assert_eq!(reply.json["event"], hex::encode(independent));
+    assert_eq!(reply.json["status"], "committed");
+    storage.dismiss_call(blocked).unwrap();
+    storage.dismiss_call(refused).unwrap();
+    assert!(next.send_queued().await.unwrap().is_none());
+    assert!(storage.queued_calls().unwrap().is_empty());
+    assert!(storage.enqueue_call(&verb, &args, event).is_err());
+    drop(next);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn native_click(instance: u32) -> Vec<u8> {
+    let mut gesture = b"CRAB\x01".to_vec();
+    gesture.push(0);
+    gesture.extend(instance.to_le_bytes());
+    gesture.extend(0u32.to_le_bytes());
+    gesture.extend(5u32.to_le_bytes());
+    gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
+    gesture.extend([0; 8]);
+    gesture
+}
+
+#[tokio::test]
+async fn a_reviewed_button_rejects_the_ordinary_path_without_publishing_a_prediction() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
+    let source = r#"
+import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string,"Room">;
+  saved: TrustedActionWrite<Default<string,"">,typeof file,"Save","SaveSurface">;
+};
+const file = handler<{},State>((_,s)=>{s.saved="saved";});
+export const Topics = pattern((s:PatternState<State>)=>({
+  file:file(s), saved:s.saved,
+  [UI]: <div data-ui-pattern="SaveSurface" data-ui-event-integrity="SaveSurface">{s.title}<button data-ui-action="Save" discloses={[s.title]} onClick={file(s)}>Save</button></div>
+}));
+"#;
+    // A reviewed description resolves each written input through its plan lock.
+    let compiled = compile_board(source);
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    installed::synthetic(dir.path(), 7, &plan);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: &files.entry,
+                export: "Topics",
+                debug: Some(&compiled.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let root = parse_lenient(&format!("cf://{addr}/{}/~root", socket::key(7).did()), None).unwrap();
+    let credentials = Credentials {
+        signer: socket::key(1),
+        chain: vec![],
+        scope: None,
+        deployment: Some(socket::key(99).did().clone()),
+    };
+    let mut client = Client::connect_engine(
+        &format!("ws://{addr}"),
+        std::sync::Arc::new(credentials),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    let description = client.describe_labeled(&root).await.unwrap();
+    let save = description
+        .exports
+        .iter()
+        .find(|export| export.name == "file")
+        .unwrap();
+    assert!(save.needs_person);
+    let mut stream = client.engine_deliveries().unwrap();
+    let mount = client.mount_view(&root, Read::default()).await.unwrap();
+    let id = mount.id();
+    let first = stream.next().await.unwrap();
+    let mut core = Core::default();
+    core.native_deliver(&first.bytes).unwrap();
+    // The device is ahead of the lease clock. Tick and verify visibility
+    // on the device clock, but sign the deployment-relative gesture time.
+    // The loopback deployment shares the test process's clock.
+    let gesture = commonfabric_core_client::now();
+    let time = (gesture + 3000) as f64;
+    assert!(core.native_tick(id, time).unwrap().is_some());
+    let click = native_click(1);
+    let (_, preview) = core.native_preview(id, time, &click).unwrap();
+    let preview = preview.unwrap();
+    assert!(preview.is_preview());
+    assert!(preview.review().is_some());
+    assert!(client.submit_gesture(&mount, &preview).await.is_err());
+    assert!(core.native_gesture(id, time, &click).is_err());
+    assert!(
+        core.native_confirmed(id, time, gesture, &native_click(2), &preview)
+            .is_err()
+    );
+    assert!(core.native_tick(id, time).unwrap().is_none());
+    assert!(
+        core.native_confirmed(id, time, u64::MAX, &click, &preview)
+            .is_err()
+    );
+    let (_, confirmed) = core
+        .native_confirmed(id, time, gesture, &click, &preview)
+        .unwrap();
+    let confirmed = confirmed.unwrap();
+    let mut invocation = client.check_mounted_event(&mount, &preview).unwrap();
+    assert_eq!(invocation.created_at_ms, time);
+    invocation.created_at_ms = gesture as f64;
+    assert_eq!(
+        client.check_mounted_event(&mount, &confirmed).unwrap(),
+        invocation
+    );
+    assert!(client.submit_gesture(&mount, &confirmed).await.is_err());
+    let mut receipts = commonfabric_core_client::RenderReceipts::default();
+    receipts.delivered(&first).unwrap();
+    let seq = receipts.receipt(&preview).unwrap();
+    let receipt = client
+        .submit_confirmed(&mount, &preview, &confirmed, seq)
+        .await
+        .unwrap();
+    assert_eq!(receipt.json["status"], "committed", "{:?}", receipt.json);
+    mount.unmount().await.unwrap();
+    drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 /// The page reads three lists, so its session subscribes through the queue.

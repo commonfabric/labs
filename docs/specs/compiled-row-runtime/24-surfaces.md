@@ -282,13 +282,32 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Tell a deleted space from a removed access | Not served | SPACE-23 returns the refusal of a missing space for both. |
 | Find the deployment that holds a space that moved | Not served | ADDR-19 keeps no forwarding, and a product that moves a space writes the new address where members read it. |
 
+## Native presentation hosts
+
+The [proposed presentation profile](09-client-and-rendering.md#native-presentations-proposal)
+lets several surfaces select different outputs of a presentation. The
+prototype follows those outputs through a shared remote session.
+
+| Need | Requirements | How |
+| --- | --- | --- |
+| Draw a target output | READ-14, CLIENT-89 | The prototype follows a labeled export and applies deltas in order. |
+| Remove content after revocation | CLIENT-21, CLIENT-22 | A live host drops withdrawn rows and cached controls. |
+| Show a cached widget | CLIENT-127 to CLIENT-131, SPACE-11 | The application gives the widget a snapshot only if every label has empty confidentiality and everyone can read its space. |
+| Confirm a reviewed action across two pattern plans | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-133 | The operator installs the presentation for its provider. The host confirms the current disclosure, and the server checks both plans and the provider's contract at commit. |
+| Install a presentation with a reviewed control as someone other than the operator | Not served | LABEL-103 admits only a presentation the operator installed, and verification of publishers is an open question of module 09. |
+
 ## Weaver
 
-The native Weaver reaches the engine in two ways. It calls CFS, which is
-the row client of the section above. It is also an engine client itself
-(CONN-1): it links the core's native build, and it shows instances in web
-views that only draw (CLIENT-117). Its native views decode rows with the
-Swift decoder of CONN-2.
+Native Weaver moves to [D54](decisions.md) in two stages. The stage
+determines where the core runs, which process opens the session and where
+the signing key lives.
+
+### Cutover through CFS
+
+For the cutover to the compiled runtime, Weaver embeds the browser engine
+client in a web view. CFS serves the client files. The client in the web
+view holds a delegated key and opens its own sessions. CFS also acts as
+a row client for native controls.
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -296,18 +315,33 @@ Swift decoder of CONN-2.
 | Keep the person's root key out of the web view | IDENT-10, IDENT-22 | The web view's client makes a key and receives a delegation to it, and no private key is passed to a page or a host. |
 | Draw an instance in an element of a page CFS serves | CONN-20, SERVER-42 | The page imports the build's main module from CFS's origin and mounts an address in an element of its own document, without changing the page's location or history. It opens sessions with the server directly, from an origin the deployment lists in `host_origins`, and signs the server's authority in `open`. |
 | Keep a web view open past the delegation's expiry | IDENT-8, IDENT-20, CONN-14 | CFS has a newer `represents` statement signed for the same key before the current one expires, and the page opens a session under it beside each mount's session and moves the view onto it, which subscribes again from its positions without drawing the view again (CONN-15). A session still on the old statement closes with `authority` at its expiry, as it does after a revocation, and the page reports that end to its host. |
+
+### Native host under D54
+
+Weaver moves the core, signing key, session and replica into the native
+application. Each reader has one core. Native controls get their values
+from it in process (CLIENT-123). Each web view loads only the render host
+and sends gestures to the application (CLIENT-117 to CLIENT-126).
+
+| Need | Served by | How |
+| --- | --- | --- |
 | Draw an instance in a web view | CLIENT-117 to CLIENT-121, CONN-19 | The core runs in the application's process, each web view loads a render host from the application's own files and is sent change lists, and the client lists the plan formats its core runs. |
 | Show several panes and windows of one reader | CLIENT-122, REPLICA-53 | One core serves every web view of the reader, with one session and one copy of each row. |
 | Open a pane with no connection | CLIENT-119, REPLICA-13 | The render host's files are the application's, and the first screen is drawn from the replica. |
 | Keep every private key out of the web view | IDENT-10, CLIENT-124 | The device's key and its delegation stay in the application's process, which signs every event, and no key, delegation, or token is passed to a page. |
 | Show a widget | CLIENT-127 to CLIENT-131 | The application writes a snapshot of public values to storage it shares with the widget, and the widget opens no session. |
+
+### Weaver features across both stages
+
+| Need | Served by | How |
+| --- | --- | --- |
 | Pair a device | IDENT-10, IDENT-19, IDENT-27 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. Where CFS holds the person's root key, the device signs a request with the code and the identifier it expects, and CFS verifies the signature, checks the identifier before it spends the code, issues the delegation and records it. |
 | Keep a paired device linked | IDENT-28, IDENT-29 | The device signs a request, before or after its delegation expires, and CFS issues and records a new one to the same key until the device is removed or has not renewed within the link's period. Removing the device revokes its key, so every delegation to it ends. |
 | List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20, IDENT-29 | The person reads `delegations` in the home space and revokes the device's key, so every delegation to it ends and the device's next use is refused. |
 | Act as a chosen profile | IDENT-11, IDENT-12 | The client presents the profile's control statement, and a session open as a profile reads nothing of its person's. |
 | Apply a read ceiling to a pane | IDENT-17 | The session states a bound on reads, and the server applies it. |
 | Decode values in Swift | CONN-2, READ-8 | The Swift decoder reads every vector of the published file, and a client in another language adds a decoder that reads the same vectors. |
-| Draw a view's fields natively and follow changes | READ-4, READ-11, READ-14 | CFS describes the instance, subscribes with a projection of the fields the view draws, and passes each change on. |
+| Draw a view's fields natively and follow changes | READ-4, READ-11 to READ-14, CLIENT-123 | During cutover CFS follows a projection of the exported fields. Under D54 the native host follows the projection on the reader's engine session. |
 | Send to a verb and get a definite result | CALL-8, CALL-9, CALL-18 | Every admitted event settles once, its outcome is sent after it is durable, and a repeated sending returns the recorded outcome. |
 | Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address as one component, with the variant beside it. |
 | Keep addresses in receipts, panels, and tiles | ADDR-4, ADDR-7 | A stored address holds identifiers, so it designates the same row after an upgrade, a rename, and a restore. |
@@ -315,8 +349,8 @@ Swift decoder of CONN-2.
 | Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Members are read from `members`, and owners read the cause of each change from `changes` and outstanding invitations from `invitations`. |
 | Receive notices of roster and membership changes | READ-14, SPACE-15 | CFS follows the views that hold them and is sent a `refusal` when its access ends. |
 | Make a named instance and change its source in place | LIFE-69, ADDR-17, LIFE-12, LIFE-67 | The tool instantiates, binds a name, and saves, and a `save` with `check` says whether stored data fits the new plan and why not. |
-| Confirm a reviewed space action in a native control | SPACE-18, SPACE-25 (proposed, pending Q22), IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
-| Confirm a pattern's reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell. |
+| Confirm a reviewed space action in a native control | SPACE-18, SPACE-25, D55, IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
+| Confirm a pattern's reviewed action in a native control | CLIENT-65, CLIENT-73, CLIENT-133 | The application names its UI on activation. The native host attests to what it showed and signs evidence from the confirmed render record. |
 | Copy the root key to a new device by a code or a link | Not served | IDENT-10 gives each device a key of its own and keeps the root key out of storage. |
 | Open an address or identifier of the runtime this engine replaces | Not served | LIFE-27 carries nothing of that runtime, LIFE-31 resolves none of its identifiers, and ADDR-20 refuses the earlier forms. |
 
@@ -394,7 +428,7 @@ is undecided.
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |
 | Tell a deleted space from one the principal may not open | The shell, CFS and Loom | SPACE-23, ADDR-15. A ruling module 21 lists. |
-| Confirm a pattern's reviewed action in a native control | Weaver | CLIENT-65 and CLIENT-73 require the shell. The proposed `native` surface in SPACE-25 covers only the space instance. |
+| Install a presentation with a reviewed control as someone other than the operator | Native presentation hosts | LABEL-103. Verification of publishers is open in [Native presentations](09-client-and-rendering.md#native-presentations-proposal). |
 | Print a rendered view from a row client | The command line | READ-12. |
 | Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |
 | Read the cause of a fault as the pattern's owner | The command line | SERVER-37. The cause is in the operator's log and in the file the inspector reads. |

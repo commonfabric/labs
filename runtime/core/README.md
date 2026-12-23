@@ -15,7 +15,9 @@ python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
 
 The catalog checks definitions, references, and ownership for the compiled row
 specification. It reads test IDs from work packages and the execution plan's
-assignment table. For tests described only in prose,
+assignment table. The
+[native host checks](../../docs/specs/compiled-row-runtime/14-verification.md#native-host-checks)
+supply the native work packages. For tests described only in prose,
 `floors/catalog-assignments.txt` lists the test ID and its work packages.
 
 ## TLS clients

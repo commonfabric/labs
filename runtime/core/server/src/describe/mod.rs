@@ -399,6 +399,40 @@ pub(crate) fn describe_plan(
         }
     }
 
+    // The routing index covers every possible backing column. A description
+    // knows the installation's binding, so it can distinguish two columns
+    // with the same row type and different write requirements.
+    let bindings = std::cell::OnceCell::new();
+    let needs_review = |handler: HandlerId| {
+        if plan.field_actions(handler).next().is_none() {
+            return false;
+        }
+        let inputs = bindings.get_or_init(|| {
+            let mut policy = commonfabric_core_exec::client::BrowserPolicy {
+                instance: request.instance,
+                ..Default::default()
+            };
+            crate::directory::application::bind_inputs(
+                plan,
+                lock,
+                &mut policy,
+                &Default::default(),
+                &mut Vec::new(),
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            )?;
+            Some(policy.inputs)
+        });
+        // A configured singleton can lack a lock. In that case keep the
+        // conservative answer for this writer without hiding other verbs.
+        !matches!(
+            commonfabric_core_exec::cfc::ReviewTarget::resolve(plan, handler, |input| inputs
+                .as_ref()?
+                .get(&input)
+                .cloned()),
+            Ok(None)
+        )
+    };
+
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
@@ -452,7 +486,7 @@ pub(crate) fn describe_plan(
                 || interface.trusted_actions.contains_key(&v.handler)
                 || v.caller_requirements
                     .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
-                || plan.field_actions(v.handler).next().is_some(),
+                || needs_review(v.handler),
             callable: Some(callable),
             effects: effects(&v.effects),
             requirements,
@@ -750,4 +784,65 @@ pub(crate) fn descriptions(description: &mut Described, text: &str) {
             export.description = Some(body.into());
         }
     }
+}
+
+#[test]
+fn a_writable_parameter_uses_the_installed_column_for_review() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let source = r#"
+        import {pattern,handler,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        type State = {saved: TrustedActionWrite<Default<boolean,false>,typeof save,"Save","SaveSurface">};
+        const save = handler<{},State>((_,s)=>{s.saved=true});
+        export default pattern((s:PatternState<State>)=>({save:save(s), saved:s.saved}));
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        edits: Default::default(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = compiled.updated_lock.to_json().unwrap();
+    let needs_review = |plan: &ExecutablePlan, lock: Option<&[u8]>| {
+        let request = Describe {
+            request_id: 1,
+            space: [1; 32],
+            instance: [2; 32],
+        };
+        describe_plan(&request, Role::Owner, PlanHash([3; 32]), plan, lock)
+            .unwrap()
+            .exports
+            .into_iter()
+            .find(|e| e.name == "save")
+            .unwrap()
+            .needs_person
+    };
+    assert!(needs_review(&plan, Some(lock.as_bytes())));
+    // A second relation has the same type and retains its ceiling. The
+    // installed input still names the original, now unprotected column.
+    let (&id, relation) = plan
+        .relations
+        .iter()
+        .find(|(_, r)| r.fields.values().any(|f| f.write_ceiling.is_some()))
+        .unwrap();
+    plan.relations.insert(RelationId(9001), relation.clone());
+    for field in plan.relations.get_mut(&id).unwrap().fields.values_mut() {
+        field.write_ceiling = None;
+    }
+    assert!(needs_review(&plan, None));
+    assert!(!needs_review(&plan, Some(lock.as_bytes())));
+    let writer = plan.interface.verbs.values().next().unwrap().handler;
+    plan.interface.reviewed_writers.insert(writer);
+    assert!(needs_review(&plan, Some(lock.as_bytes())));
 }

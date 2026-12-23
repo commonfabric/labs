@@ -150,7 +150,10 @@ browser's.
 - **CLIENT-122.** One core serves every web view of a reader in the
   application, and the application is one client instance (REPLICA-53). It
   has one session, one memory image, and one queue of pending events for
-  the reader. The core records which render host holds each mounted root
+  the reader. The directory and each space queue use the same browser
+  session ID on that connection (CONN-12), even across an interval with
+  no mounted views. Two connections from the same signer have distinct IDs.
+  The core records which render host holds each mounted root
   and gives the native host the changes of each render host apart. A
   template is registered with each render host that draws it. A profile is
   a reader of its own (IDENT-12), with a core and a replica of its own.
@@ -176,6 +179,19 @@ browser's.
   values, the rendered positions, and `render_seq`. It then signs the
   evidence. A render host's report cannot change what the evidence says
   was shown.
+
+- **CLIENT-133.** The application may draw a reviewed control itself.
+  A custom control supplies the name of the UI it implements when the
+  person acts. The native host checks the name against the binding of
+  the displayed control. It draws the action, target, disclosure, labels,
+  positions and sequence for the evidence from that control's confirmed
+  render record (CLIENT-65 to CLIENT-69). It signs the activation and
+  vouches for what the person saw. The verifier can check the statement
+  against the record, including the target path and snapshot digest.
+  The application is trusted for the pixels it drew. The UI name alone
+  grants no authority. Deployment policy and the protected write still
+  apply (CLIENT-70, LABEL-103). A stored view has no current confirmation
+  (REPLICA-31).
 
 ### Widgets and extensions
 
@@ -224,7 +240,7 @@ that a reader can skip
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
-| `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
+| `first` | Server to client | The full response to a `subscribe` (or a slow-session resync, CONN-18) includes the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
@@ -244,6 +260,15 @@ that a reader can skip
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+A continuing row subscription can offer its retained projection digest
+([READ-12](19-interface-and-reads.md)). After checking the release, the
+server can acknowledge an unchanged projection with a `frame` in place
+of `first`. Its one empty delta identifies the request and subscription
+and states the confirmed positions. The frame supplies the current
+dictionaries. The client rechecks the generation, positions and binding
+and decodes its retained projection as a complete baseline. A journal
+gap requiring notice always uses `first`.
+
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
@@ -347,7 +372,7 @@ states what a committed outcome and a refusal carry:
 | Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
-| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the space failed during the turn. In the last case the event may have committed ([SERVER-65](11-server-host.md#faults)). The response says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
@@ -866,6 +891,159 @@ the server and in the browser.
   or a keyed code that a verifier performs. A token the server issues for a
   client to present later is keyed and is verified where it is used.
 
+### Native presentations (proposal)
+
+A native host can draw target-specific outputs with platform controls.
+This proposal defines how to select and interpret those outputs. Under
+[D54](decisions.md) one core per reader serves the application's surfaces
+from its replica. Each target is a view with parameters and a window.
+
+The prototype uses one authenticated engine session per application reader.
+Named exports, platform presentations and embedded browser mounts can share
+that session. The engine applies mixed deliveries in order and routes each
+change list to the mount that owns it. Only the host chooses an instance,
+signs an event or confirms a reviewed disclosure. A web view can report an
+input on its own current paint. A custom native control states the declared
+UI name it implements. Its host is trusted to show the resolved disclosure
+and report a person's activation. The server checks both declarations and
+the signed render record at commit.
+
+A deployment and an application can opt into retaining eligible output
+windows. Stored windows have no activation authority. After a reconnection
+the server can confirm that a retained full export is unchanged (READ-12).
+A rendered mount, a projection and a surface with parameters start from a
+fresh baseline. Position-based catch-up (REPLICA-16), stored web mounts
+and offline input evaluation remain pending. READ-12 still prevents a row
+client from requesting a browser template.
+
+A gesture on a native web mount is signed for that mount. The host does not
+sign it again for a later mount as CLIENT-17 allows. It asks for the outcome
+of each action that was open when the mount ended. If an action never
+reached the server, it tells the person that the action did not run.
+
+**Selection.** A pattern can supply its own target outputs or announce a
+separate presentation pattern. A host can also install a presentation for an
+unchanged provider. An announcement helps discovery. Installation binds a
+specific provider instance, presenter, their plans and the exported queries
+and verbs the presenter may use. The server checks the edge for the current
+viewer on every evaluation. An announcement grants no access. A missing
+binding, incompatible interface or change of plan requires a new binding.
+
+The host selects a supported output by name and schema. The prototype
+binds the authored keys `[UI.terminal]`, `[UI.swiftUI]`, `[UI.android]`,
+`[UI.widget]` and `[UI.gpu]` to data queries at installation. For example,
+the terminal follows `native_terminal`. It binds the export `webPanel`,
+which the native web panel draws, under its own name. Review evidence uses
+the authored key and the identity of the installed query. Named JSX views
+use the render protocol in LANG-52.
+A presentation that forwards its provider preserves the provider's `[UI]`
+and other exports. Each target has its own vocabulary. A common semantic
+output, such as a card, can be offered separately. An unsupported control
+cannot become an ordinary button by fallback. A scene can occupy one region
+of a view or the entire surface. The host verifies the referenced scene
+assets against the installed package and keeps execution within its own
+graphics policy.
+
+**Delivery and input.** The host tracks one output and its parameters
+per surface. A frame identifies whether it comes from stored state or
+a current delivery. A stored frame in the prototype offers no controls
+or reviewed disclosure. A refused action produces a notice on the
+surface and leaves its view open. Withdrawal clears affected content,
+cached copies and activation handles (CLIENT-21).
+
+In the prototype the server evaluates provider exports as the viewer,
+tracking the reads that invalidate the result. Row membership, order,
+counts, nested values and control availability all contribute to the
+observation. The host applies the initial result and subsequent deltas
+in sequence, including labels (CLIENT-89). An omitted row label leaves
+the earlier label in force only for that row on the same subscription.
+A renderer may skip intermediate complete snapshots only after the host
+has applied their deltas. Loss of the session invalidates its controls.
+Reopening requires fresh authorization.
+
+The renderer maps identity, names, roles, values and enabled state to
+platform accessibility services. It preserves focus by item identity when
+rows move. Keyboard, touch and assistive activation use the same current
+binding. Local drafts and selection confer no write authority. Navigation
+selects a new authorized view. New wire behavior requires feature
+negotiation under CONN-5 through CONN-7.
+
+**Widgets.** The snapshot rules in CLIENT-127 through CLIENT-131 apply.
+The application writes a timestamped snapshot of a separate
+read-only output. Every value, including existence, order and nested
+fields, must have empty confidentiality and come from a space where
+`everyone` can read. Missing evidence prevents export. The host removes
+a withdrawn snapshot. The operating system may retain a copy. A widget
+holds no session, key, verb binding or receipt. Opening an item asks the
+app to authorize a fresh read.
+
+**Reviewed actions and the release boundary.** The provider declares the
+protected write in pattern code (LANG-121). A presentation binds a control
+directly to that exported verb. Each template independently declares
+`data-ui-pattern`, `data-ui-action` and `data-ui-event-integrity` and
+supplies target-specific disclosure text. The prototype supports one form of
+reviewed native control: a verb without arguments, with a disclosure of one
+public number and one boolean guard, both from one space-scoped row. It
+refuses any other form. The native profile supports one integrity name and
+compares all three names with the provider's write contract before releasing
+a reviewed binding (§8.15.9). The terminal, SwiftUI and Android applications
+draw every reviewed control with a built-in control, which works for any
+presentation the operator installs. On activation they return the UI name
+from the binding they were given, so the check of CLIENT-133 cannot detect
+a wrong control in these applications. For example, the light's terminal
+button and phone button can use different wording while both show the
+provider's current level. A host
+reserves the review surface and signs only a fresh activation of the
+displayed control. Admission binds the presenter and provider plans,
+instance edge, output, target template, provider handler and row, current
+labeled disclosure, session, delivery and one-use event. It recomputes
+the binding under the caller. A digest identifies the template bytes.
+It says nothing about who vouched for them.
+
+A host may mark a binding as verified only after the server checks that
+the presentation returns its resolved disclosure unchanged and the host
+matches that delivery to the installed provider, protected verb, view and
+target template. Pattern code cannot supply the mark. It conveys neither
+publisher endorsement nor permission to commit the write.
+
+A presentation wraps the pattern that provides its verbs, so its template
+is outside the handler's plan. LABEL-103 admits a reviewed control in such
+a template when the deployment's operator installed the presentation for
+that provider. The installation names both instances, both plan versions
+and the verbs the presentation may use. The server compares the declared
+names with the provider's contract, and it cannot judge the wording. The
+operator accepts the wording by installing the presentation.
+[D55](decisions.md) separately trusts the host to show the template and
+report the activation truthfully.
+
+The server refuses such a confirmation when independent endorsement is on
+(CLIENT-70) or the provider's plan has explicit review rules. Endorsing
+the provider's plan does not admit a separate presentation. The signed
+receipt names the exported verb. Its one-use claim cannot stand in for a
+template handler with the same number.
+
+Verification of publishers is to take the place of the operator's
+acceptance. It would check a publisher's signed statement covering the
+target template and its exact provider binding, with a verifier that can
+accept new signed library entries without a client rebuild. Who may sign,
+how a statement expires or is revoked, and how the host isolates the
+control need rulings. Only the operator may install a presentation with a
+reviewed control until that verification exists. SPACE-25 applies only to
+the space instance.
+
+**Verification for the proposal.** Extend the following scenarios when the
+profile is adopted.
+
+- For T-READ-6, follow two targets, update the provider, revoke access while
+  one renderer is slow, then reconnect. Neither host can reuse an old control.
+- For T-CLIENT-23 and T-CLIENT-35, restrict fields and row membership
+  separately. Check the resulting labels, including a delta that omits a
+  label. Neither restricted result reaches the widget cache.
+- For T-CLIENT-24, change the declared wording and reinstall without rebuilding
+  the hosts. Refuse the old gesture and substitutions of the presenter,
+  provider, disclosure, delivery or signing session. A fresh valid gesture
+  commits once. A plain verb call cannot substitute for it.
+
 ### Trusted actions
 
 Every client interaction is cryptographically attributable to the session's
@@ -968,7 +1146,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-80.** The server verifies that the signed handles for the
   instance and the owning row belong to the identifiers delivered to this
   session (CLIENT-18) and equal the event's target, and takes the instance
-  and the owning row from those verified signed fields alone. Two items of
+  and the owning row from those verified signed fields alone. Where the
+  person acted on an installed presentation
+  ([Native presentations](#native-presentations-proposal)), the signed
+  instance is the presenter, and the signed owning row is the provider's
+  instance, which equals the event's target. The server also checks that the
+  presenter is installed for that provider and that verb. Two items of
   a list that show the same values share a plan, a template, and an action
   node, and evidence of a gesture on one does not authorize the action on
   the other.
@@ -1046,7 +1229,7 @@ collaboration were compared against the real-time targets:
   If any disclosed value or required label changed, the action is refused
   and the current disclosed values are returned.
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
-  the shell draws outside any pattern's box. A guest frame cannot appear
+  the shell or native host draws outside any pattern's box. A guest frame cannot appear
   inside it.
 
 ### Signed interactions and burst overlays
@@ -2140,9 +2323,9 @@ Three items remain open in that table.
   also serves one core for the tabs of a browser
   ([Client replica](30-client-replica.md#open-questions)).
 - **A reviewed surface apart from pattern content.** CLIENT-126 draws the
-  surface in the web view that draws the pattern. A web view of its own
-  for it, or a control the application draws itself, would take the page
-  out of what the evidence depends on. The second is decision Q22.
+  surface in the web view that draws the pattern. CLIENT-133 allows the
+  host to draw it directly. Whether a web renderer should instead use a
+  separate web view for the surface remains open.
 - **A widget that acts.** CLIENT-130 lets a widget open the application
   and nothing else. Some platforms let a widget run an action in the
   application's process without showing it. Whether that action may send

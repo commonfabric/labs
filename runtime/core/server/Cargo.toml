@@ -52,7 +52,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 webpki-roots = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-commonfabric-core-client = { path = "../client" }
+commonfabric-core-client = { path = "../client", features = ["engine","replica"] }
 commonfabric-core-store = { path = "../store", features = ["test-support"] }
 harness-kit = { path = "../harness/kit" }
 harness-records = { path = "../harness/records" }

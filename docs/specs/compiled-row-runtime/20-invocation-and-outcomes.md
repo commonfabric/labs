@@ -97,8 +97,14 @@ a restart and through a restore that the restore journal covers
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
   when to send again (SERVER-23, SERVER-24). `rejected` carries one reason
   of the table in CALL-14 and says that this message will be rejected
-  again unless something it names changes. After either, the client event
-  identifier is unused, and a query for it (CALL-18) finds no record.
+  again unless something it names changes. After `rejected`, and after a
+  `busy` that a full queue or a bound caused, the client event identifier is
+  unused, and a query for it (CALL-18) finds no record. A space that fails
+  during a turn also answers `busy`, and the event may have committed
+  ([SERVER-65](11-server-host.md#faults)). The response does not tell the
+  two apart. After any `busy`, a client treats the event as one that may
+  have run: it keeps the identifier and the arguments, and it either sends
+  the same message again or queries the outcome.
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
@@ -491,7 +497,7 @@ identifier and the step, and it keeps no journal.
 | A sender tells from an outcome whether a row it may not read exists | CALL-15, CALL-16, LABEL-33 | T-CALL-4 | E-033 |
 | A confidential result makes the whole outcome unreadable, so a caller cannot learn that its own public action committed | CALL-15, CALL-17 | T-CALL-5 | E-033 |
 | An outcome delivered later is filtered by the access the sender had when the event ran | CALL-21 | T-CALL-6 | E-034 |
-| A `busy` or a rejected message leaves a record, and a later sending is treated as a redelivery of something that never ran | CALL-6, CALL-7 | T-CALL-8 | E-032 |
+| A rejected message, or one answered `busy` because a queue is full, leaves a record, and a later sending is treated as a redelivery of something that never ran | CALL-6, CALL-7 | T-CALL-8 | E-032 |
 | An outcome reports that an effect completed when only its request was committed | CALL-24, CALL-25 | T-CALL-10 | E-035 |
 | A client that disconnects is taken to have canceled, and a half-finished action is rolled back | CALL-26 | T-CALL-10 | E-035 |
 | A string argument that has the form of an address is followed as a reference | CALL-4, DATA-60 | T-CALL-12 | E-021 |
