@@ -424,9 +424,7 @@ impl Read<'_> {
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
-        // A viewer's derived response must never enter a reusable projection.
-        let mut joined = demand.join_responses.then(|| projection.world.clone());
-        let world = joined.as_mut().unwrap_or(&mut projection.world);
+        let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
@@ -459,32 +457,22 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
-            let mut missing = Vec::new();
-            if demand.join_responses {
-                // ProviderExpiry bounds reuse in the directory provider cache.
-                // After a Budget error the next publication or window read
-                // checks the current interval, even with unchanged rows.
+            let requests = demand.join_responses.then(|| {
+                // The request keys depend on the time, and a rate limit ends
+                // with its interval, so unchanged rows can read differently.
                 demand.cache.park();
-                let (_, requests) = crate::directory::application::Responses {
-                    identity: self.identity,
-                    effects: &self.host.effects,
-                    can_write: &|installer| {
-                        role(installer, &self.roots.roles).is_some_and(Role::can_write)
-                    },
-                }
-                .join_responses(
+                std::rc::Rc::new(crate::directory::application::Requests::new(
                     verified,
                     self.policy,
                     self.labels,
                     &session,
-                    world,
-                    dictionary,
-                )
-                .ok_or("Cannot resolve demand response")?;
-                if !historical {
-                    missing = requests;
-                }
-            }
+                    &self.host.effects,
+                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                ))
+            });
+            world.requests = requests
+                .clone()
+                .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
@@ -612,9 +600,7 @@ impl Read<'_> {
                 let mut page_error = None;
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
-                    if !missing.is_empty() {
-                        visited.insert(id);
-                    }
+                    visited.insert(id);
                     step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
@@ -987,11 +973,14 @@ impl Read<'_> {
                 }
             }
             if !historical {
+                let mut missing = requests.map_or_else(Vec::new, |host| host.take_missing());
                 window::retain_requests(plan, visited.iter().copied(), &mut missing);
                 demand.missing_requests = missing;
             }
             Ok((result, applied, mounts))
         })();
+        // This viewer's requests must not enter a reusable projection.
+        world.requests = None;
         world.rows.extend(saved);
         result
     }

@@ -5,6 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
     client::views,
+    demand::Consumer,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
@@ -844,8 +845,24 @@ impl Runner<'_> {
         self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
-        let delivered = self.delivered(index, view, params, &snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.delivered(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.delivered(index, view, params.clone(), &snap)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.delivered(index, view, params, &snap)?;
+        }
         Ok((delivered, snap))
     }
 
@@ -856,11 +873,15 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Evaluates `view` for `actor` as its state stands, without the rules and
-    /// requests that a read of the view causes.
+    /// Evaluates `view` for `actor` as its state stands, without the rules
+    /// that a read of the view causes. It sends no request.
     pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
         self.check_readable(actor)?;
-        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        if let Some(host) = self.requests(index, Default::default())? {
+            snap.world.requests = Some(host);
+        }
         self.delivered(index, view, None, &snap).map(|_| ())
     }
 
@@ -2356,8 +2377,12 @@ fn both_engines_stage_the_first_rows_of_a_new_instance() {
     }
 }
 
+#[cfg(test)]
 fn stage_first_rows(body: &str, created: usize) {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_reference::plan_exec as reference;
+    use commonfabric_core_verify::BootstrapLibraryOp;
 
     macro_rules! shape {
         ($name:ident, $module:path) => {
@@ -2508,6 +2533,7 @@ export const add = test("create a card", t => {
     )
     .trace_handler(handler, events, 1, labels, FUEL)
     .unwrap();
+    let length = LibraryOpId(BootstrapLibraryOp::ArrayLength as u32);
     let expected = reference::interpret_handler(
         decl.plan.executable(),
         handler,
@@ -2518,7 +2544,11 @@ export const add = test("create a card", t => {
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
-            library: &Map::new(),
+            library: &[(
+                length,
+                reference::LibraryOp::Collection(Family::Array, "length"),
+            )]
+            .into(),
             identity: &snap.identity,
             ingress: 1,
         },
@@ -2569,7 +2599,7 @@ export const add = test("create a card", t => {
             panic!("expected an instance handle");
         };
         assert_eq!(id, other);
-        ids.insert(*id);
+        ids.insert(id);
     }
     assert_eq!(ids.len(), created, "{body}");
     assert_eq!(actual.fuel_used, expected.fuel_used);
