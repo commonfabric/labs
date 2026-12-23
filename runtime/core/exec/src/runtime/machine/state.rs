@@ -1498,7 +1498,6 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
-                Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
                     return Err(Failure::invalid_value());
                 }

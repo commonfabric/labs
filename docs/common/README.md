@@ -12,6 +12,9 @@ change them. A client subscribes to a projection for its viewer.
   controls, refusals and reproducible failures.
 - [Using cf](../development/cf.md) covers serving, checking, saving and
   inspecting a deployment.
+- [Updating patterns and updating the runtime](concepts/updating-patterns-and-the-runtime.md)
+  says how installed patterns get new source, how they get a new runtime, and
+  when a publisher is asked to change something.
 - [Pattern layout](../../patterns/README.md) covers entries, categories and
   native verification.
 

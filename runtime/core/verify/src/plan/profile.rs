@@ -66,12 +66,7 @@ impl Signature<'_, '_> {
             | (Shape::Int, TypeDef::Int)
             | (Shape::Number, TypeDef::Number)
             | (Shape::String, TypeDef::String)
-            | (
-                Shape::Null,
-                TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                },
-            ) => true,
+            | (Shape::Null, TypeDef::Null) => true,
             (Shape::Variable, _) => bind(&mut self.element, id) && self.schema.library_data(id)?,
             (Shape::NonArrayVariable, ty) => {
                 !matches!(ty, TypeDef::Array { .. })
