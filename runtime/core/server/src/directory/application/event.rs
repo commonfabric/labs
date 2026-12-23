@@ -1838,6 +1838,29 @@ impl Live {
             })
     }
 
+    /// The least role that may send an event from a page. A handler that the
+    /// pattern exports admits whoever its verb admits, if that person can read
+    /// the page. Any other handler needs a writer, whatever its type declares,
+    /// because no verb offers it.
+    pub(in crate::directory) fn page_role(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+        plan: &ExecutablePlan,
+    ) -> Role {
+        let handler = HandlerId(message.handler);
+        let exported = plan
+            .handlers
+            .get(&handler)
+            .filter(|_| message.owning_row.is_none())
+            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
+            .filter(|&(target, _)| target == handler);
+        match exported {
+            Some((_, role)) => role.max(Role::Reader),
+            None => verb_role(plan, handler).max(Role::Writer),
+        }
+    }
+
     /// Checks a bound action without interpreting a colliding verb number.
     fn authorize_mount(
         &self,
@@ -1863,7 +1886,7 @@ impl Live {
         let required = if branch.is_some() {
             Role::Owner
         } else {
-            verb_role(&installed.plan, handler).max(Role::Writer)
+            self.page_role(peer, message, &installed.plan)
         };
         Some((instance, installed, handler, required))
     }

@@ -3194,6 +3194,67 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     server.stop().await;
 }
 
+// SHARE-22. A page admits a reader to a declared verb, but not a session that
+// acts for that reader.
+#[tokio::test]
+async fn a_page_of_a_session_that_acts_for_a_reader_sends_no_verb() {
+    let source = r#"
+import {type AdmitsSender,handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={votes:Default<{text:string}[],[]>};
+const vote=handler<AdmitsSender<void>,State>((_,s)=>{s.votes.push({text:"Voted"});});
+export const Page=pattern((s:PatternState<State>)=>{
+    const press=vote(s);
+    return {vote:press,count:s.votes.length,[UI]:<button onClick={press}>Vote</button>};
+});
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let plan = describe_app(&mut owner, app).await.plan_hash;
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(2),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55_000),
+    );
+    let chain = vec![link.unwrap().encode().unwrap()];
+    let kind = ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+        formats: vec![1],
+        profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
+    let base = vec!["base".into()];
+    let (agent, control, _) =
+        open_enrolled(server.addr, 3, kind, chain, None, vec![], base, None).await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut outcomes = vec![];
+    for (n, socket) in [(11, agent), (12, reader)] {
+        let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+        let (mut page, _) = socket::subscription(socket, space, instance, false, view).await;
+        let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        press.plan = Some(plan.0);
+        press.handler = lock.handlers.active["entry#vote"];
+        outcomes.push(invoke(&mut page, press).await.outcomes.remove(0).kind);
+    }
+    assert!(
+        matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(outcomes[1], Outcome::Committed { .. }),
+        "{outcomes:?}"
+    );
+    let count = lock.views.active["entry#Page.count"];
+    let count = rows(&mut owner, app, count, None).await;
+    assert_value(&count, Value::number(1.));
+    server.stop().await;
+}
+
 // T-CALL-1. The button of a page calls the instance that the page was created
 // with, and that instance keeps the rows that its verb creates.
 #[tokio::test]

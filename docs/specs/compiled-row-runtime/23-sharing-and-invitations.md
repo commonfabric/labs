@@ -353,7 +353,11 @@ mail.
   ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
-  changes who may call a verb.
+  changes who may call a verb. A person who can read a page can send the verb
+  from the page if the page binds the handler application that the pattern
+  exports. A handler that is bound in a page and not exported needs a `writer`
+  when its event reaches the server, whatever its event type declares, and a
+  `sender` still sees no page.
 
   ```text
   const leaveNote = handler<

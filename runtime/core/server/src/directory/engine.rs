@@ -14,7 +14,7 @@ use crate::{
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
-use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
+use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
     EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
     VerbId,
@@ -1005,7 +1005,11 @@ pub(super) fn invocation(
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
+    // The queue commits only the events of writers.
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
+        && live.page_role(peer, event, &installed.plan) < Role::Writer;
     (directory_only
+        || admits_reader
         || directory_mounted
         || references
         || event.evidence.is_some()
