@@ -217,8 +217,8 @@ impl Bound {
                 | RefKind::Writable { row_type, .. } => row_type,
                 _ => continue,
             };
-            let relations = schema.relations_for(row);
-            schema.charge(relations.len().saturating_mul(1 + fields.len()))?;
+            let relations = schema.relations_for(row)?;
+            schema.charge(relations.len().saturating_mul(fields.len()))?;
             for &id in relations {
                 let relation = schema.relation(id)?;
                 self.membership(relation);
