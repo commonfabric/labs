@@ -9,12 +9,12 @@ import type { Page } from "playwright-core";
 
 import {
   chrome,
-  playwrightInstalled,
   run,
   serve,
   unitOnly,
   webkit,
 } from "../../integration/browser.ts";
+import { playwrightInstalled } from "../../integration/playwright.ts";
 import type { BrowserGuest } from "./browser-guest.ts";
 import type * as Guest from "./mod.ts";
 
