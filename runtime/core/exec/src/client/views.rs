@@ -444,7 +444,8 @@ impl LinkAudience {
         if self.everyone_reads {
             return true;
         }
-        let (_, mut seen) = plan.queries[&plan.views[&view].query].dependencies(plan);
+        let query = &plan.queries[&plan.views[&view].query];
+        let mut seen = query.dependencies(plan).functions;
         let mut pending: Vec<_> = seen.iter().copied().collect();
         while let Some(id) = pending.pop() {
             let function = &plan.functions[id.0 as usize];

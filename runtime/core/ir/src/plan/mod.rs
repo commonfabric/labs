@@ -412,22 +412,12 @@ impl RelationDef {
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
     pub fn session_local(&self, policies: &PlanTable<PolicyId, PolicyDef>) -> bool {
-        let local_floor = |id: Option<PolicyId>| {
-            id.is_none_or(|id| {
-                policies.get(&id).is_some_and(|def| {
-                    def.integrity == IntegrityExpr::None
-                        && def.authorship.is_none()
-                        && def.represented_principal.is_none()
-                        && def.authorized_writers.is_none()
-                        && def.confidentiality.clauses.iter().all(|clause| {
-                            clause
-                                .alternatives
-                                .iter()
-                                .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
-                        })
-                })
-            })
-        };
+        self.session_local_with(|id| policies.get(&id).is_some_and(PolicyDef::session_local))
+    }
+
+    /// Applies `session_local` with the caller's answer for each policy.
+    pub fn session_local_with(&self, local: impl Fn(PolicyId) -> bool) -> bool {
+        let local_floor = |id: Option<PolicyId>| id.is_none_or(&local);
         self.presence()
             || self.scope == Scope::PerSession
                 && self.policies.write_ceiling.is_none()
