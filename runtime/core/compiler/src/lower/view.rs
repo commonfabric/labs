@@ -2075,10 +2075,8 @@ impl<'a> Lower<'a, '_> {
             self.statement(&mut f, st)?
         }
         let mut captures = false;
-        if f.block.instructions.is_empty() {
-            for e in outputs.values() {
-                captures = captures || self.output_captures(&f, e)?;
-            }
+        for e in outputs.values() {
+            captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
         }
         if captures
             || !self.lists.is_empty()
@@ -2293,12 +2291,13 @@ impl<'a> Lower<'a, '_> {
                     .any(|(module, start)| {
                         module == file && (e.span().start..e.span().end).contains(start)
                     })
-                && base.block.instructions.is_empty()
+                // The query leaves out the work of the pattern body.
+                && ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
             {
-                if declared
+                let labeled = declared
                     .get(&name)
-                    .is_some_and(|d| !d.attributes.is_empty())
-                {
+                    .is_some_and(|d| !d.attributes.is_empty());
+                if labeled && base.block.instructions.is_empty() {
                     return Err(self.graph.error(
                         file,
                         e.span(),
@@ -2306,7 +2305,7 @@ impl<'a> Lower<'a, '_> {
                         "unsupported collection output policy",
                     ));
                 }
-                if self.collection_output(&f, e, &name, view, id)? {
+                if !labeled && self.collection_output(&f, e, &name, view, id)? {
                     continue;
                 }
             }

@@ -64,10 +64,10 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Reports whether a callback in a chain of collection stages reads a
-    /// binding of the enclosing frame. A constant scalar is copied into the
-    /// callback and needs no frame.
-    pub(super) fn output_captures(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<bool> {
+    /// Reports what a chain of collection stages reads from the enclosing
+    /// frame. A constant scalar is copied into a callback and needs no frame.
+    pub(super) fn output_captures(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<Captures> {
+        let mut captures = Captures::Nothing;
         let mut e = e.get_inner_expression();
         if let Expression::StaticMemberExpression(m) = e
             && m.property.name == "length"
@@ -75,32 +75,47 @@ impl<'a> Lower<'a, '_> {
             e = m.object.get_inner_expression();
         }
         while let Expression::CallExpression(c) = e {
-            if !matches!(self.graph.operation(&f.file, c)?, Ty::Method(..)) {
+            let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
                 break;
-            }
-            if let Ok((module, body)) = self.graph.resolved_callback(&f.file, c) {
-                let symbols = self.graph.callback_symbols(&module, body.body.span)?;
-                if symbols.iter().any(|key| {
-                    f.env.contains_key(key)
-                        && !self.graph.initializer(key).is_some_and(|init| {
-                            matches!(
-                                init,
-                                Expression::NumericLiteral(_)
-                                    | Expression::BigIntLiteral(_)
-                                    | Expression::BooleanLiteral(_)
-                                    | Expression::StringLiteral(_)
-                            )
-                        })
-                }) {
-                    return Ok(true);
+            };
+            if method == "slice" {
+                // The query takes an input as a bound without a callback.
+                for argument in &c.arguments {
+                    let bound = self.frame_captures(f, &f.file, argument.span())?;
+                    if bound == Captures::Computed {
+                        captures = bound;
+                    }
                 }
+            } else if let Ok((module, body)) = self.graph.resolved_callback(&f.file, c) {
+                captures = captures.max(self.frame_captures(f, &module, body.body.span)?);
             }
             let Some(m) = c.callee.as_member_expression() else {
                 break;
             };
             e = m.object().get_inner_expression();
         }
-        Ok(false)
+        Ok(captures)
+    }
+
+    fn frame_captures(&mut self, f: &Frame, file: &str, span: Span) -> Result<Captures> {
+        let symbols = self.graph.callback_symbols(file, span)?;
+        Ok(symbols
+            .iter()
+            .filter(|key| {
+                !self.graph.initializer(key).is_some_and(|init| {
+                    matches!(
+                        init,
+                        Expression::NumericLiteral(_)
+                            | Expression::BigIntLiteral(_)
+                            | Expression::BooleanLiteral(_)
+                            | Expression::StringLiteral(_)
+                    )
+                })
+            })
+            .filter_map(|key| f.env.get(key))
+            .map(|binding| f.captures(binding))
+            .max()
+            .unwrap_or(Captures::Nothing))
     }
 
     pub(super) fn collection_output(
@@ -170,28 +185,35 @@ impl<'a> Lower<'a, '_> {
         if self.plan.inputs[&slot.input].wish.is_some() {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
+        // A stage holds one expression over its row, or over two for an order.
+        // The function evaluator accepts every other callback.
         for (kind, c) in &stages {
-            if matches!(*kind, "map" | "filter" | "every" | "some")
-                && self
-                    .graph
-                    .resolved_callback(&frame.file, c)
-                    .is_ok_and(|(_, b)| b.params.items.len() > 1)
-            {
-                if reduction {
-                    return Ok(false);
-                }
-                return Err(self.graph.error(
-                    &frame.file,
-                    c.span,
-                    "PLAN-61",
-                    "a keyed query has no index. Use Array.from(rows) before the indexed map or filter",
-                ));
+            let rows = match *kind {
+                "slice" | "reverse" => continue,
+                "sort" => 2,
+                _ => 1,
+            };
+            let expression = self
+                .graph
+                .resolved_callback(&frame.file, c)
+                .is_ok_and(|(_, body)| {
+                    body.params.items.len() == rows
+                        && body.body.statements.len() == 1
+                        && body.returned().is_some()
+                        && body
+                            .params
+                            .items
+                            .iter()
+                            .all(|p| p.initializer.is_none() && !p.optional)
+                });
+            if !expression {
+                return Ok(false);
             }
         }
         // Each stage below sees only its row. The function evaluator gives a
         // callback the bindings of the pattern body.
         let relation = slot.relation;
-        if self.output_captures(frame, expression)? {
+        if self.output_captures(frame, expression)? != Captures::Nothing {
             return Ok(false);
         }
         let mut frame = frame.clone_with_budget(self.graph.budget)?;
@@ -310,20 +332,7 @@ impl<'a> Lower<'a, '_> {
             }
             let (module, body) = self.graph.resolved_callback(&file, c)?;
             let mut stage = Frame::empty(&module, id_for_stage, true);
-            if body.params.items.len() != if kind == "sort" { 2 } else { 1 }
-                || body.body.statements.len() != 1
-            {
-                return Err(self.graph.error(
-                    &file,
-                    c.span,
-                    "PLAN-61",
-                    "use a row expression with one parameter, or two for a comparator",
-                ));
-            }
             for p in &body.params.items {
-                if p.initializer.is_some() || p.optional {
-                    return Err(stage.fail("use a fixed row parameter"));
-                }
                 let row = stage.param(row_type);
                 stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
             }

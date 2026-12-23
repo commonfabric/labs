@@ -75,6 +75,16 @@ impl Binding {
     }
 }
 
+/// What an expression reads from the frame around it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Captures {
+    Nothing,
+    /// The parameters of the frame. A query can take them as its own.
+    Inputs,
+    /// The result of an instruction in the frame.
+    Computed,
+}
+
 #[derive(Clone)]
 pub(super) struct Frame {
     pub file: String,
@@ -161,6 +171,21 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
+        }
+    }
+
+    pub(super) fn captures(&self, binding: &Binding) -> Captures {
+        let parameters = self.block.parameters.len() as u32;
+        match binding {
+            Binding::Local(value) if value.id.0 >= parameters => Captures::Computed,
+            Binding::Mutable(..) => Captures::Computed,
+            Binding::Dialog(fields) => fields
+                .values()
+                .map(|field| self.captures(field))
+                .max()
+                .unwrap_or(Captures::Nothing)
+                .max(Captures::Inputs),
+            _ => Captures::Inputs,
         }
     }
 

@@ -9,6 +9,9 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
+#[path = "lowering/lists.rs"]
+mod lists;
+
 const COUNTER: &str = r#"
 import {handler,pattern,type PatternState,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
 interface State { count:PerSpace<Default<number,0>>; step:PerUser<Default<number,1>>; seen:PerSession<Default<boolean,false>> }
