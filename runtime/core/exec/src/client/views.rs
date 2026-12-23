@@ -1897,7 +1897,7 @@ pub(super) fn overlay(
         let shared =
             QueryArgument::shared_function(arguments).map(|id| &plan.functions[id.0 as usize].body);
         let mut drafts = Drafts {
-            constants: &plan.constants,
+            plan,
             copies: PlanMap::new(),
             shared: PlanMap::new(),
         };
@@ -1937,7 +1937,7 @@ pub(super) fn overlay(
 
 /// The session inputs a projection copies, by the parameter that holds each.
 struct Drafts<'a> {
-    constants: &'a [Constant],
+    plan: &'a ExecutablePlan,
     copies: PlanMap<ValueId, Datum>,
     /// Where another function made each value that the rows share. Its
     /// parameters are the leading parameters of the row's function.
@@ -1951,9 +1951,7 @@ fn replace(
     datum: &mut Datum,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    let Drafts {
-        constants, copies, ..
-    } = drafts;
+    let Drafts { plan, copies, .. } = drafts;
     if let Some(copy) = guarded_copy(body, slot)
         && copies.contains_key(&copy)
     {
@@ -1974,7 +1972,7 @@ fn replace(
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }
-    let Some((_, operation)) = producer(body, slot) else {
+    let Some((at, operation)) = producer(body, slot) else {
         return match drafts.shared.get(&slot) {
             Some(&(body, slot)) => replace(drafts, body, slot, datum, labels),
             None => Ok(()),
@@ -1985,9 +1983,9 @@ fn replace(
             // A conditional region can capture an array of records in a
             // button argument. Only the nonempty arm can have supplied
             // these items. Leave the guard and all computed values intact.
-            if let Some((arm, slot)) = captured_array(constants, body, *record, *field) {
+            if let Some((arm, slot)) = captured_array(&plan.constants, body, *record, *field) {
                 let local = Drafts {
-                    constants,
+                    plan,
                     copies: arm
                         .arguments
                         .iter()
@@ -2000,9 +1998,22 @@ fn replace(
             }
         }
         (Operation::RecordNew { fields }, Value::Record(record)) => {
+            let ty = body.instructions[at].result;
+            let types = match ty.and_then(|ty| plan.types.get(ty.0 as usize)) {
+                Some(TypeDef::Record { fields }) => Some(fields),
+                _ => None,
+            };
             for entry in fields {
-                if let Some(child) = record.get_mut(&entry.field) {
-                    replace(drafts, body, entry.value, child, labels)?;
+                let Some(child) = record.get_mut(&entry.field) else {
+                    continue;
+                };
+                replace(drafts, body, entry.value, child, labels)?;
+                // An optional input holds its value as `Some`, and an optional
+                // field of a record holds the value itself.
+                if let Some(ty) = types.and_then(|types| types.get(&entry.field))
+                    && let Some(value) = crate::eval::types::present(plan, ty, child, labels)?
+                {
+                    *child = value;
                 }
             }
         }
@@ -2141,13 +2152,78 @@ mod tests {
             let fields = [(0, text(draft)), (1, list), (2, text("row"))];
             Datum::new(Value::Record(fields.into_iter().collect()), public.clone())
         };
+        let plan = crate::browser_fixture::fixture();
         let drafts = Drafts {
-            constants: &[],
+            plan: &plan,
             copies: PlanMap::from([(ValueId(0), text("new"))]),
             shared: PlanMap::from([(ValueId(1), (&once, ValueId(1)))]),
         };
         let mut datum = output("old");
         replace(&drafts, &row, ValueId(3), &mut datum, &mut labels).unwrap();
+        assert_eq!(datum, output("new"));
+    }
+
+    // A session input that is optional holds its value as `Some`.
+    #[test]
+    fn a_draft_in_an_optional_field_of_a_record_is_the_value_itself() {
+        let mut plan = crate::browser_fixture::fixture();
+        let mut add = |ty| {
+            plan.types.push(ty);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let text = add(TypeDef::Text);
+        let field = |ty, optional| FieldType {
+            ty,
+            optional,
+            requires_integrity: None,
+        };
+        let card = add(TypeDef::Record {
+            fields: [(0, field(text, true))].into(),
+        });
+        let row = add(TypeDef::Row {
+            fields: [
+                (FieldId(0), field(card, false)),
+                (FieldId(1), field(text, true)),
+            ]
+            .into(),
+        });
+        let record = |ty, values: &[u32]| Instruction {
+            result: Some(ty),
+            operation: Operation::RecordNew {
+                fields: (0..)
+                    .zip(values)
+                    .map(|(field, &value)| RecordEntry {
+                        field,
+                        value: ValueId(value),
+                    })
+                    .collect(),
+            },
+        };
+        let body = Block {
+            parameters: vec![text],
+            result: None,
+            instructions: vec![record(card, &[0]), record(row, &[1, 0])],
+            exit: Exit::Return {
+                value: Some(ValueId(2)),
+            },
+        };
+
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let datum = |value| Datum::new(value, public.clone());
+        let content = |draft: &str| datum(Value::Text(draft.into()));
+        let some = |draft: &str| datum(Value::Some(content(draft)));
+        let output = |draft: &str| {
+            let card = datum(Value::Record([(0, content(draft))].into()));
+            datum(Value::Record([(0, card), (1, some(draft))].into()))
+        };
+        let drafts = Drafts {
+            plan: &plan,
+            copies: PlanMap::from([(ValueId(0), some("new"))]),
+            shared: PlanMap::new(),
+        };
+        let mut datum = output("old");
+        replace(&drafts, &body, ValueId(2), &mut datum, &mut labels).unwrap();
         assert_eq!(datum, output("new"));
     }
 

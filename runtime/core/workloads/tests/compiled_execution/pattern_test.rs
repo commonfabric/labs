@@ -926,6 +926,38 @@ export const testRead=test("private read",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn once_sends_an_event_with_optional_fields() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState} from "@commonfabric/pattern-language";
+type State={title:string;got:string};
+const take=handler<{note?:string;from:{tag?:string}},State>(({note,from},s)=>{
+ s.got=`${note??"none"} ${from.tag??"none"}`;
+});
+const edit=handler<{title:string},State>(({title},s)=>{s.title=title;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const note=s.title===""?undefined:s.title;
+ const sent=once(send,{note,from:{tag:note}},s.title);
+ return {send,edit:edit(s),got:s.got,pending:sent.pending};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({title:"",got:""});
+ return [
+  a.sees(p.got,"none none"),
+  a.sends(p.edit,{title:"b"}),
+  a.sees(p.got,"b b"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // `cf test` predicts an event in the browser's executor before the server runs
 // it, so each view here also reads the record that a prediction wrote.
 #[test]

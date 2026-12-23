@@ -45,6 +45,35 @@ pub(crate) fn present(
         .transpose()
 }
 
+/// Gives an optional field of an event the value itself. A row that a query
+/// or a call computed can still hold it as `Some`.
+pub(super) fn event(
+    plan: &ExecutablePlan,
+    row: TypeId,
+    event: &mut Datum,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let (Some(TypeDef::Row { fields }), Value::Record(values)) =
+        (plan.types.get(row.0 as usize), &*event.value)
+    else {
+        return Ok(());
+    };
+    let mut changed = Vec::new();
+    for (id, field) in fields {
+        if let Some(value) = values.get(&id.0)
+            && let Some(value) = present(plan, field, value, labels)?
+        {
+            changed.push((id.0, value));
+        }
+    }
+    if !changed.is_empty() {
+        let mut values = values.clone();
+        values.extend(changed);
+        *event = Datum::new(Value::Record(values), event.label.clone());
+    }
+    Ok(())
+}
+
 /// With `isolated`, a failure passes in place of a value of any type. Only the
 /// read of a view may set it, since each use of the value then fails too.
 pub(super) fn check_bound(

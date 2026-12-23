@@ -953,7 +953,6 @@ impl Frame {
             &provider.plan,
             export.argument_row_type,
             event,
-            labels,
         )
         .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (

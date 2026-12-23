@@ -132,6 +132,85 @@ export const Work = pattern((s: PatternState<State>) => {{
     }
 }
 
+// The event of `once` is a row that the view computes. It holds an optional
+// field that has a value as `Some`, and the handler takes the value itself.
+#[test]
+fn a_handler_takes_a_computed_event_with_an_optional_field() {
+    let mut tasks = Tasks::new(
+        r#"
+import {handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface State { tasks: {text: string; done?: string}[]; last: string }
+const store = handler<{text: string; done?: string}, State>(({text, done}, s) => {
+  s.last = done ?? text;
+});
+export const Work = pattern((s: PatternState<State>) => {
+  const save = store(s);
+  return {
+    save,
+    runs: s.tasks.map((task) =>
+      once(save, {text: task.text, done: task.done}, task.text).pending
+    ),
+  };
+});
+"#,
+    );
+    let public = tasks.labels.public();
+    tasks.insert(1, &public, &[("text", "a")]);
+    tasks.insert(2, &public, &[("text", "b"), ("done", "yes")]);
+    let mut events = tasks.events();
+    events.sort_by_key(|event| event.owner);
+
+    let (&handler, definition) = tasks.plan.handlers.iter().next().unwrap();
+    let mut fields = tasks.lock.fields.iter();
+    let (&relation, names) = fields
+        .find(|(_, names)| names.active.contains_key("last"))
+        .unwrap();
+    let last = FieldId(names.active["last"]);
+    let state = RowKey {
+        relation: RelationId(relation),
+        id: Id::from_bytes([9; 32]),
+    };
+    let row = Row {
+        existence: public.clone(),
+        fields: [(last, Datum::new(Value::Text("".into()), public))].into(),
+    };
+    for input in definition.state.values() {
+        tasks.world.inputs.insert(*input, (state.clone(), last));
+    }
+    tasks.world.partitions.insert(state.clone(), vec![1]);
+    tasks.world.rows.insert(state, row);
+
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &tasks.identity,
+        &bindings,
+        &authority,
+    );
+    let stored: Vec<_> = events
+        .into_iter()
+        .map(|event| {
+            let mut args = vec![event.value];
+            for input in definition.state.values() {
+                args.push(evaluator.input(*input, &mut tasks.labels).unwrap());
+            }
+            let run = evaluator.run_handler(handler, args, 1, &mut tasks.labels, 65_536);
+            let [staged] = &run.unwrap().changes[..] else {
+                panic!("expected one write")
+            };
+            let Change::Set(_, _, value) = &staged.change else {
+                panic!("expected an assignment")
+            };
+            (*value.value).clone()
+        })
+        .collect();
+    assert_eq!(stored, ["a", "yes"].map(|text| Value::Text(text.into())));
+}
+
 #[derive(Default)]
 struct Requests(RefCell<Vec<Asked>>);
 

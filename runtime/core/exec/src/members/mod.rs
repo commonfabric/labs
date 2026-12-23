@@ -14,13 +14,11 @@ use crate::{
     instances::{FieldMap, Shape},
 };
 
-/// Gives the provider's optional fields the form of an event: the value itself,
-/// or `Undefined`. An absent field gets the label of the sent record.
+/// Supplies the provider's optional fields with the label of the sent record.
 pub fn member_argument(
     provider: &crate::VerifiedPlan,
     row: TypeId,
     event: &Datum,
-    labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
     let (TypeDef::Row { fields }, Value::Record(values)) =
         (&provider.types[row.0 as usize], &*event.value)
@@ -29,15 +27,10 @@ pub fn member_argument(
     };
     let mut normalized = None;
     for (id, field) in fields {
-        let value = match values.get(&id.0) {
-            Some(value) => crate::eval::types::present(provider, field, value, labels)?,
-            None if field.optional => Some(Datum::new(Value::Undefined, event.label.clone())),
-            None => None,
-        };
-        if let Some(value) = value {
+        if field.optional && !values.contains_key(&id.0) {
             normalized
                 .get_or_insert_with(|| values.clone())
-                .insert(id.0, value);
+                .insert(id.0, Datum::new(Value::Undefined, event.label.clone()));
         }
     }
     Ok(match normalized {
@@ -101,7 +94,6 @@ impl Member {
             provider,
             provider.handlers[&handler].argument_row_type,
             event,
-            labels,
         )?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
         argument.label = crate::cfc::join(labels, &selection, &event.label)?;
