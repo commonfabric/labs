@@ -3,6 +3,7 @@
 use crate::{
     Fuel,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
+    markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     value::ScalarValue,
@@ -354,6 +355,8 @@ profile! {
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
         Execute::Direct(|args, fuel| entries(ProfileCollection::Record("Object.entries"), args, fuel));
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record("Object.assign"));
+    114 => HtmlToMarkdown [String] [] None, String, None,
+        Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
 }
 
 /// Looks up an operation by its portable profile ID.

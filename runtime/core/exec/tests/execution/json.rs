@@ -521,3 +521,36 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
         }
     }
 }
+
+#[test]
+fn markdown_keeps_the_label_of_the_html() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let run = app.load("<p>a <b>b</b><!-- c -->");
+    assert_eq!(app.written(&run, "out"), text("a **b**"));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    // The field that receives the text is public. A text without visible
+    // content is refused too.
+    for html in ["<p>a", "<!-- a -->"] {
+        let html = Datum::new(text(html), private.clone());
+        let (run, _) = app.send("load", Value::Record([(0, html)].into()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private);
+    }
+}

@@ -323,6 +323,12 @@ export declare function principalOf(
   kind: "authored-by" | "represents-principal",
 ): Principal | undefined;
 
+/**
+ * Converts the visible content of an HTML document or fragment to Markdown.
+ * Scripts, styles, comments and hidden elements are left out.
+ */
+export declare function htmlToMarkdown(html: string): string;
+
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
     NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,

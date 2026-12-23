@@ -20,6 +20,8 @@ macro_rules! select_build {
 pub mod collections;
 #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 mod compact;
+mod html;
+pub mod markdown;
 pub mod numeric;
 pub mod profile;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]

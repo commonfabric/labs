@@ -320,6 +320,35 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
     );
 }
 
+#[test]
+fn a_handler_stores_html_as_markdown_and_a_view_converts_it() {
+    let main = r##"import {type Default, handler, htmlToMarkdown, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; html: Default<string, ""> };
+const save = handler<{ html: string }, State>(({ html }, s) => {
+  s.html = html;
+  s.text = htmlToMarkdown(html);
+});
+export const App = pattern((s: PatternState<State>) => ({
+  text: s.text,
+  save: save(s),
+  [UI]: <div role="group" aria-label="Text">{htmlToMarkdown(s.html)}</div>,
+}));"##;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const converts = test("converts", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.text, ""),
+    ada.sends(app.save, { html: "<script>x()</script><h1>Plan</h1><p>See <a href='/a'>this</a>." }),
+    ada.sees(app.text, "# Plan\n\nSee [this](/a)."),
+    ada.sees(control("group", "Text").textContent, "# Plan\n\nSee [this](/a)."),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),
