@@ -227,6 +227,7 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
         listed,
         r#"page.result === undefined ? "" : page.result.headers.get("Link") ?? """#,
     ));
+    accepted(&page(listed, r#"page.result?.headers?.get("Link") ?? """#));
     accepted(&page(
         r#"fetch({ url: "/", responseHeaders: [] })"#,
         "page.error ?? \"\"",
@@ -253,6 +254,11 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
             r#"lists "ETag", "Link""#,
         ),
         (r#"fetch({ url: "/" })"#, link, "This request lists none"),
+        (
+            listed,
+            r#"page.result?.headers.get?.("Link") ?? """#,
+            "unsupported optional call",
+        ),
         (
             r#"fetch({ url: "/", responseHeaders: ["Set-Cookie"] })"#,
             "page.error ?? \"\"",

@@ -205,9 +205,10 @@ value instead of parsing the text again.
 
 ## Read a response and its headers
 
-`fetch` gives the status, the text and the headers of a response. List the
-headers that you read in the request. For example, a service that sends a long
-list in pages names the next page in `Link`:
+In a pattern's body, a GET request with `fetch` gives the status, the text and
+the headers of the response. A handler sends its request and gets no answer.
+List the headers that you read in the request. For example, a service that sends
+a long list in pages names the next page in `Link`:
 
 ```tsx
 // Shown as a compiled pattern.

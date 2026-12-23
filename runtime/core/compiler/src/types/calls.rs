@@ -1161,9 +1161,9 @@ impl<'a> Checker<'a, '_> {
                 };
                 let Some(field) = field else {
                     let names: Vec<_> = fields.keys().map(|name| format!("\"{name}\"")).collect();
-                    return Err(self.error(
+                    return Err(self.header_error(
                         name.span(),
-                        &format!(
+                        format!(
                             "`headers.get` takes a literal name from the `responseHeaders` of \
                              the request, written the same way. This request lists {}.",
                             if names.is_empty() {
