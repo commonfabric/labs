@@ -76,7 +76,10 @@ fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
             "as a statement of its own",
         ),
         ("Object.assign(s, { text: o });", ABSENT),
-        ("s.size = Math.hypot(...ns);", "only `Math.min`, `Math.max` and `push` take a list"),
+        (
+            "s.size = Math.hypot(...ns);",
+            "only `Math.min`, `Math.max` and `push` take a list",
+        ),
     ] {
         let CompileResponse::Rejected(found) = parity(&source(body)) else {
             panic!("compiled: {body}");
