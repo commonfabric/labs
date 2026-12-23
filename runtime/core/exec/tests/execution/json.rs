@@ -567,33 +567,82 @@ fn a_value_of_other_bytes_than_utf_8_is_no_json() {
     assert!(matches!(refused, JsonError::Operation(_)), "{refused:?}");
 }
 
+/// Compares the work of reading a page at once and item by item, without what
+/// the event pays for its text.
 #[test]
-fn a_handler_decodes_a_page_of_two_thousand_items() {
-    let item = |id| format!(r#"{{"id":"order-{id:04}","loaves":2,"note":"by noon today"}}"#);
-    let items: Vec<_> = (0..2000).map(item).collect();
-    let source = format!(r#"{{"items":[{}]}}"#, items.join(","));
-    let mut app = App::new(
-        r#"
-        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
-        type State = { out: Default<string, "">; loaves: Default<number, 0> };
-        type Order = { id: string; loaves: number; note: string };
-        const load = handler<{text: string}, State>(({text}, s) => {
-            const page: { items: unknown[] } = JSON.parse(text);
-            let loaves = 0;
-            for (const item of page.items) {
-                const order = decode<Order>(item);
-                if (order.status === "fulfilled") loaves += order.value.loaves;
+fn decode_takes_a_bounded_share_of_an_event() {
+    let long = [
+        "assignee",
+        "body",
+        "channel",
+        "closed",
+        "created",
+        "due",
+        "estimate",
+        "id",
+        "kind",
+        "labels",
+        "loaves",
+        "milestone",
+        "notes",
+        "owner",
+        "priority",
+        "project",
+        "region",
+        "status",
+        "title",
+        "updated",
+    ];
+    let mut figures = vec![];
+    for (count, names) in [
+        (100, &["id", "loaves", "note"][..]),
+        (1000, &["id", "loaves", "note"]),
+        (4096, &["id", "loaves", "note"]),
+        (100, &long),
+        (500, &long),
+        (1000, &long),
+    ] {
+        let field = |name: &&str| match *name {
+            "loaves" => (r#""loaves":2"#.to_owned(), "loaves: number".to_owned()),
+            name => (
+                format!(r#""{name}":"abcdefghijkl""#),
+                format!("{name}: string"),
+            ),
+        };
+        let (values, types): (Vec<_>, Vec<_>) = names.iter().map(field).unzip();
+        let item = format!("{{{}}}", values.join(","));
+        let source = format!(r#"{{"items":[{}]}}"#, vec![item; count].join(","));
+        let used = ["Order", "unknown"].map(|ty| {
+            let add = if ty == "Order" {
+                "loaves += item.loaves;"
+            } else {
+                "const order = decode<Order>(item);
+                 if (order.status === 'fulfilled') loaves += order.value.loaves;"
+            };
+            let mut app = App::new(&format!(
+                r#"
+                import {{decode, handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+                type State = {{ out: Default<string, ""> }};
+                type Order = {{ {} }};
+                const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+                    const page: {{ items: {ty}[] }} = JSON.parse(text);
+                    let loaves = 0;
+                    for (const item of page.items) {{ {add} }}
+                    s.out = String(loaves);
+                }});
+                export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+                "#,
+                types.join("; ")
+            ));
+            let run = app.load(&source);
+            if run.result.is_ok() {
+                assert_eq!(app.written(&run, "out"), text(&(2 * count).to_string()));
             }
-            s.out = String(loaves);
+            (run.result.is_ok(), run.fuel_used - 2 * source.len() as u64)
         });
-        export default pattern((s: PatternState<State>) => ({out: s.out, loaves: s.loaves, load: load(s)}));
-        "#,
-    );
-    let run = app.load(&source);
-    let used = run.fuel_used - 2 * source.len() as u64;
-    assert!(run.result.is_ok(), "{used}: {:?}", run.result);
-    assert_eq!(app.written(&run, "out"), text("4000"));
-    assert!(used < 100, "{used} for {}", source.len());
+        figures.push((count, names.len(), source.len(), used));
+    }
+    panic!("{figures:#?}");
 }
 
 #[test]
