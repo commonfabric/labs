@@ -127,6 +127,8 @@ struct Sequencing {
     /// The first free position among the rows one owner holds in a relation.
     /// A commit that does anything but append to the relation drops it.
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+    /// The plans of the current event that index rows by functions of them.
+    checked: crate::exec_core::Checked,
 }
 
 impl Sequencing {
@@ -227,6 +229,18 @@ impl Worker {
         Some(Arc::new(
             InstalledPlan::from_executable((*installed.plan).clone(), installed.hash).ok()?,
         ))
+    }
+
+    /// The checked plan, if an index of this instance needs its functions.
+    fn index_plan(&self, store: &Store, installed: &InstancePlan) -> Option<Arc<InstalledPlan>> {
+        if !crate::exec_core::runs_functions(&installed.plan) {
+            None
+        } else if installed.plan.sub_plans.is_empty() {
+            self.checked(installed)
+        } else {
+            let assets = self.assets(store, installed.hash).ok()?;
+            Some(assets.entries.get(&installed.hash)?.installed.clone())
+        }
     }
 
     pub(super) fn assets(
@@ -549,7 +563,14 @@ impl Live {
         })?;
         if missing_site {
             let mut store = self.core.into_store()?;
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan.plan, plan.hash)?;
+            let checked = self.application.index_plan(&store, &plan);
+            let checked = checked.map(|checked| (plan.hash, checked)).into_iter();
+            ExecSpaceCore::ensure_directory_text(
+                &mut store,
+                &plan.plan,
+                plan.hash,
+                &checked.collect(),
+            )?;
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                 store,
                 settings.sender_role,

@@ -66,6 +66,7 @@ pub(crate) use provider::Provider;
 mod text;
 #[cfg(test)]
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
+pub(crate) use text::{Checked, runs_functions};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;

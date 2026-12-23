@@ -1,0 +1,446 @@
+//! What a text index holds of one stored row.
+//!
+//! A search over a `filter` or a `map` reads the index of the collection
+//! beneath it (SEARCH-38, SEARCH-39). The functions of the search then run
+//! when a row is written, on that row alone. A change to the keys or to the
+//! classes that this module gives needs a new `search::FORMAT`.
+
+use super::*;
+use crate::{World, client};
+use commonfabric_core_ir::identity::key_bytes;
+use commonfabric_core_store::image;
+
+/// A row's functions share the budget that one handler has. The scan
+/// evaluator charges a query for all of its rows from a larger one.
+const BUDGET: u64 = 1_048_576;
+
+/// Where the searched text of a row comes from.
+#[derive(Clone)]
+pub(super) enum Texts {
+    Columns(Vec<FieldId>),
+    Functions(Arc<Functions>),
+}
+
+pub(super) struct Functions {
+    pub key: FunctionId,
+    pub filter: Option<FunctionId>,
+    /// Each comparison of a filter: the row's side and the parameter.
+    pub parts: Vec<(FunctionId, QueryArgument)>,
+    pub project: Option<FunctionId>,
+    /// Every column that decides the document of a row.
+    reads: PlanKeys<FieldId>,
+}
+
+/// The kinds of keys that follow the owner in `search_parts.vals`.
+#[derive(Clone, Copy)]
+pub(super) enum Part {
+    /// Rows for which the filter is true, by the values it compares.
+    Selected,
+    /// Rows that the filter leaves out whatever the parameters are.
+    Excluded,
+    /// Rows for which a function fails after this number of comparisons, by
+    /// the values of those. A search that reaches one must fail as it does
+    /// over the filtered collection, so it scans.
+    Failed(u8),
+    /// Every row that this number of comparisons does not decide, by the
+    /// values of those. A strict search tests all of them.
+    Tested(u8),
+}
+
+impl Part {
+    pub fn key(self, owner: &[u8], values: &[Vec<u8>]) -> Vec<u8> {
+        let mut key = owner.to_vec();
+        match self {
+            Self::Selected => key.push(1),
+            Self::Excluded => key.push(2),
+            Self::Failed(level) => key.extend([3, level]),
+            Self::Tested(level) => key.extend([4, level]),
+        }
+        key.extend(values.iter().flatten());
+        key
+    }
+}
+
+/// A value of a comparison as part of a key. Nothing equals `NaN`.
+pub(super) fn part_value(value: &Value) -> Result<Option<Vec<u8>>, Refusal> {
+    if matches!(value, Value::Number(n) if f64::from_bits(n.bits()).is_nan()) {
+        return Ok(None);
+    }
+    Ok(Some(order::Key::new(value)?.with(|key| key_bytes(&key))))
+}
+
+/// The projection of one row that its index entries are made from. A class
+/// is named by the classes of the labels that it joins.
+pub struct Document {
+    pub equality: Vec<u8>,
+    pub fields: Vec<Text>,
+    pub contribution: Vec<u32>,
+    pub tested: Vec<(Vec<u8>, Vec<u32>)>,
+}
+
+impl Functions {
+    pub fn new(
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        key: FunctionId,
+        filter: Option<FunctionId>,
+        parts: Vec<(FunctionId, QueryArgument)>,
+        project: Option<FunctionId>,
+    ) -> Option<Self> {
+        // A key holds the number of comparisons in one byte.
+        if u8::try_from(parts.len()).is_err() {
+            return None;
+        }
+        let mut reads = PlanKeys::new();
+        let functions = [key]
+            .into_iter()
+            .chain(filter)
+            .chain(parts.iter().map(|(f, _)| *f))
+            .chain(project);
+        for function in functions {
+            let [parameter] = plan.functions[function.0 as usize].body.parameters[..] else {
+                return None;
+            };
+            if !matches!(
+                plan.types[parameter.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            ) {
+                return None;
+            }
+            reads.extend(plan.row_fields(function, relation, |_| true)?);
+        }
+        Some(Self {
+            key,
+            filter,
+            parts,
+            project,
+            reads,
+        })
+    }
+
+    fn document(
+        &self,
+        plan: &VerifiedPlan,
+        relation: RelationId,
+        width: usize,
+        owner: &[u8],
+        row: &binding::Row,
+    ) -> Document {
+        let mut tested = Vec::new();
+        let mut values = Vec::with_capacity(self.parts.len());
+        let found = RowRun::new(plan, self, relation, row).and_then(|mut run| {
+            if !self.select(&mut run, owner, &mut values, &mut tested)? {
+                return Ok(None);
+            }
+            let fields = search_texts(&run.call(self.key)?.value, width)?;
+            let contribution = run.classes();
+            // The search over the mapped collection fails with any of its
+            // rows. A mapped value itself is computed for the hits alone.
+            if let Some(project) = self.project {
+                run.call(project)?;
+            }
+            Ok(Some((fields, contribution)))
+        });
+        let (part, (fields, contribution)) = match found {
+            Ok(Some(found)) => (Part::Selected, found),
+            // A row that no search ranks needs no words in the index.
+            left_out => {
+                let part = if left_out.is_ok() {
+                    values.clear();
+                    Part::Excluded
+                } else {
+                    Part::Failed(values.len() as u8)
+                };
+                let blank = vec![Text::from(""); width];
+                (part, (blank, vec![row.labels.existence]))
+            }
+        };
+        let equality = part.key(owner, &values);
+        Document {
+            equality,
+            fields,
+            contribution,
+            tested,
+        }
+    }
+
+    /// Tests the filter in the order of the scan evaluator, and collects the
+    /// values of its comparisons. Returns false if no search selects the row.
+    fn select(
+        &self,
+        run: &mut RowRun,
+        owner: &[u8],
+        values: &mut Vec<Vec<u8>>,
+        tested: &mut Vec<(Vec<u8>, Vec<u32>)>,
+    ) -> Result<bool, Refusal> {
+        if let Some(filter) = self.filter {
+            let Value::Bool(admitted) = *run.call(filter)?.value else {
+                return Err(Refusal::InvalidInput);
+            };
+            if !admitted || self.parts.is_empty() {
+                tested.push((Part::Tested(0).key(owner, &[]), run.classes()));
+            }
+            if !admitted {
+                return Ok(false);
+            }
+        }
+        for (level, (function, _)) in self.parts.iter().enumerate() {
+            let value = run.call(*function)?;
+            let key = Part::Tested(level as u8).key(owner, values);
+            tested.push((key, run.classes()));
+            match part_value(&value.value)? {
+                Some(value) => values.push(value),
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The texts that a key function gives for a row, one for each field.
+pub(super) fn search_texts(value: &Value, width: usize) -> Result<Vec<Text>, Refusal> {
+    match value {
+        Value::Array(texts) if texts.len() == width => try_map(texts, |text| match &*text.value {
+            Value::Text(text) => Ok(text.clone()),
+            _ => Err(Refusal::InvalidInput),
+        }),
+        _ => Err(Refusal::InvalidInput),
+    }
+}
+
+/// Runs functions on one stored row. The row carries public labels here.
+/// A document records the classes of the columns that the functions read.
+struct RowRun<'a> {
+    plan: &'a VerifiedPlan<'a>,
+    row: &'a binding::Row,
+    key: RowKey,
+    world: World,
+    labels: LabelDictionary,
+    session: cfc::Session,
+    reads: PlanKeys<FieldId>,
+}
+
+impl<'a> RowRun<'a> {
+    fn new(
+        plan: &'a VerifiedPlan<'a>,
+        functions: &Functions,
+        relation: RelationId,
+        row: &'a binding::Row,
+    ) -> Result<Self, Refusal> {
+        let labels = LabelDictionary::new();
+        let public = labels.public();
+        let definition = &plan.relations[&relation];
+        let mut references = PlanTable::new();
+        let mut fields = BTreeMap::new();
+        for id in &functions.reads {
+            if let Some(value) = row.fields.get(&id.0) {
+                targets(plan, definition.fields[id].ty.ty, value, &mut references);
+                fields.insert(id.0, value.clone());
+            }
+        }
+        let mut world = World::default();
+        client::update_rows(
+            &mut world,
+            &Default::default(),
+            plan,
+            vec![client::ConfirmedRow {
+                relation,
+                row: image::Row {
+                    id: row.id,
+                    fields: fields.into_iter().collect(),
+                    ..Default::default()
+                },
+            }],
+            &Default::default(),
+            &public,
+            &references,
+        )?;
+        world.existence.insert(relation, public.clone());
+        for &id in definition.fields.keys() {
+            world.field_labels.insert((relation, id), public.clone());
+        }
+        let session = cfc::Session::authenticated(
+            "".into(),
+            public,
+            cfc::Access::default().clearances(0, Default::default()).0,
+            vec![],
+            vec![],
+            0,
+        );
+        Ok(Self {
+            plan,
+            row,
+            key: RowKey {
+                relation,
+                id: Id::from_bytes(row.id),
+            },
+            world,
+            labels,
+            session,
+            reads: PlanKeys::new(),
+        })
+    }
+
+    fn call(&mut self, function: FunctionId) -> Result<Datum, Refusal> {
+        let row = Value::Reference(Reference::Row(self.key.clone()));
+        let run = Evaluator::new(
+            self.plan,
+            &self.world,
+            &self.session,
+            &SpaceIdentity::new(&[0; 32]),
+            &Default::default(),
+            &Default::default(),
+        )
+        .function(
+            function,
+            vec![Datum::new(row, self.labels.public())],
+            &mut self.labels,
+            BUDGET,
+        )?;
+        self.reads
+            .extend(run.observations.fields.keys().map(|(_, field)| *field));
+        run.result.map_err(|_| Refusal::Refused)
+    }
+
+    /// The classes of the row's existence and of the columns read so far,
+    /// each column after its number.
+    fn classes(&self) -> Vec<u32> {
+        let mut classes = vec![self.row.labels.existence];
+        for field in &self.reads {
+            classes.extend([field.0, field_class(self.row, *field)]);
+        }
+        classes
+    }
+}
+
+/// Finds the relations of the rows that a stored value names. The functions
+/// can compare such a reference and cannot follow it.
+fn targets(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: &Stored,
+    references: &mut PlanTable<[u8; 32], RelationId>,
+) {
+    match (&plan.types[ty.0 as usize], value) {
+        (
+            TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. },
+            },
+            Stored::Ref(id),
+        ) => {
+            let mut relations = plan.relations.iter();
+            if let Some((relation, _)) = relations.find(|(_, def)| def.row_type == *row_type) {
+                references.insert(*id, *relation);
+            }
+        }
+        (TypeDef::Optional { value: inner }, value) => targets(plan, *inner, value, references),
+        (TypeDef::Array { element }, Stored::Array(items)) => {
+            for item in items.iter().flatten() {
+                targets(plan, *element, item, references);
+            }
+        }
+        (TypeDef::Record { fields }, Stored::Record(values)) => {
+            for (id, value) in values {
+                if let Some(field) = fields.get(id) {
+                    targets(plan, field.ty, value, references);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn field_class(row: &binding::Row, field: FieldId) -> u32 {
+    let class = row.field_labels.get(&field.0).copied();
+    class.unwrap_or(row.labels.derived)
+}
+
+impl Site {
+    /// True if both versions of a row give the same document.
+    pub fn unchanged(&self, a: &binding::Row, b: &binding::Row) -> bool {
+        let same = |f: &FieldId| {
+            a.fields.get(&f.0) == b.fields.get(&f.0) && field_class(a, *f) == field_class(b, *f)
+        };
+        match &self.texts {
+            Texts::Columns(fields) => fields.iter().all(same),
+            Texts::Functions(functions) => functions.reads.iter().all(same),
+        }
+    }
+
+    /// Projects a stored row whose entries follow `owner` in the index.
+    pub fn document(&self, owner: &[u8], row: &binding::Row) -> binding::Result<Document> {
+        match &self.texts {
+            Texts::Columns(fields) => {
+                let mut classes = vec![row.labels.existence];
+                classes.extend(fields.iter().map(|&f| field_class(row, f)));
+                Ok(Document {
+                    equality: owner.to_vec(),
+                    fields: columns(fields, row)?,
+                    contribution: classes,
+                    tested: vec![],
+                })
+            }
+            Texts::Functions(functions) => {
+                let plan = self.plan.as_ref().ok_or(binding::Error::Format(
+                    "Missing plan for the functions of a search",
+                ))?;
+                Ok(functions.document(
+                    &plan.verified(),
+                    self.relation,
+                    self.index.fields,
+                    owner,
+                    row,
+                ))
+            }
+        }
+    }
+
+    /// The searched texts of a row that the index gave as a hit.
+    pub(super) fn texts(
+        &self,
+        plan: &VerifiedPlan,
+        row: &binding::Row,
+    ) -> binding::Result<Vec<Text>> {
+        match &self.texts {
+            Texts::Columns(fields) => columns(fields, row),
+            Texts::Functions(functions) => Ok(functions
+                .document(plan, self.relation, self.index.fields, &[], row)
+                .fields),
+        }
+    }
+
+    /// Splits the components of a class into labels of the row and labels
+    /// of its columns.
+    pub(super) fn components(&self, classes: &[u32]) -> Vec<(Option<FieldId>, u32)> {
+        let Some((existence, rest)) = classes.split_first() else {
+            return vec![];
+        };
+        let mut components = vec![(None, *existence)];
+        match &self.texts {
+            Texts::Columns(fields) => {
+                components.extend(fields.iter().map(|f| Some(*f)).zip(rest.iter().copied()))
+            }
+            Texts::Functions(_) => components.extend(
+                rest.chunks_exact(2)
+                    .map(|pair| (Some(FieldId(pair[0])), pair[1])),
+            ),
+        }
+        components
+    }
+}
+
+fn columns(fields: &[FieldId], row: &binding::Row) -> binding::Result<Vec<Text>> {
+    let text = |f: &FieldId| {
+        let Some(Stored::Text(bytes)) = row.fields.get(&f.0) else {
+            return Err(binding::Error::Format("Missing text search column"));
+        };
+        Text::from_index_key(bytes)
+            .map_err(|_| binding::Error::Format("Invalid text search column"))
+    };
+    fields.iter().map(text).collect()
+}

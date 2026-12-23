@@ -141,6 +141,7 @@ impl Note {
             contribution: self.contribution,
             equality: &self.room,
             fields: &self.fields,
+            tested: &[],
         })
     }
 

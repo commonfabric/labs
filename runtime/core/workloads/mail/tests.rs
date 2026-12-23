@@ -618,7 +618,7 @@ fn t_tgt_14_mail_text_search_uses_declared_columns() {
         })
         .unwrap();
     assert!(
-        site.fields
+        site.columns()
             .iter()
             .copied()
             .eq(fields.iter().map(|f| f.column))

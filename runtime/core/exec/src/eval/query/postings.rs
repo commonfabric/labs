@@ -1,21 +1,26 @@
 //! Adapts a verified text search over stored columns to the native posting index.
 
+mod document;
 mod rank;
 mod scan;
 use super::*;
 use commonfabric_core_oplib::search::Options;
 use commonfabric_core_store::{binding, schema::Value as Stored, search as fts};
-use std::collections::BTreeSet;
+use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+pub use document::Document;
+use document::{Functions, Part, Texts, part_value};
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A search fed exclusively by one stored scan. The ordinal is scoped to
 /// the installed executable and query, independent of the row numbers.
 #[derive(Clone)]
 pub struct Site {
     pub relation: RelationId,
-    pub fields: Vec<FieldId>,
     pub index: fts::Index,
     /// Retirement preserves the scan definition and durable row numbers.
     pub scan_only: bool,
+    texts: Texts,
+    plan: Option<Arc<InstalledPlan>>,
     spec: SearchSpec,
     target: QueryArgument,
     ranked: bool,
@@ -35,6 +40,26 @@ impl Site {
     pub fn for_owners(mut self, owners: BTreeSet<[u8; 32]>) -> Self {
         self.owners = owners;
         self
+    }
+
+    /// True if a row's entries come from functions of the plan. Writing them
+    /// needs the plan that [`Site::with_plan`] sets.
+    pub fn runs_functions(&self) -> bool {
+        matches!(self.texts, Texts::Functions(_))
+    }
+
+    /// Sets the checked plan that this site was made from.
+    pub fn with_plan(mut self, plan: Option<&Arc<InstalledPlan>>) -> Self {
+        self.plan = plan.filter(|_| self.runs_functions()).cloned();
+        self
+    }
+
+    /// The columns that are searched as they are stored.
+    pub fn columns(&self) -> &[FieldId] {
+        match &self.texts {
+            Texts::Columns(columns) => columns,
+            Texts::Functions(_) => &[],
+        }
     }
 
     /// A directory view can load just the winning rows if later operators
@@ -90,7 +115,7 @@ impl Site {
         {
             return None;
         }
-        let (fields, spec, target, ranked) = match &search.operator {
+        let (texts, spec, target, ranked) = match &search.operator {
             Operator::TextSearch {
                 index,
                 text,
@@ -107,7 +132,7 @@ impl Site {
                     return None;
                 };
                 (
-                    fields.iter().map(|f| f.column).collect(),
+                    Texts::Columns(fields.iter().map(|f| f.column).collect()),
                     SearchSpec::Text {
                         weights: Some(fields.iter().map(|f| f.weight).collect()),
                         any: *mode == TextMatch::Any,
@@ -128,7 +153,7 @@ impl Site {
                 };
                 let IndexDef::Search {
                     key,
-                    filter: None,
+                    filter,
                     parts,
                     spec,
                     ..
@@ -136,18 +161,23 @@ impl Site {
                 else {
                     return None;
                 };
-                if !parts.is_empty()
-                    || source.project.is_some()
-                    || rank::canonical(plan, *function, None)? != spec
-                {
+                if rank::canonical(plan, *function, None)? != spec {
                     return None;
                 }
-                (
-                    plan.text_columns(*key, relation)?,
-                    spec.clone(),
-                    target,
-                    true,
-                )
+                let direct = filter.is_none() && parts.is_empty() && source.project.is_none();
+                let columns = plan.text_columns(*key, relation);
+                let texts = match columns.filter(|c| direct && plan.can_index_text(relation, c)) {
+                    Some(columns) => Texts::Columns(columns),
+                    None => Texts::Functions(Arc::new(Functions::new(
+                        plan,
+                        relation,
+                        *key,
+                        *filter,
+                        parts.iter().copied().zip(source.parts.clone()).collect(),
+                        source.project,
+                    )?)),
+                };
+                (texts, spec.clone(), target, true)
             }
             Operator::RecomputedSearch {
                 target,
@@ -172,20 +202,23 @@ impl Site {
                         && Some(&field.weight) == weights.as_ref().map_or(Some(&Number::new(1.0)), |w| w.get(i))))) {
                     return None;
                 }
-                (columns, spec.clone(), target, true)
+                (Texts::Columns(columns), spec.clone(), target, true)
             }
             _ => return None,
         };
-        if !matches!(spec, SearchSpec::Text { .. }) || !plan.can_index_text(relation, &fields) {
+        let fields = match &texts {
+            Texts::Columns(fields) if plan.can_index_text(relation, fields) => fields.len(),
+            Texts::Columns(_) => return None,
+            Texts::Functions(functions) => plan.literal_length(functions.key)?,
+        };
+        if fields == 0 || !matches!(spec, SearchSpec::Text { .. }) {
             return None;
         }
-        let index = fts::Index {
-            id,
-            fields: fields.len(),
-        };
+        let index = fts::Index { id, fields };
         Some(Self {
             relation,
-            fields,
+            texts,
+            plan: None,
             index,
             spec,
             target: target.clone(),
@@ -361,6 +394,14 @@ impl Read<'_, '_> {
             any: *any,
             prefix: *prefix,
         };
+        let functions = match &site.texts {
+            Texts::Functions(functions) => Some(&**functions),
+            Texts::Columns(_) => None,
+        };
+        let compared = functions.map_or(&[][..], |f| &f.parts);
+        let parts = try_map(compared, |(function, argument)| {
+            Ok((*function, self.argument(argument, params)?))
+        })?;
         let scan = |read: &mut Self| {
             let terms =
                 commonfabric_core_oplib::search::query_terms(text, options.prefix, &mut read.fuel)
@@ -368,6 +409,7 @@ impl Read<'_, '_> {
             let mut hits = read.scan_search(
                 source,
                 site,
+                &parts,
                 &terms,
                 &options,
                 site.ranked && !counts(read.evaluator.plan, query),
@@ -399,30 +441,13 @@ impl Read<'_, '_> {
             let input = self.scan(site.relation, true)?;
             let mut documents = Vec::with_capacity(input.len());
             let mut order = Vec::with_capacity(input.len());
-            let world = self.evaluator.world;
-            let relation = &self.evaluator.plan.relations[&site.relation];
+            let mut ids = Vec::with_capacity(input.len());
             for item in &input {
-                let row = &world.rows[&RowKey {
-                    relation: site.relation,
-                    id: item.id,
-                }];
-                order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
-                let mut fields = Vec::with_capacity(site.fields.len());
-                for &field in &site.fields {
-                    let value = cfc::project_field(
-                        world,
-                        (site.relation, field),
-                        &relation.fields[&field].ty,
-                        row.fields.get(&field),
-                        self.labels,
-                    )?;
-                    self.value(&value)?;
-                    let Value::Text(t) = &*value.value else {
-                        return Err(Refusal::InvalidInput);
-                    };
-                    fields.push(t.clone());
+                if let Some(fields) = self.row_texts(site, item, &parts)? {
+                    order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
+                    ids.push(item.id);
+                    documents.push(fields);
                 }
-                documents.push(fields);
             }
             let mut hits = commonfabric_core_oplib::search::search_numbered(
                 &documents,
@@ -440,7 +465,7 @@ impl Read<'_, '_> {
                     position: hit.position as u64,
                     row: fts::RowKey {
                         relation: site.relation.0,
-                        id: input[hit.position].id.as_bytes().to_vec(),
+                        id: ids[hit.position].as_bytes().to_vec(),
                     },
                 },
                 spans: hit.spans,
@@ -465,58 +490,76 @@ impl Read<'_, '_> {
                 },
             }));
         }
+        let owners: Vec<&[u8]> = match &page {
+            Some(page) => vec![page.owner],
+            None if site.owners.is_empty() => vec![&[]],
+            None => site.owners.iter().map(|owner| &owner[..]).collect(),
+        };
+        // A row is tested by the comparisons in order. The keys end with
+        // the first comparison that no row can satisfy.
+        let mut selected = Vec::new();
+        let mut tested = Vec::new();
+        let mut failed = Vec::new();
+        for &owner in &owners {
+            let Some(functions) = functions else {
+                selected.push(owner.to_vec());
+                continue;
+            };
+            let mut values = Vec::new();
+            if functions.filter.is_some() && parts.is_empty() {
+                tested.push((Part::Tested(0).key(owner, &[]), None));
+            }
+            for (level, (_, value)) in parts.iter().enumerate() {
+                let key = Part::Tested(level as u8).key(owner, &values);
+                tested.push((key, Some(value)));
+                values.extend(part_value(&value.value)?);
+                if values.len() == level {
+                    break;
+                }
+            }
+            if values.len() == parts.len() {
+                selected.push(Part::Selected.key(owner, &values));
+            }
+            let levels = 0..=values.len();
+            failed.extend(levels.map(|n| Part::Failed(n as u8).key(owner, &values[..n])));
+        }
+        // The tested keys hold no postings. As sources they make a strict
+        // search refuse where the filter would read a withheld column.
+        let sources = selected
+            .iter()
+            .chain(tested.iter().map(|(key, _)| key))
+            .map(|equality| fts::Source {
+                index: site.index,
+                equality,
+            })
+            .collect::<Vec<_>>();
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let sources = if let Some(page) = &page {
-            vec![fts::Source {
-                index: site.index,
-                equality: page.owner,
-            }]
-        } else if site.owners.is_empty() {
-            vec![fts::Source {
-                index: site.index,
-                equality: &[],
-            }]
-        } else {
-            site.owners
-                .iter()
-                .map(|owner| fts::Source {
-                    index: site.index,
-                    equality: owner,
-                })
-                .collect()
-        };
         let mut classes = BTreeMap::new();
-        for part in &sources {
-            classes.extend(
-                source
-                    .snapshot
-                    .text_classes_for(site.index, part.equality)
-                    .map_err(|_| Refusal::Missing)?,
-            );
+        for (at, part) in sources.iter().enumerate() {
+            let held = if at < selected.len() {
+                source.snapshot.text_classes_for(site.index, part.equality)
+            } else {
+                source.snapshot.text_presence(site.index, part.equality)
+            };
+            classes.extend(held.map_err(|_| Refusal::Missing)?);
         }
         for (class, components) in classes {
+            known.extend(components.first());
             let mut label = self.labels.public();
-            for (i, c) in components.into_iter().enumerate() {
-                if i == 0 {
-                    known.insert(c);
-                }
-                let next = if c == 0 {
-                    self.labels.public()
-                } else {
-                    source.classes.get(&c).ok_or(Refusal::Refused)?.clone()
+            for (field, class) in site.components(&components) {
+                let mut join = |next: &TimedLabel| {
+                    label = self.labels.join_ids(&label, next).ok()?;
+                    Some(())
                 };
-                label = self
-                    .labels
-                    .join_ids(&label, &next)
-                    .map_err(|_| Refusal::Refused)?;
-            }
-            for f in &site.fields {
-                let declared = &self.evaluator.world.field_labels[&(site.relation, *f)];
-                label = self
-                    .labels
-                    .join_ids(&label, declared)
-                    .map_err(|_| Refusal::Refused)?;
+                if class != 0 {
+                    let next = source.classes.get(&class).ok_or(Refusal::Refused)?;
+                    join(next).ok_or(Refusal::Refused)?;
+                }
+                if let Some(field) = field {
+                    let declared = &self.evaluator.world.field_labels[&(site.relation, field)];
+                    join(declared).ok_or(Refusal::Refused)?;
+                }
             }
             if self
                 .labels
@@ -547,6 +590,27 @@ impl Read<'_, '_> {
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
             Err(_) => return Err(Refusal::Refused),
         };
+        for key in &failed {
+            let held = source.snapshot.text_presence(site.index, key);
+            if !held.map_err(|_| Refusal::Missing)?.is_empty() {
+                return match page {
+                    Some(_) => Ok(None),
+                    None => scan(self),
+                };
+            }
+        }
+        // Whether a row is in the filtered collection depends on every
+        // value that the filter compared, also for the rows left out.
+        for (key, parameter) in &tested {
+            let held = source.snapshot.text_presence(site.index, key);
+            let held = held.map_err(|_| Refusal::Missing)?;
+            for (class, _) in &held {
+                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
+            }
+            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
+                self.observe(&parameter.label)?;
+            }
+        }
         if counts(self.evaluator.plan, query) {
             return Ok(Some(Prepared {
                 query: id,
@@ -587,7 +651,7 @@ impl Read<'_, '_> {
                     .snapshot
                     .get(relation, id)?
                     .ok_or(binding::Error::Format("Missing search row"))?;
-                let texts = site.texts(&row)?;
+                let texts = site.texts(self.evaluator.plan, &row)?;
                 if let Some(page) = &page {
                     if row.owner != *page.owner || row.partition != 0 {
                         return Err(binding::Error::Format("Search owner mismatch"));
@@ -660,6 +724,11 @@ impl Read<'_, '_> {
                     ),
                 )?
             };
+            if let Texts::Functions(functions) = &site.texts
+                && let Some(project) = functions.project.filter(|_| !count)
+            {
+                output.record = self.unary(project, &output.record)?;
+            }
             if site.ranked {
                 // The canonical ranker selects the source row with ArrayGet.
                 // A posting hit must carry that selection through later field reads.
@@ -709,20 +778,5 @@ impl Read<'_, '_> {
             rows.push(output);
         }
         Ok(rows)
-    }
-}
-
-impl Site {
-    pub fn texts(&self, row: &binding::Row) -> binding::Result<Vec<Text>> {
-        self.fields
-            .iter()
-            .map(|f| {
-                let Some(Stored::Text(bytes)) = row.fields.get(&f.0) else {
-                    return Err(binding::Error::Format("Missing text search column"));
-                };
-                Text::from_index_key(bytes)
-                    .map_err(|_| binding::Error::Format("Invalid text search column"))
-            })
-            .collect()
     }
 }

@@ -1,15 +1,28 @@
 //! Maintains projected text keys in the same write transaction as the base rows.
 
 use super::*;
-use commonfabric_core_exec::eval::postings::Site;
+use commonfabric_core_exec::{
+    InstalledPlan,
+    eval::postings::{Document as Projected, Site},
+};
 use commonfabric_core_store::{
+    LabelClassId,
     binding::{Error, Writer},
     search::{Document, RowKey},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
+
+/// The checked plans whose functions project the rows that a write changes.
+pub(crate) type Checked = BTreeMap<PlanHash, Arc<InstalledPlan>>;
+
+/// True if the plan has a search that indexes a row by functions of it.
+pub(crate) fn runs_functions(plan: &ExecutablePlan) -> bool {
+    let mut sites = plan.queries.values().map(|query| Site::new(plan, query, 0));
+    sites.any(|site| site.is_some_and(|site| site.runs_functions()))
+}
 
 /// Binds publication to the source lineage so a directory writer can find
 /// its projections without loading unrelated plans. A definition without a
@@ -80,6 +93,7 @@ impl ExecSpaceCore {
         store: &mut Store,
         plan: Option<&ExecutablePlan>,
         hash: PlanHash,
+        checked: &Checked,
         overlay: &EventOverlay,
     ) -> binding::Result<DirectoryText> {
         if overlay.upserts.is_empty() && overlay.deletes.is_empty() {
@@ -94,7 +108,7 @@ impl ExecSpaceCore {
                 "Application write outside the installed lineage",
             ));
         }
-        Self::ensure_directory_text(store, plan, hash)
+        Self::ensure_directory_text(store, plan, hash, checked)
     }
 
     /// A pattern upgrade can add an index to a populated relation without
@@ -104,13 +118,15 @@ impl ExecSpaceCore {
         store: &mut Store,
         plan: &ExecutablePlan,
         hash: PlanHash,
+        checked: &Checked,
     ) -> binding::Result<DirectoryText> {
         let lineage = plan.header.lineage;
         let mut batch = DirectoryText::default();
         let sites = plan
             .queries
             .iter()
-            .filter_map(|(&id, query)| Site::new(plan, query, 0).map(|site| (id, site)));
+            .filter_map(|(&id, query)| Some((id, Site::new(plan, query, 0)?)))
+            .map(|(id, site)| (id, site.with_plan(checked.get(&hash))));
         let (mut published, relations) =
             store.read(|s| Ok((s.published_text_sites(&lineage.0)?, s.relations())))?;
         let mut installed = BTreeSet::new();
@@ -175,10 +191,11 @@ impl DirectoryText {
         store: &mut Store,
         plan: Option<&ExecutablePlan>,
         hash: PlanHash,
+        checked: &Checked,
         edit: &EventOverlay,
     ) -> binding::Result<()> {
         if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
-            let setter = ExecSpaceCore::directory_text(store, plan, hash, edit)?;
+            let setter = ExecSpaceCore::directory_text(store, plan, hash, checked, edit)?;
             self.sites.extend(setter.sites);
             self.roots.extend(setter.roots);
         }
@@ -257,9 +274,10 @@ pub(super) fn install(
             *known = ready;
         }
         'queries: for (&id, query) in &plan.queries {
-            let Some(mut site) = Site::new(plan, query, ordinal) else {
+            let Some(site) = Site::new(plan, query, ordinal) else {
                 continue;
             };
+            let mut site = site.with_plan(Some(&asset.installed));
             ordinal = ordinal.checked_add(1).ok_or("Too many search sites")?;
             if sites
                 .get(&plan.header.lineage)
@@ -361,20 +379,12 @@ fn change(
     let Some(row) = old.or(new) else {
         return Ok(());
     };
-    let field_label = |row: &Row, field: FieldId| {
-        row.field_labels
-            .get(&field.0)
-            .copied()
-            .unwrap_or(row.labels.derived)
-    };
     if let (Some(a), Some(b)) = (old, new)
         && a.occurrence == b.occurrence
         && a.owner == b.owner
         && a.partition == b.partition
         && a.labels.existence == b.labels.existence
-        && site.fields.iter().all(|&f| {
-            a.fields.get(&f.0) == b.fields.get(&f.0) && field_label(a, f) == field_label(b, f)
-        })
+        && site.unchanged(a, b)
     {
         return Ok(());
     }
@@ -385,43 +395,56 @@ fn change(
     if writer.text_site_retired(site.index.id)? {
         return writer.change_text_number(&key, new.is_some());
     }
-    let before = old.map(|row| site.texts(row)).transpose()?;
-    let after = new.map(|row| site.texts(row)).transpose()?;
-    let document = |(row, fields, owner): (&Row, _, _)| -> binding::Result<_> {
-        let mut classes = vec![row.labels.existence];
-        classes.extend(site.fields.iter().map(|&f| field_label(row, f)));
-        let position = row
-            .occurrence
-            .as_deref()
-            .map(|b| {
-                b.try_into()
-                    .map(u64::from_be_bytes)
-                    .map_err(|_| Error::Format("Invalid search row position"))
-            })
-            .transpose()?
-            .unwrap_or(u64::MAX);
-        Ok(Document {
-            key: &key,
-            fields,
-            position,
-            existence: row.labels.existence,
-            contribution: writer.text_class(site.index, &classes)?,
-            equality: if site.index.id >= DIRECTORY_BASE {
-                owner
-            } else {
-                &[]
-            },
-        })
+    let project = |row: &Row| {
+        let owner: &[u8] = if site.index.id >= DIRECTORY_BASE {
+            &row.owner
+        } else {
+            &[]
+        };
+        let projected = site.document(owner, row)?;
+        let contribution = writer.text_class(site.index, &projected.contribution)?;
+        let tested = projected.tested.iter().map(|(key, classes)| {
+            let class = writer.text_class(site.index, classes)?;
+            Ok((key.clone(), class))
+        });
+        let tested = tested.collect::<binding::Result<Vec<_>>>()?;
+        Ok::<_, Error>((projected, contribution, tested))
     };
-    let old = old
-        .zip(before.as_deref())
-        .map(|(r, f)| document((r, f, r.owner.as_slice())))
-        .transpose()?;
-    let new = new
-        .zip(after.as_deref())
-        .map(|(r, f)| document((r, f, r.owner.as_slice())))
-        .transpose()?;
+    let before = old.map(project).transpose()?;
+    let after = new.map(project).transpose()?;
+    let old = old.zip(before.as_ref());
+    let new = new.zip(after.as_ref());
+    let old = old.map(|old| document(&key, old)).transpose()?;
+    let new = new.map(|new| document(&key, new)).transpose()?;
     writer.change_text_index(site.index, old.as_ref(), new.as_ref())
+}
+
+/// A projected row, the class of its part and the classes of its tests.
+type Entry = (Projected, LabelClassId, Vec<(Vec<u8>, LabelClassId)>);
+
+fn document<'a>(
+    key: &'a RowKey,
+    (row, (projected, contribution, tested)): (&Row, &'a Entry),
+) -> binding::Result<Document<'a>> {
+    let position = row
+        .occurrence
+        .as_deref()
+        .map(|b| {
+            b.try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::Format("Invalid search row position"))
+        })
+        .transpose()?
+        .unwrap_or(u64::MAX);
+    Ok(Document {
+        key,
+        fields: &projected.fields,
+        position,
+        existence: row.labels.existence,
+        contribution: *contribution,
+        equality: &projected.equality,
+        tested,
+    })
 }
 
 type Change = (Site, Option<Row>, Option<Row>);
@@ -448,6 +471,7 @@ pub(super) fn root_writes(
         store.read(|snapshot| {
             for id in queries {
                 if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {
+                    let site = site.with_plan(Some(&asset.installed));
                     directory.entry(lineage).or_default().insert(id, site);
                 }
             }
@@ -493,6 +517,9 @@ impl DeriveHook for Prepare {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod filtered;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -593,7 +620,7 @@ pub(crate) mod tests {
         store.install_plan(&plan)?;
         let relation = key(&plan, REL);
         let indexes = store.indexes(relation)?;
-        let text = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash)?;
+        let text = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new())?;
         // Only two accepted outcomes grow the database past the early page
         // check. On retry the send has a refusal and the setter fits.
         let db = rusqlite::Connection::open(store.path())?;
@@ -669,7 +696,8 @@ pub(crate) mod tests {
         store.install_plan(&plan).unwrap();
         let relation = key(&plan, REL);
         let hash = executable_hash(&plan).unwrap();
-        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation).unwrap());
         row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
@@ -725,8 +753,9 @@ pub(crate) mod tests {
         let mut store = Store::open(dir.path().join("db")).unwrap();
         let plan = search_plan();
         let hash = executable_hash(&plan).unwrap();
-        let ensure =
-            |store: &mut Store| ExecSpaceCore::ensure_directory_text(store, &plan, hash).unwrap();
+        let ensure = |store: &mut Store| {
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &Checked::new()).unwrap()
+        };
         assert!(ensure(&mut store).sites.is_empty());
         store.install_plan(&plan).unwrap();
         let relation = key(&plan, REL);
@@ -800,7 +829,8 @@ pub(crate) mod tests {
         let mut plan = search_plan();
         large_backfill(&mut store, &plan, 0);
         let hash = executable_hash(&plan).unwrap();
-        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let index = sites.sites[&plan.header.lineage][&QUERY].index;
         plan.queries.clear();
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -810,9 +840,14 @@ pub(crate) mod tests {
         store.write(|w| w.unpublish_text_site(index)).unwrap();
         drop(store);
         let mut store = Store::open(dir.path().join("db")).unwrap();
-        let batch =
-            ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
-                .unwrap();
+        let batch = ExecSpaceCore::directory_text(
+            &mut store,
+            Some(&plan),
+            PlanHash([7; 32]),
+            &Checked::new(),
+            &overlay,
+        )
+        .unwrap();
         assert!(batch.sites.is_empty());
         let count: usize = db
             .query_row(
@@ -883,7 +918,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         let ensure = |store: &mut Store, hash| {
-            ExecSpaceCore::ensure_directory_text(store, &plan, hash).unwrap()
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &Checked::new()).unwrap()
         };
         let index = ensure(&mut store, hash).sites[&plan.header.lineage][&QUERY].index;
         let successor = PlanHash([7; 32]);
@@ -908,8 +943,14 @@ pub(crate) mod tests {
                 overlay.deletes.push((relation, old.id));
             }
             Some(
-                ExecSpaceCore::directory_text(&mut store, Some(&plan), successor, &overlay)
-                    .unwrap(),
+                ExecSpaceCore::directory_text(
+                    &mut store,
+                    Some(&plan),
+                    successor,
+                    &Checked::new(),
+                    &overlay,
+                )
+                .unwrap(),
             )
         };
         store
@@ -1040,7 +1081,8 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap();
-        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let numbers = |store: &Store| {
             store
@@ -1062,7 +1104,8 @@ pub(crate) mod tests {
         assert!(appended[&[1; 32]] > before[&[4; 32]]);
         drop(store);
         let mut store = Store::open(dir.path().join("db")).unwrap();
-        let installed = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let installed =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let retired = &installed.sites[&plan.header.lineage][&QUERY];
         assert!(retired.scan_only);
         assert_eq!(retired.index, site.index);
@@ -1081,7 +1124,9 @@ pub(crate) mod tests {
         ));
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row(5)));
-        let batch = ExecSpaceCore::directory_text(&mut store, Some(&plan), hash, &overlay).unwrap();
+        let batch =
+            ExecSpaceCore::directory_text(&mut store, Some(&plan), hash, &Checked::new(), &overlay)
+                .unwrap();
         let retired = &batch.sites[&plan.header.lineage][&QUERY];
         assert!(retired.scan_only);
         store
@@ -1099,7 +1144,7 @@ pub(crate) mod tests {
         assert!(store.read(|s| s.text_site_retired(site.index.id)).unwrap());
         appended.insert([5; 32], next);
         store.clear_text_site(site.index.id).unwrap();
-        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         store.write(|w| w.retire_text_sites(0)).unwrap();
         let published = store
             .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
@@ -1282,7 +1327,8 @@ pub(crate) mod tests {
         let queries = [QUERY].into();
         install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
         let index = sites[&plan.header.lineage][&QUERY].index;
-        let batch = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let batch =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let lineage = plan.header.lineage;
         let directory = &batch.sites[&lineage][&QUERY];
         let root = &batch.roots[&lineage][&QUERY];
@@ -1704,7 +1750,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         let hash = executable_hash(&plan).unwrap();
-        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         let site = store
             .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
             .unwrap()
@@ -1862,7 +1908,8 @@ pub(crate) mod tests {
         let mut row = empty([1; 32], [2; 32], 0, &store.indexes(relation).unwrap());
         row.fields.insert(KEY.0, Stored::text(&word));
         store.write(|w| w.upsert(relation, &row)).unwrap();
-        let installed = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let installed =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
         store
             .read(|snapshot| {
                 let mut dictionary = LabelDictionary::new();

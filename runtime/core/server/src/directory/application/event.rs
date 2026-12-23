@@ -1375,6 +1375,11 @@ impl Live {
                             })
                             .transpose()?;
                         let mut decision = overlay.0.commit_decision.clone();
+                        let destination = overlay.2.destination.as_ref().map(|(_, p)| p);
+                        let checked = std::iter::once(&installed)
+                            .chain(destination)
+                            .filter_map(|p| Some((p.hash, self.application.index_plan(&store, p)?)))
+                            .collect();
                         // Opening a browser can advance the writer epoch
                         // after the setter warmed its directory session.
                         // Reuse that claim for one atomic edit and review.
@@ -1402,6 +1407,7 @@ impl Live {
                         } else {
                             None
                         };
+                        self.application.sequencing.checked = checked;
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -4421,10 +4427,17 @@ fn commit_batch(
             .destination
             .as_ref()
             .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
+        &sequencing.checked,
         &overlay,
     )?;
     if let Some((event, edit)) = &paired {
-        text.include_setter(store, plan, PlanHash(event.plan_hash), edit)?;
+        text.include_setter(
+            store,
+            plan,
+            PlanHash(event.plan_hash),
+            &sequencing.checked,
+            edit,
+        )?;
     }
     // Progress updates only the reserved issue record, outside the queue's
     // application lineage. It has no searchable fields.
@@ -4935,7 +4948,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
     let mut sequencing = super::Sequencing::default();
     let mut ids = IngressReservations::open(&mut store, 16.try_into()?, 0, |_| Ok(()))?;
     ids.take_block(&mut store)?;
-    ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash)?;
+    ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Default::default())?;
     for n in [1u8, 2] {
         let key = SigningKey::from_seed(&[n; 32]);
         let actor = key.did().digest();

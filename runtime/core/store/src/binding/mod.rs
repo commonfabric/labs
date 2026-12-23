@@ -2824,6 +2824,25 @@ impl Snapshot<'_> {
             .map(|(n, v)| Ok((n, from_bytes(&v)?)))
             .collect()
     }
+
+    /// The classes that rows hold under a part's key or under one of their
+    /// [`tested`](crate::search::Document::tested) keys, with the components.
+    pub fn text_presence(
+        &self,
+        index: crate::search::Index,
+        vals: &[u8],
+    ) -> Result<Vec<(u32, Vec<u32>)>> {
+        let classes = self.db.query(
+            "SELECT DISTINCT c.n,c.components FROM search_presence p
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=? AND p.vals=?",
+            params![index.id, vals],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        classes
+            .into_iter()
+            .map(|(n, v)| Ok((n, from_bytes(&v)?)))
+            .collect()
+    }
 }
 
 #[cfg(test)]

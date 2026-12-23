@@ -833,8 +833,15 @@ impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
                 }
                 RowGet { row, field } if held(row) == Held::Row => {
                     let def = self.plan.relations.get(&self.relation)?.fields.get(field)?;
+                    // The row holds no value of a field that each session
+                    // or each person sets.
+                    let column = FieldUse {
+                        relation: self.relation,
+                        field: *field,
+                    };
                     if !matches!(def.storage, StorageClass::Column | StorageClass::Packed)
                         || def.ty.requires_integrity.is_some()
+                        || self.plan.interface.field_scopes.contains_key(&column)
                     {
                         return None;
                     }
