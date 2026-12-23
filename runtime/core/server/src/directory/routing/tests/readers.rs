@@ -6,7 +6,8 @@ use commonfabric_core_exec::firing::HOP_LIMIT;
 use commonfabric_core_protocol::argument::Argument;
 use commonfabric_core_store::schema::Value;
 
-/// Keeps one more than the count of each instance that it has a link to.
+/// Keeps one more than the count of each instance that it has a link to. The call
+/// has that count as its key, so each new one sends an event.
 const RELAY: &str = r#"
 import {pattern,handler,once,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
 type Shown=InstanceRef<{count:number;next:Verb<void>}>;
@@ -18,7 +19,7 @@ const keep=handler<{count:number},State>(({count},s)=>{s.count=count;});
 export const Relay=pattern((s:PatternState<State>)=>{
  const send=keep(s);
  return {link:link(s),next:next(s),push:push(s),send,count:s.count,
- sent:s.from.map(row=>({pending:once(send,{count:row.relay.count+1}).pending}))};
+ sent:s.from.map(row=>({pending:once(send,{count:row.relay.count+1},row.relay.count).pending}))};
 });"#;
 
 /// Instances of one pattern in one space.
