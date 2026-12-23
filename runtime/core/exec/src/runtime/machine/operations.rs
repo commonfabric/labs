@@ -616,8 +616,14 @@ impl Machine<'_, '_, '_> {
                                 crate::Refusal::Limit => Failure::limit(),
                                 _ => Failure::read_refused(),
                             })?;
-                            self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
+                            if let Err(error) = self.allocate(bytes) {
+                                // The size depends on the nested values too.
+                                let label = crate::outbox::native::disclosure(&value, self.labels)
+                                    .ok_or_else(Failure::read_refused)?;
+                                self.use_read_label(&label)?;
+                                return Err(error);
+                            }
                             return self.select(&arguments[0], &value);
                         }
                     }

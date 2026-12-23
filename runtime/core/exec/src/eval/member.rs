@@ -2,6 +2,10 @@
 //! and results cross a dictionary boundary independently.
 
 use super::*;
+use crate::{
+    across::transfer_observing,
+    outbox::native::{disclosure, disclosures},
+};
 use commonfabric_core_verify::{MemberResult, Translation};
 use std::{cell::RefCell, rc::Rc};
 
@@ -86,20 +90,6 @@ impl<'a> Window<'a> {
     }
 }
 
-/// Joins to `label` the labels of `value` and of all that it holds.
-fn join_all(
-    labels: &mut LabelDictionary,
-    mut label: TimedLabel,
-    value: &Datum,
-) -> Result<TimedLabel, Refusal> {
-    let mut stack = vec![value];
-    while let Some(item) = stack.pop() {
-        label = join(labels, &label, &item.label)?;
-        stack.extend(item.value.children());
-    }
-    Ok(label)
-}
-
 /// Reads a window of an array the reader already holds whole. A mounted child
 /// does so, because its parent projects the instance for both of them. A
 /// failure leaves the label of the array in `read`.
@@ -112,7 +102,7 @@ pub(crate) fn window(
 ) -> Result<(Datum, usize), Refusal> {
     let result = window_of(array, args, labels, remaining);
     if result.is_err() {
-        *read = Some(join_all(labels, array.label.clone(), array)?);
+        *read = disclosure(array, labels);
     }
     result
 }
@@ -246,6 +236,29 @@ pub fn result(
 ) -> Result<Datum, Refusal> {
     let result = window_result(shape, output, floor, labels, remaining, None)?;
     Ok(wrap(shape, result))
+}
+
+/// The label of a failure to make a value from `output`, which depends on all
+/// that was counted. Too many rows for a whole list end the count before it
+/// reaches their contents.
+pub fn failure_label(
+    output: &QueryOutput,
+    floor: Option<&TimedLabel>,
+    whole: bool,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let mut label = output.existence.clone();
+    if let Some(floor) = floor {
+        label = join(labels, &label, floor)?;
+    }
+    let records = output.rows.iter().map(|row| &row.record);
+    if whole && output.rows.len() > MAX_ROWS {
+        for record in records {
+            label = join(labels, &label, &record.label)?;
+        }
+        return Ok(label);
+    }
+    disclosures(label, records, labels).ok_or(Refusal::Refused)
 }
 
 /// Converts the column of a singleton export that another host evaluated.
@@ -437,6 +450,12 @@ impl QuerySource {
             }
         };
         let view = &plan.views[&shape.view];
+        let floor = match view.label {
+            LabelExpr::Declared { policy } => {
+                Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
+            }
+            _ => None,
+        };
         let mut evaluate = |argument: Option<Datum>, dictionary: &mut LabelDictionary| {
             let mut counters = EvalCounters::default();
             let result = Evaluator {
@@ -466,12 +485,6 @@ impl QuerySource {
             *read = counters.query_fault_label;
             *remaining = remaining.saturating_sub(counters.fuel_used);
             let output = result?;
-            let floor = match view.label {
-                LabelExpr::Declared { policy } => {
-                    Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
-                }
-                _ => None,
-            };
             let answer = window_result(
                 &shape,
                 &output,
@@ -485,14 +498,7 @@ impl QuerySource {
                 Ok((answer, bytes))
             });
             if answer.is_err() {
-                let mut label = output.existence;
-                if let Some(floor) = floor {
-                    label = join(dictionary, &label, floor)?;
-                }
-                for row in &output.rows {
-                    label = join_all(dictionary, label, &row.record)?;
-                }
-                *read = Some(label);
+                *read = Some(failure_label(&output, floor, window.is_none(), dictionary)?);
             }
             answer
         };
@@ -502,27 +508,28 @@ impl QuerySource {
                 .as_ref()
                 .map(|value| crate::across::transfer(value, labels, &mut dictionary))
                 .transpose()?;
-            let result = evaluate(arg, &mut dictionary);
-            // The reader has the audience of the source also for a failure.
-            let mut transfer = |value| {
-                crate::across::transfer_observing(value, &dictionary, labels, &self.audience)
-            };
-            match result {
-                Ok((value, bytes)) => (transfer(&value)?, bytes),
-                Err(error) => {
-                    let label = read.take().unwrap_or_else(|| dictionary.public());
-                    let observed = transfer(&Datum::new(Value::Undefined, label))?;
-                    *read = Some(observed.label);
-                    return Err(error);
+            let result = evaluate(arg, &mut dictionary).and_then(|(value, bytes)| {
+                let observed = transfer_observing(&value, &dictionary, labels, &self.audience);
+                if observed.is_err() {
+                    *read = disclosure(&value, &mut dictionary);
                 }
+                Ok((observed?, bytes))
+            });
+            if result.is_err() {
+                // A failure also has the audience of the source.
+                let label = read.take().unwrap_or_else(|| dictionary.public());
+                let label = Datum::new(Value::Undefined, label);
+                let label = transfer_observing(&label, &dictionary, labels, &self.audience)?;
+                *read = Some(label.label);
             }
+            result?
         } else {
             evaluate(argument, labels)?
         };
         if !cfc::readable(&value, reader.session.clearance(), labels)
             .map_err(|_| Refusal::Refused)?
         {
-            *read = Some(join_all(labels, value.label.clone(), &value)?);
+            *read = disclosure(&value, labels);
             return Err(Refusal::Refused);
         }
         Ok((value, bytes))
@@ -575,6 +582,28 @@ mod tests {
             } else {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
+        }
+    }
+
+    #[test]
+    fn a_failed_window_leaves_the_label_of_the_whole_array() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let confidentiality = vec![vec![Atom::User("alice".into())]];
+        let integrity = vec![];
+        let label = commonfabric_core_kernel::Label {
+            confidentiality,
+            integrity,
+        };
+        let private = labels.intern(label).unwrap();
+        let item = Datum::new(Value::Text("cake".into()), private.clone());
+        let array = Datum::new(Value::Array(vec![item; 3]), public.clone());
+        let count = [Datum::new(Value::Int(3), public)];
+        for (fuel, expected) in [(3, None), (2, Some(private))] {
+            let mut read = None;
+            let result = window(&array, &count, &mut labels, &mut { fuel }, &mut read);
+            assert_eq!(result.is_err(), expected.is_some());
+            assert_eq!(read, expected);
         }
     }
 

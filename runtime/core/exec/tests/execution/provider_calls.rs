@@ -44,13 +44,22 @@ fn private(labels: &mut LabelDictionary) -> TimedLabel {
         .unwrap()
 }
 
-/// Reads `found` over `rows` private items with `fuel`. `foreign` gives the
-/// provider a label dictionary of its own, as in another space. The result is
-/// the answer, the fuel used, and the label of the items.
+/// Where the provider is. Only its owner can read what it has.
+#[derive(Clone, Copy, Debug)]
+enum Provider {
+    SameSpace,
+    /// Another space has a label dictionary of its own.
+    OtherSpace,
+    /// Its items are public, but the space has only one reader.
+    PrivateSpace,
+}
+
+/// Reads `found` over `rows` items with `fuel`. The result is the answer, the
+/// fuel used, and the label for the owner.
 fn found(
     rows: u32,
     fuel: u64,
-    foreign: bool,
+    place: Provider,
 ) -> (availability::Outcome<QueryOutput>, u64, TimedLabel) {
     let [provider, reader] = [PROVIDER, READER].map(|source| {
         let compiled = compile_pattern(source);
@@ -59,9 +68,14 @@ fn found(
     });
     let mut labels = LabelDictionary::new();
     let public = labels.public();
-    let mut own = foreign.then(LabelDictionary::new);
+    let owner = private(&mut labels);
+    let mut own = (!matches!(place, Provider::SameSpace)).then(LabelDictionary::new);
     let provided = own.as_mut().unwrap_or(&mut labels);
-    let (shared, class) = (provided.public(), private(provided));
+    let shared = provided.public();
+    let (class, audience) = match place {
+        Provider::PrivateSpace => (shared.clone(), owner.clone()),
+        _ => (private(provided), public.clone()),
+    };
     let source = session(provided, "alice", 0);
 
     let verified = provider.verified();
@@ -81,7 +95,7 @@ fn found(
         world.rows.insert(row, Row { existence, fields });
     }
     let caller = session(&labels, "alice", 0);
-    let source = QuerySource::new(Rc::new(provider), world, source, own, public.clone());
+    let source = QuerySource::new(Rc::new(provider), world, source, own, audience);
 
     let verified = reader.verified();
     let (&interface, contract) = verified.interface.requires.iter().next().unwrap();
@@ -117,23 +131,28 @@ fn found(
     let query = verified.views[output].query;
     let mut counters = EvalCounters::default();
     let result = evaluator.available_query(query, &[], &mut labels, fuel, &mut counters);
-    let expected = private(&mut labels);
-    (result, counters.fuel_used, expected)
+    (result, counters.fuel_used, owner)
 }
 
 #[test]
 fn a_failed_provider_call_has_the_label_and_the_cost_of_what_it_read() {
-    for foreign in [false, true] {
-        let (result, cost, private) = found(10, 1_000_000, foreign);
+    for place in [
+        Provider::SameSpace,
+        Provider::OtherSpace,
+        Provider::PrivateSpace,
+    ] {
+        let (result, cost, owner) = found(10, 1_000_000, place);
         let Ok(output) = result else {
-            panic!("{foreign}")
+            panic!("{place:?}")
         };
-        assert_eq!(output.rows[0].record.label, private, "{foreign}");
+        assert_eq!(output.rows[0].record.label, owner, "{place:?}");
 
-        // Too little fuel for the provider's items.
-        let (result, used, private) = found(10, cost / 2, foreign);
-        let label = result.err().map(|unavailable| unavailable.label);
-        assert_eq!(label, Some(private), "{foreign}");
-        assert!(used > cost / 4, "{foreign}: {used} of {cost}");
+        // The provider's query uses up the fuel, or its answer is too long.
+        for (rows, fuel, least) in [(10, cost / 2, cost / 4), (4_097, 10_000_000, 4_097)] {
+            let (result, used, owner) = found(rows, fuel, place);
+            let label = result.err().map(|unavailable| unavailable.label);
+            assert_eq!(label, Some(owner), "{place:?} {rows}");
+            assert!(used > least, "{place:?} {rows}: {used}");
+        }
     }
 }

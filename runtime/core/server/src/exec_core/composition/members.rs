@@ -629,24 +629,12 @@ impl Frame {
                 labels,
                 &mut 16_777_216,
             ) {
-                // The size of the list decided this, so the reason has the
-                // label of everything that was counted. Too many rows end the
-                // count before it reaches their contents.
+                // The size of the list decided this.
                 Err(commonfabric_core_exec::Refusal::Limit) => {
                     report_export(decl, view, true);
-                    let mut label = output.existence.clone();
-                    if let Some(floor) = floor {
-                        label = labels.join_ids(&label, floor)?;
-                    }
-                    let contents =
-                        output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
-                    let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
-                    while let Some(datum) = counted.pop() {
-                        label = labels.join_ids(&label, &datum.label)?;
-                        if contents {
-                            counted.extend(datum.children());
-                        }
-                    }
+                    let label = commonfabric_core_exec::eval::member::failure_label(
+                        &output, floor, true, labels,
+                    )?;
                     let reason = Reason::Error {
                         kind: "Limit".into(),
                         message: String::new(),
