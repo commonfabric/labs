@@ -1161,3 +1161,40 @@ fn markdown_keeps_the_label_of_the_html() {
         assert_eq!(refused.label, private);
     }
 }
+
+#[test]
+fn a_computed_record_has_the_form_of_the_same_record_in_json() {
+    fn wrapped(value: &Datum) -> bool {
+        matches!(&*value.value, Value::Some(_)) || value.children().any(wrapped)
+    }
+    let mut app = App::new(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        type Item = { mark?: string };
+        type Card = { note?: string; item?: Item; items: Item[] };
+        const card = (text: string): Card => ({
+            note: text === "a" ? text : undefined,
+            item: text === "" ? undefined : { mark: text },
+            items: [{ mark: text }, {}],
+        });
+        const read = (text: string): Card => JSON.parse(text);
+        const load = handler<{text: string}, State>(({text}, s) => {
+            s.out = (card(text).note ?? "none") + JSON.stringify(read(text));
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let json = r#"{"note":"a","item":{"mark":"b"},"items":[{"mark":"c"},{}]}"#;
+    // The other texts are not JSON, so only `card` returns a record. The
+    // function that makes the first row of the state returns a list.
+    for (text, count) in [("a", 1), ("b", 1), ("", 1), (json, 2)] {
+        let results = app.compare_executors(text);
+        let records = results.iter().flatten();
+        let records: Vec<_> = records
+            .filter(|result| matches!(*result.value, Value::Record(_)))
+            .collect();
+        assert_eq!(records.len(), count, "{text}: {results:?}");
+        assert!(!records.iter().any(|record| wrapped(record)), "{records:?}");
+    }
+}
