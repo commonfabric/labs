@@ -14,8 +14,10 @@ use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
 type Space = [u8; 32];
+/// What sessions read from instances of other spaces, by the session, the
+/// handle of the instance, and the plan and interface it was read for.
 pub(in crate::directory) type ForeignReads =
-    BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
+    BTreeMap<([u8; 32], Id, PlanHash, InterfaceId), Foreign>;
 
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
@@ -207,6 +209,7 @@ impl Worker {
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
 pub(in crate::directory) struct Foreign {
+    pub(in crate::directory) space: Space,
     head: Weak<PublishedSpaceHead>,
     program: Program,
     identity: Arc<SpaceIdentity>,
@@ -321,6 +324,12 @@ impl Foreign {
                 .chain(&e.remote)
                 .copied()
         })
+    }
+
+    /// Whether it holds values, and not only what they depend on.
+    pub(in crate::directory) fn answers(&self) -> bool {
+        let exports = self.exports.as_ref();
+        exports.is_none_or(|exports| !exports.dependencies_only)
     }
 
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
@@ -663,21 +672,15 @@ impl Live {
                 .remote_dependencies
                 .borrow_mut()
                 .insert(address.space);
-            let key = (
-                peer.id,
-                address.space,
-                address.instance,
-                reader.hash(),
-                interface,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
             if let Some(source) = worker.foreign.borrow().get(&key)
                 && let Some(head) = worker.directory.upgrade()?.heads.get(address.space)
                 && source.current(Some(&head))
-                && source.exports.as_ref().is_none_or(|exports| {
-                    !exports.dependencies_only
-                        && !exports.crosses(worker)
-                        && exports.current(worker)
-                })
+                && source.answers()
+                && source
+                    .exports
+                    .as_ref()
+                    .is_none_or(|exports| !exports.crosses(worker) && exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -1439,6 +1442,7 @@ impl Live {
                 .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
                 .collect();
             let cached = Foreign {
+                space: address.space,
                 head: Arc::downgrade(&head),
                 program: provider.clone(),
                 identity: identity.clone(),
@@ -1450,10 +1454,8 @@ impl Live {
                 classes,
                 members: entries,
             };
-            self.application.foreign.borrow_mut().insert(
-                (peer.id, address.space, id, reader.hash(), interface),
-                cached,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
+            self.application.foreign.borrow_mut().insert(key, cached);
         }
         if !spread
             && (!prepared || queried)
@@ -4085,13 +4087,7 @@ export default Page;
                     // after the first shelf contributes its cached position.
                     let (_, first) = cached
                         .iter()
-                        .min_by_key(|((_, space, instance, ..), _)| {
-                            commonfabric_core_store::instances::ExternalInstance {
-                                space: *space,
-                                instance: *instance,
-                            }
-                            .handle()
-                        })
+                        .min_by_key(|((_, handle, ..), _)| *handle)
                         .unwrap();
                     first
                         .exports

@@ -20,6 +20,18 @@ interface State {items:Default<{name:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.items.push({name:"item"});});
 export const Shelf=pattern((s:PatternState<State>)=>({add:add(s),items:s.items.map(item=>({name:item.name}))}));"#;
 
+/// The same outputs, and a call of its own.
+const CALLING_SHELF: &str = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {items:Default<{name:string}[],[]>; full:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.items.push({name:"item"});});
+const tell=handler<{note:string},State>(({note},s)=>{s.full.push({note});});
+export const Shelf=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {add:add(s),send,items:s.items.map(item=>({name:item.name})),
+ full:once(send,s.items.length>1000?{note:"full"}:undefined).pending};
+});"#;
+
 const READER: &str = r#"
 import {pattern,handler,once,type InstanceRef,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface Entry {shelf:InstanceRef<{items:{name:string}[]}>}
@@ -53,10 +65,11 @@ struct Shelves {
 }
 
 impl Shelves {
-    async fn new(creator: &Arc<Peer>, size: u64) -> HostResult<Self> {
+    /// `shelf` is the pattern in the other space.
+    async fn new(creator: &Arc<Peer>, shelf: &str, size: u64) -> HostResult<Self> {
         let dir = tempfile::tempdir()?;
         let directory = open(dir.path())?;
-        let shelf = RuleSpace::install(&directory, creator, SHELF, |_| {}).await?;
+        let shelf = RuleSpace::install(&directory, creator, shelf, |_| {}).await?;
         let reader = RuleSpace::install_seeded(&directory, creator, READER, 4, |_| {}).await?;
         let this = Self {
             _dir: dir,
@@ -65,14 +78,8 @@ impl Shelves {
             reader,
         };
         this.add(creator, 1).await?;
+        this.link(creator, 9, (&this.reader, &this.shelf)).await?;
         let shared = &this.directory.shared;
-        let mut turn = shared.turn(this.reader.id).await.unwrap();
-        turn.slot.wake(shared, this.reader.id)?;
-        let (space, instance) = (this.shelf.id, this.shelf.instance);
-        let shelf = Argument::ExternalInstance { space, instance };
-        let link = (9, "link", [(0, shelf)].into());
-        this.reader.call(shared, &mut turn, link, creator)?;
-        drop(turn);
         let mut turn = shared.turn(this.shelf.id).await.unwrap();
         let names = this.shelf.relation("name");
         this.shelf.copies(shared, &mut turn, names, 1..size, true)?;
@@ -80,34 +87,74 @@ impl Shelves {
         Ok(this)
     }
 
+    /// The space of `space`, loaded.
+    async fn turn(&self, space: &RuleSpace) -> HostResult<Turn> {
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        Ok(turn)
+    }
+
+    /// Gives `reader` a reference to `shelf`.
+    async fn link(
+        &self,
+        peer: &Arc<Peer>,
+        n: u8,
+        (reader, shelf): (&RuleSpace, &RuleSpace),
+    ) -> HostResult<()> {
+        let mut turn = self.turn(reader).await?;
+        let (space, instance) = (shelf.id, shelf.instance);
+        let shelf = Argument::ExternalInstance { space, instance };
+        let link = (n, "link", Some(shelf));
+        reader.call(&self.directory.shared, &mut turn, link, peer)
+    }
+
     /// Adds a row to the other space.
     async fn add(&self, peer: &Arc<Peer>, n: u8) -> HostResult<()> {
-        let shared = &self.directory.shared;
-        let mut turn = shared.turn(self.shelf.id).await.unwrap();
-        turn.slot.wake(shared, self.shelf.id)?;
-        self.shelf.submit(shared, &mut turn, n, peer, "add")
+        let mut turn = self.turn(&self.shelf).await?;
+        self.shelf
+            .submit(&self.directory.shared, &mut turn, n, peer, "add")
     }
 
     /// Commits a change that the call depends on. Returns the rows that it loads.
     async fn next(&self, peer: &Arc<Peer>, n: u8) -> HostResult<usize> {
+        self.change(&self.reader, peer, n).await
+    }
+
+    async fn change(&self, reader: &RuleSpace, peer: &Arc<Peer>, n: u8) -> HostResult<usize> {
         let shared = &self.directory.shared;
-        let mut turn = shared.turn(self.reader.id).await.unwrap();
-        turn.slot.wake(shared, self.reader.id)?;
+        let mut turn = self.turn(reader).await?;
         rows_loaded(|| {
-            self.reader.submit(shared, &mut turn, n, peer, "next")?;
-            turn.slot.update(|mut live| {
-                shared.finish_sources(&mut live)?;
-                Ok(live)
-            })
+            reader.submit(shared, &mut turn, n, peer, "next")?;
+            finish(shared, &mut turn)
         })
     }
 
     /// The number of instances of other spaces whose rows are kept.
-    async fn kept(&self) -> usize {
-        let turn = self.directory.shared.turn(self.reader.id).await.unwrap();
+    async fn kept(&self) -> HostResult<usize> {
+        let mut turn = self.turn(&self.reader).await?;
+        finish(&self.directory.shared, &mut turn)?;
         let live = turn.slot.live.as_ref().unwrap();
-        live.application.foreign.borrow().len()
+        Ok(live.application.foreign.borrow().len())
     }
+
+    /// Makes `owner` the only member of the space of `space`.
+    async fn hand_over(&self, space: &RuleSpace, from: &Peer, owner: &Peer) -> HostResult<()> {
+        let mut turn = self.turn(space).await?;
+        space.edit(&self.directory.shared, &mut turn, |store| {
+            let [first, second] = [owner, from].map(|p| Subject::Principal(p.session.principal));
+            store.set_member(first, Some(Role::Owner))?;
+            Ok(store.set_member(second, None)?)
+        })
+    }
+}
+
+/// Ends a request, as the directory does after each.
+fn finish(shared: &Arc<Shared>, turn: &mut Turn) -> HostResult<()> {
+    turn.slot.update(|mut live| {
+        shared.finish_sources(&mut live)?;
+        Ok(live)
+    })
 }
 
 /// Nobody has a subscription. The first evaluation loads the rows, and the next
@@ -118,7 +165,7 @@ async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResul
     let (_a, creator, _out) = connect(&host);
     let mut loads = vec![];
     for size in [20, 200] {
-        let shelves = Shelves::new(&creator, size).await?;
+        let shelves = Shelves::new(&creator, SHELF, size).await?;
         let mut rows = vec![];
         for n in 1..=5 {
             if n == 4 {
@@ -129,7 +176,7 @@ async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResul
         assert!(rows[0] >= size as usize, "{rows:?}");
         assert!(rows[3] > size as usize, "{rows:?}");
         let reader = &shelves.reader;
-        let turn = shelves.directory.shared.turn(reader.id).await.unwrap();
+        let turn = shelves.turn(reader).await?;
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let told = store.read(|s| s.scan_relation(reader.relation("note")))?;
         let note = reader.lock.fields[&reader.relation("note").relation.0].active["note"];
@@ -142,24 +189,81 @@ async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResul
     Ok(())
 }
 
+/// The values of a list are not kept where the other pattern has calls itself.
 #[tokio::test]
-async fn nothing_of_another_space_is_kept_for_a_creator_without_access() -> HostResult<()> {
+async fn a_list_of_a_pattern_with_calls_is_loaded_each_time() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out) = connect(&host);
+    let shelves = Shelves::new(&creator, CALLING_SHELF, 20).await?;
+    for n in 1..=2 {
+        assert!(shelves.next(&creator, n).await? >= 20);
+        assert_eq!(shelves.kept().await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_instances_of_a_creator_keep_the_rows_that_each_reads() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out) = connect(&host);
+    let shelves = Shelves::new(&creator, SHELF, 20).await?;
+    let shared = &shelves.directory.shared;
+    let other = {
+        let mut turn = shelves.turn(&shelves.shelf).await?;
+        let other = shelves.shelf.another(&mut turn, &creator, 34)?;
+        other.submit(shared, &mut turn, 2, &creator, "add")?;
+        other
+    };
+    let mut turn = shelves.turn(&shelves.reader).await?;
+    let second = shelves.reader.another(&mut turn, &creator, 35)?;
+    drop(turn);
+    shelves.link(&creator, 10, (&second, &other)).await?;
+    let first = &shelves.reader;
+    let mut rows = vec![];
+    for n in 1..=3 {
+        for (reader, n) in [(first, n), (&second, n + 10)] {
+            rows.push(shelves.change(reader, &creator, n).await?);
+        }
+        assert_eq!(shelves.kept().await?, 2);
+    }
+    assert_eq!(rows[2..4], rows[4..6]);
+    assert!(rows[4] < 20, "{rows:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_of_another_space_is_kept_without_a_call_that_may_read_it() -> HostResult<()> {
     let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
     let (_a, creator, _out_a) = connect(&host);
     let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let shelves = Shelves::new(&creator, 3).await?;
+    // The creator leaves the space of the call.
+    let shelves = Shelves::new(&creator, SHELF, 3).await?;
     shelves.next(&creator, 1).await?;
-    assert_eq!(shelves.kept().await, 1);
-    let shared = &shelves.directory.shared;
-    let mut turn = shared.turn(shelves.reader.id).await.unwrap();
-    shelves.reader.edit(shared, &mut turn, |store| {
-        let [first, second] = [&other, &creator].map(|p| Subject::Principal(p.session.principal));
-        store.set_member(first, Some(Role::Owner))?;
-        Ok(store.set_member(second, None)?)
-    })?;
-    drop(turn);
+    assert_eq!(shelves.kept().await?, 1);
+    let (reader, shelf) = (&shelves.reader, &shelves.shelf);
+    shelves.hand_over(reader, &creator, &other).await?;
+    assert_eq!(shelves.kept().await?, 0);
     shelves.next(&other, 2).await?;
-    assert_eq!(shelves.kept().await, 0);
+    assert_eq!(shelves.kept().await?, 0);
+    // They leave the other space.
+    shelves.hand_over(reader, &other, &creator).await?;
+    shelves.next(&creator, 3).await?;
+    assert_eq!(shelves.kept().await?, 1);
+    shelves.hand_over(shelf, &creator, &other).await?;
+    shelves.next(&creator, 4).await?;
+    assert_eq!(shelves.kept().await?, 0);
+    // The instance with the call is removed.
+    shelves.hand_over(shelf, &other, &creator).await?;
+    shelves.next(&creator, 5).await?;
+    assert_eq!(shelves.kept().await?, 1);
+    let mut turn = shelves.turn(reader).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    let instance = commonfabric_core_ir::identity::Id::from_bytes(reader.instance);
+    live.core
+        .remove(creator.session, instance, reader.created as i64)
+        .unwrap();
+    drop(turn);
+    assert_eq!(shelves.kept().await?, 0);
     Ok(())
 }
 

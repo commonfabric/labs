@@ -2600,25 +2600,19 @@ impl Shared {
             live.application.catalog_edges = edges;
         }
         let mut retry = BTreeSet::new();
-        live.application
-            .foreign
-            .get_mut()
-            .retain(|&(peer, source, instance, ..), entry| {
-                let handle = commonfabric_core_store::instances::ExternalInstance {
-                    space: source,
-                    instance,
-                }
-                .handle();
-                let mut creators = live.application.creators.values();
-                let retained = live.subscribers.get(&peer).is_some_and(|sub| {
+        let reads = live.creator_reads();
+        let foreign = live.application.foreign.get_mut();
+        foreign.retain(|&(peer, handle, ..), entry| {
+            let retained = reads.contains(&(peer, handle)) && entry.answers()
+                || live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
-                }) || creators.any(|creator| creator.reads(peer, handle.as_bytes()));
-                retained && entry.current(self.heads.get(source).as_ref())
-            });
+                });
+            retained && entry.current(self.heads.get(entry.space).as_ref())
+        });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -13830,6 +13824,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     const COPIES: u64 = 256;
 
     /// One instance of a compiled pattern whose rules fire in its commits.
+    #[derive(Clone)]
     struct RuleSpace {
         id: [u8; 32],
         instance: [u8; 32],
@@ -13940,18 +13935,36 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             peer: &Arc<Peer>,
             name: &str,
         ) -> HostResult<()> {
-            self.call(shared, turn, (n, name, Default::default()), peer)
+            self.call(shared, turn, (n, name, None), peer)
         }
 
-        /// Calls a verb with its arguments as event `n`.
+        /// Another instance of the pattern in the same space.
+        fn another(&self, turn: &mut Turn, peer: &Peer, seed: u8) -> HostResult<Self> {
+            let live = turn.slot.live.as_mut().unwrap();
+            let instance = live.core.instantiate_event(
+                peer.session,
+                self.plan.header.lineage,
+                &Default::default(),
+                false,
+                self.created as i64,
+                Some((&[seed; 32], live.position + 1)),
+            );
+            let instance = *instance.unwrap().instance_id.as_bytes();
+            Ok(Self {
+                instance,
+                ..self.clone()
+            })
+        }
+
+        /// Calls a verb as event `n`. The argument is its only field.
         fn call(
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, name, arguments): (
+            (n, name, argument): (
                 u8,
                 &str,
-                BTreeMap<u32, commonfabric_core_protocol::argument::Argument>,
+                Option<commonfabric_core_protocol::argument::Argument>,
             ),
             peer: &Arc<Peer>,
         ) -> HostResult<()> {
@@ -13959,6 +13972,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
+            let mut handlers = self.plan.handlers.values();
+            let handler = handlers.find(|h| h.exported_verb == Some(*verb)).unwrap();
+            let ty = &self.plan.types[handler.argument_row_type.0 as usize];
+            let arguments: BTreeMap<_, _> = match ty {
+                commonfabric_core_ir::plan::TypeDef::Row { fields } => {
+                    fields.keys().map(|field| field.0).zip(argument).collect()
+                }
+                _ => panic!("{name} takes a row"),
+            };
             let message = crate::protocol::EventMessage {
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),

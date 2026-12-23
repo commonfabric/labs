@@ -81,15 +81,9 @@ pub(super) type RuleRun = (
 /// read. It has no subscription that says so.
 pub(super) struct Creator {
     peer: Arc<Peer>,
-    /// The instances of other spaces that each rule last read.
-    reads: BTreeMap<([u8; 32], RuleId), std::collections::BTreeSet<[u8; 32]>>,
-}
-
-impl Creator {
-    /// Whether a rule that runs in the session `peer` last read `instance`.
-    pub(super) fn reads(&self, peer: [u8; 32], instance: &[u8; 32]) -> bool {
-        self.peer.id == peer && self.reads.values().any(|read| read.contains(instance))
-    }
+    /// The handles of the instances of other spaces that each rule of an
+    /// instance last read.
+    reads: BTreeMap<[u8; 32], BTreeMap<RuleId, std::collections::BTreeSet<Id>>>,
 }
 
 pub(super) struct Worker {

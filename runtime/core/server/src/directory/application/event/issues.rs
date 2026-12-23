@@ -147,6 +147,9 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 
+/// The instances of one creator for which the rows of other spaces stay loaded.
+const READERS: usize = 4096;
+
 impl Live {
     pub(super) fn stage_issues(
         &mut self,
@@ -617,7 +620,7 @@ impl Live {
         }
         if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
             if let Some(creator) = self.application.creators.get_mut(&creator) {
-                creator.reads.retain(|(reader, _), _| *reader != instance);
+                creator.reads.remove(&instance);
             }
             return Ok(None);
         }
@@ -632,11 +635,11 @@ impl Live {
     }
 
     /// Records which instances of other spaces a rule read in the server's own
-    /// session, so that their rows are kept until they change.
+    /// session, so that what was loaded of them is kept until they change.
     fn record_reads(
         &mut self,
         peer: Option<&Peer>,
-        rule: ([u8; 32], RuleId),
+        (instance, rule): ([u8; 32], RuleId),
         projected: &Projection,
     ) {
         let Some(peer) = peer else { return };
@@ -644,14 +647,56 @@ impl Live {
         let Some(creator) = creator.filter(|creator| creator.peer.id == peer.id) else {
             return;
         };
-        creator.reads.remove(&rule);
-        let remote = self.application.remote_dependencies.get_mut();
-        if !remote.is_disjoint(&projected.dependencies) {
-            if creator.reads.len() >= settled::ENTRIES {
-                creator.reads.clear();
+        let foreign = self.application.foreign.get_mut();
+        let first = |handle| (peer.id, handle, PlanHash([0; 32]), InterfaceId(0));
+        let loaded = |&handle: &Id| {
+            let next = foreign.range(first(handle)..).next();
+            next.is_some_and(|(key, _)| (key.0, key.1) == (peer.id, handle))
+        };
+        let read = projected.dependencies.iter().copied().map(Id::from_bytes);
+        let read: BTreeSet<_> = read.filter(loaded).collect();
+        let full = creator.reads.len() >= READERS;
+        match creator.reads.entry(instance) {
+            Entry::Vacant(_) if full || read.is_empty() => {}
+            rules => {
+                rules.or_default().insert(rule, read);
             }
-            creator.reads.insert(rule, projected.dependencies.clone());
         }
+    }
+
+    /// Drops what the instance's rules read that `plan` does not have, or that
+    /// it runs as a person.
+    fn forget_reads(&mut self, instance: [u8; 32], plan: &ExecutablePlan) {
+        for creator in self.application.creators.values_mut() {
+            if let Some(rules) = creator.reads.get_mut(&instance) {
+                rules.retain(|rule, _| {
+                    let rule = plan.rules.get(rule);
+                    rule.is_some_and(|rule| {
+                        matches!(rule.principal, RulePrincipal::Writer { .. })
+                            && !firing::personal(&rule.principal)
+                    })
+                });
+            }
+        }
+    }
+
+    /// The instances of other spaces that calls last read in the server's own
+    /// sessions, each with its session. A creator who may no longer write and an
+    /// instance that was removed have none.
+    pub(in crate::directory) fn creator_reads(&mut self) -> BTreeSet<([u8; 32], Id)> {
+        let core = &self.core;
+        let creators = &mut self.application.creators;
+        creators.retain(|&person, _| core.role(person).is_some_and(Role::can_write));
+        let reads = creators.iter_mut().flat_map(|(&person, creator)| {
+            let created = |&instance: &_| core.instance_creator(Id::from_bytes(instance));
+            creator
+                .reads
+                .retain(|instance, _| created(instance) == Some(person));
+            let peer = creator.peer.id;
+            let read = creator.reads.values().flat_map(BTreeMap::values).flatten();
+            read.map(move |&handle| (peer, handle))
+        });
+        reads.collect()
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
@@ -686,6 +731,9 @@ impl Live {
                 .verified()
         };
 
+        if view.is_none() {
+            self.forget_reads(instance, plan);
+        }
         // A read evaluates only calls in the user scope.
         let creator = match view.is_none() && runs(plan, false, |_| true) {
             true => self.creator(instance)?,
