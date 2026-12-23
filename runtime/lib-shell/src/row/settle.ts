@@ -63,29 +63,59 @@ export function invokeSettled(
 }
 
 /**
+ * Asks again as `settled` does, also while the server is too busy to look
+ * anything up. Throws if it is still too busy once the budget is spent.
+ */
+async function settledLookup<T>(
+  ask: () => Promise<T>,
+  delay: (answer: T) => number | undefined,
+  budgetMs: number,
+): Promise<T> {
+  const answer = await settled(
+    async () => {
+      try {
+        return await ask();
+      } catch (error) {
+        if (error instanceof DirectoryBusy) return error;
+        throw error;
+      }
+    },
+    (answer) => answer instanceof DirectoryBusy ? 0 : delay(answer),
+    budgetMs,
+  );
+  if (answer instanceof DirectoryBusy) throw answer;
+  return answer;
+}
+
+/**
  * Resolves an address, waiting while its space is moving or waking and while
  * the server is too busy to look it up. Throws if the server is still too busy
  * once the budget is spent.
  */
-export async function resolveSettled(
+export function resolveSettled(
   driver: Pick<RowDriver, "resolve">,
   address: string,
   budgetMs = BUDGET_MS,
 ): ReturnType<RowDriver["resolve"]> {
-  const target = await settled(
-    () =>
-      driver.resolve(address).catch((error: unknown) => {
-        if (error instanceof DirectoryBusy) return error;
-        throw error;
-      }),
-    (target) =>
-      target instanceof DirectoryBusy
-        ? 0
-        : target.kind === "unavailable"
-        ? target.retryAfterMs
-        : undefined,
+  return settledLookup(
+    () => driver.resolve(address),
+    (target) => target.kind === "unavailable" ? target.retryAfterMs : undefined,
     budgetMs,
   );
-  if (target instanceof DirectoryBusy) throw target;
-  return target;
+}
+
+/**
+ * Reads an instance's interface, waiting while the server is too busy to look
+ * it up. Throws if the server is still too busy once the budget is spent.
+ */
+export function describeSettled(
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+  budgetMs = BUDGET_MS,
+): ReturnType<RowDriver["describe"]> {
+  return settledLookup(
+    () => driver.describe(instance),
+    () => undefined,
+    budgetMs,
+  );
 }

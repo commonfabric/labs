@@ -3,6 +3,7 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   createRoom,
+  describeSettled,
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
@@ -159,7 +160,7 @@ async function resolve(connect: Connect, address: string) {
   return {
     driver,
     instance: target.entity,
-    api: await driver.describe(target.entity),
+    api: await describeSettled(driver, target.entity),
   };
 }
 

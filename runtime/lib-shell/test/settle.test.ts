@@ -1,11 +1,19 @@
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
-import type { EventMessage, EventOutcome } from "@commonfabric/client/protocol";
+import type {
+  Described,
+  EventMessage,
+  EventOutcome,
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { DirectoryBusy } from "../src/row/device-identity.ts";
-import { invokeSettled, resolveSettled } from "../src/row/settle.ts";
+import {
+  describeSettled,
+  invokeSettled,
+  resolveSettled,
+} from "../src/row/settle.ts";
 
 const clientEventId = "01".repeat(32);
 
@@ -189,6 +197,50 @@ describe("settle", () => {
       const { ask, requests } = server<string, typeof missing>(missing);
       expect(await resolveSettled({ resolve: ask }, address)).toBe(missing);
       expect(requests.length).toBe(1);
+    });
+  });
+
+  describe("describeSettled()", () => {
+    const instance = "03".repeat(32);
+    const busy = new DirectoryBusy();
+
+    it("asks again while the server is too busy, then reports that", async () => {
+      using time = new FakeTime();
+      const description: Described = {
+        kind: "described",
+        seq: 1n,
+        requestId: 1,
+        lineage: "05",
+        planHash: "06",
+        exports: [],
+      };
+      const asked: (string | undefined)[] = [];
+      const describe = (instance?: string) => {
+        asked.push(instance);
+        return asked.length < 3
+          ? Promise.reject(busy)
+          : Promise.resolve(description);
+      };
+      const answer = describeSettled({ describe }, instance);
+      expect(await elapse(time, answer)).toBe(description);
+      expect(asked).toEqual([instance, instance, instance]);
+
+      const refuse = () => Promise.reject(busy);
+      const failed = describeSettled({ describe: refuse }, instance, 1_000)
+        .catch((error) => error);
+      expect(await elapse(time, failed)).toBe(busy);
+    });
+
+    it("passes on a refusal after one attempt", async () => {
+      let requests = 0;
+      const describe = () => {
+        requests++;
+        return Promise.reject(new Error("Request refused"));
+      };
+      await expect(describeSettled({ describe }, instance)).rejects.toThrow(
+        "Request refused",
+      );
+      expect(requests).toBe(1);
     });
   });
 });

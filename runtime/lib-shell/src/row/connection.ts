@@ -34,7 +34,7 @@ import {
   spaceDigest,
 } from "./device-identity.ts";
 import { type Deployment, deviceChannel } from "./reload.ts";
-import { invokeSettled, resolveSettled } from "./settle.ts";
+import { describeSettled, invokeSettled, resolveSettled } from "./settle.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
@@ -565,7 +565,7 @@ export async function registerProfile(
   ) {
     throw new Error("Could not resolve persona profile or Home root");
   }
-  const homeApi = await driver.describe(resolvedHome.entity);
+  const homeApi = await describeSettled(driver, resolvedHome.entity);
   const addProfile = homeApi.exports.find((e) =>
     e.kind === "verb" && e.name === "addProfile"
   );

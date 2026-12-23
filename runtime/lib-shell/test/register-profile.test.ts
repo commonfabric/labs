@@ -38,13 +38,20 @@ const target = {
 function home(
   {
     resolve = [target],
+    describe = [],
     invoke = [{ kind: "committed" }],
     exports = [
       addProfile,
     ],
-  }: { resolve?: unknown[]; invoke?: unknown[]; exports?: unknown[] },
+  }: {
+    resolve?: unknown[];
+    describe?: unknown[];
+    invoke?: unknown[];
+    exports?: unknown[];
+  },
 ) {
   const sent: EventMessage[] = [];
+  const descriptions = [...describe, { planHash: "plan", exports }];
   const next = (answers: unknown[]) => {
     const answer = answers.length > 1 ? answers.shift() : answers[0];
     return answer instanceof Error
@@ -53,7 +60,7 @@ function home(
   };
   const driver = {
     resolve: () => next(resolve),
-    describe: () => Promise.resolve({ planHash: "plan", exports }),
+    describe: () => next(descriptions),
     event: (
       handler: number,
       args: Uint8Array,
@@ -76,6 +83,7 @@ describe("registerProfile()", () => {
         { kind: "unavailable", retryAfterMs: 1 },
         target,
       ],
+      describe: [new DirectoryBusy()],
       invoke: [{ kind: "busy", retryAfterMs: 1 }, { kind: "committed" }],
     });
     await registerProfile(driver, homeAddress, profileAddress);

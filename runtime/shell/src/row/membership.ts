@@ -3,6 +3,7 @@
 import { parseAddressStrict } from "@commonfabric/client/address";
 import type { Column, RowDelivery } from "@commonfabric/client/protocol";
 import {
+  describeSettled,
   type DeviceConnection,
   didFromDigest,
   invokeSettled,
@@ -151,7 +152,7 @@ export async function openDirectory(
   principal: string,
   instance: string,
 ) {
-  const description = await driver.describe(instance);
+  const description = await describeSettled(driver, instance);
   return personalDirectory({
     principal,
     description,
