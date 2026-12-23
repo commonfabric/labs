@@ -230,7 +230,9 @@ async fn connected(
     Ok((Client::new(Box::new(near)), Some(service)))
 }
 
-/// Runs one turn and returns its terminal report.
+/// Runs one turn and returns its terminal report. Where the store of a harness
+/// in this process fails, the run stays in flight and a later process resumes
+/// it (AGENT-47).
 pub(crate) async fn run(
     home: &Home,
     configuration: &Configuration,
@@ -243,11 +245,23 @@ pub(crate) async fn run(
     let connected = connected(home, configuration, &options);
     let (mut client, service) = unless_interrupted(&mut interrupts, connected).await?;
     let line = configuration.command_line.as_ref();
-    let turn = one_turn(&mut client, &options, line, &mut interrupts).await;
-    if let Some(service) = service {
-        service.stop().await?;
-    }
-    turn
+    let turn = one_turn(&mut client, &options, line, &mut interrupts);
+    let Some(service) = service else {
+        return turn.await;
+    };
+    let turn = tokio::select! {
+        // A run whose store has failed has no terminal event to wait for,
+        // and its session cannot be closed.
+        reason = service.failure() => Err(Stopped::Failed(format!(
+            "The run has no terminal state and stays in flight: {reason}."
+        ))),
+        turn = turn => turn,
+    };
+    let stopped = service.stop().await;
+    // What became of the turn is said first.
+    let report = turn?;
+    stopped?;
+    Ok(report)
 }
 
 /// Opens or finds the session, runs its turn, and closes it where the
@@ -488,46 +502,83 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(60);
 
+    /// A home whose gateway follows `steps`, and the profile of its sessions.
+    struct Place {
+        gateway: Gateway,
+        profile: harness_records::Profile,
+        home: Home,
+        configuration: Configuration,
+        _root: TempDir,
+    }
+
+    impl Place {
+        fn new(steps: serde_json::Value) -> Self {
+            let script: Script =
+                serde_json::from_value(json!({ "format": WireFormat::Responses, "steps": steps }))
+                    .unwrap();
+            let gateway = Gateway::start(script, NameTable::same()).unwrap();
+            let root = TempDir::new("run").unwrap();
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let profile = binary::placed(&kit_base_profile().unwrap(), &workspace);
+            let place = binary::prepare(&Setup {
+                tier: Tier::First,
+                profile: &profile,
+                profiles: &Default::default(),
+                gateway: gateway.url().trim_end_matches('/'),
+                format: WireFormat::Responses,
+                gateways: json!({ &profile.model.gateway: { "credential": { "kind": "none" } } })
+                    .as_object()
+                    .unwrap(),
+                workspace: &workspace,
+                state: root.path(),
+                halt_after_events: None,
+            })
+            .unwrap();
+            let home = Home::open(Some(place.home().to_owned())).unwrap();
+            let configuration = home.configuration().unwrap();
+            Self {
+                gateway,
+                profile,
+                home,
+                configuration,
+                _root: root,
+            }
+        }
+
+        /// The options of a command that opens a session and says hello.
+        fn hello(&self) -> Options {
+            Options {
+                profile: Some(ProfileChoice::Inline(Box::new(self.profile.clone()))),
+                prompt: Some("Say hello.".into()),
+                ..Options::default()
+            }
+        }
+
+        /// Runs the command in a runtime of its own, whose end lets go of the
+        /// store, and fails where the command does not end.
+        fn run(&self, options: Options) -> Result<SentReport, Stopped> {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                tokio::time::timeout(LIMIT, run(&self.home, &self.configuration, options))
+                    .await
+                    .expect("the command ends")
+            })
+        }
+    }
+
     #[test]
     fn run_25_the_run_in_flight_of_a_session_is_resumed_and_reported() {
         let hello = json!({ "message": { "text": "Hello." } });
-        let script: Script = serde_json::from_value(json!({
-            "format": WireFormat::Responses,
-            "steps": [{ "respond": hello, "hold": true }, { "respond": hello }],
-        }))
-        .unwrap();
-        let gateway = Gateway::start(script, NameTable::same()).unwrap();
-        let root = TempDir::new("resumed").unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let profile = binary::placed(&kit_base_profile().unwrap(), &workspace);
-        let place = binary::prepare(&Setup {
-            tier: Tier::First,
-            profile: &profile,
-            profiles: &Default::default(),
-            gateway: gateway.url().trim_end_matches('/'),
-            format: WireFormat::Responses,
-            gateways: json!({ &profile.model.gateway: { "credential": { "kind": "none" } } })
-                .as_object()
-                .unwrap(),
-            workspace: &workspace,
-            state: root.path(),
-            halt_after_events: None,
-        })
-        .unwrap();
-        let home = Home::open(Some(place.home().to_owned())).unwrap();
-        let configuration = home.configuration().unwrap();
+        let place = Place::new(json!([{ "respond": hello, "hold": true }, { "respond": hello }]));
+        let (gateway, home, configuration) = (&place.gateway, &place.home, &place.configuration);
 
         // The end of the first runtime ends every task that holds the store,
         // with the run in flight.
-        let options = Options {
-            profile: Some(ProfileChoice::Inline(Box::new(profile))),
-            prompt: Some("Say hello.".into()),
-            ..Options::default()
-        };
+        let options = place.hello();
         let first = tokio::runtime::Runtime::new().unwrap();
         let (session, started) = first.block_on(async {
-            let (mut client, service) = connected(&home, &configuration, &options).await.unwrap();
+            let (mut client, service) = connected(home, configuration, &options).await.unwrap();
             let session = session(&mut client, &options).await.unwrap().session;
             let start = Call::TurnStart(TurnStartParams {
                 prompt_confidentiality: None,
@@ -554,7 +605,7 @@ mod tests {
         };
         let next = tokio::runtime::Runtime::new().unwrap();
         next.block_on(async {
-            let (mut client, service) = connected(&home, &configuration, &options).await.unwrap();
+            let (mut client, service) = connected(home, configuration, &options).await.unwrap();
             let mut interrupts = signal(SignalKind::interrupt()).unwrap();
             let report = one_turn(&mut client, &options, None, &mut interrupts)
                 .await
@@ -566,5 +617,32 @@ mod tests {
             ));
             service.unwrap().stop().await.unwrap();
         });
+    }
+
+    #[test]
+    fn run_23_a_store_that_fails_ends_the_command_and_leaves_the_run_in_flight() {
+        let hello = json!({ "respond": { "message": { "text": "Hello." } } });
+        let place = Place::new(json!([hello, hello]));
+        place.run(place.hello()).unwrap();
+        let root = place.home.work_root(&place.configuration);
+        rusqlite::Connection::open(root.join(harness_store::STORE_FILE))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_response BEFORE INSERT ON event
+                 WHEN NEW.kind = 'model-message' BEGIN
+                     SELECT RAISE(ABORT, 'refused response');
+                 END;",
+            )
+            .unwrap();
+
+        let stopped = place.run(place.hello()).unwrap_err();
+        let Stopped::Failed(reason) = stopped else {
+            panic!("{stopped:?}");
+        };
+        assert!(reason.contains("stays in flight"), "{reason}");
+        assert!(reason.contains("refused response"), "{reason}");
+        assert_eq!(place.gateway.recorded().len(), 2);
+        let store = harness_store::Store::open(&root, Default::default()).unwrap();
+        assert_eq!(store.sessions_in_flight().unwrap().len(), 1);
     }
 }

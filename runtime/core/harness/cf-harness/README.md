@@ -331,6 +331,11 @@ at most ten seconds for the harness to open it, and closes it. One that arrives
 while the run of `--session` is being resumed ends the command at once, and the
 run is not canceled.
 
+Where the store fails while the run is in flight, for example because the disk
+is full, the command says why, names the session, and ends with the status 1.
+The run stays in flight, and `run --session SESSION` resumes it once the store
+can be written.
+
 | Status | Means                                                                                                             |
 | ------ | ----------------------------------------------------------------------------------------------------------------- |
 | 0      | The run completed                                                                                                 |
