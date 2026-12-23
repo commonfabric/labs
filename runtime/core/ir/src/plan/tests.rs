@@ -1079,9 +1079,19 @@ fn a_member_read_another_way_needs_more_than_its_window() {
     let contract = typed(11).ty;
 
     type Change = fn(&mut ExecutablePlan);
-    let unrelated: [Change; 3] = [
+    let unrelated: [Change; 4] = [
         |_| {},
         |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 1),
+        |plan| {
+            plan.functions[0].body.instructions.push(Instruction {
+                result: Some(TypeId(6)),
+                operation: Operation::Library {
+                    op: LibraryOpId::UNAVAILABLE,
+                    arguments: vec![ValueId(0)],
+                    regex: None,
+                },
+            });
+        },
         |plan| {
             let query = plan.queries.get_mut(&QUERY).unwrap();
             query.parameters[0].ty = TypeId(11);
