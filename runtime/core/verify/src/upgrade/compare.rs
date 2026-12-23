@@ -578,10 +578,23 @@ impl<'a> Pair<'a> {
                 b.exported_verb,
             );
             self.same(Kind::Interface, "bound to the page", at, a.bound, b.bound);
-            let (x, y) = (Effects::new(a), Effects::new(b));
-            self.same(Kind::Reads, "handler", at, x.reads, y.reads);
-            self.same(Kind::Writers, "handler", at, x.writes, y.writes);
-            self.same(Kind::Sends, "handler", at, x.sends, y.sends);
+            let (x, y) = (effects(a), effects(b));
+            if x.reads != y.reads || x.context != y.context {
+                self.note(Kind::Reads, "handler", Some(at));
+            }
+            if x.writes != y.writes
+                || x.writes_through_parameters != y.writes_through_parameters
+                || x.creates != y.creates
+                || x.removes != y.removes
+            {
+                self.note(Kind::Writers, "handler", Some(at));
+            }
+            if x.sends != y.sends
+                || x.effects != y.effects
+                || x.creates_instances != y.creates_instances
+            {
+                self.note(Kind::Sends, "handler", Some(at));
+            }
         }
         let (a, b) = (&self.old.interface, &self.new.interface);
         for (id, (x, y)) in zip(a.event_floors.iter(), b.event_floors.iter()) {
@@ -984,67 +997,33 @@ fn index(def: &IndexDef) -> IndexDef {
     def
 }
 
-/// A handler's summary with each parameter replaced by the input bound to it.
-#[derive(Default)]
-struct Effects {
-    reads: (
-        ReadSummary,
-        BTreeMap<InputId, PlanKeys<FieldId>>,
-        PlanKeys<ContextValue>,
-    ),
-    writes: (
-        PlanKeys<FieldUse>,
-        PlanKeys<RelationId>,
-        PlanKeys<RelationId>,
-        BTreeMap<InputId, PlanKeys<FieldId>>,
-    ),
-    sends: (
-        BTreeSet<EventTarget>,
-        BTreeSet<InputId>,
-        PlanKeys<EffectId>,
-        PlanKeys<SubPlanUseId>,
-    ),
-}
-
-impl Effects {
-    fn new(handler: &HandlerDef) -> Self {
-        let inputs = |fields: &PlanTable<ParameterId, PlanKeys<FieldId>>| {
-            let bound = fields.iter().filter_map(|(parameter, fields)| {
-                Some((*handler.state.get(parameter)?, fields.clone()))
-            });
-            bound.collect::<BTreeMap<_, _>>()
-        };
-        let effects = &handler.effects;
-        let mut reads = effects.reads.clone();
-        let through = inputs(&std::mem::take(&mut reads.through_parameters));
-        let mut verbs = BTreeSet::new();
-        let mut targets = BTreeSet::new();
-        for target in &effects.sends {
-            match target {
-                EventTarget::VerbParameter { parameter } => {
-                    verbs.extend(handler.state.get(parameter));
-                }
-                target => {
-                    targets.insert(target.clone());
-                }
-            }
+/// A handler's summary with each parameter numbered as the input bound to it.
+/// The handler numbers its own parameters by position.
+fn effects(handler: &HandlerDef) -> EffectSummary {
+    let input = |parameter: &ParameterId| {
+        let bound = handler.state.get(parameter);
+        bound.map_or(*parameter, |input| ParameterId(input.0))
+    };
+    let inputs = |table: &PlanTable<ParameterId, PlanKeys<FieldId>>| {
+        let mut bound = PlanTable::<ParameterId, PlanKeys<FieldId>>::default();
+        for (parameter, fields) in table {
+            // Two parameters can be bound to one input.
+            let all = bound.entry(input(parameter)).or_default();
+            all.extend(fields.iter().copied());
         }
-        Self {
-            reads: (reads, through, effects.context.clone()),
-            writes: (
-                effects.writes.clone(),
-                effects.creates.clone(),
-                effects.removes.clone(),
-                inputs(&effects.writes_through_parameters),
-            ),
-            sends: (
-                targets,
-                verbs,
-                effects.effects.clone(),
-                effects.creates_instances.clone(),
-            ),
-        }
-    }
+        bound
+    };
+    let mut effects = handler.effects.clone();
+    effects.reads.through_parameters = inputs(&effects.reads.through_parameters);
+    effects.writes_through_parameters = inputs(&effects.writes_through_parameters);
+    let sends = effects.sends.iter().map(|target| match target {
+        EventTarget::VerbParameter { parameter } => EventTarget::VerbParameter {
+            parameter: input(parameter),
+        },
+        target => target.clone(),
+    });
+    effects.sends = sends.collect();
+    effects
 }
 
 /// The declared part of a label expression as one policy, and its other terms.

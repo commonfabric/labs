@@ -15,7 +15,8 @@ use commonfabric_core_verify::{
         compare::{Difference, Kind, differences, identifiers},
     },
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 
 use super::Result;
 
@@ -26,20 +27,28 @@ struct Output {
     plans: Vec<(String, Vec<u8>)>,
 }
 
+/// The part of `manifest.json` that names the plans.
+#[derive(Deserialize)]
+struct Manifest {
+    links: Vec<Artifact>,
+    root: Artifact,
+}
+
+#[derive(Deserialize)]
+struct Artifact {
+    root: String,
+    plan: String,
+}
+
 impl Output {
     fn read(dir: &Path) -> Result<Self> {
         let read = |name: &str| {
             let path = dir.join(name);
             fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let manifest: Value = serde_json::from_slice(&read("manifest.json")?)?;
-        let links = manifest["links"]
-            .as_array()
-            .ok_or("manifest has no links")?;
-        let plans = links.iter().chain([&manifest["root"]]).map(|link| {
-            let field = |name| link[name].as_str().ok_or("manifest entry is incomplete");
-            Ok((field("root")?.to_owned(), read(field("plan")?)?))
-        });
+        let manifest: Manifest = serde_json::from_slice(&read("manifest.json")?)?;
+        let artifacts = manifest.links.into_iter().chain([manifest.root]);
+        let plans = artifacts.map(|artifact| Ok((artifact.root, read(&artifact.plan)?)));
         let lock = String::from_utf8(read("root.lock")?)?;
         Ok(Self {
             lock: PlanLock::parse(&lock).map_err(|e| format!("{e:?}"))?,
@@ -48,7 +57,7 @@ impl Output {
     }
 }
 
-/// Names a number of the lock as an author would, such as `field poll.votes`.
+/// Names a number of the lock as an author would, such as `field shelf.boxes`.
 fn place(locks: [&LockSnapshot<'_>; 2], id: u32) -> Option<String> {
     // The later lock keeps every number, and the earlier one the name of a
     // number that has been retired since.

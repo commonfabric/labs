@@ -559,6 +559,27 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.writes_through_parameters.clear()),
         [(Writers, "handler", Some(5))]
     );
+    // Another parameter bound to the same input writes one more field.
+    assert_eq!(
+        changed(|plan| {
+            let handler = handler(plan);
+            handler.state.insert(ParameterId(1), INPUT);
+            let writes = &mut handler.effects.writes_through_parameters;
+            writes.insert(ParameterId(1), [FieldId(20)].into());
+        }),
+        [(Writers, "handler", Some(5))]
+    );
+    // The same writes through a parameter at another position.
+    assert_eq!(
+        changed(|plan| {
+            let handler = handler(plan);
+            handler.state = [(ParameterId(3), INPUT)].into();
+            let through = [(ParameterId(3), [FIELD].into())];
+            handler.effects.writes_through_parameters = through.clone().into();
+            handler.effects.reads.through_parameters = through.into();
+        }),
+        [(Code, "plan", None)]
+    );
     assert_eq!(
         changed(|plan| {
             plan.rules.get_mut(&RULE).unwrap().principal = RulePrincipal::InstanceOwner;
