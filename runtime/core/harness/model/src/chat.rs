@@ -259,7 +259,7 @@ fn finish(
         if let Some(id) = call.id {
             entry.insert("id".into(), id.into());
         }
-        if !input.is_object() {
+        if render::arguments(&input, None) != call.arguments {
             entry.insert("arguments".into(), call.arguments.into());
         }
         stated.push(Value::Object(entry));

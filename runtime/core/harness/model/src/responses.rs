@@ -707,7 +707,7 @@ pub(crate) fn read_output(
                     marker.insert("id".into(), id.into());
                 }
                 marker.insert("call_id".into(), call_id.into());
-                if !input.is_object() {
+                if render::arguments(&input, None) != arguments {
                     marker.insert("arguments".into(), arguments.into());
                 }
                 kept.push(Value::Object(marker));

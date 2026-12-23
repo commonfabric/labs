@@ -495,6 +495,46 @@ async fn arguments_that_are_not_json_are_passed_on_and_sent_back_as_written() {
     }
 }
 
+#[tokio::test]
+async fn the_arguments_of_a_call_go_back_in_the_models_own_words() {
+    // The members are not in the order of their names, and one number is not
+    // written as the value it is.
+    let written = "{\"path\": \"b.txt\", \"from\":1e1}";
+    for way in WAYS {
+        let first = Respond::Message(ModelReply {
+            calls: vec![ScriptedCall {
+                tool: "read_file".into(),
+                input: Value::Null,
+                arguments_text: Some(written.into()),
+            }],
+            ..ModelReply::default()
+        });
+        let pair = pair(way, vec![first, message("Done.")], json!({})).await;
+        let mut ask = Ask::default();
+        let response = ask.send(&*pair.gateway).await.unwrap();
+        assert_eq!(
+            response.calls[0].input,
+            json!({ "from": 10.0, "path": "b.txt" }),
+            "{way:?}"
+        );
+
+        ask.context.push(said(&response, &["call-b"]));
+        ask.context.push(result("call-b", "read_file", "b"));
+        ask.send(&*pair.gateway).await.unwrap();
+        assert_clean(&pair.kit);
+        let view = pair.kit.recorded()[1].view(NameTable::same()).unwrap();
+        assert_eq!(
+            view.items[view.items.len() - 2],
+            Item::Call {
+                ordinal: 0,
+                tool: "read_file".into(),
+                arguments: written.into(),
+            },
+            "{way:?}"
+        );
+    }
+}
+
 fn sse(events: &[Value]) -> Respond {
     let mut body = String::new();
     for event in events {
