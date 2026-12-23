@@ -104,6 +104,11 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+`max_response_bytes` limits a response twice: the body as the destination
+sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
+more of these are the status and the kept headers, so the largest body is
+that much smaller than the limit. A larger response fails the request.
+
 Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
 The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.

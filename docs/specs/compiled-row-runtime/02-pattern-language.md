@@ -1545,8 +1545,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   can come before the test. The narrowing of a field ends at the next
   write, at the next assignment to any field, and at the next call of a
   function that writes (LANG-73) or changes a variable or a record outside it,
-  because the field may then hold another value. A field of an event keeps its narrowing, because nothing can
-  change an event. The right side of `&&` or `||` runs after the test on
+  because the field may then hold another value. A field of an event keeps its
+  narrowing, because nothing can change an event. The right side of `&&` or `||` runs after the test on
   its left, so a change there ends the narrowing by that test. Comparing
   distinct literal types by `===` or `!==` is a type error even where both
   widen to the same base type.

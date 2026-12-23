@@ -548,6 +548,21 @@ impl<'a> Lower<'a, '_> {
                         Ok(Ty::Instance(_))
                     )
                 {
+                    if let Some((_, field)) = m.static_property_info()
+                        && let Some(Binding::Field(input)) = self.binding(f, m.object())
+                        && let Some(wrapper) = f.slots.get(&format!("?{input}.{field}"))
+                    {
+                        let wrapper = wrapper.id;
+                        let mut missing = self.wish_guard(f, wrapper, name)?;
+                        missing.trace.insert(self.influence(
+                            f,
+                            "availability",
+                            source.span(),
+                            None,
+                            true,
+                        ));
+                        return Ok(missing);
+                    }
                     let instance = self.expr(f, m.object())?;
                     let (member, interface) = self.instance(f, instance)?;
                     let (kind, field) = if let Some((_, name)) = m.static_property_info() {

@@ -28,15 +28,18 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Records what the call of a function changes. The body is elsewhere, so
-    /// the call can change every field and every captured variable.
+    /// the call can change every field. A function that changes a variable of
+    /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
         self.change(effect, span);
         if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
         self.forget_fields(span);
-        self.changes.insert((self.file.clone(), span.start), true);
-        self.forget_captured();
+        if effect.has(Effect::LOCAL) {
+            self.changes.insert((self.file.clone(), span.start), true);
+            self.forget_captured();
+        }
     }
 
     /// Ends the narrowing of fields. Two names can hold the same row, so a

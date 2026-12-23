@@ -132,9 +132,8 @@ pub(crate) enum Ty {
 pub(crate) struct Effect(u8);
 impl Effect {
     pub const PURE: Self = Self(0);
-    /// Changes a variable or an array of an enclosing function. Lowering
-    /// follows an array through its aliases and refuses a change to a stored
-    /// one.
+    /// A variable or an array of an enclosing function. Lowering follows an
+    /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
     /// Uses an operation that only the server has.
     pub const SERVER: Self = Self(2);
@@ -143,7 +142,7 @@ impl Effect {
     pub fn has(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
-    fn and(self, other: Self) -> Self {
+    const fn and(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
     fn without(self, other: Self) -> Self {
