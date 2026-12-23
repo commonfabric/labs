@@ -3,14 +3,19 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+use commonfabric_core_abi::describe::Describe;
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
-    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Journal,
+    Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
+    space,
 };
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 
 const SOURCE: &str = r#"
 import { BlobRef, Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
@@ -29,6 +34,12 @@ export const List = pattern((s:PatternState<State>)=>({
 
 #[path = "support/client_server.rs"]
 mod client_server;
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
 use client_server::{Server, credentials, key};
 
 fn export(app: &Address, name: &str) -> Address {
@@ -339,6 +350,278 @@ async fn cache_tracks_upgrades_and_visibility() {
         }
     }
     server.stop().await;
+}
+
+/// The handler writes without a read, because a read of the space would bring
+/// a stale image up to date before the write reaches it.
+const COUNTER: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface Item { title: string }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const touch = handler<void,State>((_,s)=>{s.items.push({title:"x"});});
+export const List = pattern((s:PatternState<State>)=>({
+    touch:touch(s), count:s.items.length, items:s.items.map(i=>i.title), [UI]: <button onClick={touch(s)}>{s.items.length}</button>
+}));
+"#;
+
+/// Commits that reach the space outside its row queue.
+#[derive(Clone, Copy, Debug)]
+enum Outside {
+    NewLineage,
+    SourceOnlySave,
+    RefusedVerb,
+    Name,
+    Root,
+    ChangedSave,
+}
+
+/// A space with one `COUNTER` instance, its owner, and a second session that
+/// commits outside the row queue.
+struct Counter {
+    owner: Client,
+    editor: Client,
+    app: Address,
+    base: Address,
+    lineage: Json,
+    lock: Vec<u8>,
+    next: u8,
+}
+
+async fn send(session: &mut socket::Socket, message: Vec<u8>) {
+    session.send(Message::Binary(message.into())).await.unwrap();
+}
+
+async fn receive(session: &mut socket::Socket) -> Vec<u8> {
+    let message = timeout(Duration::from_secs(30), session.next()).await;
+    let Ok(Some(Ok(Message::Binary(bytes)))) = message else {
+        panic!("{message:?}")
+    };
+    bytes.to_vec()
+}
+
+impl Counter {
+    /// The genesis names the root lineage, which a lock from another space
+    /// already identifies.
+    async fn new(server: &Server, dir: &Path) -> Self {
+        let mut owner = server.connect(Journal(dir.join("journal")), 1).await;
+        let (app, lock) = setup_source(&mut owner, COUNTER).await;
+        let lineage = owner.handle().describe(&app).await.unwrap().lineage.0;
+        let created = owner.create(false, Some(lineage), [4; 32]).await.unwrap();
+        let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
+        let mut counter = Self {
+            owner,
+            editor: server.connect(Journal(dir.join("editor")), 1).await,
+            app,
+            base,
+            lineage: json!(hex::encode(lineage)),
+            lock,
+            next: 4,
+        };
+        counter.save(COUNTER.into(), Condition::First, true).await;
+        let arguments = json!({"lineage":counter.lineage,"bindings":{},"root":false});
+        let reply = counter.verb("instantiate", arguments).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        counter.app = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        counter
+    }
+
+    /// An event identifier that no earlier request used.
+    fn id(&mut self) -> [u8; 32] {
+        self.next += 1;
+        [self.next; 32]
+    }
+
+    async fn save(&mut self, source: String, condition: Condition, locked: bool) {
+        let event_id = self.id();
+        let update_lock = matches!(condition, Condition::Revision(_));
+        let saved = self
+            .editor
+            .send_save(
+                &self.base,
+                Save {
+                    bundle: SourceBundle {
+                        entry: "main.tsx".into(),
+                        modules: [("main.tsx".into(), source)].into(),
+                        lock: locked.then(|| self.lock.clone()),
+                    },
+                    condition,
+                    check: false,
+                    update_lock,
+                    edits: vec![],
+                    event_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["status"], "committed", "{saved}");
+    }
+
+    async fn verb(&mut self, name: &str, arguments: Json) -> Json {
+        let id = self.id();
+        let verb = at(&self.base, Entity::SpaceInstance, vec![name.into()]).unwrap();
+        self.editor
+            .call(&verb, arguments, id, &mut |_| Ok(true))
+            .await
+            .unwrap()
+    }
+
+    async fn commit(&mut self, outside: Outside) {
+        match outside {
+            Outside::NewLineage => {
+                let source = COUNTER.replace("List", "Other");
+                self.save(source, Condition::First, false).await;
+            }
+            Outside::SourceOnlySave => {
+                let before = self.owner.handle().describe(&self.app).await.unwrap();
+                let source = format!("{COUNTER}// A comment.\n");
+                self.save(source, Condition::Revision(1), true).await;
+                let after = self.owner.handle().describe(&self.app).await.unwrap();
+                assert_eq!(before.plan_hash, after.plan_hash);
+            }
+            Outside::ChangedSave => {
+                let before = self.owner.handle().describe(&self.app).await.unwrap();
+                let source = COUNTER.replace("count:s.items.length", "count:s.items.length > 0");
+                self.save(source, Condition::Revision(1), true).await;
+                let after = self.owner.handle().describe(&self.app).await.unwrap();
+                assert_ne!(before.plan_hash, after.plan_hash);
+            }
+            // The space keeps a lineage that still has an instance.
+            Outside::RefusedVerb => {
+                let reply = self.verb("forget", json!({"lineage":self.lineage})).await;
+                assert_eq!(reply["status"], "refused", "{reply}");
+            }
+            Outside::Root => {
+                let (id, instance) = (self.id(), self.instance());
+                let reply = self.editor.set_root(&self.base, instance, id).await;
+                assert_eq!(reply.unwrap()["status"], "committed");
+            }
+            Outside::Name => {
+                let instance = hex::encode(self.instance());
+                let reply = self
+                    .verb("name", json!({"name":"list","entity":instance}))
+                    .await;
+                assert_eq!(reply["status"], "committed", "{reply}");
+            }
+        }
+    }
+
+    fn instance(&self) -> [u8; 32] {
+        let Some(Entity::Row(instance)) = self.app.entity() else {
+            panic!("{:?}", self.app)
+        };
+        *instance
+    }
+
+    /// Describes the instance and calls `touch` on an engine session. A
+    /// fenced space closes the session, which then receives no outcome.
+    async fn touch(&mut self, session: &mut socket::Socket) {
+        let space = space(&self.app).unwrap();
+        let instance = self.instance();
+        let describe = Describe {
+            request_id: 1,
+            space,
+            instance,
+        };
+        send(session, describe.encode().unwrap()).await;
+        let described = Described::decode(&receive(session).await).unwrap();
+        let mut exports = described.exports.iter();
+        let touch = exports.find(|e| e.name == "touch").unwrap();
+        let id = self.id();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let event = ClientMessage::Event(EventMessage {
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            handler: touch.id,
+            client_event_id: id.to_vec(),
+            plan: Some(described.plan_hash.0),
+            created_at_ms: now.unwrap().as_millis() as f64,
+            arguments: vec![0; 4],
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        send(session, event.encode().unwrap()).await;
+        let reply = ServerMessage::decode(&receive(session).await);
+        let Ok(ServerMessage::Frame(frame)) = &reply else {
+            panic!("Expected an outcome: {reply:?}")
+        };
+        let [outcome] = &frame.outcomes[..] else {
+            panic!("{frame:?}")
+        };
+        assert_eq!(outcome.client_event_id, id);
+        assert!(
+            matches!(outcome.kind, Outcome::Committed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    async fn items(&self) -> usize {
+        let read = self
+            .owner
+            .handle()
+            .read(&export(&self.app, "items"), Read::default())
+            .await
+            .unwrap();
+        read["rows"].as_array().unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn an_engine_session_calls_an_export_after_another_session_saves_a_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let (mut engine, _) = socket::open_engine(format!("ws://{}/ws", server.addr), 1).await;
+    counter.commit(Outside::ChangedSave).await;
+    counter.touch(&mut engine).await;
+    assert_eq!(counter.items().await, 1);
+    server.stop().await;
+}
+
+/// Each call leaves the image at the durable head, so each commit in turn is
+/// the only one the next call must account for.
+async fn call_after_each_commit(viewed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let (mut engine, _) = socket::open_engine(url.clone(), 1).await;
+    let view = if viewed {
+        let lock: Json = serde_json::from_slice(&counter.lock).unwrap();
+        let view = lock["views"]["active"]["entry#List.[UI]"].as_u64().unwrap();
+        let (tab, _) = socket::open_engine(url, 1).await;
+        let instance = counter.instance().to_vec();
+        let space = space(&counter.app).unwrap().to_vec();
+        Some(socket::subscription(tab, space, instance, false, view as u32).await)
+    } else {
+        None
+    };
+    let commits = [
+        Outside::Root,
+        Outside::NewLineage,
+        Outside::RefusedVerb,
+        Outside::Name,
+        Outside::SourceOnlySave,
+    ];
+    for (index, commit) in commits.into_iter().enumerate() {
+        println!("{commit:?}");
+        counter.commit(commit).await;
+        counter.touch(&mut engine).await;
+        assert_eq!(counter.items().await, index + 1);
+    }
+    drop(view);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_engine_session_calls_an_export_after_commits_outside_the_row_queue() {
+    call_after_each_commit(false).await;
+}
+
+#[tokio::test]
+async fn a_viewed_space_accepts_a_call_after_commits_outside_the_row_queue() {
+    call_after_each_commit(true).await;
 }
 
 #[tokio::test]

@@ -760,6 +760,11 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
                 _ => {}
             }
         }
+        // A cutover can record its refusal, which takes a batch.
+        if !installed {
+            dest.advance_image(dir)?;
+        }
+        let Ok(live) = dest.live() else { continue };
         let prior = live.stages.remove(&f.follow_id);
         let changed = prior != view;
         if let Some(v) = view {

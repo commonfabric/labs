@@ -2095,6 +2095,12 @@ impl Shared {
             Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
             _ => None,
         };
+        let administrative = match &request {
+            Request::View(ClientMessage::Event(m), _) => {
+                slot.live.as_ref().is_some_and(|l| m.instance == l.instance)
+            }
+            _ => write,
+        };
         if write && let Some(live) = slot.live.as_mut() {
             live.application.writer = Arc::downgrade(peer);
         }
@@ -2110,6 +2116,12 @@ impl Shared {
         );
         if let Some(live) = slot.live.as_mut() {
             live.application.writer = Weak::new();
+        }
+        // The next row write extends the image, so the image must hold an
+        // administrative commit, including a recorded refusal, even if
+        // nothing reads the space in between.
+        if administrative && slot.live.is_some() {
+            slot.update(|live| live.advance_image(&self.policy))?;
         }
         if let Some(sub) = unsubscribe
             && !peer.subs.lock().unwrap().contains_key(&sub)

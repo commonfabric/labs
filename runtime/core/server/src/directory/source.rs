@@ -923,10 +923,12 @@ impl Live {
             .accepted(saved, files.lock, links, notices)
             .ok_or("Invalid save receipt")?;
         if o.branch.is_none() {
-            // Retiring the engine closes the sockets awaiting this receipt.
-            // A new lineage has no mounts, and a source-only save keeps the
-            // same executable and instances under LIFE-56.
-            if self.engine.is_some() && current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
+            // A changed plan can read the stored rows differently, so the
+            // image reloads. Retiring an engine also closes the sockets
+            // awaiting this receipt. A new lineage has no mounts, and a
+            // source-only save keeps the same executable and instances under
+            // LIFE-56. The caller advances the image past those saves.
+            if current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
                 self.retire_engine()?;
             }
             self.position = self

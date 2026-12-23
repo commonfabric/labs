@@ -23,6 +23,16 @@ impl Destination<'_> {
         }
     }
 
+    /// Advances the image past a refusal that an automatic turn recorded.
+    pub(super) fn advance_image(&mut self, dir: &Shared) -> HostResult<()> {
+        if let Self::Automatic(Some(turn)) = self
+            && turn.slot.live.is_some()
+        {
+            turn.slot.update(|live| live.advance_image(&dir.policy))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn core(&mut self) -> HostResult<&mut SpaceInstance> {
         match self {
             Self::Replay(core, _) => Ok(core),
