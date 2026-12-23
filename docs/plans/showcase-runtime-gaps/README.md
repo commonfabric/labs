@@ -21,7 +21,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ☐ | #10891 | | ☐ | ☐ | being fixed in #10891 with a browser test; the builder does not start on it |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | in review; contains #10891, which has to merge first |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | waiting for an answer from the confirmer (Topic, comment 3): an embedded view is not confined today, which was passed on to #10891 |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | answered (Topic, comment 6): refuse every gesture while something around the embedded view is scaled, turned or skewed, and allow only a plain move. Free to build; merges after #10891 and item 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
