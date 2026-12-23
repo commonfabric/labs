@@ -23,6 +23,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | waiting for an answer from the confirmer (Topic, comment 3): an embedded view is not confined today, which was passed on to #10891 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
+| 21 | A page with a required wish can be the root of a space | SHOW-39 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 
 ### Items that already have an owner
 
@@ -323,6 +324,32 @@ Test patterns: [`cases/7-position`](cases/7-position).
 - [ ] Enter and Space on the button give a call without a place.
 - [ ] `drop/documented.tsx` works as the guide says.
 - [ ] The confirmer removes the frame of Oven 2. The pin lands as exactly as before, and a press right after loading is not lost.
+
+### 21. A page with a required wish can be the root of a space
+
+Test patterns and steps: [`cases/21-required-wish`](cases/21-required-wish).
+
+**Files:** to be named by the owner. #10974 changes `compiler/src/lower/schema.rs`, `lower/function.rs` and `lower/view.rs`,
+which may be the same places. Start after item 1.
+
+**Fault.** `cf instantiate --root` answers `closing`, `restart` for a pattern with a required wish, and never finishes. The
+server closes the space on each try. `cf check` and `cf save` accept the pattern, and it works when it is not the root. The
+compiler gives the wish a required column in the page's own state, and the row of a new root lacks it. DATA-93 says that a
+wish stores nothing, and the example under LANG-115 has a required home wish.
+
+**Build.**
+- A wish has no value in the page's stored state, or one that may be missing. Its declared type stays required for the type
+  checker, and a list behind a required wish keeps its guard (`a_wished_instance_list_rechecks_the_parent_guard`).
+- A required wish that nothing fulfills is unavailable with a reason (VIEW-79), and `isReady` and `isUnavailable` tell so.
+- A new instance whose first row lacks a required field is refused before anything is stored, with the name of the field. The
+  space stays open. This holds for every cause, not only for a wish. If it turns out to be large, make it a second pull request.
+
+**Confirm.**
+- [ ] The root and the other instance of `main.tsx` are made, with `"space"` and with `"home"`, and show that nothing is offered.
+- [ ] When the space or the home begins to offer the value, the open page shows it, and after a restart too.
+- [ ] `patterns/examples/summary-index-tester` works as the root of a space.
+- [ ] A binding for the wish still takes precedence over the wish.
+- [ ] A space in which this failed before can be used after the update.
 
 ## Batch 2
 
