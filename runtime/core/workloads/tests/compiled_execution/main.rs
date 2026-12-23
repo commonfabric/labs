@@ -4769,6 +4769,7 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let both = [first, last];
     let (first, last, both) = (&[first][..], &[last][..], &both[..]);
     use Readers::{Carol, Everyone};
+    let mut wrong = vec![];
     for (helper, form, expected, readers) in [
         ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
         ("", "<<s.tasks.at(0)?.text??'none'>>", first, Everyone),
@@ -4813,7 +4814,7 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             Everyone,
         ),
         (
-            "const pick=(t:Task)=>{switch(t.kind){case 'a':return t.text;default:return 'none';}};",
+            "const pick=(t:Task)=>{if(t.kind==='a')return t.text;return 'none';};",
             "s.tasks.map(t=><<pick(t)>>)",
             both,
             Carol,
@@ -4847,8 +4848,12 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
         found.retain(|(_, authors, _)| !authors.is_empty());
         let expected = expected.iter();
         let expected = expected.map(|&(text, author)| (text.into(), author.into(), readers));
-        assert_eq!(found, expected.collect(), "{helper} {form}");
+        let expected: BTreeSet<_> = expected.collect();
+        if found != expected {
+            wrong.push(format!("{helper} {form}: {found:?}, not {expected:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
