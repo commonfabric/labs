@@ -103,6 +103,23 @@ hours and on manual dispatch. The two jobs keep their results for 90 days.
   contains `topics-figures.jsonl`. Each run starts with metadata followed by
   the workload's measurements. The dashboard reads only `bench-results`.
 
+## The nightly comparison of the Topics page
+
+The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
+`main` against a baseline commit every night, both on one machine, and writes a
+table to the run's summary. `deno task bench-topics-guard` runs the same
+comparison locally. It builds both versions, discards one run of each and times
+each version twice. It compares each version's lowest time and lowest byte count.
+
+`runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
+the limits: one for time, and a smaller one for the bytes an action moves over
+the socket, which hardly vary between runs. The workflow only reports. Without
+`--report-only`, the task fails when an action exceeds either limit.
+
+After a gain lands on `main`, move the baseline to that commit, so that a later
+slowdown is measured from the faster version. Move it too when the generated
+board changes, because the task refuses to compare different boards.
+
 ## Constraints on bench files
 
 **Stdout must stay pure JSON.** The workflow redirects all of stdout to

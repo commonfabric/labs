@@ -1017,7 +1017,8 @@ impl Turn<'_, '_> {
             value: row.text.as_bytes().to_vec(),
             label: class,
         }];
-        let viewer = make_principal(self.event.admitted_at_ms as u64, d.facts);
+        let now = self.event.admitted_at_seconds();
+        let viewer = make_principal(now, d.facts);
         let result = match &tool.operation {
             Operation::Export { view, .. } => {
                 let ceiling = Label {
@@ -1038,6 +1039,14 @@ impl Turn<'_, '_> {
                                 .iter()
                                 .all(|(relation, _)| *relation != d.relation)
                             && can_access(&viewer, &output.label)
+                            // A message row has no place for a deadline, and
+                            // its stored class cannot be resolved without one.
+                            && !output
+                                .label
+                                .confidentiality
+                                .iter()
+                                .flatten()
+                                .any(|atom| matches!(atom, Atom::Expires(_)))
                             && can_write(&output.label, &ceiling) =>
                     {
                         self.overlay.upserts.extend(output.writes);
@@ -1065,7 +1074,7 @@ impl Turn<'_, '_> {
                             confidentiality: d.ceiling.clone(),
                             ..Default::default()
                         };
-                        let viewer = make_principal(self.event.admitted_at_ms as u64, d.facts);
+                        let viewer = make_principal(now, d.facts);
                         if can_access(&viewer, &output) && can_write(&output, &ceiling) {
                             Some((text, self.intern(join_labels(&value, &output))?))
                         } else {

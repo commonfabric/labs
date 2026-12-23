@@ -2455,3 +2455,146 @@ fn a_statement_overrides_a_supplied_issuer_and_keeps_it_immutable() {
     ));
     assert!(denied.changes.is_empty());
 }
+
+#[test]
+fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let field = |ty, optional| FieldType {
+        ty,
+        optional,
+        requires_integrity: None,
+    };
+    let kind = add_type(
+        &mut plan,
+        TypeDef::Enum {
+            cases: [(0, text("x")), (1, text("y"))].into(),
+        },
+    );
+    let absent = add_type(&mut plan, TypeDef::Optional { value: NUMBER });
+    let either = add_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, NUMBER), (1, TEXT)].into(),
+        },
+    );
+    let record = add_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [
+                (0, field(kind, false)),
+                (1, field(either, false)),
+                (2, field(BOOL, true)),
+            ]
+            .into(),
+        },
+    );
+    let pair = add_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(0, field(record, false)), (1, field(absent, false))].into(),
+        },
+    );
+    let list = add_type(&mut plan, TypeDef::Array { element: pair });
+    let base = plan.constants.len() as u32;
+    let shape = |index| ConstantId(base + index);
+    let named = |name, index| JsonField {
+        name: text(name),
+        shape: shape(index),
+    };
+    plan.constants.extend(
+        [
+            (kind, JsonShape::Scalar),
+            (NUMBER, JsonShape::Scalar),
+            (TEXT, JsonShape::Scalar),
+            (BOOL, JsonShape::Scalar),
+            (absent, JsonShape::Optional { value: shape(1) }),
+            (
+                either,
+                JsonShape::Union {
+                    cases: vec![shape(1), shape(2)],
+                },
+            ),
+            (
+                record,
+                JsonShape::Record {
+                    fields: vec![named("a", 0), named("b", 5), named("c", 3)],
+                },
+            ),
+            (
+                pair,
+                JsonShape::Tuple {
+                    elements: vec![shape(6), shape(4)],
+                },
+            ),
+            (list, JsonShape::Array { element: shape(7) }),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    let call = |op, argument| Operation::Library {
+        op,
+        arguments: vec![argument],
+        regex: Some(shape(8)),
+    };
+    // The handler adds the first element again, so the parsed array is one
+    // that a function can change.
+    let mut body = Body::new(&[TEXT]);
+    let parsed = body.add(call(LibraryOpId::JSON_PARSE, v(0)), Some(list));
+    let zero = body.add(constant(3 + 9), Some(NUMBER));
+    let first = body.add(
+        Operation::ArrayGet {
+            array: parsed,
+            index: zero,
+            out_of_range: OutOfRange::Fault,
+        },
+        Some(pair),
+    );
+    body.add(
+        Operation::ArrayPush {
+            array: parsed,
+            value: first,
+        },
+        Some(INT),
+    );
+    let written = body.add(call(LibraryOpId::JSON_STRINGIFY, parsed), Some(TEXT));
+    let handler = handler(&mut plan, body.finish(ret(written.0)), &[]);
+    plan.constants.push(Constant::Value {
+        ty: NUMBER,
+        value: Literal::Number {
+            value: Number::new(0.0),
+        },
+    });
+
+    let source = r#"[[{"c":true,"b":"q","a":"y","z":0},4]]"#;
+    let event = fixture.hidden(Value::Text(text(source)));
+    let run = fixture.run(&plan, handler, vec![event], 100_000);
+    let once = r#"[{"a":"y","b":"q","c":true},4]"#;
+    let result = run.result.unwrap();
+    assert_eq!(
+        *result.value,
+        Value::Text(text(&format!("[{once},{once}]")))
+    );
+    assert_eq!(result.label, fixture.secret);
+
+    // The message carries the label of the text too.
+    let event = fixture.hidden(Value::Text(text(r#"[[{"a":"q"},4]]"#)));
+    let refused = fixture.run(&plan, handler, vec![event], 100_000);
+    let observed = refused.result.unwrap_err();
+    assert_eq!(
+        observed.fault,
+        RunFault::FailedAssertion(text(
+            r#"JSON.parse at [0][0].a: expected "x" or "y", found another string"#
+        ))
+    );
+    assert_eq!(observed.label, fixture.secret);
+
+    // An operation without its shape gives no value.
+    let Operation::Library { regex, .. } = &mut plan.functions[0].body.instructions[0].operation
+    else {
+        panic!("the first instruction parses")
+    };
+    *regex = None;
+    let event = fixture.hidden(Value::Text(text(source)));
+    let run = fixture.run(&plan, handler, vec![event], 100_000);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}

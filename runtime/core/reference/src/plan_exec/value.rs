@@ -486,6 +486,49 @@ impl Value {
             },
         }
     }
+
+    /// Returns plain data as a plan literal without its labels, or `None` for
+    /// a value that plain data cannot hold.
+    pub(crate) fn to_literal(&self) -> Option<Literal> {
+        let child = |value: &Datum| value.value.to_literal();
+        Some(match self {
+            Self::Undefined => Literal::None,
+            Self::Bool(value) => Literal::Bool { value: *value },
+            Self::Number(value) => Literal::Number { value: *value },
+            Self::Text(value) => Literal::String {
+                value: value.clone(),
+            },
+            Self::Enum(tag) => Literal::Enum { tag: *tag },
+            Self::Some(value) => Literal::Some {
+                value: Box::new(child(value)?),
+            },
+            Self::Array(values) => Literal::Array {
+                elements: values.iter().map(child).collect::<Option<_>>()?,
+            },
+            Self::Record(fields) => Literal::Record {
+                fields: fields
+                    .iter()
+                    .filter(|(_, value)| *value.value != Self::Undefined)
+                    .map(|(&field, value)| {
+                        // An optional field can hold a wrapped value.
+                        let value = match &*value.value {
+                            Self::Some(value) => value,
+                            _ => value,
+                        };
+                        Some(LiteralField {
+                            field,
+                            value: child(value)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
+            Self::Union { tag, payload } => Literal::Union {
+                tag: *tag,
+                payload: Box::new(child(payload)?),
+            },
+            _ => return None,
+        })
+    }
 }
 
 #[test]

@@ -143,6 +143,7 @@ macro_rules! identifiers {
 mod codec;
 mod exchange;
 mod function;
+mod json;
 mod map;
 mod policy;
 mod query;
@@ -150,6 +151,7 @@ mod template;
 
 pub use exchange::*;
 pub use function::*;
+pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
@@ -559,6 +561,36 @@ tagged! {
                       dot_all: bool, unicode: bool },
         2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
                           dot_all: bool },
+        3 => Json { ty: TypeId, shape: JsonShape },
+    }
+}
+
+tagged! {
+    /// The JSON form of a type. It holds the field names and literal values
+    /// that the type table omits. Another shape is named by its constant,
+    /// which precedes this one.
+    JsonShape {
+        // Every value of a scalar or enum type.
+        0 => Scalar,
+        // Only the listed values of a scalar type.
+        1 => Literals { values: Vec<Literal> },
+        2 => Array { element: ConstantId },
+        3 => Optional { value: ConstantId },
+        // Fields by record slot, in ascending order of their names.
+        4 => Record { fields: Vec<JsonField> },
+        // A JSON array with one element for each record slot.
+        5 => Tuple { elements: Vec<ConstantId> },
+        // The first case that has a scalar value reads it.
+        6 => Union { cases: Vec<ConstantId> },
+        // Records that a required string field tells apart.
+        7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+    }
+}
+
+record! {
+    JsonField {
+        name: Text,
+        shape: ConstantId,
     }
 }
 
@@ -590,7 +622,7 @@ impl Constant {
                 multiline,
                 dot_all,
             } => (source, global, ignore_case, multiline, dot_all, false, true),
-            Self::Value { .. } => return None,
+            Self::Value { .. } | Self::Json { .. } => return None,
         };
         let flags = [
             (b'g', *global),

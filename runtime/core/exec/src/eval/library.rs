@@ -8,7 +8,9 @@ use crate::{
         numeric::{fault, number},
     },
 };
-use commonfabric_core_ir::plan::{Constant, LibraryOpId, Text};
+use commonfabric_core_ir::plan::{
+    Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
+};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
@@ -44,6 +46,33 @@ pub(crate) fn run(
     };
     let data = try_map(args, to_data)?;
     from_data(op.run(data, regex, fuel).map_err(library_fault)?, label)
+}
+
+/// Runs a JSON operation whose constant operand is the shape of its type.
+pub(crate) fn json(
+    plan: &ExecutablePlan,
+    op: LibraryOpId,
+    value: &Datum,
+    shape: ConstantId,
+    label: &TimedLabel,
+    fuel: &mut Fuel,
+) -> Result<Value, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    if op == LibraryOpId::JSON_STRINGIFY {
+        let value = value.value.to_literal().ok_or(RunFault::InvalidValue)?;
+        return plan
+            .stringify_json(shape, value, fuel)
+            .map(Value::Text)
+            .map_err(library_fault);
+    }
+    let Value::Text(text) = &*value.value else {
+        return Err(RunFault::InvalidValue);
+    };
+    match plan.parse_json(shape, text, fuel) {
+        Ok(value) => Ok(Value::literal(&value, label)),
+        Err(JsonError::Refused(message)) => Err(RunFault::FailedAssertion(message)),
+        Err(JsonError::Operation(error)) => Err(library_fault(error)),
+    }
 }
 
 fn library_fault(error: Error) -> RunFault {
