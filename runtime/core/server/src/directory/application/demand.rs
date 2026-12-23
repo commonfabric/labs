@@ -140,11 +140,7 @@ impl Subscription {
         current: impl Fn() -> Option<InstancePlan>,
     ) -> Option<Vec<Activation>> {
         let installed = current()?;
-        let time = live
-            .application
-            .sequencing
-            .event_time(live.core.store())
-            .ok()?;
+        let time = (now() / 1000 * 1000) as i64;
         let mut calls = vec![];
         for (&id, rule) in &installed.plan.rules {
             let RuleTrigger::Demand { view } = rule.trigger else {

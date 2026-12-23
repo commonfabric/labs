@@ -143,8 +143,8 @@ impl Sequencing {
         held.then_some(position)
     }
 
-    /// The time of an event that is admitted now, in whole seconds. It is never
-    /// earlier than that of the last commit (SERVER-16).
+    /// The time of an event that is admitted now. It counts whole seconds, and
+    /// is never earlier than that of the last commit (SERVER-16).
     fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
         let last = match &self.state {
             Some(state) if state.holds(store)? => state.coarse_time_ms(),

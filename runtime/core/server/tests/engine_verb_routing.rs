@@ -1624,14 +1624,13 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
     };
 
+    // An event that creates an instance runs in the directory.
     let source = NOTES.replace(
-        r#"((_, s) => { s.title = "Closed"; })"#,
-        "((_, s, { time }) => { s.count = time; })",
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
     );
-    let source = source.replace(
-        r#"close = handler<void, Pick<Board, "title">>"#,
-        "close = handler<void, Pick<Board, \"count\">>",
-    );
+    assert_ne!(source, NOTES);
     let (dir, hash, lock) = seed_pattern(&source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1669,7 +1668,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     for id in 1..3 {
-        let event = click(&page, hash, &lock, "close", id);
+        let event = click(&page, hash, &lock, "make", id);
         let outcome = settle(&mut page, &event).await;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     }

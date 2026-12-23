@@ -119,7 +119,8 @@ whole life.
 - **SERVER-16.** The host gives each event its time, from one clock, when the
   event is admitted, coarsened to one second. Within a space an event's time
   is never earlier than its predecessor's. No constant and no time of
-  construction stands in for the clock.
+  construction stands in for the clock. After the clock is set back, events
+  keep the time of the last commit until the clock reaches it again.
 - **SERVER-17.** A session's state is its principal, its subscriptions, the
   position each subscription was last sent, and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.

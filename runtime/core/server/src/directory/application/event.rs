@@ -3785,12 +3785,8 @@ struct Response {
 impl Response {
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
-    fn pending(
-        dispatcher: &OutboxDispatcher,
-        sequencing: &super::Sequencing,
-    ) -> HostResult<Vec<Self>> {
+    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
         let outbox = dispatcher.outbox();
-        let time = sequencing.event_time(outbox.store())?;
         let mut reader = outbox.store().reader()?;
         let mut replies = Vec::new();
         for pending in reader.read(pending_internal)? {
@@ -3838,7 +3834,8 @@ impl Response {
                 plan_hash: source.plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
-                admitted_at_ms: time,
+                // Set when the event runs, after those before it.
+                admitted_at_ms: 0,
                 random_seed,
             };
             replies.push(Self {
@@ -4049,7 +4046,7 @@ impl Live {
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher, &self.application.sequencing)?;
+        let mut replies = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
         let more = replies.len() > 1
@@ -4135,7 +4132,9 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for reply in replies {
+        for mut reply in replies {
+            // A fetched value is read by the clock that decides its freshness.
+            reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
@@ -4193,6 +4192,8 @@ impl Live {
                 }
                 continue;
             }
+            reply.queued.admitted_at_ms =
+                self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed)
