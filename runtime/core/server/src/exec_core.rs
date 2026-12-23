@@ -26,7 +26,7 @@ mod seed;
 pub(crate) use seed::user_singletons;
 #[cfg(test)]
 mod tests;
-use composition::{ReadPath, Reads};
+use composition::ReadPath;
 use demand::Demand;
 pub(crate) mod install;
 pub use install::{
@@ -1223,7 +1223,7 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
             None,
-            &ReadPath::new(policy.instance, &Reads::default()),
+            &ReadPath::new(policy.instance),
         )?;
         let projection = &mut *guard;
         self.roots

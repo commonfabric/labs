@@ -10,7 +10,7 @@ use commonfabric_core_exec::{
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use composition::{ReadPath, Reads};
+use composition::ReadPath;
 
 /// A required input is unavailable or the viewer lost clearance for the projection.
 #[derive(Debug)]
@@ -338,7 +338,7 @@ impl Read<'_> {
                 columns::Source::Store(self.store),
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
-                &ReadPath::new(self.policy.instance, &Reads::default()),
+                &ReadPath::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -930,7 +930,7 @@ impl Read<'_> {
                     &result,
                     dictionary,
                     0,
-                    &ReadPath::new(self.policy.instance, &Reads::default()),
+                    &ReadPath::new(self.policy.instance),
                     audience,
                     &with_members,
                 )

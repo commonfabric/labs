@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Frame, MemberSelection, ReadPath, Reads, Unreadable, transfer_export,
+        Declaration, Frame, MemberSelection, ReadPath, Unreadable, transfer_export,
     },
     http::PlanAssets,
 };
@@ -1677,8 +1677,7 @@ impl Live {
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
-        let reads = Reads::default();
-        let start = ReadPath::new(current.policy.instance, &reads);
+        let start = ReadPath::new(current.policy.instance);
         let path = path.unwrap_or(&start);
         for (id, edges) in targets {
             current.dependencies.insert(*id.as_bytes());

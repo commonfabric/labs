@@ -4,10 +4,7 @@
 
 use super::*;
 use crate::{
-    exec_core::{
-        composition::{ReadPath, Reads},
-        mounts,
-    },
+    exec_core::{composition::ReadPath, mounts},
     http::{PlanAssets, root_view},
 };
 use commonfabric_core_exec::{
@@ -78,7 +75,7 @@ impl Windows {
             image,
             labels,
             0,
-            &ReadPath::new(instance, &Reads::default()),
+            &ReadPath::new(instance),
             audience,
             with_members,
         )

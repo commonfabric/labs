@@ -126,9 +126,10 @@ cross-space queries (D51).
   to it when it leads back to an instance that is already on the path of the
   read, or when the path would exceed 12 references. A page that would
   contain itself is left out at that place. The rest of the read has its
-  values, so instances that refer to each other stay readable. Once a read
+  values, so instances that refer to each other stay readable. Once a page
   has met such a cycle, it composes each instance at most 16 times, apart
-  from those that it reaches with one or two references.
+  from those that it reaches with one or two references. A page inside
+  another one counts for itself.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
