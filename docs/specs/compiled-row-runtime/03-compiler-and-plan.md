@@ -131,7 +131,8 @@ modules declare, and a list of diagnostics.
   to, byte for byte, and anyone who holds the bundle can check that. Two
   records name no single compiler and allow no such check: `0.0.0`, which
   counts as 0 and as older than every other version, and the record of a
-  plan that came with a release, which has no version.
+  plan that came with a release, which has no version until the server has
+  compiled the bundle itself with the same result (LIFE-97).
 
 ### The lock
 
