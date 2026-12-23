@@ -16,6 +16,8 @@ pub mod upgrade;
 #[cfg(not(target_arch = "wasm32"))]
 pub use plan::with_plan_imports;
 
+#[cfg(feature = "measure")]
+pub use plan::CHECKS;
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup,
     PlanRejection, PlanSchema, ReferenceLookup, TextEditor, VerifiedPlan, numeric_window_sort,

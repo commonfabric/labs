@@ -692,6 +692,10 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
     imports.iter().map(|p| (p.hash, &p.plan)).collect()
 }
 
+/// Counts the plans checked in isolated measurements.
+#[cfg(feature = "measure")]
+pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Checks the schema and its dependent sections against one shared work budget.
 fn check_sections(
     plan: &ExecutablePlan,
@@ -699,6 +703,8 @@ fn check_sections(
     budget: &schema::Budget,
     predecessor: bool,
 ) -> Check<Artifacts> {
+    #[cfg(feature = "measure")]
+    CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),

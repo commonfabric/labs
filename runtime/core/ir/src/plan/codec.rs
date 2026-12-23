@@ -143,8 +143,14 @@ pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
     decode_executable_located(bytes).map_err(|error| error.rule)
 }
 
+/// Counts the executables decoded in isolated measurements.
+#[cfg(feature = "measure")]
+pub static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Reads a canonical executable and retains the decoder cursor on failure.
 pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes)?;
     let mut decode = || {
         let executable = reader.decode::<ExecutablePlan>()?;
@@ -168,6 +174,8 @@ pub fn decode_hashed_executable(
 
 /// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;
     let executable = reader.decode::<ExecutablePlan>()?;
     let executable_end = reader.position();
