@@ -787,11 +787,13 @@ export async function browserSample(
           "beforeinput",
         );
         await mode(page, "Activity");
-        await input(page, "Search").fill("");
 
-        stage = "comment setup";
+        // The first opening includes the server's first read of the board. By
+        // now the server holds it, as a long-running server does.
+        stage = "second viewer navigation";
         bob = await open(1);
-        await bob.open();
+        samples[prefix + "openWarm"] = await bob.open();
+        stage = "comment setup";
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
