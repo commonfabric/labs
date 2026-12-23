@@ -294,6 +294,12 @@ impl Administration {
         self.versions.get(&lineage)?.last()?.1
     }
 
+    pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
+        self.versions
+            .values()
+            .filter_map(|versions| versions.last()?.1)
+    }
+
     fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
         let versions = self.versions.get(&lineage)?;
         let visible = versions.partition_point(|(position, _)| *position <= base);
