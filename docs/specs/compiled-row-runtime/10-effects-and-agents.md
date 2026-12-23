@@ -596,7 +596,9 @@ to them.
   the reference it holds, whole or as a range. Where the value was read
   from another space (XSPACE-56), the bytes come from the store of the
   space the reference belongs to (EFFECT-56), and the principal needs a
-  role that reads in that space at that moment too. For a value the
+  role that reads in that space at that same moment. While a space that
+  the value reads is unavailable, the server asks the client to repeat
+  the request. For a value the
   principal may not read, a value that holds no reference, and bytes the
   store no longer has, it returns the refusal of DATA-61 in equal bytes.
   No request names a hash, and no location holds a token. The response

@@ -3,6 +3,25 @@
 import { type BlobRef, UploadedFile } from "../protocol/blob.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 
+/** How often a read asks for a file while the server says to ask again. */
+const READ_ATTEMPTS = 5;
+
+/** Waits for the time that the server named, or rejects when aborted. */
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** The view coordinates of one cleared file source. */
 export interface FileLocation {
   readonly view: number;
@@ -66,14 +85,22 @@ export function fileSession(
       }, Uint8Array.fromHex(receipt));
     },
     async read(location: FileLocation, signal: AbortSignal) {
-      const response = await post(
-        "/api/fetch",
-        "application/json",
-        JSON.stringify({ space, instance, ...location }),
-        signal,
-      );
-      if (!response.ok) throw new Error("File unavailable");
-      return response.blob();
+      const body = JSON.stringify({ space, instance, ...location });
+      for (let attempt = 1;; attempt++) {
+        const response = await post(
+          "/api/fetch",
+          "application/json",
+          body,
+          signal,
+        );
+        if (response.ok) return response.blob();
+        const wait = Number(response.headers.get("Retry-After"));
+        if (response.status !== 503 || !wait || attempt === READ_ATTEMPTS) {
+          throw new Error("File unavailable");
+        }
+        await response.body?.cancel();
+        await delay(wait * 1000, signal);
+      }
     },
   };
 }

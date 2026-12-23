@@ -81,7 +81,9 @@ media type in `Content-Type`. Supply the returned receipt with the file in the
 event. For `POST /api/fetch`, use the same authorization header and a JSON body
 with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value.
+subscription and permission to read the value. If the file belongs to another
+space, the session also needs a role that reads there. The answer is 503 with
+`Retry-After` while a space that the value reads is unavailable.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve

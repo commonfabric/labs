@@ -36,7 +36,7 @@ use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
     encode_executable, executable_hash,
 };
-use commonfabric_core_store::{binding::Store, schema::BlobRef};
+use commonfabric_core_store::binding::Store;
 use commonfabric_core_verify::InstalledPlan;
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -58,8 +58,8 @@ use crate::{
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
     directory::{
-        Peer, Shared, Turn,
-        files::{Located, Location},
+        Peer,
+        files::{Fetched, Location},
     },
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
@@ -2091,42 +2091,38 @@ async fn fetch_file(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
-/// Finds the file at `at`, and keeps the turn of `space` in which it was found.
-/// Another request can hold a space that the value reads. This waits for that
-/// request and evaluates the value again.
-async fn locate_file(
+/// Reads the file at `at` in the page's `space`. The value can read other
+/// spaces. An attempt that lacks the turn of one of them tells which, and the
+/// next attempt takes that turn too. Another request can still hold a space
+/// that a source reads, so the answer can be [`Fetched::Needs`].
+async fn read_file(
     state: &HttpState,
-    directory: &Arc<Shared>,
     space: [u8; 32],
-    peer: &Arc<Peer>,
+    peer: Arc<Peer>,
     at: Location,
-) -> Result<(Turn, BlobRef), StatusCode> {
-    const ATTEMPTS: usize = 8;
+) -> Option<Fetched> {
+    const ATTEMPTS: usize = 4;
+    let directory = &state.directory.shared;
     let at = Arc::new(at);
+    let mut spaces = BTreeSet::from([space]);
     for _ in 0..ATTEMPTS {
-        let mut turn = open_turn(directory, space)
-            .await
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let Some(mut turns) = directory.ordered_turns(&spaces).await else {
+            break;
+        };
         let (shared, peer, at) = (directory.clone(), peer.clone(), at.clone());
-        let (turn, found) = state
+        let fetched = state
             .lookup(move || {
-                let found = shared.locate(&mut turn, &peer, &at);
-                (turn, found)
+                let mut turn = turns.remove(&space).expect("page turn");
+                shared.fetch(&mut turn, turns, &peer, &at)
             })
             .await
-            .map_err(|_| StatusCode::NOT_FOUND)?;
-        match found {
-            Located::Found(file) => return Ok((turn, file)),
-            Located::Refused => return Err(StatusCode::NOT_FOUND),
-            Located::Busy(spaces) => {
-                drop(turn);
-                for space in spaces {
-                    drop(open_turn(directory, space).await);
-                }
-            }
+            .ok()?;
+        match fetched {
+            Fetched::Needs(more) => spaces.extend(more),
+            fetched => return Some(fetched),
         }
     }
-    Err(StatusCode::SERVICE_UNAVAILABLE)
+    Some(Fetched::Needs(spaces))
 }
 
 async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
@@ -2140,25 +2136,12 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         column: request.column,
         path: request.path,
     };
-    let directory = state.directory.shared.clone();
     let space = decode(&request.space)?;
-    let (mut turn, file) = match locate_file(state, &directory, space, &peer, at).await {
-        Ok(found) => found,
-        Err(StatusCode::SERVICE_UNAVAILABLE) => return Some(unavailable()),
-        Err(_) => return None,
+    let (media, bytes) = match read_file(state, space, peer, at).await? {
+        Fetched::File { media_type, bytes } => (media_type, bytes),
+        Fetched::Needs(_) => return Some(unavailable()),
+        Fetched::Refused => return None,
     };
-    if file.space != space {
-        // Two requests that each held both turns could wait for each other.
-        drop(turn);
-        turn = match open_turn(&directory, file.space).await {
-            Some(turn) => turn,
-            None => return Some(unavailable()),
-        };
-    }
-    let (media, bytes) = state
-        .lookup(move || directory.bytes(&mut turn, &peer, file))
-        .await
-        .ok()??;
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
         let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {

@@ -602,7 +602,7 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     let locations = site.locations(&rows);
     assert_eq!(locations.len(), 1);
     let at = locations[0].to_string();
-    let requests = (0..8).map(|_| site.post(token, "fetch", at.as_bytes(), ""));
+    let requests = (0..16).map(|_| site.post(token, "fetch", at.as_bytes(), ""));
     for (status, _, body) in futures_util::future::join_all(requests).await {
         assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
     }

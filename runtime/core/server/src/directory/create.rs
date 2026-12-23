@@ -1815,6 +1815,26 @@ impl Shared {
         lease.turn(guard)
     }
 
+    /// The turns of `spaces` for one read, or `None` if the gate refuses one of
+    /// them or one is fenced. Every caller that waits for a second turn takes
+    /// turns in ascending order, so no two of them wait for each other.
+    pub(crate) async fn ordered_turns(
+        &self,
+        spaces: &BTreeSet<SpaceId>,
+    ) -> Option<BTreeMap<SpaceId, Turn>> {
+        self.adopt_runtime();
+        let mut turns = BTreeMap::new();
+        for &space in spaces {
+            let mut turn = self.projection_turn(space).await;
+            turn.permit = self.admit_local(space).ok()?;
+            if self.fenced(space) {
+                return None;
+            }
+            turns.insert(space, turn);
+        }
+        Some(turns)
+    }
+
     // Queue behind earlier writers so a continuous stream cannot starve
     // ingress replenishment. Shutdown must also release a waiting sweeper.
     // Maintenance writes the space, so a space the gate refuses keeps its
