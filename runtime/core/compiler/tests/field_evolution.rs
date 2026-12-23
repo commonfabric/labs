@@ -586,3 +586,38 @@ fn changing_writers_preserves_independent_conditions_and_stored_floors() {
         );
     }
 }
+
+// DATA-34, LIFE-12. A tuple has no field names. A record of the same types
+// that the pattern gains elsewhere does not change it.
+#[test]
+fn a_stored_tuple_is_unchanged_when_the_pattern_gains_a_record_of_the_same_types() {
+    let source = |state: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{{state}pair:[number,string]}};
+export const Page = pattern((s:PatternState<State>)=>({{pair:s.pair}}));
+"#
+        )
+    };
+    let named = "card?:{load:number,name:string};";
+    for (old, new) in [
+        ("", named),
+        (
+            named,
+            "aaa?:{a:number,b:string};card?:{load:number,name:string};",
+        ),
+    ] {
+        let before = version(&source(old), LockMode::Init, None);
+        let after = version(&source(new), LockMode::Update, Some(&before.lock));
+        for plan in [&before.plan, &after.plan] {
+            let field = plan.interface.outputs.values().next().unwrap();
+            let pair = field.fields.values().next().unwrap().ty.ty;
+            assert!(
+                !plan.interface.record_names.contains_key(&pair),
+                "{old} {new}"
+            );
+        }
+        upgrade(&before, &after);
+    }
+}
