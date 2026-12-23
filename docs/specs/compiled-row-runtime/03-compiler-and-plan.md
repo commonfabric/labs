@@ -420,7 +420,7 @@ an `Apply`.
   | What reads it | The index's key, after its visibility class |
   | --- | --- |
   | A window | The fields its filters compare for equality, then its order keys |
-  | A filter or a `find` by equality that no order follows, in a view or in a handler | The fields compared |
+  | A filter, a `find` or a `some` by equality that no order follows, in a view or in a handler | The fields compared |
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
