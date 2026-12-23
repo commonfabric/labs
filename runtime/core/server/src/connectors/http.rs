@@ -577,8 +577,16 @@ async fn headers(socket: &mut Socket, budget: &mut usize) -> Result<HeaderMap, E
         let colon = field.iter().position(|b| *b == b':');
         let (name, value) = field.split_at(colon.ok_or(ExchangeFailure::DecodeError)?);
         let name = HeaderName::from_bytes(name).map_err(|_| ExchangeFailure::DecodeError)?;
-        let value = HeaderValue::from_bytes(value[1..].trim_ascii())
-            .map_err(|_| ExchangeFailure::DecodeError)?;
+        // Only spaces and tabs may surround a value. `HeaderValue` refuses the
+        // other control characters.
+        let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+        let start = value.iter().skip(1).position(|byte| !blank(byte));
+        let end = value.iter().rposition(|byte| !blank(byte));
+        let value = match (start, end) {
+            (Some(start), Some(end)) => &value[start + 1..=end],
+            _ => &[],
+        };
+        let value = HeaderValue::from_bytes(value).map_err(|_| ExchangeFailure::DecodeError)?;
         if matches!(name, CONTENT_LENGTH | TRANSFER_ENCODING | CONTENT_TYPE)
             && result.contains_key(&name)
         {

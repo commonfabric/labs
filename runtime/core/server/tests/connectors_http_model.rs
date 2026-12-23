@@ -686,6 +686,8 @@ async fn malformed_and_oversized_http_responses_and_split_credential_echoes_fail
     assert!(!connector.decodes(b"{\"headers\":{\"set-cookie\":\"a=b\"},\"status\":200}\n"));
     for reply in [
         "Content-Length: 81\r\n\r\n",
+        "Content-Length: 1\x0c\r\n\r\n1",
+        "X-Empty: \t \r\nContent-Length: \x0c1\r\n\r\n1",
         "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
         "Transfer-Encoding: chunked\r\n\r\nZZ\r\n",
         "Transfer-Encoding: chunked\r\n\r\n5\r\nhost-\r\na\r\nonly-token\r\n0\r\n\r\n",

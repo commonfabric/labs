@@ -269,6 +269,19 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
             "literal name",
         ),
         (
+            r#"fetch({ url: "/", responseHeaders: "Link" })"#,
+            "page.error ?? \"\"",
+            "List the response headers in the request",
+        ),
+        (
+            &format!(
+                r#"fetch({{ url: "/", responseHeaders: [{}] }})"#,
+                r#""Link","#.repeat(33)
+            ),
+            "page.error ?? \"\"",
+            "at most 32 response headers",
+        ),
+        (
             r#"fetchText({ url: "/", responseHeaders: ["Link"] })"#,
             "page.error ?? \"\"",
             "responseHeaders",
@@ -279,6 +292,15 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
         };
         assert!(errors[0].message.contains(message), "{errors:?}");
     }
+    // A handler sends its request and does not wait for the answer.
+    let CompileResponse::Rejected(errors) = compile(
+        r#"import { fetch, handler, pattern, UI, type PatternState } from "@commonfabric/pattern-language";
+const load = handler<void, { n: number }>(() => { fetch({ url: "/", responseHeaders: ["Link"] }); });
+export const App = pattern((s: PatternState<{ n: number }>) => ({ [UI]: <button onClick={load(s)}>Load</button> }));"#,
+    ) else {
+        panic!("a handler read a response header")
+    };
+    assert!(errors[0].message.contains("responseHeaders"), "{errors:?}");
     // The headers are not a value of their own that a row or an export holds.
     let source = page(listed, "page.result?.headers")
         .replace("fetchText }", "fetchText, type PatternState }")
