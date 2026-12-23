@@ -61,6 +61,11 @@ pub struct CreationPolicy {
     pub upload_lifetime_ms: u64,
     #[serde(default)]
     pub file_retention_ms: u64,
+    /// How long the restore journal keeps a request after it has expired, 30
+    /// days if absent (SERVER-48). An older backup no longer gets its answer.
+    #[serde(default)]
+    pub journal_retention_ms: Option<u64>,
+
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
@@ -126,6 +131,8 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
+    /// The revision of each lineage whose source was last looked at.
+    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
@@ -180,6 +187,7 @@ impl Live {
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
+            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,
@@ -861,7 +869,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
-    weak: std::sync::Weak<Self>,
+    pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
@@ -909,6 +917,9 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    pub(super) view_timers: Mutex<super::clock::Timers>,
+    /// Limits the spaces that wait for `deliveries` at the end of a period.
+    pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1221,6 +1232,8 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            view_timers: Default::default(),
+            view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1606,6 +1619,7 @@ impl SpaceSlot {
                 || !reader
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
+            application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
         let mut core = SpaceInstance::open(store, policy.sender_role)?;

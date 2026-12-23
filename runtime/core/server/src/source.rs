@@ -77,6 +77,8 @@ pub enum SaveError {
     InvalidSource,
     LockConflict,
     SourceChanged,
+    /// The installation did not fit in one commit (STORE-83).
+    TooLarge,
     Store(binding::Error),
 }
 
@@ -329,6 +331,11 @@ impl PatternCommand {
                     }
                 };
                 match sequencer.save_source(install, core.pattern_image()) {
+                    Ok(report) if report.refused > 0 => {
+                        // The refused event is still a batch of its own.
+                        core.pattern_committed();
+                        let _ = reply.send(Err(SaveError::TooLarge));
+                    }
                     Ok(report) => {
                         core.pattern_committed();
                         let [(_, commonfabric_core_store::log::EventOutcome::Accepted(digest))] =
@@ -393,6 +400,32 @@ pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileReque
         lock_mode: LockMode::Check,
         limits: Default::default(),
     })
+}
+
+/// Compiles a stored bundle again and returns the version of the compiler if
+/// the entry pattern's plan is `expected`, and `None` if it is another plan or
+/// the bundle does not compile. An error says only that the compile did not
+/// finish.
+pub(crate) async fn compiled_plan(
+    pool: &CompilePool,
+    principal: PrincipalId,
+    stored: &StoredSourceBundle,
+    expected: PlanHash,
+) -> Result<Option<String>, CompileError> {
+    let Some(frame) = stored_request(stored)
+        .ok()
+        .and_then(|request| request.encode().ok())
+    else {
+        return Ok(None);
+    };
+    let compiled = pool.submit_with(principal, &frame, false, move |request, response| {
+        let offer = Offer::verify(request, response, &NativeEmitter, None);
+        Ok(offer
+            .ok()
+            .filter(|offer| offer.saved.source.plan_hash == expected)
+            .map(|offer| offer.source.compiler_version))
+    })?;
+    compiled.await.map_err(|_| CompileError::CompilerFailed)?
 }
 
 /// Decodes both the compiler's canonical bundle and the store's file manifest.

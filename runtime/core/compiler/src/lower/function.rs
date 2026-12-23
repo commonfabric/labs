@@ -1252,7 +1252,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
-            .and_then(|value| self.narrow_null(f, e, value))
+            .and_then(|value| self.narrow(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
@@ -2425,6 +2425,10 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Bytes => Err(f.fail(
+                "bytes cannot be compared directly. Compare their text, as in \
+                 a.toHex() === b.toHex()",
+            )),
             TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }

@@ -12,7 +12,11 @@ import {
   formatAddress,
   parseAddressLenient,
   parseAddressStrict,
+  readRowPath,
+  rowPath,
 } from "./mod.ts";
+
+const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
 
 describe("address", () => {
   for (const vector of vectors) {
@@ -53,9 +57,90 @@ describe("address", () => {
     });
   });
 
+  describe("rowPath()", () => {
+    it("leaves out the deployment only when it is the page's own", () => {
+      const path = space + "/~root/a%2Fb";
+      const full = "/" + encodeURIComponent("cf://host:8443/" + path);
+      const address = "cf://host:8443/" + path;
+      expect(rowPath(address, false, "host:8443")).toBe("/" + path);
+      expect(rowPath(address, true, "host:8443")).toBe("/.embed/" + path);
+      for (const host of ["host", "host:844", "other:8443"]) {
+        expect(rowPath(address, false, host)).toBe(full);
+        expect(rowPath(address, true, host)).toBe("/.embed" + full);
+      }
+    });
+
+    it("keeps the deployment of an address that names no space", () => {
+      expect(rowPath("cf://host", false, "host")).toBe("/cf%3A%2F%2Fhost");
+    });
+
+    it("throws for an address that is not canonical", () => {
+      expect(() => rowPath("cf://HOST/" + space, false, "host"))
+        .toThrow("not an address");
+    });
+  });
+
+  describe("readRowPath()", () => {
+    it("reads both forms of every canonical address", () => {
+      for (const { canonical } of vectors) {
+        if (canonical === undefined) continue;
+        const own = canonical.split("/")[2];
+        for (const host of [own, "elsewhere.example"]) {
+          for (const embed of [true, false]) {
+            const { pathname } = new URL(
+              rowPath(canonical, embed, host),
+              "https://shell.invalid",
+            );
+            expect(readRowPath(pathname, host)).toEqual({
+              address: canonical,
+              embed,
+            });
+          }
+        }
+      }
+    });
+
+    it("reads a component escaped more than the writer escapes it", () => {
+      const address = "cf://host/" + space + "/~root/a%2Fb";
+      for (
+        const path of [
+          encodeURIComponent(space) + "/%7Eroot/%61%2fb",
+          encodeURIComponent(address).replace("~", "%7E"),
+        ]
+      ) expect(readRowPath("/" + path, "host").address).toBe(address);
+    });
+
+    it("throws for a path that is not one address", () => {
+      const full = encodeURIComponent("cf://host/" + space);
+      for (
+        const path of [
+          "",
+          "join",
+          "~root",
+          "did:key:z6Mk",
+          space + "/",
+          space + "//~root",
+          space + "/~root/",
+          space + "/~root/%2E",
+          space + "/~root/%",
+          space + "/Upper",
+          "/" + space,
+          encodeURIComponent(space + "/~root"),
+          full + "/~root",
+          encodeURIComponent("cf://HOST/" + space),
+          "cf://host/" + space,
+        ]
+      ) {
+        for (const prefix of ["/", "/.embed/"]) {
+          expect(() => readRowPath(prefix + path, "host"), path)
+            .toThrow("not an address");
+        }
+      }
+    });
+  });
+
   describe("formatAddress()", () => {
     it("normalizes the deployment and escapes a decoded field as one token", () => {
-      const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
       expect(formatAddress({
         authority: { host: "HOST", port: 443 },
         space,

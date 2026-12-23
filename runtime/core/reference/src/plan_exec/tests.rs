@@ -10,7 +10,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
 };
-use commonfabric_core_oplib::{Fuel, collections::Family};
+use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
 use super::*;
 
@@ -962,6 +962,36 @@ fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots()
         panic!("expected nested array")
     };
     assert_eq!(*items[0].value, Value::Int(3));
+}
+
+#[test]
+fn a_record_holds_the_value_of_an_optional_field() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let optional = add_type(&mut plan, TypeDef::Optional { value: INT });
+    let field = |ty| FieldType {
+        ty,
+        optional: true,
+        requires_integrity: None,
+    };
+    // A field whose own type has a tag keeps it.
+    let fields = [(0, field(INT)), (1, field(optional))].into();
+    let record = add_type(&mut plan, TypeDef::Record { fields });
+    let mut body = Body::new(&[optional]);
+    let fields = [0, 1].map(|field| RecordEntry { field, value: v(0) });
+    let operation = Operation::RecordNew {
+        fields: fields.into(),
+    };
+    let built = body.add(operation, Some(record));
+    let main = handler(&mut plan, body.finish(ret(built.0)), &[]);
+    let present = fixture.hidden(Value::Some(fixture.public(Value::Int(3))));
+    let run = fixture.run(&plan, main, vec![present.clone()], 128);
+    let result = run.result.unwrap();
+    let Value::Record(fields) = &*result.value else {
+        panic!("expected a record")
+    };
+    assert_eq!(fields[&0], fixture.hidden(Value::Int(3)));
+    assert_eq!(fields[&1], present);
 }
 
 #[test]
@@ -2576,6 +2606,34 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn a_byte_conversion_gives_bytes_text_or_the_reason_of_a_refusal() {
+    let public = LabelDictionary::new().public();
+    let run = |op, value| {
+        let value = Datum::new(value, public.clone());
+        LibraryOp::Bytes(op).run(&[value], None, &public, &mut Fuel::new(1_000))
+    };
+    let (bytes, hex) = (Value::Bytes(Bytes(vec![0, 255])), Value::Text(text("00ff")));
+    for (op, value, expected) in [
+        (Profile::BytesFromHex, hex.clone(), Ok(bytes.clone())),
+        (Profile::BytesToHex, bytes, Ok(hex)),
+        (
+            Profile::BytesFromHex,
+            Value::Text(text("0")),
+            Err(RunFault::FailedAssertion(text(
+                "Uint8Array.fromHex expects two hexadecimal digits for each byte",
+            ))),
+        ),
+        (
+            Profile::BytesToHex,
+            Value::Null,
+            Err(RunFault::InvalidValue),
+        ),
+    ] {
+        assert_eq!(run(op, value), expected);
+    }
 }
 
 #[test]
