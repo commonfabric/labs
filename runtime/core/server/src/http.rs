@@ -57,6 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    page_policy,
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -648,12 +649,18 @@ struct Asset {
     media: &'static str,
     bytes: Bytes,
     gzip: Bytes,
+    /// Content security policy of an HTML file.
+    policy: Option<HeaderValue>,
 }
 
 impl Asset {
     // Compress the verified snapshot once during registration. No request
     // opens a file or asks a compressor to read a mutable asset path.
     fn new(media: &'static str, bytes: Bytes) -> HostResult<Self> {
+        let policy = media
+            .starts_with("text/html")
+            .then(|| page_policy::shell(&bytes))
+            .transpose()?;
         let mut child = Command::new("gzip")
             .env_clear()
             .args(["-n", "-9", "-c"])
@@ -675,6 +682,7 @@ impl Asset {
             media,
             bytes,
             gzip: output.stdout.into(),
+            policy,
         })
     }
 }
@@ -1001,13 +1009,10 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
-    // The embedding document controls where a guest can navigate its own
-    // frame. Inline srcdoc guests need no URL on the frame source list.
-    if asset.media.starts_with("text/html") {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            "frame-src 'none'".parse().unwrap(),
-        );
+    if let Some(policy) = &asset.policy {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
     }
     if gzip {
         response
@@ -1248,6 +1253,7 @@ pub async fn serve(
             }),
         )
         .route("/api/compile", get(compile_socket))
+        .route(page_policy::GUEST_FRAME, get(page_policy::guest_frame))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
