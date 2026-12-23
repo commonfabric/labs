@@ -10,6 +10,20 @@ pub(super) enum Draft {
     Message(TemplateId, commonfabric_core_ir::identity::Id, String),
 }
 
+/// Returns the arm of a region that `selector` shows. An unavailable condition
+/// shows none (LANG-92).
+pub(super) fn selected_arm(selector: &Datum) -> Result<Option<u32>> {
+    Ok(Some(match &*selector.value {
+        Value::Bool(b) => u32::from(*b),
+        Value::Enum(n) | Value::Union { tag: n, .. } => *n,
+        Value::Int(n) => u32::try_from(*n).map_err(debug)?,
+        Value::Some(_) => 1,
+        Value::Undefined => 0,
+        Value::Reason(_) => return Ok(None),
+        _ => return Err("invalid region selector".into()),
+    }))
+}
+
 #[derive(serde::Deserialize)]
 struct Observation {
     role: String,
@@ -291,13 +305,8 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let arm = match &*self.hole(row, t, *selector)?.value {
-                    Value::Bool(b) => u32::from(*b),
-                    Value::Enum(n) | Value::Union { tag: n, .. } => *n,
-                    Value::Int(n) => u32::try_from(*n).map_err(debug)?,
-                    Value::Some(_) => 1,
-                    Value::Undefined => 0,
-                    _ => return Err("invalid region selector".into()),
+                let Some(arm) = selected_arm(self.hole(row, t, *selector)?)? else {
+                    return Ok(Shown::default());
                 };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(Shown::default());
@@ -585,14 +594,11 @@ fn inline_style(css: &str, key: &str) -> Result<String> {
 }
 
 impl Runner<'_> {
-    fn control_projection(
-        &mut self,
-        actor: usize,
-        index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    /// Returns the view that shows the pattern in a browser.
+    fn presentation(&self, index: usize) -> Option<ViewId> {
         let source = self.instances[index].source;
         let root = &source.plans.last().unwrap().root;
-        let view = self.instances[index]
+        self.instances[index]
             .plan
             .verified()
             .interface
@@ -603,9 +609,45 @@ impl Runner<'_> {
                     .copied()
                     .map(ViewId)
             })
-            .ok_or("pattern has no view")?;
+    }
+
+    fn control_projection(
+        &mut self,
+        actor: usize,
+        index: usize,
+    ) -> Result<(ViewId, client::views::Delivered)> {
+        let view = self.presentation(index).ok_or("pattern has no view")?;
         let (projection, _) = self.projection(actor, index, view, None)?;
         Ok((view, projection))
+    }
+
+    /// Renders the view of every instance that computes a style, for each
+    /// session that can read it, and reports a declaration that no style can
+    /// hold. On a server, such a view shows nothing, which a test that reads
+    /// only outputs would miss. This runs no rule and starts no request.
+    pub(super) fn check_styles(&mut self) -> Result<()> {
+        for index in 0..self.instances.len() {
+            let computed = self.instances[index]
+                .plan
+                .verified()
+                .templates
+                .values()
+                .flat_map(|template| template.holes.values())
+                .any(|hole| hole.sink == SinkClass::Style);
+            let Some(view) = self.presentation(index).filter(|_| computed) else {
+                continue;
+            };
+            for actor in 0..self.session_principals.len() {
+                // Another refusal, such as a missing role, is for a step to expect.
+                match self.look(actor, index, view) {
+                    Err(error) if error.starts_with(execution::REFUSED_STYLE) => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {

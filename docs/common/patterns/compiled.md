@@ -47,6 +47,18 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+If a function that computes a displayed value throws, that value shows nothing
+and the rest of the view stays. Use `isUnavailable` to show something in its
+place, as in `{isUnavailable(total) ? "Check the amounts" : total}`. A control
+that would send the failed value is refused, and a child that would receive it
+is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
+row's value is missing. An object keeps its other properties when one of them
+failed, and an array that holds a failed element, such as `orders.map(price)`,
+is unavailable as a whole. A list whose filter, order or
+number of rows cannot be computed makes the whole view unavailable. So does a
+statement that only checks something, such as `check(state.total)`. Inside the
+function of a row, such a statement makes only that row's values unavailable.
+
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
 compares with the row, runs for each row.
@@ -60,6 +72,17 @@ explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
+
+To look up a row in a handler, compare its fields with `===` to values that you
+have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
+An index then answers the call, so the call reads only the rows it returns.
+`filter` and `some` work the same way, and `&&` can combine several fields. Put
+any other test into a second call, as in
+`rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
+call has to read every row, `cf check` and `cf save` list a notice with the rule
+`LANG-126` that says why. The server loads a list whole before the lookup when
+its rows hold a reference, a record or an array, or when the same handler also
+reads the list in another way.
 
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
 can start a shared collection with public literals such as
@@ -77,8 +100,14 @@ collection field.
 A handler or a function at module scope can use `for (const item of items)`,
 `for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
 leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
-`break` leaves the `switch` and `continue` goes on with the loop around it. A
-pattern function has no loops, so a view calls a function that has one.
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -119,8 +148,8 @@ export default pattern((state: PatternState<State>) => ({
 ```
 
 A loop that does not end uses up the budget of its event. The event is refused
-and changes nothing. In a function that a view calls, such a loop refuses the
-query of that view with `Limit`.
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
 
 A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
@@ -138,6 +167,97 @@ rest of the loop, its later passes and the statements after the loop depend on
 that value too. A write there to a field with more readers is refused. A write
 before the jump is refused as well, because all writes of an event are checked
 together after its last statement.
+
+## Create an instance in a handler
+
+Call a pattern in a handler to create an instance of it, and keep the reference
+in a row. The instance, its rows and the other changes of the event are saved
+together. If the event is refused, none of them exist.
+
+An event can create one instance, and it must be an event that someone sends:
+from a control on the page, or by calling the verb. When `once` or the response
+to a web request runs the handler, the event is refused with `policy`, and none
+of its changes are saved.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  stars: Default<number, 5>;
+}
+type BakeryState = { name: string; reviews: Default<Review[], []> };
+
+export const Bakery = pattern((state: PatternState<BakeryState>) => ({
+  name: state.name,
+  total: state.reviews.length,
+  [UI]: <h2>{state.name}</h2>,
+}));
+
+type BakeryRef = InstanceRef<{ name: string; total: number }>;
+type State = { bakeries: Default<{ bakery: BakeryRef }[], []> };
+
+const open = handler<{ name: string; review: string }, State>(
+  ({ name, review }, state) => {
+    const bakery: BakeryRef = Bakery({ name, reviews: [{ text: review }] });
+    state.bakeries.push({ bakery });
+  },
+);
+
+export default pattern((state: PatternState<State>) => ({
+  open: open(state),
+  [UI]: (
+    <ul>
+      {state.bakeries.map((row) => (
+        <li>
+          {row.bakery.name}: {row.bakery.total} reviews
+        </li>
+      ))}
+    </ul>
+  ),
+}));
+```
+
+A list that you write out for a collection holds the first rows of the new
+instance. They belong to it, and its own handlers change them. As with `push`,
+you can leave out a column that has a default. The list can also come from a
+`const` in the handler, a conditional or a `map`. To copy rows of your own, name
+the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
+
+To share a collection instead, pass it by name, as in
+`Bakery({ name, reviews: state.reviews })`. Both instances then read the same
+rows, also the ones that you add later. Only the instance that owns the
+collection can change them. The server refuses a change from the new instance
+with `policy`. Neither pattern may give that collection a default, and both
+declare it as a list of the same `interface`. The creating pattern can have only
+one list of that `interface`.
+
+A new instance starts with public data only:
+
+- When an argument or a row contains a private value, or when a private value
+  decides whether the instance is created, the event is refused with `policy`.
+- A collection takes no first rows when it has a policy, or when each person has
+  their own rows in it, or when it is a list of statements. The same holds when
+  one of its columns has a policy, a scope, a reference, a file or collaborative
+  text. Leave the collection out, and add the rows through a verb of the new
+  instance in a later event.
+- A web address that a person typed opens as an outside link only from a row that
+  their event added with `push`. An address in an argument or a first row does
+  not open.
+- A `PatternRef` takes no rows, because its caller does not know the columns of
+  the pattern behind it.
+
+`cf test` shows the values of an instance that a handler created. It does not run
+the events of that instance, so a test cannot call its verbs, and its `once` and
+`agent` calls send nothing. Test the pattern on its own for those.
 
 ## Read another instance's rows
 
@@ -172,8 +292,8 @@ can grow past that.
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
-rest of the page. Without the test, the whole page is unavailable to that
-reader.
+rest of the page. Without the test, the whole page is unavailable to a reader
+who has no access. If the provider failed, only what shows the title is empty.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
@@ -336,9 +456,12 @@ Use a verb to request a change.
 Bind the board's instance address when you
 [create or rebind the reader](../../development/cf.md). A reader follows
 changes to both the page and the board. Each viewer reads with their own
-access to the board. To display a fallback to a sender, check
-`myRole(state.board) === "sender"` before reading from it. A viewer with
-no role cannot read the role or the query.
+access to the board. To display a fallback to viewers who cannot read it, check
+`isRefused(myRole(state.board)) || myRole(state.board) === "sender"` before
+reading from it. A viewer with no role cannot read the query, and the role is
+then refused. A comparison with a refused value has no answer, so without
+`isRefused` the page shows nothing at that place. In the `filter` of a list, a
+comparison without an answer makes the whole view unavailable.
 
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the
@@ -380,14 +503,15 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field has another type, or a field without `?` is missing,
 the event is refused and changes nothing. The message names the place, for
-example `JSON.parse at [2].loaves: expected a number, found a string`.
+example `JSON.parse at [2].loaves: expected a number, found a string`. In a
+view, such a result is unavailable, and the other values stay.
 
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
 
-`JSON.parse` takes no `null`: the compiler refuses a declared type that contains
-it, and `JSON.stringify` refuses to write one. If a service sends `null` in a
-field that you do not use, leave the field out of the type.
+If a service sends `null` for a field, declare `note: string | null`. If it can
+also leave the field out, declare `note?: string | null`. A `null` in a field
+declared `note?: string` does not match.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
 more than 1,048,576 UTF-16 code units, the unit that `length` counts. The work
@@ -396,9 +520,180 @@ about two thirds of it, and a field that you do not declare counts as well. Ask
 a service for small pages, or for only the fields that you use, if it can send
 more.
 
+One item that does not match refuses the whole text. To keep the others, declare
+the items as `unknown` and check each one with `decode`. Nothing else can be
+done with an `unknown` value, except to write it with `JSON.stringify` or, if it
+can be absent, to compare it with `undefined`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Order = { id: string; loaves: number };
+type State = { loaves: Default<number, 0>; problems: Default<string, ""> };
+
+const receive = handler<{ text: string }, State>(({ text }, state) => {
+  const page: { items: unknown[]; next?: string } = JSON.parse(text);
+  for (const item of page.items) {
+    const order = decode<Order>(item);
+    if (order.status === "fulfilled") state.loaves += order.value.loaves;
+    else state.problems += order.reason + "\n";
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  loaves: state.loaves,
+  problems: state.problems,
+  receive: receive(state),
+}));
+```
+
+One event can check and store about 2,900 items with 3 short fields each, or
+about 700 with 20. Text outside ASCII costs more. Of items in Japanese, about
+half as many fit. If a service can send more, ask it for smaller pages and send
+one event for each.
+
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Convert HTML to Markdown
+
+A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its
+visible content as Markdown, which is shorter to store, search and send to a
+model:
+
+```tsx
+import {
+  type Default,
+  handler,
+  htmlToMarkdown,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  address: string;
+  text: string;
+}
+
+type State = { pages: Default<Page[], []> };
+
+const save = handler<{ address: string; html: string }, State>(
+  ({ address, html }, s) => {
+    s.pages.push({ address, text: htmlToMarkdown(html) });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  pages: s.pages,
+  save: save(s),
+}));
+```
+
+The result holds the whole visible page, with its menus and footers. Choose the
+part you need afterwards, for example from the first heading on. Convert the
+text in the handler that receives it and store the result. The browser does not
+have the function, so a view cannot call it, and the result appears when the
+server has run the handler. Such a handler cannot change `PerSession` state,
+which only the browser has: clear a draft in another handler. One handler run
+can store about 450,000 bytes of Markdown, which is far more than an ordinary
+page has. LANG-144 lists what is kept.
+
+## Read a response and its headers
+
+In a pattern's body, a GET request with `fetch` gives the status, the text and
+the headers of the response. A handler sends its request and gets no answer.
+List the headers that you read in the request. For example, a service that sends
+a long list in pages names the next page in `Link`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  fetch,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type State = { path: string };
+
+export default pattern((s: PatternState<State>) => {
+  const page = fetch({
+    url: s.path,
+    responseHeaders: ["Link", "Retry-After"],
+    freshness_interval_ms: 60_000,
+  });
+  const response = page.result;
+  return {
+    [UI]: (
+      <div>
+        {page.pending && <p>Loading</p>}
+        {page.error && <p>The request failed: {page.error}</p>}
+        {response && (response.ok ? <pre>{response.text}</pre> : (
+          <p>
+            The service answered {response.status}. Try again in{" "}
+            {response.headers.get("Retry-After") ?? "some"} seconds.
+          </p>
+        ))}
+        {response?.headers.get("Link") && <p>There are more pages.</p>}
+      </div>
+    ),
+  };
+});
+```
+
+`headers.get` takes a name from `responseHeaders`, written the same way, and
+gives `undefined` if the response has no such header. The server that runs the
+pattern has to allow each header for the destination. If it does not, `error` is
+`Destination`, nothing is sent, and the server prints the name of the header.
+Cookies and authentication headers never reach a pattern.
+
+A response is stored and used again, whatever its status is. This page asks
+again after a minute because it sets `freshness_interval_ms`.
+
+Use `fetchText` or `fetchJson` if you need only the body. They give an error for
+a status outside 200 to 299.
+
+## Tell `null` from a missing value
+
+A field that is left out and a field that holds `null` are different values.
+`note?: string` can be left out, `note: string | null` can hold `null`, and
+`note?: string | null` allows both. Compare with `=== undefined` and
+`=== null` to tell them apart.
+
+`??` replaces only a missing value. It keeps a `null`, which differs from
+JavaScript:
+
+```ts
+// Shown as a compiled pattern.
+export const shown = (note: string | null): string =>
+  note === null ? "none" : note;
+```
+
+With `note ?? "none"`, the result can be `null`, so the compiler refuses it
+where a `string` is needed. Your editor shows the type `string` there, because
+it uses the rules of TypeScript. `note || "none"` replaces `null` and the empty
+string.
+
+`row?.note` reads nothing from a missing row or from `null` and gives
+`undefined`. If you have to tell a missing row from a missing note, check the
+row first.
+
+Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
+`Set` of the values of a field and a `===` on a stored field keep a missing
+value, `null` and a value apart. A view shows nothing for `null` and for a
+missing value. To sort by such a field, choose a value for `null` first.
+
+An update of an installed pattern cannot add `null` to the type of a stored
+field, or remove it. Add a new field instead. An iframe guest cannot receive or
+send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -431,11 +726,11 @@ Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
 **Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
-`Private` value only when its edit handler writes that field and nothing else.
-If the handler also writes another field, the runtime withholds the value and
-the control goes blank while the person types. Derive the other values in the
-view. For example, a search box writes `s.query`, and the view passes
-`s.query` to `searchText`.
+`Private` value only if it is a `PerUser` or `PerSession` text field, and the
+control's one edit handler writes that field and nothing else. The compiler
+refuses a control that would stay blank. Derive the other values in the view.
+For example, a search box writes `s.query`, and the view passes `s.query` to
+`searchText`.
 
 When an edit must also change state that the view cannot derive, bind a second
 handler to `onInput`. It runs after the edit handler, receives no text, and
@@ -655,6 +950,84 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Send an event for each row
+
+`once(verb, event)` inside a `map` calls a verb once for each row of a stored
+list. The change of the row causes the call, so nobody has to have the page
+open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  cake: string;
+  ready: boolean;
+}
+
+interface State {
+  greeting: Default<string, "Good news">;
+  orders: Default<Order[], []>;
+  notices: Default<{ text: string }[], []>;
+}
+
+const notify = handler<{ text: string }, State>(({ text }, s) => {
+  s.notices.push({ text });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const send = notify(s);
+  return {
+    send,
+    notices: s.notices,
+    waiting: s.orders.map((order) =>
+      once(
+        send,
+        order.ready
+          ? { text: `${s.greeting}: your ${order.cake} is ready.` }
+          : undefined,
+      ).pending
+    ),
+  };
+});
+```
+
+The call runs as the person whose change caused it. Members can share a list in
+which one of them may not read every row, or not every result of a call. Write
+the callback so that this does not stop the other rows:
+
+- **Read only the row and single values.** The callback above reads its order,
+  and `s.greeting`, which is one stored value. Each row is then evaluated on
+  its own. An order that the person may not read, or whose text cannot be
+  computed, sends no event, and every other order does. Once the order can be
+  read and its text computed, the next change in the space sends the event, as
+  the person who made that change.
+- **Keep other lists out of the callback.** A row that the order refers to, such
+  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
+  list such as `s.cakes` inside the callback joins all rows. One row that the
+  person may not read then stops every event, and each event has the readers of
+  the whole list. Where each row needs a text made from another list, let the
+  handler that changes that list also store the text in a single field, and read
+  the field.
+- **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
+  `flatMap` before the call also joins all rows.
+- **Compute texts inside the callback.** In a list that the pattern returns, as
+  `waiting` above, a constant that is computed before the `map` and used in the
+  callback joins all rows too. A list on the page does not have this limit.
+- **Keep the work for one row small in a long list.** Each of up to eight
+  orders may do as much work as a call without a list. The orders of a longer
+  list divide the work of eight equally. With 1,000 orders, each can put
+  together a text of about 2,600 characters, and with 10,000 orders one of about
+  250. Orders that not every reader of the list may see are done last, with the
+  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
+  a long stored text unchanged instead of building a new one around it.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,
@@ -832,7 +1205,9 @@ elements inside it and `aria-labelledby` are not read.
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
-`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+`rect` and `line` elements. Use a literal `viewBox`, coordinates, sizes and
+paint. A coordinate or a size is a number, as in `cx={6}`, or a text, as in
+`width="50%"`.
 For example, a dot can be drawn with
 `<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside

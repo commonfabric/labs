@@ -39,7 +39,8 @@ pub(super) struct RowUses {
 
 impl RowUses {
     pub(super) fn work(&self) -> usize {
-        size_of::<Removal>() * (self.removals.len() + self.left.len())
+        size_of::<Removal>() * self.removals.len()
+            + size_of::<(usize, Removal)>() * self.left.len()
             + size_of::<RowPlace>() * self.uses.len()
     }
 

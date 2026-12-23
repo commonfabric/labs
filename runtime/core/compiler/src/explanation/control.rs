@@ -221,7 +221,7 @@ impl Walk<'_> {
             }
             // Each pass of a loop without a known length can double the paths.
             let many =
-                matches!(step.op, Op::Loop { .. }) && done.len() + 2 * paths.len() > MAX_PATHS / 2;
+                matches!(step.op, Op::Loop { .. }) && done.len() + 2 * paths.len() >= MAX_PATHS / 2;
             if !known || many || i == MAX_ITERATIONS {
                 for path in &mut paths {
                     self.generalize(file, span, path)?;

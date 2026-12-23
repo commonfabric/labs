@@ -193,11 +193,6 @@ fn a_public_write_after_a_jump_on_a_secret_is_refused() {
             assert_eq!(d.line, 6, "{body} {d:?}");
             assert!(d.message.contains("reads secret"), "{body} {d:?}");
         }
-        // The value of a local also depends on the jump.
-        for body in loops(&format!("s.visible = n; {guard}"), "n = 1;") {
-            let d = refused(&handler(&format!("let n = 0; {body}")), "D18");
-            assert!(d.message.contains("value reads secret"), "{body} {d:?}");
-        }
     }
     for body in [
         "while (s.secret > 0) {}\ns.visible = 1;",
@@ -229,31 +224,120 @@ fn a_read_in_a_helper_reaches_the_write_after_the_jump() {
     }
 }
 
+/// Checks that `body` compiles with a notice, and that the record of its write
+/// names the secret as an input of the `role`.
+#[track_caller]
+fn decided_at_run_time(body: &str, role: &str) {
+    let (compiled, _) = accepted(&handler(body));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{body}: {:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18", "{body}");
+    assert_eq!(notice.severity, Severity::Notice, "{body}");
+    let [write] = compiled.flows.as_slice() else {
+        panic!("{body}: {:?}", compiled.flows)
+    };
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
+    let reads = if role == "value" {
+        &write.value
+    } else {
+        &write.branch
+    };
+    let named = reads.iter().any(|read| read.read == "secret");
+    assert!(named, "{body}: {reads:?}");
+}
+
 /// The first pass writes before it reads the secret, so only admission can
 /// refuse the write.
 #[test]
 fn a_write_before_the_jump_depends_on_the_passes_before_it() {
     for jump in ["return", "break", "continue"] {
+        let jump = format!("if (s.secret > 0) {jump};");
         for body in [
-            format!("for (const x of [1, 2]) {{ s.visible = x; if (s.secret > 0) {jump}; }}"),
-            format!(
-                "let i = 0; do {{ i++; s.visible = 1; if (s.secret > 0) {jump}; }} while (i < 2);"
-            ),
-            format!(
-                "for (;;) {{ for (const x of [1]) {{ s.visible = x; }} if (s.secret > 0) {jump}; }}"
-            ),
+            format!("for (const x of [1, 2]) {{ s.visible = x; {jump} }}"),
+            format!("for (let i = 0; i < 2; i++) {{ s.visible = 1; {jump} }}"),
+            format!("let i = 0; while (i < 2) {{ i++; s.visible = 1; {jump} }}"),
+            format!("let i = 0; do {{ i++; s.visible = 1; {jump} }} while (i < 2);"),
+            format!("for (;;) {{ for (const x of [1]) {{ s.visible = x; }} {jump} }}"),
         ] {
-            let (compiled, _) = accepted(&handler(&body));
-            let [write] = compiled.flows.as_slice() else {
-                panic!("{body}: {:?}", compiled.flows)
-            };
-            assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
-            assert!(
-                write.branch.iter().any(|read| read.read == "secret"),
-                "{body}: {:?}",
-                write.branch
-            );
+            decided_at_run_time(&body, "branch");
         }
+        // The value of a local also depends on the jump.
+        for body in [
+            format!("for (const x of [1, 2]) {{ s.visible = n; {jump} n = 1; }}"),
+            format!("for (let i = 0; i < 2; i++) {{ s.visible = n; {jump} n = 1; }}"),
+            format!("while (s.gate) {{ s.visible = n; {jump} n = 1; }}"),
+        ] {
+            decided_at_run_time(&format!("let n = 0; {body}"), "value");
+        }
+    }
+    let put = "function put(s: PatternState<State>): void { s.visible = 1; }";
+    let body = "for (;;) { put(s); if (s.secret > 0) break; }";
+    let (compiled, _) = accepted(&handler_with(put, body));
+    let mut reads = compiled.flows[0].branch.iter();
+    assert!(reads.any(|read| read.read == "secret"));
+}
+
+/// Every form of a loop gives one answer: an error only where each pass reads
+/// the secret before it writes.
+#[test]
+fn a_write_that_some_passes_make_without_the_secret_is_decided_at_run_time() {
+    for body in [
+        "s.visible = 1; if (s.gate) { n = s.secret; }",
+        "const q = s.visible > 1 ? s.secret : 0; s.visible = 1;",
+        "const q = s.gate ? s.secret : 0; s.visible = 1;",
+        "if (s.gate) { if (s.secret > 0) continue; } s.visible = 1;",
+    ] {
+        for head in [
+            "for (const x of [1])",
+            "for (const x of [1, 2])",
+            "for (let i = 0; i < 2; i++)",
+            "for (let i = 0; i < s.visible; i++)",
+            "while (s.visible < 3)",
+        ] {
+            decided_at_run_time(&format!("let n = 0; {head} {{ {body} }}"), "branch");
+        }
+    }
+    // One pass stands for the later ones when there are too many to follow.
+    let body = "let n = 0; for (let i = 0; i < 99; i++) { s.visible = n; if (s.visible > 1) n = s.secret; }";
+    decided_at_run_time(body, "value");
+    for body in [
+        "for (const x of [1, 2]) { const q = s.secret; s.visible = 1; }",
+        "for (let i = 0; i < 2; i++) { const q = s.secret; s.visible = 1; }",
+        "while (s.gate) { const q = s.secret; s.visible = 1; }",
+        "const q = s.secret; for (let i = 0; i < 2; i++) { s.visible = 1; }",
+    ] {
+        let d = refused(&handler(body), "D18");
+        assert!(d.message.contains("every reaching path"), "{body} {d:?}");
+    }
+}
+
+/// The first pass adds a row without the secret, and admission checks that row
+/// against the reads of all passes.
+#[test]
+fn a_row_added_before_a_later_pass_reads_the_secret_is_decided_at_run_time() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type State = {{ rows: {{ n: number }}[]; secret: Confidential<number, Team>; gate: boolean }};
+const run = handler<void, State>((_, s) => {{ for (const n of [1, 2]) {{ s.rows.push({{ n }}); {body} }} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"#
+        ))
+    };
+    for body in [
+        "if (s.secret > n) break;",
+        "if (s.secret > n) return;",
+        "if (s.gate) { if (s.secret > n) continue; }",
+        "for (;;) { if (s.secret > n) break; if (s.gate) return; }",
+    ] {
+        let (compiled, _) = accepted(&source(body));
+        let [write] = compiled.flows.as_slice() else {
+            panic!("{body}: {:?}", compiled.flows)
+        };
+        assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
+        let named = write.branch.iter().any(|read| read.read == "secret");
+        assert!(named, "{body}: {:?}", write.branch);
     }
 }
 
@@ -293,7 +377,24 @@ fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
     ] {
         accepted(&removal("", &each(body)));
     }
+    // A read of `it` ends the run where the row is absent. The statements after
+    // it still run in the same pass and in the later ones.
+    let (_, plan) = accepted(&removal(
+        "",
+        &each("const old = it.name;\ns.items.remove(row);\ns.log.push({ text: old });"),
+    ));
+    assert!(format!("{:?}", plan.functions).contains("InvalidValue"));
     for (body, line, message) in [
+        (
+            "const old = it.name;\ns.items.remove(row);\ns.log.push({ text: row.name + old });",
+            11,
+            "before the removal",
+        ),
+        (
+            "if (it.group === row.group) continue;\ns.items.remove(it);",
+            9,
+            "after the loop",
+        ),
         (
             "for (const n of ['a', 'b']) {\nif (row.name === n) {\ns.items.remove(row);\nbreak;\n}\n}\ns.log.push({ text: row.name });",
             15,
@@ -530,4 +631,230 @@ fn a_later_pass_does_not_keep_what_a_test_before_the_loop_showed() {
             accepted(&source(&body));
         }
     }
+}
+
+/// A loop ends with a value that is `null` only if each way out shows it.
+#[test]
+fn a_value_that_can_be_null_is_narrowed_in_a_loop_and_after_it() {
+    let source = |body: &str| {
+        let types = "function next(n: number): string | null { return n > 0 ? 'a' : null; }";
+        handler_with(
+            types,
+            &format!("let x = next(s.visible); let n = 0; {body} s.visible = n;"),
+        )
+    };
+    for body in [
+        "while (x !== null) { n += x.length; x = next(n - 3); }",
+        "for (;;) { if (x === null) break; n += x.length; x = next(n - 3); }",
+        "for (; x !== null; x = next(n - 3)) { n += x.length; }",
+        "while (x === null) { x = next(1); } n = x.length;",
+        "do { x = next(1); } while (x === null); n = x.length;",
+        "for (;;) { if (x !== null) break; x = next(1); } n = x.length;",
+        "for (;;) { if (x === null) { x = next(1); continue; } n = x.length; break; }",
+    ] {
+        accepted(&source(body));
+    }
+    for body in [
+        "while (x === null) { n += x.length; x = next(n); }",
+        "while (x !== null) { x = next(n); n += x.length; }",
+        "while (x === null) { if (n > 2) break; n++; x = next(n); } n = x.length;",
+        "for (;;) { if (n > 2) break; if (x !== null) break; n++; x = next(n); } n = x.length;",
+        "for (const y of [1, 2]) { if (x === null) continue; n += y; } n = x.length;",
+        "if (x !== null) { while (n < 3) { n += x.length; x = next(n); } }",
+    ] {
+        let CompileResponse::Rejected(errors) = parity(&source(body)) else {
+            panic!("{body}");
+        };
+        let error = &errors[0];
+        assert_eq!(error.line, 5, "{body} {error:?}");
+        let messages = ["narrow the receiver", "unsupported member length for Null"];
+        let known = messages.iter().any(|m| error.message.contains(m));
+        assert!(known, "{body} {error:?}");
+    }
+}
+
+/// The number of lookups that `block` makes in a loop.
+fn lookups_in_loops(block: &commonfabric_core_ir::plan::Block, looped: bool) -> usize {
+    let lookups = block.instructions.iter().map(|i| match &i.operation {
+        Operation::RowSeek { .. } => usize::from(looped),
+        Operation::Loop { body, .. } => lookups_in_loops(body, true),
+        Operation::Block { arm } => lookups_in_loops(&arm.body, looped),
+        Operation::If { yes, no, .. } => {
+            lookups_in_loops(&yes.body, looped) + lookups_in_loops(&no.body, looped)
+        }
+        _ => 0,
+    });
+    lookups.sum()
+}
+
+#[test]
+fn a_lookup_in_a_loop_uses_an_index() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Item {{ name: string; next: string }}
+type State = {{ items: Default<Item[], []>; out: Default<string, ''> }};
+const run = handler<{{ name: string; names: string[] }}, State>((e, s) => {{ let name = e.name; {body} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
+        ))
+    };
+    for (body, lookups) in [
+        (
+            "for (const n of e.names) { if (s.items.some((i) => i.name === n)) break; }",
+            1,
+        ),
+        (
+            "for (;;) { const found = s.items.find((i) => i.name === name); if (found === undefined) break; name = found.next; }",
+            1,
+        ),
+        (
+            "while (s.items.some((i) => i.name === name)) { name += '1'; }",
+            1,
+        ),
+        (
+            "do { for (const i of s.items.filter((i) => i.name === name)) s.out += i.next; name += '1'; } while (s.items.some((i) => i.name === name));",
+            2,
+        ),
+        (
+            "for (let n = 0; s.items.some((i) => i.name === name); n += s.items.filter((i) => i.name === name).length) { name += '1'; }",
+            2,
+        ),
+    ] {
+        let (compiled, plan) = accepted(&source(body));
+        assert!(
+            compiled.diagnostics.is_empty(),
+            "{body}: {:?}",
+            compiled.diagnostics
+        );
+        let handler = plan.handlers.values().next().unwrap().function;
+        let body_of = &plan.functions[handler.0 as usize].body;
+        assert_eq!(lookups_in_loops(body_of, false), lookups, "{body}");
+        // The compiler visits a loop several times but reports a scan once.
+        let (compiled, plan) = accepted(&source(
+            &body.replace("=> i.name ===", "=> i.name.trim() ==="),
+        ));
+        let notices: Vec<_> = compiled.diagnostics.iter().map(|d| &*d.rule).collect();
+        assert_eq!(notices, vec!["LANG-126"; lookups], "{body}");
+        let body_of = &plan.functions[handler.0 as usize].body;
+        assert_eq!(lookups_in_loops(body_of, false), 0, "{body}");
+    }
+}
+
+/// A view skips the statements that no output needs.
+#[test]
+fn a_view_runs_an_endless_loop_of_a_function_whose_result_it_uses() {
+    for (arguments, call) in [("s: State", "f(s)"), ("visible: number", "f(s.visible)")] {
+        let helpers = format!(
+            "function f({arguments}): number {{ while (true) {{}} return {}; }}",
+            if call == "f(s)" {
+                "s.visible"
+            } else {
+                "visible"
+            }
+        );
+        for (open, loops) in [(call, 1), ("s.visible", 0)] {
+            let (_, plan) = accepted(&view(&helpers, "0", open));
+            let functions = plan.functions.iter();
+            let instructions = functions.flat_map(|f| &f.body.instructions);
+            let found = instructions.filter(|i| matches!(i.operation, Operation::Loop { .. }));
+            assert_eq!(found.count(), loops, "{call} {open}");
+        }
+    }
+}
+
+#[test]
+fn the_body_of_a_pattern_cannot_have_a_loop_with_a_test() {
+    let source = |body: &str, find: &str| {
+        request(&format!(
+            "import {{pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Item = {{ name: string; n: number }};
+type State = {{ count: number; items: Default<Item[], []> }};
+export default pattern((s: PatternState<State>) => {{
+const totals = new Map<string, number>();
+{body}
+return {{ total: totals.get('a') ?? 0,
+find: (name: string) => {{ {find} return s.items.filter((i) => i.name === name); }} }};
+}});"
+        ))
+    };
+    for filled in [
+        "if (i.n < 0) continue; totals.set(i.name, i.n);",
+        "totals.set(i.name, i.n); if (i.n > 3) totals.delete(i.name);",
+        "const seen = new Set<string>(); seen.add(i.name); seen.delete('b');",
+    ] {
+        accepted(&source(
+            &format!("for (const i of s.items) {{ {filled} }}"),
+            "",
+        ));
+    }
+    for looped in [
+        "while (true) {}",
+        "while (s.count > 1) { break; }",
+        "do {} while (s.count > 1);",
+        "for (;;) {}",
+        "for (const i of s.items) { while (i.n > 1) {} }",
+    ] {
+        for (request, line) in [(source(looped, ""), 6), (source("", looped), 8)] {
+            let d = refused(&request, "LANG-116");
+            assert_eq!(d.line, line, "{looped} {d:?}");
+            assert!(d.message.contains("a function at module scope"), "{d:?}");
+        }
+    }
+}
+
+/// Every export depends on the list and the conditions of a loop in the body. A
+/// function keeps them out of the exports that do not use its result.
+#[test]
+fn a_loop_in_the_body_of_a_pattern_is_read_by_every_export() {
+    let count = "function count(items: Item[]): number { const seen = new Set<string>(); for (const i of items) { if (i.n > 0) seen.add(i.name); } return seen.has('a') ? 1 : 0; }";
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Item = {{ name: string; n: Confidential<number, Team> }}; {count}
+export default pattern((s: PatternState<{{ items: Item[]; open: number }}>) => {{
+{body}
+return {{ open: s.open }}; }});"#
+        ))
+    };
+    let looped = |body: &str| {
+        source(&format!(
+            "const m = new Map<string, number>(); for (const i of s.items) {{ {body} }}"
+        ))
+    };
+    let d = refused(&looped("if (i.n > 0) m.set(i.name, 1);"), "D18");
+    assert_eq!(d.line, 6, "{d:?}");
+    assert!(d.message.contains("branch reads n"), "{d:?}");
+    // Only an export that reads the `Map` depends on the values in it.
+    accepted(&looped("m.set(i.name, i.n);"));
+    accepted(&source("const m = count(s.items);"));
+}
+
+/// The record of a write in a loop names every read of the passes before it, so
+/// the compiler charges those reads to its work budget.
+#[test]
+fn a_write_in_a_loop_charges_the_reads_of_the_passes_before_it() {
+    let source = |first: &str, second: &str| {
+        request(&format!(
+            "import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ flag: boolean; rows: {{ n: number }}[] }};
+const run = handler<void, State>((_, s) => {{
+for (const row of s.rows) {{ {first} }}
+for (const row of s.rows) {{ {second} }}
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
+        ))
+    };
+    let writes = "row.n = 1;\n".repeat(40);
+    let reads = "if (s.flag) continue;\n".repeat(40);
+    let mut apart = source(&writes, &reads);
+    let mut together = source(&format!("{writes}{reads}"), "");
+    for request in [&mut apart, &mut together] {
+        request.limits.work_budget = 450_000;
+    }
+    accepted(&apart);
+    let d = refused(&together, "D16");
+    assert_eq!(d.message, "work budget exhausted");
+    together.limits.work_budget = 700_000;
+    accepted(&together);
 }

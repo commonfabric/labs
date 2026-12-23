@@ -20,7 +20,7 @@ impl Evaluator<'_> {
         evaluate(
             &Evaluator {
                 slice_view: Some(query),
-                ..*self
+                ..self.as_view()
             },
             (query, args, Some((view, display))),
             labels.public(),
@@ -207,7 +207,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
     for instr in prefix {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
         let affected = match &instr.operation {
-            Constant { .. } | OptionalNone => false,
+            Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
             If { condition, yes, no } => {
                 denied(condition) || yes.arguments.iter().chain(&no.arguments).any(denied)
@@ -272,7 +272,7 @@ fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Optio
         let mut used = |v: &ValueId| omit[v.0 as usize] = false;
         match &instruction.operation {
             RowGet { row, .. } | RowResolve { row, .. } => used(row),
-            Constant { .. } | OptionalNone => {}
+            Constant { .. } | OptionalNone | Null => {}
             Library { arguments, .. } => arguments.iter().for_each(used),
             OptionalSome { value }
             | OptionalGet { value }

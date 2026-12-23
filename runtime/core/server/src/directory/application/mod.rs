@@ -4,6 +4,7 @@
 mod compose;
 pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
+pub use inputs::attach;
 mod context;
 mod demand;
 pub(crate) use demand::Responses;
@@ -123,6 +124,7 @@ pub(super) struct Worker {
     pub pending: bool,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     composition: super::CompositionPolicy,
+    record_delegate_authors: bool,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -141,6 +143,16 @@ impl Sequencing {
         let position = *self.positions.get(&(relation, owner))?;
         let held = self.state.as_ref()?.holds(store).unwrap_or(false);
         held.then_some(position)
+    }
+
+    /// The time of an event that is admitted now. It counts whole seconds, and
+    /// is never earlier than that of the last commit (SERVER-16).
+    fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match &self.state {
+            Some(state) if state.holds(store)? => state.coarse_time_ms(),
+            _ => store.read(commonfabric_core_store::log::last_time)?,
+        };
+        Ok(last.max((now() / 1000 * 1000) as i64))
     }
 }
 
@@ -426,6 +438,7 @@ impl Worker {
             pending: false,
             refresh_demand: Default::default(),
             composition: policy.composition,
+            record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
@@ -1304,8 +1317,26 @@ impl Execution<'_> {
                 inputs::readable(binding, &store, &clearance)?;
             }
         }
-        if !configured && inputs::uses_roles(plan) {
-            let roles = inputs::roles_with_references(plan, &bindings, &references)?;
+        let uses_roles = !configured && inputs::uses_roles(plan);
+        let roles = if uses_roles {
+            inputs::roles_with_references(plan, &bindings, &references)?
+        } else {
+            BTreeMap::new()
+        };
+        if matches!(self.capture, Some(Capture::Provider))
+            && installed.branch.is_none()
+            && historical.is_none()
+        {
+            // A remote read can precede the actor's first direct subscription.
+            // Resolve the same policy classes on this read snapshot alone.
+            // The provider cache takes portable labels before the snapshot drops.
+            let principal = did(&actor.0);
+            for definition in plan.policies.values() {
+                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
+                store.stage_class(&shape.try_into().ok()?).ok()?;
+            }
+        }
+        if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
@@ -2072,22 +2103,8 @@ fn bind_columns(
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
                 policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic

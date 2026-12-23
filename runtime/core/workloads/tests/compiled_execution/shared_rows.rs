@@ -127,6 +127,7 @@ impl List {
             MemoPosition::default(),
         );
         let environment = reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,

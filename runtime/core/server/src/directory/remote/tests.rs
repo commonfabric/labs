@@ -12,7 +12,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::ViewId;
+use commonfabric_core_ir::plan::{PlanHash, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -61,7 +61,7 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-const PROFILE: &str = r#"
+pub(crate) const PROFILE: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
 "#;
@@ -90,7 +90,7 @@ const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
 const SECOND: [u8; 32] = [0x56; 32];
 
-fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
+pub(crate) fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -109,7 +109,7 @@ fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
 }
 
 /// Returns the image of a profile with one name, which anyone may read.
-fn profile(name: &str, position: u64) -> ExportImage {
+pub(crate) fn profile(name: &str, position: u64) -> ExportImage {
     image(PROFILE, "name", |_| Value::Text(name.into()), position)
 }
 
@@ -138,12 +138,12 @@ fn image(
         role: Role::Reader,
         audience: Label::default(),
         existence: Label::default(),
-        fields: [(name.into(), field)].into(),
+        fields: Arc::new([(name.into(), field)].into()),
         pending: Default::default(),
         members: None,
         sources: vec![],
         hops: 0,
-        plan,
+        plan: Arc::new(plan),
     }
 }
 
@@ -155,6 +155,8 @@ fn ready(image: ExportImage) -> RemoteLookup {
 struct Peers {
     /// Answers to give once each, before `answer`.
     script: Mutex<VecDeque<RemoteLookup>>,
+    /// Answers for single instances, in place of `answer`.
+    instances: Mutex<BTreeMap<[u8; 32], RemoteLookup>>,
     answer: Mutex<RemoteLookup>,
     requests: UnboundedSender<ImageKey>,
     arrivals: OnceLock<Arrivals>,
@@ -172,7 +174,12 @@ impl RemoteView for Peers {
         assert_eq!(key.space, ELSEWHERE);
         assert!([INSTANCE, SECOND].contains(key.instance.as_bytes()));
         let scripted = self.script.lock().unwrap().pop_front();
-        scripted.unwrap_or_else(|| self.answer.lock().unwrap().clone())
+        scripted
+            .or_else(|| {
+                let instances = self.instances.lock().unwrap();
+                instances.get(key.instance.as_bytes()).cloned()
+            })
+            .unwrap_or_else(|| self.answer.lock().unwrap().clone())
     }
 
     fn need(&self, key: ImageKey) {
@@ -269,6 +276,7 @@ impl Host {
         let (sender, requests) = unbounded_channel();
         let peers = Arc::new(Peers {
             script: Default::default(),
+            instances: Default::default(),
             answer: Mutex::new(answer),
             requests: sender,
             arrivals: Default::default(),
@@ -595,8 +603,8 @@ async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
         })
     };
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    *host.peers.instances.lock().unwrap() = [(INSTANCE, at(1)), (SECOND, at(2))].into();
     for mut viewer in [host.connect(), host.browse()] {
-        *host.peers.script.lock().unwrap() = [at(1), at(2)].into();
         let shown = if viewer.peer.engine {
             host.show(&mut viewer, page).await?
         } else {
@@ -623,26 +631,29 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
             ..profile("Ada", 1)
         })
     };
-    let key = |space, instance| ImageKey {
+    let key = |space, instance, viewer| ImageKey {
         space,
         instance: Id::from_bytes(instance),
-        viewer: PrincipalId([1; 32]),
+        viewer: PrincipalId([viewer; 32]),
         authority: [2; 32],
-        reader: host.plan.verified().hash(),
-        interface: InterfaceId(0),
+        exports: Arc::new(["name".to_owned()].into()),
+        path: [host.home].into(),
     };
     let first = image([0x99; 32], 1);
-    for (second, mixed) in [
-        (image([0x99; 32], 1), false),
-        (image([0x99; 32], 2), true),
+    for (second, viewer, mixed) in [
+        (image([0x99; 32], 1), 1, false),
+        (image([0x99; 32], 2), 1, true),
         // The first image is itself at position 1 of its space.
-        (image(ELSEWHERE, 2), true),
+        (image(ELSEWHERE, 2), 1, true),
+        // The same turn evaluated a view of someone else.
+        (image([0x99; 32], 2), 3, false),
     ] {
+        let keys = [key(ELSEWHERE, INSTANCE, 1), key([0x78; 32], SECOND, viewer)];
         let mut pass = Pass {
             display: true,
+            viewer: Some(keys[1].read_by()),
             ..Default::default()
         };
-        let keys = [key(ELSEWHERE, INSTANCE), key([0x78; 32], SECOND)];
         pass.reads.extend([
             (keys[0].clone(), RemoteLookup::Ready(first.clone())),
             (keys[1].clone(), RemoteLookup::Ready(second.clone())),
@@ -877,6 +888,25 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<()> {
+    let mut failed = profile("Ada", 1);
+    let fields = Arc::get_mut(&mut failed.fields).unwrap();
+    let name = fields.get_mut("name").unwrap();
+    name.value = None;
+    name.reason = Some(commonfabric_core_ir::plan::UnavailableReason::Error);
+    let host = Host::new(ready(failed)).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    host.peers.answer(ready(profile("Grace", 2)));
+    assert_eq!(viewer.texts().await, ["Grace"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     use crate::directory::application::exports::Missing;
     let host = Host::new(ready(profile("Ada", 1))).await?;
@@ -943,6 +973,12 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
         assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected; 2]);
     }
     Ok(())
+}
+
+#[test]
+fn a_directory_that_has_closed_watches_nothing() {
+    let arrivals = Arrivals(Weak::new());
+    assert!(!arrivals.watched(ELSEWHERE, PrincipalId([1; 32]), [2; 32]));
 }
 
 #[test]
