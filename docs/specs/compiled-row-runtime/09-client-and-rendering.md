@@ -1313,17 +1313,19 @@ collaboration were compared against the real-time targets:
   beyond 32 on one page.
 
   The surrounding pattern decides where the view goes and how much room it
-  has, so it could try to have the person click on something they cannot see.
-  Before the view receives a click, a key, typed text, or a drop, the shell
-  checks that the person can see what they are using. Every element around the view
-  must be opaque. None may cut the view off or leave it a scroll window too
-  small to read, and the view must be at least 80 pixels wide. No other
-  element may cover more than a third of the view or of the control used. A
-  shadow counts as a cover, and so does an element that lets clicks through.
-  The styles a pattern can set hold no transform, so none can scale a view
-  down. A gesture that fails the check does nothing, and the shell writes a
-  warning to the console. For a view inside another, every view around it is
-  part of the surroundings.
+  has, so it could try to have the person click on something they cannot
+  see. Before the view receives a click, a key, typed text, or a drop, the
+  shell checks that the person can see what they are using. Every element
+  around the view must be opaque. None may cut the view off or leave it a
+  scroll window too small to read, and the view must be at least 80 pixels
+  wide. No other element may cover more than a third of the view or of the
+  control used. A shadow counts as a cover, and so does an element that lets
+  clicks through. The styles a pattern can set hold no transform, so none
+  can scale a view down. A gesture that fails the check does nothing, and
+  the shell writes a warning to the console. Tab and Escape do not reach the
+  view either, but the browser still moves the focus and closes a dialog for
+  them. For a view inside another, every view around it is part of the
+  surroundings.
 
   A gesture inside a guest frame never reaches the shell. The shell therefore
   makes the same check of each frame in an embedded view four times a second.
@@ -2109,13 +2111,13 @@ run in a native application in place of a browser.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
 - **T-CLIENT-37. An embedded view.** A pattern draws a counter from another
-  space, directly and inside a second embedded view, and a click on it commits
-  there. A guest frame in an embedded view does the same. A view that would
-  contain itself, a fifth level, and a thirty-third view on a page are
-  refused. A click, a key, typed text, and a drop each do nothing while the
-  view is transparent, cut off, too narrow, in a scroll window too small to read, or
-  covered, and a guest frame is out of use meanwhile. A person can still use a
-  view they have scrolled partly out of sight.
+  space, directly and inside a second embedded view, and a click on it
+  commits there. A guest frame in an embedded view does the same. A view
+  that would contain itself, a fifth level, and a thirty-third view on a
+  page are refused. A click, a key, typed text, and a drop each do nothing
+  while the view is transparent, cut off, too narrow, in a scroll window too
+  small to read, or covered, and a guest frame is out of use meanwhile. A
+  person can still use a view they have scrolled partly out of sight.
 - **T-CLIENT-38. Listed attributes.** The verifier refuses a plan that sets
   an unlisted attribute from a constant or a hole, and the renderer refuses
   the same write. Both checks hold the same list.

@@ -21,6 +21,11 @@ const gestures = [
   "contextmenu",
   "keydown",
   "beforeinput",
+  // An input method can change the text without a `beforeinput` to cancel.
+  "input",
+  "compositionstart",
+  "compositionupdate",
+  "compositionend",
   "change",
   "cut",
   "paste",
@@ -262,13 +267,12 @@ function guardFrames(view: Element) {
 export function requireSeen(view: Element): () => void {
   let warned = false;
   const check = (event: Event) => {
-    // Focus can always leave a view, and a dialog in it can close.
-    if (
-      event instanceof KeyboardEvent && ["Tab", "Escape"].includes(event.key)
-    ) return;
     if (seen(view, event)) return;
-    event.preventDefault();
     event.stopImmediatePropagation();
+    // The browser can still move the focus out and close a dialog.
+    if (
+      !(event instanceof KeyboardEvent && ["Tab", "Escape"].includes(event.key))
+    ) event.preventDefault();
     if (warned) return;
     warned = true;
     console.warn(

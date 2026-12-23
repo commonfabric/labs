@@ -29,8 +29,8 @@ const choose = handler<
   { files: { file: BlobRef; name: string }[] },
   ImageInput
 >(({ files }, state) => {
-  const picked = files.at(0);
-  if (picked === undefined || !picked.file.type.startsWith("image/")) {
+  const picked = files.find(({ file }) => file.type.startsWith("image/"));
+  if (picked === undefined) {
     throw new Error("Choose an image file.");
   }
   state.file = picked.file;

@@ -4,7 +4,11 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { TrustedValue } from "../src/mod.ts";
-import { elementAttributes, safeUrl } from "../src/render/sinks.ts";
+import {
+  elementAttributes,
+  safeUrl,
+  writeAttribute,
+} from "../src/render/sinks.ts";
 import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
 describe("sinks", () => {
@@ -613,6 +617,16 @@ describe("sinks", () => {
       );
     });
   }
+
+  it("clears an attribute whose presence turns it on when it is false", () => {
+    const input = fixture().document.createElement("input");
+    expect(writeAttribute(input, "readonly", true)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(true);
+    expect(writeAttribute(input, "readonly", false)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(false);
+    expect(writeAttribute(input, "aria-hidden", false)).toBe(true);
+    expect(input.getAttribute("aria-hidden")).toBe("false");
+  });
 
   it("rejects pattern control over link browsing contexts", () => {
     const { root, renderer } = fixture();

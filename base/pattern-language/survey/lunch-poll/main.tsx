@@ -198,12 +198,9 @@ const saveImage = handler<
   requireHost(state, issuer);
   if (!state.options.includes(option)) throw new Error("Option unavailable.");
   const candidate = url.trim();
-  if (
-    !/^https?:\/\/[^/\s]+[^\s]*$/i.test(candidate) &&
-    !/^data:image\/(png|jpeg|webp|gif|avif);base64,[a-z0-9+/]+=*$/i.test(
-      candidate,
-    )
-  ) throw new Error("Image URL is unsupported.");
+  if (!/^https?:\/\/[^/\s]+[^\s]*$/i.test(candidate)) {
+    throw new Error("Image URL is unsupported.");
+  }
   option.imageUrl = candidate;
 });
 

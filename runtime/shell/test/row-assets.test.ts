@@ -2659,9 +2659,8 @@ async function showInHome(
   const dir = await Deno.makeTempDir();
   try {
     const lock = join(dir, "home.lock");
-    const home = await cli("home", "setup", entry);
-    // An installed Home writes its lock to a path that has none.
-    await cli("home", "setup", entry, "--lock", lock);
+    // The first setup records the revision the save below starts from.
+    const home = await cli("home", "setup", entry, "--lock", lock);
     const source = fromFileUrl(new URL("patterns/system/home/", root));
     for (const name of ["cards.tsx", "inbox.ts", "model.ts"]) {
       await Deno.copyFile(join(source, name), join(dir, name));

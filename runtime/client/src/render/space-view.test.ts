@@ -69,6 +69,27 @@ describe("space views", () => {
     expect(calls.at(-1)).toBe("disposed");
   });
 
+  it("reports an address the shell throws on and applies the next command", () => {
+    const { root, renderer } = fixture({
+      onSpaceView: () => ({
+        write() {
+          throw new Error("unavailable");
+        },
+      }),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(element("section", [spaceView()]), [property("address")]),
+    );
+    const issues = renderer.apply([
+      mount(1, 1),
+      setHole(1, 0, "cf://a.example/one"),
+      { kind: "Unmount", instance: 1 },
+    ]);
+    expect(issues.map(({ kind }) => kind)).toEqual(["sink-violation"]);
+    expect(root.elements("section")).toEqual([]);
+  });
+
   it("accepts an address without a shell and keeps it off the element", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(

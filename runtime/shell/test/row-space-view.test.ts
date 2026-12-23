@@ -21,6 +21,12 @@ interface Fixture {
   showInstance(name: string, nested?: boolean): Promise<void>;
 
   removeFirst(): Promise<void>;
+
+  /** Asks one element for an instance that fails, then for another. */
+  replaceFailing(): Promise<void>;
+
+  /** Closes every view, as leaving the page does. */
+  close(): Promise<void>;
 }
 
 /** The page's global object once {@link setup} has run. */
@@ -90,18 +96,29 @@ async function setup(other: string) {
     name: "[UI]",
     parameters: [],
   };
+  const failing = Promise.withResolvers<never>();
   const connect = () =>
     Promise.resolve({
       driver: {
         // The last segment of an address names its instance.
-        resolve: (address: string) =>
-          Promise.resolve({
+        resolve: (address: string) => {
+          const entity = address.split("/").at(-1);
+          return entity === "failing" ? failing.promise : Promise.resolve({
             kind: "found",
             space: "22".repeat(32),
-            entity: address.split("/").at(-1),
+            entity,
             target: { kind: "instance" },
+          });
+        },
+        // The view of `delegate` belongs to the instance `one`.
+        describe: (instance: string) =>
+          Promise.resolve({
+            exports: [
+              instance === "delegate"
+                ? { ...ui, origin: { instance: "one" } }
+                : ui,
+            ],
           }),
-        describe: () => Promise.resolve({ exports: [ui] }),
       },
     });
   type Bind = InstanceType<typeof SpaceViews>["bind"];
@@ -109,7 +126,7 @@ async function setup(other: string) {
   const views = new SpaceViews(
     { space: "22".repeat(32), instance: "page" },
     connect as unknown as ConstructorParameters<typeof SpaceViews>[1],
-    (root, _sub, _address, onSpaceView) => {
+    (root, _sub, address, onSpaceView) => {
       calls.push("mount");
       const button = document.createElement("button");
       button.textContent = "Commit";
@@ -118,9 +135,12 @@ async function setup(other: string) {
         button.addEventListener(type, () => calls.push(type));
       }
       const field = document.createElement("input");
-      field.addEventListener("input", () => calls.push("input"));
+      for (const type of ["input", "compositionstart"]) {
+        field.addEventListener(type, () => calls.push(type));
+      }
       root.append(button, field);
       innermost = { root, bind: onSpaceView };
+      if (address.endsWith("/refused")) return Promise.resolve(undefined);
       return Promise.resolve(() => {
         calls.push("close");
         return Promise.resolve();
@@ -141,6 +161,9 @@ async function setup(other: string) {
       host as unknown as Parameters<Bind>[0],
     )!;
     bindings.push(binding);
+    if (name === "replaced") {
+      binding.write(`cf://${location.host}/${other}/failing`);
+    }
     const drawn = new Promise((resolve) =>
       new MutationObserver((_, observer) => {
         if (!host.querySelector("button")) return;
@@ -163,6 +186,11 @@ async function setup(other: string) {
       bindings.shift()?.dispose?.();
       return Promise.resolve();
     },
+    async replaceFailing() {
+      await showInstance("replaced");
+      failing.reject(new Error("unavailable"));
+    },
+    close: () => views.close(),
   };
 }
 
@@ -257,6 +285,32 @@ describe("T-CLIENT-37 space views", () => {
       expect(await page.getByText("already open around it").count()).toBe(2);
       await showInstance(page, "one");
       expect(await mounts(page)).toBe(2);
+    }));
+
+  it("refuses the instance whose view a delegating one already shows", () =>
+    withPage(async (page) => {
+      await showInstance(page, "delegate");
+      await showInstance(page, "one", true);
+      expect(await mounts(page)).toBe(1);
+      expect(await page.getByText("already open around it").count()).toBe(1);
+    }));
+
+  it("closes a view whose element first asked for one that failed", () =>
+    withPage(async (page) => {
+      await page.evaluate(() =>
+        (globalThis as Fixtured).fixture!.replaceFailing()
+      );
+      await page.evaluate(() => (globalThis as Fixtured).fixture!.close());
+      expect(await calls(page)).toEqual(["mount", "close"]);
+    }));
+
+  it("counts no view that the server refused against the limit", () =>
+    withPage(async (page) => {
+      await page.evaluate(async () => {
+        const { showInstance } = (globalThis as Fixtured).fixture!;
+        for (let at = 0; at < 33; at++) await showInstance("refused");
+      });
+      expect(await mounts(page)).toBe(33);
     }));
 
   it("bounds the depth of views and their number on a page", () =>
@@ -398,10 +452,33 @@ describe("T-CLIENT-37 space views", () => {
         await page.mouse.click(box.x + 8, box.y + 8);
         await page.locator("button").focus();
         await page.keyboard.press("Enter");
-        await page.getByRole("textbox").focus();
+        await page.keyboard.press("Escape");
+        await page.keyboard.press("Tab");
+        expect(await page.evaluate(() => document.activeElement?.localName))
+          .toBe("input");
         await page.keyboard.type("a");
         expect(await calls(page), css).toEqual(["mount"]);
       }
+    }));
+
+  it("refuses text an input method composes in a hidden view", () =>
+    withPage(async (page) => {
+      await show(page);
+      const compose = async (text: string) => {
+        await page.getByRole("textbox").focus();
+        const devtools = await page.context().newCDPSession(page);
+        await devtools.send("Input.imeSetComposition", {
+          text,
+          selectionStart: 1,
+          selectionEnd: 1,
+        });
+        await devtools.detach();
+      };
+      await page.evaluate(() => {
+        document.querySelector("section")!.style.opacity = "0.01";
+      });
+      await compose("a");
+      expect(await calls(page)).toEqual(["mount"]);
     }));
 
   for (
@@ -456,8 +533,6 @@ describe("T-CLIENT-37 space views", () => {
         document.querySelector("section")!.style.opacity = "0.01";
       });
       await drag(page, "cf-drop-zone", 20, 20);
-      // A drop is delivered in a later task than the release.
-      await page.evaluate(() => new Promise((done) => setTimeout(done)));
       expect(await calls(page)).toEqual([...dropped, "cf-drag-end"]);
     }));
 

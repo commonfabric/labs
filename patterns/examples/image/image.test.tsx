@@ -40,7 +40,10 @@ export const stored =
         files: [{ name: "a.txt", file: mockFile("text/plain", "text") }],
       }).refused("handler"),
       owner.sends(image.choose, {
-        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
+        files: [
+          { name: "a.txt", file: mockFile("text/plain", "text") },
+          { name: "a.png", file: mockFile("image/png", "png") },
+        ],
       }),
       reader.sees(image.file, (file) => file !== undefined),
     ];

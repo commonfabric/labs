@@ -54,17 +54,33 @@ function installTheme(initial: GuestTheme) {
  * does not govern. The policy also states `webrtc 'block'`, for a browser that
  * enforces it. This is part of the guest's own script element because a frame
  * the guest nests admits that same script and gives it a new global object.
+ *
+ * A function the script declares exists before the script's first statement
+ * runs, so these statements name no global a guest could replace that way. They
+ * also go on after a name that strict code cannot delete, because it declares a
+ * function of that name.
  */
-const withholdWebRtc = "for(const name of Object.getOwnPropertyNames(" +
-  "globalThis))if(/^(?:webkit|moz)?RTC/.test(name))delete globalThis[name];";
+const withholdWebRtc =
+  "for(const name of({}).constructor.getOwnPropertyNames(this))" +
+  "if(/^(?:webkit|moz)?RTC/.test(name))try{delete this[name]}catch{}";
+
+/** Matches the space and comments between two directives. */
+const gap = String.raw`(?:\s|//[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*`;
+
+/**
+ * Matches a script whose leading directives include `use strict`. Each part
+ * begins with a different character, so a failed match takes linear time.
+ */
+const strictScript = new RegExp(
+  String.raw`^${gap}(?:(?:"[^"\n]*"|'[^'\n]*')${gap}(?:;${gap})?)*?` +
+    `(?:"use strict"|'use strict')`,
+);
 
 /** Puts `first` ahead of a script and keeps the script's strict mode. */
 function runFirst(first: string, script: string) {
-  const strict =
-    /^(?:\s|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)*(["'])use strict\1/.test(
-      script,
-    );
-  return (strict ? '"use strict";' : "") + first + script;
+  // An interpreter line is a comment only at the very start.
+  const body = script.replace(/^#!.*/, "");
+  return (strictScript.test(body) ? '"use strict";' : "") + first + body;
 }
 
 /** Checks the bytes returned for one PLAN-104 file before decoding or caching. */

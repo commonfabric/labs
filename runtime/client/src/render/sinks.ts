@@ -126,6 +126,17 @@ export const elementAttributes: ReadonlyMap<string, readonly string[]> =
     ["time", "datetime".split(" ")],
     ["video", ["controls"]],
   ]);
+
+/** Listed attributes that are on whenever they are present. */
+const BOOLEAN_ATTRIBUTES = new Set([
+  "checked",
+  "controls",
+  "disabled",
+  "multiple",
+  "readonly",
+  "required",
+  "selected",
+]);
 const COMMON_ATTRIBUTES = new Set([
   "class",
   "id",
@@ -408,7 +419,9 @@ export function writeAttribute(
     return sink !== "Url" && writeStyle(element, lower, value);
   }
   const url = URL_ATTRIBUTES.has(lower) || sink === "Url";
-  if (value === undefined) {
+  if (
+    value === undefined || (value === false && BOOLEAN_ATTRIBUTES.has(lower))
+  ) {
     element.removeAttribute(name);
     return true;
   }

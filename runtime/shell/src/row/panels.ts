@@ -480,7 +480,7 @@ export async function displayPanels(
       };
       const views = !history && mountInline
         ? new SpaceViews(
-          { space: result.space, instance },
+          { space: ui.space, instance: ui.instance ?? instance },
           connect,
           mountInline,
         )

@@ -705,8 +705,12 @@ export class Renderer {
         return {
           dispose: undefined,
           write(value: unknown) {
-            view?.write(value);
-            return true;
+            try {
+              view?.write(value);
+              return true;
+            } catch {
+              return false;
+            }
           },
         };
       }

@@ -215,7 +215,8 @@ export async function mountPattern(
           },
         },
         onSpaceAct,
-        onSpaceView: callbacks.onSpaceView,
+        onSpaceView: (element) =>
+          closed ? undefined : callbacks.onSpaceView?.(element),
         components: componentBindings,
         guests,
         files: sub.instance && sub.branch === undefined

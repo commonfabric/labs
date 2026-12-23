@@ -58,7 +58,10 @@ export class SpaceViews {
     this.bind = this.#within([page]);
   }
 
-  /** Releases every view and waits until each has unsubscribed. */
+  /**
+   * Releases every view and waits until each open one has unsubscribed. A view
+   * still on its way is released when it arrives.
+   */
   async close() {
     this.#closed = true;
     for (const slot of [...this.#open]) this.#release(slot);
@@ -131,9 +134,12 @@ export class SpaceViews {
     }
     this.#open.add(slot);
     this.#fill(container, address, slot.around, current).then((close) => {
-      if (current()) slot.close = close;
-      else return close?.();
+      if (!current()) return close?.();
+      if (!close) throw new Error("Embedded view unavailable.");
+      slot.close = close;
     }).catch((error) => {
+      // The slot can already hold a later view.
+      if (!current()) return;
       this.#open.delete(slot);
       fail(
         error instanceof Error ? error.message : "Embedded view unavailable.",
@@ -153,14 +159,15 @@ export class SpaceViews {
     if (resolved.kind !== "found") {
       throw new Error("Embedded view unavailable.");
     }
-    const instance = resolved.target.kind === "row" &&
+    const target = resolved.target.kind === "row" &&
         resolved.target.instance || resolved.entity;
-    const { space } = resolved;
+    const view = interfaceView(resolved, await driver.describe(target));
+    if (!view) throw new Error("Embedded view unavailable.");
+    // An instance can show the view of another one.
+    const { space, instance = target } = view;
     if (around.some((at) => at.space === space && at.instance === instance)) {
       throw new Error("This view is already open around it.");
     }
-    const view = interfaceView(resolved, await driver.describe(instance));
-    if (!view) throw new Error("Embedded view unavailable.");
     if (!current()) return;
     return await this.#mount(
       container,

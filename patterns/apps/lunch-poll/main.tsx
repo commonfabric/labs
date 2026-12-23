@@ -248,11 +248,11 @@ const storeImage = handler<
   ({ files }, state, { issuer }) => {
     requireHost(state, issuer);
     const option = state.editing;
-    const picked = files.at(0);
+    const picked = files.find(({ file }) => file.type.startsWith("image/"));
     if (option === undefined || !state.options.includes(option)) {
       throw new Error("Option unavailable.");
     }
-    if (picked === undefined || !picked.file.type.startsWith("image/")) {
+    if (picked === undefined) {
       throw new Error("Choose an image file.");
     }
     option.image = picked.file;
