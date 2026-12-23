@@ -1,0 +1,152 @@
+use super::{accepted, request};
+use commonfabric_core_compiler::{CompiledPlan, Diagnostic};
+use commonfabric_core_ir::plan::*;
+
+const STATE: &str = r#"
+import {pattern,searchText,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+type Item = {title:string; body:string; room:string; done:boolean; rank:number; tags:string[]};
+type State = {
+    items:Default<Item[],[]>;
+    room:PerSession<Default<string,"lobby">>;
+    least:PerSession<Default<number,0>>;
+};
+"#;
+
+/// Compiles one search and returns its plan, its output's query and the
+/// notices at the search's call site.
+fn search(rows: &str, options: &str) -> (Box<CompiledPlan>, ExecutablePlan, QueryDef) {
+    let (compiled, plan) = accepted(&request(&format!(
+        "{STATE}export default pattern((s:PatternState<State>)=>({{
+            hits:searchText({rows},\"alpha\",{options}).map(hit=>hit.score)
+        }}));"
+    )));
+    let (view, _) = plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, out)| out.name.current == "hits".into())
+        .unwrap();
+    let query = plan.queries[&plan.views[view].query].clone();
+    (compiled, plan, query)
+}
+
+fn sources(query: &QueryDef) -> Option<&[IndexedSearchSource]> {
+    query.nodes.iter().find_map(|node| match &node.operator {
+        Operator::IndexedSearch { sources, .. } => Some(&sources[..]),
+        _ => None,
+    })
+}
+
+fn recomputes(compiled: &CompiledPlan) -> Vec<&Diagnostic> {
+    compiled
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule == "VIEW-11" && d.message.contains("recomputes"))
+        .collect()
+}
+
+fn definition<'a>(plan: &'a ExecutablePlan, source: &IndexedSearchSource) -> &'a IndexDef {
+    plan.relations
+        .values()
+        .find_map(|relation| relation.indexes.get(&source.index))
+        .unwrap()
+}
+
+#[test]
+fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
+    // (rows, fields, indexed only where a term is true, parts, projected)
+    for (rows, fields, filter, parts, project) in [
+        ("s.items.map(r=>({text:r.title+r.body}))", "r=>[r.text]", false, 0, true),
+        ("s.items.filter(r=>!r.done)", "r=>[r.title]", true, 0, false),
+        ("s.items.filter(r=>r.room===s.room)", "r=>[r.title,r.body]", false, 1, false),
+        ("s.items.filter(r=>s.room===r.room)", "r=>[r.title]", false, 1, false),
+        ("s.items.filter(r=>!r.done&&r.room===s.room&&r.rank>2)", "r=>[r.title]", true, 1, false),
+        ("s.items.filter(r=>r.room===s.room&&r.rank===s.least)", "r=>[r.title]", false, 2, false),
+        (
+            "s.items.filter(r=>!r.done).map(r=>({text:r.title,room:r.room})).filter(r=>r.room===s.room).map(r=>({name:r.text}))",
+            "r=>[r.name]",
+            true,
+            1,
+            true,
+        ),
+    ] {
+        let (compiled, plan, query) = search(rows, &format!("{{fields:{fields}}}"));
+        let Some([source]) = sources(&query) else {
+            panic!("{rows}: {query:?}")
+        };
+        let IndexDef::Search {
+            filter: only,
+            parts: keys,
+            spec: SearchSpec::Text { .. },
+            ..
+        } = definition(&plan, source)
+        else {
+            panic!("{rows}")
+        };
+        assert_eq!(only.is_some(), filter, "{rows}");
+        assert_eq!((keys.len(), source.parts.len()), (parts, parts), "{rows}");
+        assert_eq!(source.project.is_some(), project, "{rows}");
+        assert!(recomputes(&compiled).is_empty(), "{rows}");
+    }
+}
+
+#[test]
+fn t_search_15_a_named_collection_and_computed_fields_read_an_index() {
+    let (compiled, plan) = accepted(&request(&format!(
+        "{STATE}export default pattern((s:PatternState<State>)=>{{
+            const open=s.items.filter(r=>!r.done);
+            const here=open.filter(r=>r.room===s.room);
+            return {{
+                hits:searchText(here,\"alpha\",{{fields:r=>[r.title.toLowerCase(),r.body],weights:[2,1],prefix:true}}).map(hit=>hit.score)
+            }};
+        }});"
+    )));
+    let query = plan
+        .queries
+        .values()
+        .find(|query| sources(query).is_some())
+        .expect("an indexed search");
+    let IndexDef::Search {
+        spec: SearchSpec::Text {
+            weights, prefix, ..
+        },
+        ..
+    } = definition(&plan, &sources(query).unwrap()[0])
+    else {
+        panic!("{query:?}")
+    };
+    assert_eq!(weights.as_ref().unwrap().len(), 2);
+    assert!(prefix);
+    assert!(recomputes(&compiled).is_empty());
+}
+
+#[test]
+fn t_search_17_a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
+    for (rows, fields, reason, kept) in [
+        ("s.items.filter(r=>r.rank>s.least)", "r=>[r.title]", "===", false),
+        ("s.items.filter(r=>r.room===s.room||r.done)", "r=>[r.title]", "===", false),
+        ("s.items.map(r=>({text:r.title+s.room}))", "r=>[r.text]", "only its row", false),
+        (
+            "s.items.flatMap(r=>r.tags.map(tag=>({tag})))",
+            "r=>[r.tag]",
+            "flatMap",
+            true,
+        ),
+    ] {
+        let (compiled, plan, query) = search(rows, &format!("{{fields:{fields}}}"));
+        assert!(sources(&query).is_none(), "{rows}: {query:?}");
+        let [notice] = recomputes(&compiled)[..] else {
+            panic!("{rows}: {:?}", compiled.diagnostics)
+        };
+        assert!(notice.message.contains(reason), "{rows}: {notice:?}");
+        assert_eq!(notice.message.contains("Kept"), kept, "{rows}: {notice:?}");
+        // An attempt that was given up leaves no index for the writer to fill.
+        assert!(
+            plan.relations
+                .values()
+                .flat_map(|relation| relation.indexes.values())
+                .all(|index| !matches!(index, IndexDef::Search { .. })),
+            "{rows}"
+        );
+    }
+}
