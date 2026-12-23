@@ -4712,6 +4712,7 @@ fn oracle_run(
     args: &[Datum],
     labels: &mut LabelDictionary,
 ) -> oracle::Run {
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
     interpret(
         evaluator.plan(),
         function,
@@ -4721,7 +4722,13 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &[
+                (Op::StringLength, "length"),
+                (Op::StringLess, "less"),
+                (Op::StringGreater, "greater"),
+            ]
+            .map(|(op, name)| (LibraryOpId(op as u32), oracle::LibraryOp::String(name)))
+            .into(),
             identity: evaluator.identity,
             ingress: 0,
         },

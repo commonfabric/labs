@@ -139,6 +139,57 @@ impl App {
             .0
     }
 
+    /// Runs each function from text to text on a private text in both
+    /// executors, which give one result, label and use of fuel. Returns the
+    /// number of functions.
+    pub(super) fn compare_executors(&mut self, source: &str) -> usize {
+        let verified = self.installed.verified();
+        let plan = verified.executable();
+        let is_text = |ty: TypeId| plan.types[ty.0 as usize] == TypeDef::String;
+        let functions: Vec<_> = (0..plan.functions.len() as u32)
+            .map(FunctionId)
+            .filter(|id| {
+                let signature = plan.functions[id.0 as usize].signature;
+                matches!(
+                    &plan.types[signature.0 as usize],
+                    TypeDef::Signature { parameters, result }
+                        if matches!(parameters.as_slice(), [ty] if is_text(*ty)) && is_text(*result)
+                )
+            })
+            .collect();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let private = self.labels.intern(private).unwrap();
+        let viewer = session(&self.labels, "alice", 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &viewer,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        for &id in &functions {
+            let args = vec![Datum::new(text(source), private.clone())];
+            let expected = oracle_run(&evaluator, id, &args, &mut self.labels);
+            let actual = evaluator
+                .function(id, args, &mut self.labels, 1_000_000)
+                .unwrap();
+            assert_eq!(
+                format!("{:?}", actual.result),
+                format!("{:?}", expected.result),
+                "{source}"
+            );
+            assert_eq!(actual.fuel_used, expected.fuel_used);
+            assert_eq!(actual.fuel_label, expected.fuel_label);
+        }
+        functions.len()
+    }
+
     /// The text that a run wrote to a field.
     pub(super) fn written(&self, run: &Run, name: &str) -> Value {
         (*self.stored(run, name).value).clone()

@@ -288,3 +288,42 @@ fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
         }
     }
 }
+
+#[test]
+fn both_executors_agree_on_null() {
+    for body in [
+        "return x === null ? 'null' : x === undefined ? 'absent' : x",
+        "const y = x ?? 'b'; return y === null ? 'null' : y",
+        "return x || 'b'",
+        "const y = x === '' ? null : x; if (y === null) return 'null'; return y ?? 'absent'",
+        "let y = x; for (const s of ['1', '2']) { y = y === null ? s : null; } return y === null ? 'null' : y ?? 'absent'",
+        "const n: Note | null = x === null ? null : { a: x ?? null }; return n === null ? 'null' : n.a === null ? 'inner' : n.a",
+        "return JSON.stringify({ a: x ?? null })",
+        "const n: Note = JSON.parse(raw); return n.a === null ? 'null' : n.a",
+        "const n: Note | null = JSON.parse(raw); return n === null ? 'null' : 'note'",
+    ] {
+        let source = r#"
+            import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+            type State = { out: Default<string, ""> };
+            type Note = { a: string | null };
+            const run = (raw: string): string => {
+                const x: string | null | undefined = raw === "null" ? null : raw === "absent" ? undefined : raw;
+                BODY;
+            };
+            const load = handler<{text: string}, State>(({text}, s) => { s.out = run(text); });
+            export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+        "#;
+        let mut app = App::new(&source.replace("BODY", body));
+        for text in [
+            "a",
+            "",
+            "null",
+            "absent",
+            r#"{"a":null}"#,
+            r#"{"a":"b"}"#,
+            r#"{"a":1}"#,
+        ] {
+            assert!(app.compare_executors(text) > 0, "{body}");
+        }
+    }
+}
