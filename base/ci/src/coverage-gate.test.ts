@@ -989,6 +989,33 @@ describe("coverage-gate", () => {
       }));
       expect(report.verdicts[0]?.uncoveredLines).toBe(2);
     });
+
+    it("counts every line Deno's coverage names where each lane's report ends in an open test name", async () => {
+      // A test name no record follows says nothing about the next report,
+      // whose own record carries no name and so is Deno's.
+
+      const { root } = await workspace("runtime/bakery", 4, 0);
+      const file = path.join(root, "runtime/bakery/src/main.ts");
+      const { suites, changed } = bakery();
+      const { reports } = await reportsFor([
+        [
+          "lane-1/coverage/lcov/sets/workspace-unit/runtime__bakery/coverage.lcov",
+          `SF:${file}\nDA:1,1\nDA:2,0\nend_of_record\nTN:oven\n`,
+        ],
+        [
+          "lane-2/coverage/lcov/sets/workspace-unit/runtime__bakery/coverage.lcov",
+          `SF:${file}\nDA:1,1\nDA:3,0\nend_of_record\nTN:oven\n`,
+        ],
+      ]);
+      const report = await runGate(gateInput({
+        root,
+        gate: chosen(suites, changed),
+        reports,
+        members: [coverageMember("runtime/bakery")],
+        sources: { ...SOURCES, instrumented: (name) => name === "oven" },
+      }));
+      expect(report.verdicts[0]?.uncoveredLines).toBe(2);
+    });
   });
 
   describe("the figures a parent's run measured", () => {

@@ -43,6 +43,73 @@ export const web = test("presses the web button",t=>{
 }
 
 #[test]
+fn provider_queries_read_the_current_argument_and_provider_rows() {
+    let app = r#"import {handler, pattern, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{
+    detail:(page:{number:number; start:number})=>{revision:number; threads:{title:string}[]};
+    byRepo:(q:{repo:string})=>{title:string}[];
+}>;
+type State = { board:Board; selected:PerSpace<Default<number,1>> };
+const next = handler<void, State>((_,s)=>{s.selected++;});
+export const App = pattern((s:PatternState<State>)=>({
+    next:next(s),
+    revision:s.board.detail({number:s.selected,start:0}).revision,
+    title:s.board.detail({number:s.selected,start:0}).threads.at(0)?.title ?? "missing",
+    first:s.board.detail({number:1,start:0}).threads.at(0)?.title ?? "missing",
+    other:s.board.byRepo({repo:"labs"}).at(0)?.title ?? "missing",
+    empty:s.board.byRepo({repo:"elsewhere"}).length,
+}));"#;
+    let board = r#"import {pattern, handler, type PatternState, type Default, type PerSpace} from "@commonfabric/pattern-language";
+type Item = {number:number; title:string; repo:string};
+type State = {items:PerSpace<Default<Item[],[]>>};
+const file=handler<Item,State>((item,s)=>{s.items.push(item);});
+export const Board = pattern((s:PatternState<State>)=>({
+    file:file(s),
+    detail:(page:{number:number; start:number})=>({
+        ignored:100, revision:s.items.length, threads:s.items.filter(item=>item.number===page.number).slice(page.start,page.start+1).map(item=>({number:item.number,title:item.title})),
+    }),
+    byRepo:(q:{repo:string})=>s.items.filter(item=>item.repo===q.repo).map(item=>({number:item.number,title:item.title})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const query = test("follows provider rows and caller arguments", t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [
+        ada.sees(app.title,"missing"),
+        ada.sends(board.file,{number:1,title:"First",repo:"cfs"}),
+        ada.sees(app.revision,1),
+        ada.sees(app.title,"First"),
+        ada.sends(app.next,undefined),
+        ada.sees(app.title,"missing"),
+        ada.sends(board.file,{number:2,title:"Second",repo:"labs"}),
+        ada.sees(app.title,"Second"),
+        ada.sees(app.first,"First"),
+        ada.sees(app.other,"Second"),
+        ada.sees(app.empty,0),
+    ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_stored_instance_reference_reads_the_selected_board_after_a_change() {
     let app = r#"import {handler, pattern, myRole, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{revision:number}>;
@@ -112,6 +179,44 @@ export const select = test("reads the selected board", t=>{
     })
     .unwrap();
     let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+// XSPACE-47. An instance that a handler creates answers the same reads as one
+// bound at setup.
+#[test]
+fn a_created_instance_answers_queries() {
+    let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
+type CardState={title:string;notes:string[]};
+export const Card=pattern((s:PatternState<CardState>)=>({
+    title:s.title,
+    other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    [UI]:<p>{s.title}</p>,
+}));
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
+const create=handler<{title:string},State>(({title},s)=>{
+    const card:Ref=Card({title,notes:["one","two","three"]});
+    s.cards.push({card});
+});
+export const Main=pattern((s:PatternState<State>)=>({
+    create:create(s),
+    titles:s.cards.map(r=>r.card.title),
+    found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+}));
+"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Main} from "./main.tsx";
+export const created=test("reads a created card",t=>{
+    const ada=t.owner("Ada");
+    const main=Main({});
+    return [
+        ada.sends(main.create,{title:"Rye"}),
+        ada.sees(main.titles,["Rye"]),
+        ada.sees(main.found,["one three"]),
+    ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -391,4 +496,74 @@ export const items = test("items", t => {
     artifact.debug = encode_plan(&full).unwrap().split_off(artifact.bytes.len());
     let report = run_test_plan(&test_plan, 42, None);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_listing_leaves_out_the_rows_a_member_may_not_see() {
+    let main = r#"import {type AllowListingSkip, type Confidential, type CurrentPrincipal,
+  type Default, handler, listWithSkip, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Review { text: string; stars: number }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
+type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
+const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
+export default pattern((s: PatternState<State>) => {
+  const all = s.reviews;
+  return {
+    add: add(s),
+    [UI]: <ul>{SOURCE.map(r => <li role="note" aria-label="Review">{r.text}</li>)}</ul>,
+  };
+});"#;
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, {text: "Dry", stars: 2}),
+    ada.sends(app.add, {text: "Fresh", stars: 5}),
+    ben.sends(app.add, {text: "Stale", stars: 1}),
+    ada.sees(control("note", "Review").all.textContent, ["Dry", "Fresh"]),
+    ben.sees(control("note", "Review").all.textContent, ["Stale"]),
+  ];
+});"#;
+    for (source, ada, ben) in [
+        ("", r#"["Dry", "Fresh"]"#, r#"["Stale"]"#),
+        (".toReversed()", r#"["Fresh", "Dry"]"#, r#"["Stale"]"#),
+        (
+            ".toSorted((a, b) => b.stars - a.stars)",
+            r#"["Fresh", "Dry"]"#,
+            r#"["Stale"]"#,
+        ),
+        (".filter(r => r.stars > 2)", r#"["Fresh"]"#, "[]"),
+        // Ben's later row does not take the last place in Ada's window.
+        (".slice(-1)", r#"["Fresh"]"#, r#"["Stale"]"#),
+    ] {
+        let source = format!("listWithSkip(s.reviews){source}");
+        let tests = tests
+            .replace(r#"["Dry", "Fresh"]"#, ada)
+            .replace(r#"["Stale"]"#, ben);
+        let report = list_test(&main.replace("SOURCE", &source), &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{source}: {report}");
+    }
+    // Permission alone omits nothing. A window ahead of the request and a
+    // callback that reads the collection need every row, so a withheld one
+    // refuses the list.
+    for source in [
+        "s.reviews",
+        "listWithSkip(s.reviews.slice(-3))",
+        "listWithSkip(s.reviews).filter(() => s.reviews.length > 0)",
+        "listWithSkip(s.reviews).filter(r => s.reviews.every(o => o.stars <= r.stars))",
+        "listWithSkip(all).filter(r => all.indexOf(r) >= 0)",
+    ] {
+        let report = list_test(&main.replace("SOURCE", source), tests);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{source}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(failure.step.starts_with("ada.sees"), "{source}: {report}");
+        assert_eq!(
+            failure.detail, "projection refused: Refused",
+            "{source}: {report}"
+        );
+    }
 }

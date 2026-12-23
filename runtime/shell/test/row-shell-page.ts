@@ -51,7 +51,11 @@ async function authenticate(device: DeviceIdentity) {
 
 /** Wires the shell session to the renderer's binary transport and Wasm core. */
 async function runtime() {
-  const device = await DeviceIdentity.restore(localStorage);
+  const device = await DeviceIdentity.restore(
+    localStorage,
+    undefined,
+    identity,
+  );
   if (!device) throw new Error("Missing linked device");
   const { address } = readLocation(new URL(location.href));
   let session: RowSession;
@@ -167,6 +171,7 @@ const boot = bootRowShell({
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        identity,
         BigInt(Date.now() + 120000),
         (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
       );

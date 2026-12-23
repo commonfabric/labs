@@ -68,6 +68,32 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Read another instance's query
+
+Declare the part of the provider you use. For example, a board that takes
+a page and returns a revision can have the type
+`InstanceRef<{ detail: (page: { number: number; start: number }) => { revision: number } }>`.
+In a derived value, use
+`state.board.detail({ number: state.selected, start: 0 }).revision`.
+The page is a single argument. Match its fields by name and type. The board
+can return additional fields. Call a query from a view or derived value.
+Use a verb to request a change.
+
+Bind the board's instance address when you
+[create or rebind the reader](../../development/cf.md). A reader follows
+changes to both the page and the board. Each viewer reads with their own
+access to the board. To display a fallback to a sender, check
+`myRole(state.board) === "sender"` before reading from it. A viewer with
+no role cannot read the role or the query.
+
+Prefer filtering at the provider. A leading equality on a stored field can
+use an index built for that reader's snapshot. Building the index visits the
+source rows. Different labels, a large key set or an unsupported predicate
+can require a scan. When an instance is bound, the server writes a line that
+starts with `Instance query binding` to its log for each query that can scan,
+and says whether an index can serve it. The reply to `cf bind` does not
+include that line.
+
 ## Read JSON text
 
 Declare the type of the result. `JSON.parse` checks the text against it.
@@ -263,6 +289,104 @@ argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
+
+## Show each reader the rows they may read
+
+Members of a space can share one list in which some rows are for some of
+them only. Suppose customers of a bakery leave reviews, and each review is
+for its author and the baker. A list reads every row of its collection, so
+one review that a customer may not read refuses that customer the whole
+page. Two declarations let a list leave such rows out. The stored collection
+permits it with `AllowListingSkip`, and a list on the page asks for it with
+`listWithSkip`.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type AllowListingSkip,
+  type AnyOf,
+  type Confidential,
+  type CurrentPrincipal,
+  type Default,
+  handler,
+  listWithSkip,
+  pattern,
+  type PatternState,
+  type Principal,
+  UI,
+  type UserRole,
+} from "@commonfabric/pattern-language";
+
+type Readers = readonly [
+  AnyOf<
+    readonly [
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: CurrentPrincipal;
+      },
+      UserRole<"baker">,
+    ]
+  >,
+];
+
+interface Review {
+  text: string;
+}
+
+interface State {
+  baker: Principal;
+  reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>>;
+}
+
+const add = handler<{ text: Confidential<string, Readers> }, State>(
+  ({ text }, s) => {
+    s.reviews.push({ text });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  add: add(s),
+  [UI]: (
+    <ul>
+      {listWithSkip(s.reviews).map((review) => <li>{review.text}</li>)}
+    </ul>
+  ),
+}));
+```
+
+The [bakery reviews example](../../../patterns/examples/bakery-reviews/main.tsx)
+adds a form and a total for the baker. Its test checks the page of two
+customers and of the baker.
+
+- **Label the values where they enter.** A row gets its readers from the values
+  that are written into it. The label on the event's field is therefore what
+  keeps a review private. Give a draft of the text the same label, and check
+  the page of a second member in the test.
+- **Each row keeps its label.** The list as a whole has the labels of the rows
+  it shows, and of no others. A reader is not told that rows are missing, so
+  choose a heading such as "Your reviews" over "All reviews".
+- **Counts and totals need every row.** `s.reviews.length` and a sum with
+  `reduce` are refused to a reader who may not read all the rows, even when
+  the collection has the permission. This also holds inside the list's own
+  callback. A smaller number would look like the real one. Compute them only
+  for somebody who may read every row, as in
+  `{viewer === s.baker && <p>{s.reviews.length}</p>}`.
+- **Whole rows are left out, not single fields.** When a reader may read a row
+  but not one of the fields that the list shows, the page is refused.
+- **Filter, sort and shorten afterwards.** `listWithSkip(s.reviews).slice(-20)`
+  shows the last twenty reviews that the reader may read.
+  `listWithSkip(s.reviews.slice(-20))` needs every review to find the last
+  twenty, so one withheld review refuses it.
+- **Write it in the list on the page.** Call `listWithSkip` in the expression
+  that is mapped to elements. A constant or an export cannot hold its result.
+  Keep the list in the pattern that owns the collection. A pattern that is
+  mounted in another one cannot leave out rows yet.
+- **Permit it on the collections that the callback reads.** A callback that
+  looks up a name in `s.people`, or reads `review.by.name` from a reference,
+  needs `AllowListingSkip` on `people` too. A lookup still needs every row of
+  `people`.
+- **Prefer a personal partition when nobody else reads the rows.** `PerUser`
+  needs neither declaration.
 
 ## Review a saved copy
 

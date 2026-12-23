@@ -2,10 +2,11 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, ExecutablePlan, FunctionKind, Operation, Scope, TemplateNode, Text, ValueShape,
-    decode_hashed_executable,
+    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
+    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
+    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
-use commonfabric_core_verify::verify_plan;
+use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
 const COUNTER: &str = r#"
@@ -103,6 +104,152 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
     // Only the case with the same fields is the wider record.
     let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
     refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
+    let source = |names: &str, list: &str| {
+        request(&format!(
+            r#"
+import {{listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState}} from '@commonfabric/pattern-language';
+interface Other {{ rank: number }}
+interface Row {{ rank: number; next: Other }}
+type Rows = Default<Row[], []>;
+type State = {{ names: {names}; other: Default<Other[], []> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
+  {list}.map(n => <li>{{n.rank}}</li>)
+}}</ul> }}));"#
+        ))
+    };
+    let sorted = "listWithSkip(s.names).toSorted((a, b) => a.rank - b.rank)";
+    let allowed = "AllowListingSkip<Rows>";
+    for (names, list, expected) in [
+        ("Rows", sorted, "declare `names`"),
+        (
+            allowed,
+            "listWithSkip(s.names).filter(n => s.other.some(o => o.rank === n.rank))",
+            "declare `other`",
+        ),
+        (
+            allowed,
+            "listWithSkip(s.names).filter(n => n.next.rank === 1)",
+            "declare `other`",
+        ),
+        (
+            allowed,
+            "[...listWithSkip(s.names), ...s.names]",
+            "combine listWithSkip only with",
+        ),
+    ] {
+        let error = refused(&source(names, list), "PLAN-61");
+        assert!(error.message.contains(expected), "{error:?}");
+        assert_eq!(error.line, 8, "{error:?}");
+    }
+    let compiled = parity(&source(allowed, sorted));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+}
+
+#[test]
+fn no_function_receives_the_shortened_rows_of_a_listing() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState} from '@commonfabric/pattern-language';
+type State = { names: AllowListingSkip<Default<{ rank: number }[], []>> };
+export default pattern((s: PatternState<State>) => ({ [UI]: <div>
+  {listWithSkip(s.names).map(n => <p>{n.rank} of {s.names.length}</p>)}
+  {s.names.map(n => <b>{n.rank}</b>)}
+</div> }));"#,
+    ));
+    let (&listing, &omits) = plan.interface.listing_reads.first_key_value().unwrap();
+
+    let mut captured = plan.clone();
+    let sources = captured
+        .queries
+        .get_mut(&listing)
+        .unwrap()
+        .nodes
+        .iter_mut()
+        .find_map(|node| match &mut node.operator {
+            Operator::Project { sources, .. } if !sources.is_empty() => Some(sources),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(sources[0].node, omits);
+    sources[0].node = omits;
+    assert_eq!(
+        verify_plan(&captured).unwrap_err(),
+        PlanRejection::QueryRowSetMode
+    );
+
+    // A function may run the strict list and not the listing.
+    let run = |query: QueryId| {
+        let mut plan = plan.clone();
+        let array = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array {
+            element: plan.queries[&query].output.row_type,
+        });
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![],
+            result: array,
+        });
+        let mut reader = plan.functions[0].clone();
+        reader.signature = TypeId(array.0 + 1);
+        reader.kind = FunctionKind::Pure;
+        reader.locals.clear();
+        reader.calls = Default::default();
+        reader.effects = Default::default();
+        reader.effects.reads.queries.insert(query);
+        reader.body = Block {
+            parameters: vec![],
+            result: None,
+            instructions: vec![Instruction {
+                result: Some(array),
+                operation: Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+            }],
+            exit: Exit::Return {
+                value: Some(ValueId(0)),
+            },
+        };
+        plan.functions.push(reader);
+        verify_plan(&plan).map(|_| ())
+    };
+    let strict = plan.queries.keys().find(|id| **id != listing).unwrap();
+    assert_eq!(run(*strict), Ok(()));
+    assert_eq!(run(listing), Err(PlanRejection::QueryRowSetMode));
+
+    // Another pattern could count the rows of an exported query.
+    let export = |query: QueryId| {
+        let mut plan = plan.clone();
+        let def = &plan.queries[&query];
+        let export = ExportQuery {
+            name: ExportName {
+                current: "rows".into(),
+                former: Default::default(),
+            },
+            query,
+            parameters: def.parameters.clone(),
+            row_type: def.output.row_type,
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        };
+        plan.interface.queries.insert(ExportQueryId(999), export);
+        verify_plan(&plan).map(|_| ())
+    };
+    assert_eq!(export(*strict), Ok(()));
+    assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
 #[test]
@@ -5957,6 +6104,92 @@ fn component_properties_carry_at_most_32_levels_of_names() {
             .any(|d| d.message.contains("InvalidTemplate")),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn a_mapped_query_can_filter_by_position() {
+    let source = r#"
+        import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+        export const App = pattern((s:PatternState<{rows:Default<{n:number}[],[]>}>)=>({
+            select:(q:{n:number})=>s.rows.filter((row,i)=>row.n===q.n+i).map(row=>row.n)
+        }));
+    "#;
+    accepted(&request(source));
+}
+
+#[test]
+fn an_instance_query_has_a_caller_argument_and_a_named_result() {
+    let source = r#"
+        import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        interface Board {
+            detail: (page: { number: number; start: number }) => { revision: number };
+        }
+        export const App = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+            value:s.board.detail({number:4786, start:0}).revision,
+        }));
+    "#;
+    let mut reserving = request(&source.replace(
+        "interface Board {",
+        "interface Board { another:(q:{n:number})=>number;",
+    ));
+    let mut lock = accepted(&reserving).0.updated_lock;
+    *lock
+        .exports
+        .active
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("interface:"))
+        .unwrap()
+        .1 = 1;
+    reserving.lock = Some(lock);
+    reserving.lock_mode = LockMode::Check;
+    let (_, reserved) = accepted(&reserving);
+    let queries = &reserved.interface.requires.values().next().unwrap().queries;
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[&ExportQueryId(1)].name.current.index_key(), b"[UI]");
+
+    let (_, plan) = accepted(&request(source));
+    let contract = plan.interface.requires.values().next().unwrap();
+    let query = contract
+        .queries
+        .values()
+        .find(|q| q.name.current.index_key() == b"detail")
+        .unwrap();
+    assert_eq!(query.parameters.len(), 1);
+    assert_eq!(
+        plan.interface.record_names[&query.row_type][0].index_key(),
+        b"revision"
+    );
+    let reader = verify_plan(&plan).unwrap();
+    let provider = r#"
+        import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const Board = pattern((s:PatternState<{revision:number}>)=>({
+            detail:(q:{start:number;number:number})=>({title:"Extra",revision:q.number+q.start+s.revision})
+        }));
+    "#;
+    let (_, exact) = accepted(&request(provider));
+    assert!(
+        reader
+            .member_query(query, &verify_plan(&exact).unwrap())
+            .is_some()
+    );
+    for wrong in [
+        provider
+            .replace("number:number", "index:number")
+            .replace("q.number", "q.index"),
+        provider.replace("revision:q.", "version:q."),
+    ] {
+        let (_, different) = accepted(&request(&wrong));
+        assert!(
+            reader
+                .member_query(query, &verify_plan(&different).unwrap())
+                .is_none()
+        );
+    }
+    let argument = query.parameters[0].ty;
+    let mut invalid = plan.clone();
+    let fields = invalid.interface.record_names.get_mut(&argument).unwrap();
+    fields[1] = fields[0].clone();
+    assert!(verify_plan(&invalid).is_err());
 }
 
 #[test]
