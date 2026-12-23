@@ -31,7 +31,7 @@ impl Tasks {
     fn source(list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
+import {{handler, once, pattern, principalOf, type Default, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});

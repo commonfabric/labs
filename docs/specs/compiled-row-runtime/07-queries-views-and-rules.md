@@ -793,20 +793,21 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget. Where the collection has more
   rows than the budget admits events in an interval, its rows divide the fuel of
-  that many rows equally. The share of a row depends on the number of rows,
-  which its label covers through the membership of the collection. It does not
-  depend on what another row costs, because the cost of a private row would then
-  decide whether a public one sends its event.
+  that many rows equally. The share of a row counts only the rows whose
+  existence its own label covers, where labels that differ only in a deadline
+  count as one (VIEW-69). It does not depend on what another row costs. Otherwise
+  the number or the cost of private rows would decide whether a public row sends
+  its event.
   A retry (VIEW-69) that evaluates a row and gets no event for it no longer
   holds the row's event, whether the row failed or has no event to send. The
   next commit after which the row has an event sends it, as after a failure in a
   first run. An event held for a change in another space is refused instead.
   In every other case the query is evaluated as a whole: after a sort, a
   window, or a `flatMap`, where a callback reads its row's index, the array,
-  another list, or a value of another instance, and where
-  an exported list uses a constant that is computed before the `map`. One
-  failure then stops the events of all rows, and each event carries the label of
-  everything the query read.
+  another list, or a value of another instance, and where an exported list uses
+  a constant that is computed before the `map`. One failure then stops the
+  events of all rows, and each event carries the label of everything the query
+  read.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
@@ -1109,11 +1110,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   faults, and one that uses up its fuel each send nothing, and the events of the
   other rows and their labels are the same as without it. The failure is
   reported once. In a list with more rows than the rule may send events in an
-  interval, each row has an equal share of the fuel. A held event whose row
-  fails or no longer sends it is not held after the retry, and the commit that
-  mends the row sends it. A list that is sorted and shortened, or whose callback
-  reads the index, the array or another list, sends all of its events or none,
-  each with the label of the whole list.
+  interval, each row has an equal share of the fuel, and private rows added to
+  the list change no public event. A held event whose row fails or no longer
+  sends it is not held after the retry, and a later commit sends it once the row
+  is mended. A list that is sorted and shortened, or whose callback reads the
+  index, the array or another list, sends all of its events or none, each with
+  the label of the whole list.
 
 ## Interfaces to other modules
 

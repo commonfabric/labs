@@ -2023,7 +2023,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::PURE) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))

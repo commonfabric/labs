@@ -92,10 +92,10 @@ fn sends(plan: &ExecutablePlan, function: FunctionId, rule: RuleId) -> bool {
 /// rows, and make model requests out of these. A whole list that it read would
 /// make its cost for each row grow with the number of rows in that list.
 fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
-    use Operation::{Query, Request, RowScan};
+    use Operation::{PrincipalOf, Query, Request, RowScan};
     let single = |op: &_| match op {
         Query { .. } | RowScan { .. } => false,
-        Request { .. } => true,
+        PrincipalOf { .. } | Request { .. } => true,
         op => computes(op),
     };
     // The query of a request reads its lists as sources.

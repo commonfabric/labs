@@ -9,13 +9,50 @@ struct Step<'q> {
     guarded: Vec<usize>,
 }
 
+/// Divides the fuel of `rows` rows among the rows of a longer list.
+///
+/// What one row may use must not show anything that its own label does not
+/// cover. So the share depends on how many rows there are and not on what they
+/// cost, and it counts only rows whose existence the label covers. Labels that
+/// differ only in a deadline count as one, as they do for the rate (VIEW-69).
+struct Shares {
+    budget: u64,
+    rows: u64,
+    classes: BTreeMap<LabelId, (TimedLabel, u64)>,
+    shares: BTreeMap<LabelId, u64>,
+}
+
+impl Shares {
+    fn add(&mut self, existence: &TimedLabel) {
+        let class = self.classes.entry(existence.class_id());
+        class.or_insert_with(|| (existence.clone(), 0)).1 += 1;
+    }
+
+    /// The fuel of a row whose existence has the label `row`.
+    fn of(&mut self, row: &TimedLabel, labels: &mut LabelDictionary) -> Result<u64, Refusal> {
+        if let Some(share) = self.shares.get(&row.class_id()) {
+            return Ok(*share);
+        }
+        let mut count = 0;
+        for (existence, rows) in self.classes.values() {
+            let covered = labels.can_write_ids(existence, row);
+            if covered.map_err(|_| Refusal::Refused)? {
+                count += rows;
+            }
+        }
+        let all = self.budget.saturating_mul(self.rows.max(1));
+        let share = self.budget.min(all / count.max(1));
+        self.shares.insert(row.class_id(), share);
+        Ok(share)
+    }
+}
+
 impl Evaluator<'_> {
     /// Takes each row of a list through `steps`. `budget` is the fuel of one
-    /// row. The rows of a list that is longer than `rows` share the fuel of
-    /// that many: an equal share depends on how many rows there are, which the
-    /// label of each covers, and not on what another row costs. `done` gets the
-    /// row and the label of what was read for it, or the refusal with its
-    /// counters. An error refuses what every row depends on.
+    /// row, and the rows of a list that is longer than `rows` share the fuel of
+    /// that many (see `Shares`). `done` gets the row and the label of what was
+    /// read for it, or the refusal with its counters. An error refuses what
+    /// every row depends on.
     pub(crate) fn each_row(
         &self,
         query: QueryId,
@@ -49,17 +86,26 @@ impl Evaluator<'_> {
             let list = list.take_while(|(key, _)| key.relation == steps.relation);
             list.filter(|(key, _)| self.in_scope(key))
         };
-        let count = (list().count() as u64).max(1);
-        let budget = budget.min(budget.saturating_mul(rows.max(1)) / count);
-        read.budget = budget;
+        let mut shares = Shares {
+            budget,
+            rows,
+            classes: BTreeMap::new(),
+            shares: BTreeMap::new(),
+        };
+        for (_, row) in list() {
+            shares.add(&row.existence);
+        }
         for (key, row) in list() {
             read.observation.clone_from(&shared);
             read.shared.clone_from(&shared);
-            read.fuel = Fuel::new(budget);
             read.row_bytes = 0;
             *read.counts = EvalCounters::default();
-            let scanned = read.charge(1).and_then(|()| read.scan_row(key, row, true));
-            let result = scanned.and_then(|row| read.steps(row, &prepared));
+            let result = read.scan_row(key, row, true).and_then(|row| {
+                read.budget = shares.of(&read.observation, read.labels)?;
+                read.fuel = Fuel::new(read.budget);
+                read.charge(1)?;
+                read.steps(row, &prepared)
+            });
             match result.map_err(|refusal| read.refused(refusal)) {
                 Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
                 Err(refusal) => done(key.id, Err((refusal, &*read.counts)), read.labels),

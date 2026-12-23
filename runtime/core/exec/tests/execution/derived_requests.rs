@@ -218,7 +218,10 @@ fn an_answer_and_its_event_have_the_label_of_their_own_row() {
     );
     let index = CLASSIFY
         .replace("map((task) =>", "map((task, index) =>")
-        .replace("{prompt: task.text}", "{prompt: index < 0 ? \"\" : task.text}");
+        .replace(
+            "{prompt: task.text}",
+            "{prompt: index < 0 ? \"\" : task.text}",
+        );
     for (source, whole) in [(CLASSIFY, false), (&length, true), (&index, true)] {
         for private_row in [false, true] {
             let mut tasks = Tasks::new(source);

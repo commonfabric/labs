@@ -1235,6 +1235,7 @@ struct Waiting {
     extensions: Options,
     done: tokio::sync::oneshot::Sender<HostResult<()>>,
     bytes: usize,
+    fetches: Fetches,
 }
 
 #[derive(Default)]
@@ -1242,9 +1243,83 @@ pub(super) struct Pending {
     queue: std::collections::VecDeque<Waiting>,
     bytes: usize,
     in_flight: usize,
+    /// Whether a task drains the queue.
+    running: bool,
+    /// The sessions whose first event waits for a remote image. The rest of
+    /// each queue waits behind that event, so the session's order holds.
+    aside: BTreeMap<SpaceId, std::collections::VecDeque<Waiting>>,
+    aside_bytes: usize,
+}
+
+/// How long and how often one event has waited for remote images.
+#[derive(Clone, Copy, Default)]
+struct Fetches {
+    rounds: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Fetches {
+    const MAX_ROUNDS: usize = 3;
+    /// Covers all the rounds of one event together.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Starts another round and returns the event's deadline, or `None` once
+    /// the event has had all its rounds.
+    fn next(&mut self) -> Option<tokio::time::Instant> {
+        self.rounds += 1;
+        (self.rounds <= Self::MAX_ROUNDS).then(|| {
+            *self
+                .deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Self::DEADLINE)
+        })
+    }
+}
+
+/// An event that settled nothing because it lacks remote images.
+struct SetAside {
+    request: Request,
+    extensions: Options,
+    /// Counts the event against its sender's share of the queue.
+    slot: Option<QueueSlot>,
+    missing: super::remote::Missing,
 }
 
 impl Pending {
+    const MAX_ASIDE_PER_SESSION: usize = 8;
+    const MAX_ASIDE: usize = 64;
+
+    /// Holds `item` behind the event its session waits for, without its
+    /// permit, so that the space can be sealed. Returns it if no room is left.
+    fn hold(&mut self, mut item: Waiting) -> Option<Waiting> {
+        let session = self.aside.get(&item.peer.id).map_or(0, |held| held.len());
+        if session >= Self::MAX_ASIDE_PER_SESSION
+            || self.aside.values().map(|held| held.len()).sum::<usize>() >= Self::MAX_ASIDE
+            || item.bytes
+                > item
+                    .peer
+                    .limits
+                    .max_queue_bytes
+                    .saturating_sub(self.aside_bytes)
+        {
+            return Some(item);
+        }
+        item.permit = None;
+        self.aside_bytes += item.bytes;
+        self.aside.entry(item.peer.id).or_default().push_back(item);
+        None
+    }
+
+    /// Returns the events held for a session, in order.
+    fn unhold(&mut self, session: SpaceId) -> std::collections::VecDeque<Waiting> {
+        let held = self.aside.remove(&session).unwrap_or_default();
+        self.aside_bytes -= held.iter().map(|item| item.bytes).sum::<usize>();
+        held
+    }
+
+    fn idle(&self) -> bool {
+        !self.running && self.aside.is_empty()
+    }
+
     /// Includes requests already in flight until their replies are released.
     fn charge(&self, peer: &Peer, m: &crate::protocol::EventMessage) -> Option<usize> {
         let bytes = m.arguments.len()
@@ -1258,6 +1333,28 @@ impl Pending {
         (self.queue.len() + self.in_flight < peer.limits.max_queued_requests
             && bytes <= peer.limits.max_queue_bytes.saturating_sub(self.bytes))
         .then_some(bytes)
+    }
+}
+
+impl Waiting {
+    /// Ends the event without settling it, so its sender can repeat it.
+    fn unavailable(self) {
+        let Request::View(ClientMessage::Event(m), _) = &self.request else {
+            unreachable!()
+        };
+        let mut batch = frame();
+        batch.outcomes.push(EventOutcome {
+            client_event_id: m.client_event_id.clone(),
+            kind: crate::queue::rejected(crate::protocol::ReasonClass::Unavailable),
+        });
+        let sent = ServerMessage::Frame(batch).encode();
+        let _ = self.done.send(match sent {
+            Ok(bytes) => {
+                self.peer.send(bytes);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        });
     }
 }
 
@@ -1373,7 +1470,7 @@ impl Shared {
     /// abandon a request already admitted on another socket.
     pub(crate) async fn enqueue(
         self: &Arc<Self>,
-        state: &Arc<crate::http::HttpState>,
+        lookups: &Arc<crate::http::LookupPool>,
         peer: Arc<Peer>,
         (admission, permit): (Admission, Option<WritePermit>),
         request: Request,
@@ -1386,17 +1483,15 @@ impl Shared {
         let (done, wait) = tokio::sync::oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
-            let start = !pending.contains_key(&id);
             let lane = pending.entry(id).or_default();
             let Some(bytes) = lane.charge(&peer, m) else {
-                if start {
+                if lane.idle() {
                     pending.remove(&id);
                 }
                 peer.defer(&request);
                 return Ok(());
             };
-            lane.bytes += bytes;
-            lane.queue.push_back(Waiting {
+            let item = Waiting {
                 permit,
                 admission,
                 peer,
@@ -1404,27 +1499,171 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
-            });
-            if start {
-                let shared = self.clone();
-                let state = state.clone();
-                self.tasks.spawn(async move {
-                    shared.run_pending(id, state).await;
-                });
+                fetches: Fetches::default(),
+            };
+            if lane.aside.contains_key(&item.peer.id) {
+                if let Some(item) = lane.hold(item) {
+                    item.peer.defer(&item.request);
+                    return Ok(());
+                }
+            } else {
+                lane.bytes += bytes;
+                lane.queue.push_back(item);
+                self.start_pending(id, lane, lookups);
             }
         }
         wait.await?
     }
 
-    async fn run_pending(self: Arc<Self>, id: SpaceId, state: Arc<crate::http::HttpState>) {
+    fn start_pending(
+        self: &Arc<Self>,
+        id: SpaceId,
+        lane: &mut Pending,
+        lookups: &Arc<crate::http::LookupPool>,
+    ) {
+        if !std::mem::replace(&mut lane.running, true) {
+            let shared = self.clone();
+            let lookups = lookups.clone();
+            self.tasks.spawn(async move {
+                shared.run_pending(id, lookups).await;
+            });
+        }
+    }
+
+    /// Waits for the images `item` lacks without holding the space's turn or
+    /// a permit. Later events of its session wait behind it.
+    fn set_aside(
+        self: &Arc<Self>,
+        id: SpaceId,
+        mut item: Waiting,
+        missing: super::remote::Missing,
+        lookups: &Arc<crate::http::LookupPool>,
+    ) {
+        let Some(deadline) = item.fetches.next() else {
+            item.unavailable();
+            return;
+        };
+        let session = item.peer.id;
+        let mut deferred = Vec::new();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let lane = pending.get_mut(&id).unwrap();
+            if let Some(item) = lane.hold(item) {
+                deferred.push(item);
+            } else {
+                for item in std::mem::take(&mut lane.queue) {
+                    if item.peer.id != session {
+                        lane.queue.push_back(item);
+                        continue;
+                    }
+                    lane.bytes -= item.bytes;
+                    deferred.extend(lane.hold(item));
+                }
+                let shared = self.clone();
+                let lookups = lookups.clone();
+                self.tasks.spawn(async move {
+                    let arrived = tokio::select! {
+                        biased;
+                        _ = shared.stop.cancelled() => {
+                            let mut pending = shared.pending.lock().unwrap();
+                            pending.get_mut(&id).map(|lane| lane.unhold(session));
+                            return;
+                        }
+                        () = shared.images(missing) => true,
+                        () = tokio::time::sleep_until(deadline) => false,
+                    };
+                    shared.resume_aside(id, session, arrived, &lookups);
+                });
+            }
+        }
+        for item in deferred {
+            item.peer.defer(&item.request);
+            let _ = item.done.send(Ok(()));
+        }
+    }
+
+    /// Requests every missing image and resolves once each has an answer.
+    async fn images(&self, missing: super::remote::Missing) {
+        let mut arrivals = self.arrivals.subscribe();
+        for key in missing.keys() {
+            self.remote.need(key.clone());
+        }
+        while !missing
+            .iter()
+            .all(|(key, stale)| super::remote::settled(self.remote.as_ref(), key, *stale))
+        {
+            arrivals.changed().await.expect("directory arrivals");
+        }
+    }
+
+    /// Queues a session's events again, ahead of the others and each under a
+    /// fresh permit. An event whose images did not arrive ends unsettled.
+    fn resume_aside(
+        self: &Arc<Self>,
+        id: SpaceId,
+        session: SpaceId,
+        arrived: bool,
+        lookups: &Arc<crate::http::LookupPool>,
+    ) {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(lane) = pending.get_mut(&id) else {
+            return;
+        };
+        let mut held = lane.unhold(session);
+        let expired = if arrived { None } else { held.pop_front() };
+        let mut admitted = Vec::new();
+        let mut refused = Vec::new();
+        for mut item in held {
+            // No event runs after an earlier one of its session was refused.
+            let permit = match refused.last() {
+                Some(&(_, refusal)) => Err(refusal),
+                None => self.admit_local(id),
+            };
+            match permit {
+                Ok(permit) => {
+                    item.permit = permit;
+                    admitted.push(item);
+                }
+                Err(refusal) => refused.push((item, refusal)),
+            }
+        }
+        for item in admitted.into_iter().rev() {
+            lane.bytes += item.bytes;
+            lane.queue.push_front(item);
+        }
+        if !lane.queue.is_empty() {
+            self.start_pending(id, lane, lookups);
+        } else if lane.idle() {
+            pending.remove(&id);
+        }
+        drop(pending);
+        if let Some(item) = expired {
+            item.unavailable();
+        }
+        for (item, refusal) in refused {
+            let _ = item
+                .done
+                .send(item.peer.refuse_permit(&item.request, refusal));
+        }
+    }
+
+    async fn run_pending(self: Arc<Self>, id: SpaceId, lookups: Arc<crate::http::LookupPool>) {
         loop {
             // Every queued event brings its own permit.
             let turn = self.turn_holding(id, None).await;
             let shared = self.clone();
-            let result = state.lookup(move || shared.drain_pending(turn)).await;
+            let result = lookups.lookup(move || shared.drain_pending(turn)).await;
+            let ended = result.is_err();
+            if let Ok(Some((item, missing))) = result {
+                self.set_aside(id, item, missing, &lookups);
+            }
             let mut pending = self.pending.lock().unwrap();
-            if result.is_err() || pending[&id].queue.is_empty() {
-                pending.remove(&id);
+            let lane = pending.get_mut(&id).expect("running lane");
+            if ended || lane.queue.is_empty() {
+                lane.running = false;
+                if ended || lane.idle() {
+                    pending.remove(&id);
+                }
                 break;
             }
         }
@@ -1449,7 +1688,11 @@ impl Shared {
         release.and(sources)
     }
 
-    fn drain_pending(self: &Arc<Self>, mut turn: Turn) {
+    // Returns the event that has to wait for remote images, if any.
+    fn drain_pending(
+        self: &Arc<Self>,
+        mut turn: Turn,
+    ) -> Option<(Waiting, super::remote::Missing)> {
         let id = turn.id;
         let mut batch = Vec::new();
         {
@@ -1570,7 +1813,7 @@ impl Shared {
                     "Directory batch failed: {}",
                     crate::auth::scrub_log_text(&error.to_string())
                 );
-                return;
+                return None;
             }
         }
         let rest = batch.split_off(committed.max(1));
@@ -1585,13 +1828,17 @@ impl Shared {
         }
         if committed == 0 {
             let Waiting {
-                admission,
+                mut admission,
                 peer,
                 request,
                 extensions,
                 done,
+                bytes,
+                fetches,
                 ..
             } = batch.pop().unwrap();
+            let aside = Arc::new(Mutex::new(None));
+            admission.aside = Some(aside.clone());
             let result = if peer.authenticated() {
                 self.dispatch(
                     Some(turn),
@@ -1604,7 +1851,33 @@ impl Shared {
             } else {
                 Err("Session ended".into())
             };
-            let _ = done.send(result);
+            let held = aside.lock().unwrap().take();
+            match held {
+                Some(SetAside {
+                    request,
+                    extensions,
+                    slot,
+                    missing,
+                }) if result.is_ok() => {
+                    let item = Waiting {
+                        permit: None,
+                        admission: Admission {
+                            _slot: slot,
+                            ..Default::default()
+                        },
+                        peer,
+                        request,
+                        extensions,
+                        done,
+                        bytes,
+                        fetches,
+                    };
+                    return Some((item, missing));
+                }
+                _ => {
+                    let _ = done.send(result);
+                }
+            }
         } else {
             turn.slot.last_activity = std::time::Instant::now();
             for (item, verdict) in batch.into_iter().zip(verdicts) {
@@ -1615,6 +1888,7 @@ impl Shared {
                 let _ = item.done.send(outcome);
             }
         }
+        None
     }
 
     // Only reuse an interface for the same socket and committed head.
@@ -1921,6 +2195,8 @@ impl Shared {
         extensions: Options,
         compiled: super::source::Compilations,
     ) -> HostResult<()> {
+        #[cfg(any(test, debug_assertions))]
+        let _turn = turn.is_some().then(super::remote::Active::enter);
         // The work log's time for a request includes waking its space.
         let entered = std::time::Instant::now();
         let actor = peer.session.principal;
@@ -2030,10 +2306,13 @@ impl Shared {
             return Err(error);
         }
         let admission = if admission.deferred {
-            let Some(admission) = self.admit(peer, &mut request, false) else {
+            let Some(admitted) = self.admit(peer, &mut request, false) else {
                 return Ok(());
             };
-            admission
+            Admission {
+                aside: admission.aside,
+                ..admitted
+            }
         } else {
             admission
         };
@@ -2198,7 +2477,11 @@ impl Shared {
         live.application.cuts.get_mut().clear();
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
-        let busy = std::mem::take(live.application.busy_sources.get_mut());
+        let mut busy = std::mem::take(live.application.busy_sources.get_mut());
+        // An image's arrival refreshes its views. A retry before then would
+        // meet the same answer.
+        busy.retain(|&source| !self.elsewhere(source));
+        let images = live.application.remote.take();
         let id = live.core.space_id();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
         let candidates: Vec<_> = changes
@@ -2268,6 +2551,8 @@ impl Shared {
                 }
             }
         }
+        // The catalog orders deliveries between the spaces of this host.
+        edges.retain(|&source, _| !self.elsewhere(source));
         // An idle mount keeps its last verified inputs until remount.
         // Do not replace that cut with a partial result on a busy retry.
         if busy.is_empty() && !edges.is_empty() && edges != live.application.catalog_edges {
@@ -2305,10 +2590,13 @@ impl Shared {
         for (source, entries) in next {
             // Close the gap between pinning a cut and installing its watcher.
             if busy.contains(&source)
+                || images.changed(self.remote.as_ref(), source)
                 || observed.get(&source).is_some_and(|old| {
-                    self.heads
-                        .get(source)
-                        .is_none_or(|head| !old.head.ptr_eq(&Arc::downgrade(&head)))
+                    old.cut.image().is_none()
+                        && self
+                            .heads
+                            .get(source)
+                            .is_none_or(|head| !old.cut.is_head(&head))
                 })
             {
                 retry.insert(source);
@@ -2596,7 +2884,9 @@ impl Shared {
         }
         let mut participants = BTreeSet::new();
         if !rule_targets.is_empty() {
-            participants.insert(home);
+            if !self.elsewhere(home) {
+                participants.insert(home);
+            }
             participants.extend(ranks.iter().flat_map(|g| g.keys().copied()));
         }
         // Reserve the whole wave before its first rank. A later overlapping
@@ -2967,6 +3257,7 @@ impl Shared {
     ) -> tokio::task::JoinHandle<Refreshed> {
         use Refreshed::{Departed, Done, Failed, Refused};
         let directory = self.clone();
+        spaces.retain(|&space| space == id || !self.elsewhere(space));
         self.tasks.spawn(async move {
             let upstream = ancestors.as_deref().unwrap_or(&homes);
             let acquire = async {
@@ -3021,6 +3312,8 @@ impl Shared {
             let mut turn = turns.remove(&id).expect("target turn");
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                #[cfg(any(test, debug_assertions))]
+                let _turn = super::remote::Active::enter();
                 if turn.slot.fenced()
                     || directory.projection_fenced(id, ancestors.as_deref().unwrap_or(&homes))
                 {
@@ -3791,10 +4084,11 @@ impl Shared {
                 return Ok(());
             }
         }
+        let mut stated = None;
         if let Some(hash) = upgraded
             && let Request::View(ClientMessage::Event(event), _) = &mut request
         {
-            event.plan = Some(hash.0);
+            stated = event.plan.replace(hash.0);
         }
         // Row clients and browser mounts resolve the same viewer-dependent
         // classes, including on the first one-shot read by a new member.
@@ -4558,6 +4852,7 @@ impl Shared {
                     return Ok(());
                 }
                 let mut refused = None;
+                let mut held = None;
                 slot.update(|live| {
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) = match invocation {
@@ -4571,6 +4866,14 @@ impl Shared {
                         )?,
                         None => live.application_event(peer, m, &self.policy, &effects, branch)?,
                     };
+                    let missing = std::mem::take(&mut live.application.remote.get_mut().missing);
+                    if !missing.is_empty() {
+                        if admission.aside.is_some() {
+                            held = Some(missing);
+                            return Ok(live);
+                        }
+                        missing.into_keys().for_each(|key| self.remote.need(key));
+                    }
                     let committed_write =
                         matches!(&kind, Some(crate::protocol::Outcome::Committed { .. }))
                             || matches!(
@@ -4609,6 +4912,23 @@ impl Shared {
                     }
                     Ok(live)
                 })?;
+                if let Some((missing, aside)) = held.zip(admission.aside) {
+                    *write = false;
+                    *permit = None;
+                    // The event will run from the start, as it was sent.
+                    if stated.is_some()
+                        && let Request::View(ClientMessage::Event(event), _) = &mut request
+                    {
+                        event.plan = stated;
+                    }
+                    *aside.lock().unwrap() = Some(SetAside {
+                        request,
+                        extensions,
+                        slot: admission._slot,
+                        missing,
+                    });
+                    return Ok(());
+                }
                 if let Some(refusal) = refused {
                     return peer.refuse_permit(&request, refusal);
                 }
@@ -5313,6 +5633,9 @@ pub(crate) struct Admission {
     deferred: bool,
     _slot: Option<QueueSlot>,
     presented: Option<Presentation>,
+    /// Receives the event if it lacks remote images. A caller that sets none
+    /// has the event answered as unavailable.
+    aside: Option<Arc<Mutex<Option<SetAside>>>>,
 }
 
 impl Shared {

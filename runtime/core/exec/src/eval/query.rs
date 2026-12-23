@@ -10,7 +10,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, LabelId, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -3133,6 +3133,8 @@ impl Evaluator<'_> {
         caller: &mut std::slice::Iter<'_, Datum>,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Datum>, Refusal> {
+        // A wish must not stand in for a value the host withholds.
+        self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]

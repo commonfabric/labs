@@ -578,7 +578,12 @@ impl Live {
                 // What a row costs stays the same until its rows change.
                 let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
                 // A row that failed says nothing about the events of the others.
-                let causes = rows.iter().map(|(_, failure)| failure.to_string());
+                // The bound of a row changes with the length of the list, which
+                // is no new cause.
+                let causes = rows.iter().map(|(_, failure)| match failure {
+                    Failure::Bound(limit, _) => format!("it passed the {} bound", limit.name()),
+                    failure => failure.to_string(),
+                });
                 let causes = BTreeSet::from_iter(causes);
                 if causes.is_empty() {
                     self.application
