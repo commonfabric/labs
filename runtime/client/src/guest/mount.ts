@@ -164,7 +164,7 @@ export function createGuestMount(
         get label() {
           return channel.label;
         },
-        refresh: channel.refresh,
+        refresh,
         unmount,
       };
     } catch (error) {

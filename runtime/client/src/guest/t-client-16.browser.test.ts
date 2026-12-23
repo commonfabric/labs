@@ -420,6 +420,24 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
           });
           expect(updated.spacing).not.toBe(native[1]);
           expect(await schemes()).toEqual(["light", "light"]);
+          // The mount's own handle carries a scheme the element did not report.
+          await page.evaluate(() => {
+            const { element, frame } = self.state.frames.at(-1)!;
+            element.style.colorScheme = "dark";
+            frame.refresh();
+          });
+          if (held) {
+            await guest.evaluate((frame) => {
+              const root = frame.ownerDocument.documentElement;
+              if (root.style.colorScheme === "dark") return;
+              return new Promise<void>((resolve) => {
+                new MutationObserver(() => resolve()).observe(root, {
+                  attributeFilter: ["style"],
+                });
+              });
+            });
+          }
+          expect(await schemes()).toEqual(["dark", "dark"]);
         }, held),
     );
 

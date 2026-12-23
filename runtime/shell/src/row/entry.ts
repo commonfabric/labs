@@ -806,6 +806,35 @@ function report(error: unknown) {
 }
 
 /**
+ * Runs the main module of a verified build and returns its exports. The page's
+ * policy admits a script only from the server, so the browser fetches the
+ * module again and refuses bytes that differ from the manifest's digest.
+ */
+async function loadEntry({ manifest }: VerifiedBuild) {
+  const file = manifest.files.find((f) => f.name === "main.js")!;
+  const url = new URL(file.path, location.origin).href;
+  // The page's own module is still evaluating while it awaits this call, so an
+  // import of it here would never settle.
+  if (url === import.meta.url) return { startRowShell };
+  const script = document.createElement("script");
+  script.type = "module";
+  script.integrity = "sha256-" + Uint8Array.fromHex(file.sha256).toBase64();
+  script.src = url;
+  const loaded = new Promise((resolve, reject) => {
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("Build main module refused"));
+  });
+  document.head.append(script);
+  try {
+    await loaded;
+  } finally {
+    script.remove();
+  }
+  // The document keeps one module for each location, so this fetches nothing.
+  return await import(url);
+}
+
+/**
  * Opens invitations lazily so the fragment is gone before any network
  * request. The page's entry consumes a device link before it calls this. An
  * earlier build that loads this one passes no link, since it consumed the
@@ -849,14 +878,7 @@ export async function startRowShell(
       );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
-      // The page's policy admits a script only from the server, and the
-      // path contains the digest of the bytes just verified.
-      const main = new URL(buildPath(build, "main.js"), location.origin).href;
-      // The page's own module is still evaluating while it awaits this call,
-      // so an import of it here would never settle.
-      const module = main === import.meta.url
-        ? { startRowShell }
-        : await import(main);
+      const module = await loadEntry(build);
       if (typeof module.startRowShell === "function") {
         // This build consumed the device link before it loaded the next.
         await module.startRowShell(

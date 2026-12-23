@@ -461,6 +461,34 @@ describe("Shipped row shell", () => {
     }, install);
   });
 
+  it("refuses a build whose main module changes after its verification", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server, _, dir) => {
+      await chrome(async (page) => {
+        await page.goto(server.url);
+        await page.getByLabel("Identity key file").waitFor({
+          state: "attached",
+        });
+        const { files } = await replacement(dir);
+        const main = files.find((file) => file.name === "main.js")!.path;
+        let requests = 0;
+        await page.route(
+          server.url + main,
+          (route) =>
+            ++requests === 1 ? route.continue() : route.fulfill({
+              contentType: "text/javascript",
+              body: 'document.body.textContent = "Altered build running";',
+            }),
+        );
+        await page.evaluate(() => history.replaceState({ cfUpdate: true }, ""));
+        await page.reload();
+        await page.getByText("Build main module refused").waitFor();
+        expect(requests).toBe(2);
+        expect(await page.getByText("Altered build running").count()).toBe(0);
+      });
+    }, install);
+  });
+
   for (
     const end of [
       { kind: "refused", reason: "update-required", features: [] },
