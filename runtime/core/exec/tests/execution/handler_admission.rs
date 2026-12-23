@@ -570,6 +570,14 @@ fn a_write_depends_on_the_index_and_the_elements_of_a_changed_array() {
     handler.check(CLOSED, true, PublicWrites(1));
     handler.check(OPEN_ZERO, true, WriteRefused);
     handler.check(OPEN_ONE, true, Hole);
+    // The refusal also withholds a write that came before.
+    let handler = Handler::guarded(&format!(
+        "s.visible = 1; const a: number[] = []; a[{value}] = 1;"
+    ));
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    handler.check(OPEN_ONE, true, Hole);
 }
 
 #[test]
