@@ -240,11 +240,17 @@ cf read "$app/count"
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
   `check` never changes the recorded revision.
-- A successful `check` or `save` can include a `D18` notice in
-  `diagnostics`. It identifies a path on which a handler write can be
+- A successful `check` or `save` can include notices in `diagnostics`. A
+  `D18` notice identifies a path on which a handler write can be
   refused. Another path can reach the same write without that refusal.
-  The runtime checks the actual execution. A replay can return the
-  recorded installation without compiling again or repeating the notices.
+  The runtime checks the actual execution. A `CLIENT-50` notice names an
+  event binding that the browser cannot predict, so the page shows the result
+  only when the server answers. The pattern can
+  [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
+  until then, and the notice remains. A `VIEW-11` notice names a read that
+  scans or searches a collection. A `PLAN-104` notice says which values and
+  grants a guest receives. A replay can return the recorded installation
+  without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
   revision returns the same class and status without one. An upgrade

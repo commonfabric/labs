@@ -17,7 +17,10 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
+use commonfabric_core_exec::{
+    eval::indexed::{Bound, SortedWindow, sorted_window_for},
+    issues::markers,
+};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
@@ -42,6 +45,8 @@ pub(crate) struct Named {
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
+    /// Whether the request evaluates a view. Any call in it reads its marker.
+    evaluates: bool,
 }
 
 impl Named {
@@ -79,6 +84,7 @@ impl Named {
             seeks: Default::default(),
             search: None,
             appends: Default::default(),
+            evaluates: self.evaluates,
         })
     }
 
@@ -463,6 +469,7 @@ pub(super) fn browser_view(
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
+        evaluates: true,
     };
     Some((named, browser))
 }
@@ -523,9 +530,13 @@ pub(crate) fn handler(
     }
     let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
     include_type_targets(plan, parameters, &mut mandatory)?;
+    let mut functions = vec![handler.function];
     for query in &effects.reads.queries {
-        mandatory.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+        let query = plan.queries.get(query)?;
+        mandatory.extend(sources(plan, &query.inputs)?);
+        functions.extend(query.dependencies(plan).functions);
     }
+    mandatory.extend(markers(plan, functions)?);
     // A relation used solely by the review can use the mounted view's
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
@@ -562,6 +573,7 @@ pub(crate) fn handler(
         relations,
         windows,
         search: None,
+        evaluates: reviewed,
     })
 }
 
@@ -596,7 +608,7 @@ impl Loaded {
 }
 
 /// The relations to scan for a request that names `named`: those, the input
-/// singletons, the inputs of every rule's query, the sources of a relation
+/// singletons, the inputs of every demand rule's query, the sources of a relation
 /// that is not stored, and the relations their rows can reference. A
 /// relation the request reads as a window of an index is scanned only where
 /// one of those needs it too. Returns `None` where the plan does not bound
@@ -614,6 +626,7 @@ pub(crate) fn loaded(
         mut windows,
         search,
         appends,
+        evaluates,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
@@ -639,7 +652,7 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    let scanned = scanned(plan, lock, relations, inputs.is_some())?;
+    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates)?;
     seeks.retain(|(r, _)| !scanned.contains(r));
     windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
@@ -901,12 +914,15 @@ pub(crate) fn prefix(
     Some(vec![Some(value.clone())])
 }
 
-/// The relations a projection scans for a request that names `named`.
+/// The relations a projection scans for a request that names `named`. A
+/// projection joins the responses of demand rules, so it needs what their
+/// queries read. A rule that runs as its writer has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,
     configured: bool,
+    evaluates: bool,
 ) -> Option<BTreeSet<RelationId>> {
     if !configured || lock.is_some() {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
@@ -934,9 +950,14 @@ fn scanned(
     }
     for (id, rule) in &plan.rules {
         if matches!(rule.principal, RulePrincipal::Writer { .. }) {
-            named.insert(RelationId(id.0));
+            if evaluates {
+                named.insert(RelationId(id.0));
+            }
+            continue;
         }
-        named.extend(sources(plan, &plan.queries.get(&rule.query)?.inputs)?);
+        let query = plan.queries.get(&rule.query)?;
+        named.extend(sources(plan, &query.inputs)?);
+        named.extend(markers(plan, query.dependencies(plan).functions)?);
     }
     loop {
         let before = named.len();
@@ -947,7 +968,11 @@ fn scanned(
                 | RelationSource::Interface {
                     collection: CollectionSource::Query { query },
                     ..
-                } => named.extend(sources(plan, &plan.queries.get(query)?.inputs)?),
+                } => {
+                    let query = plan.queries.get(query)?;
+                    named.extend(sources(plan, &query.inputs)?);
+                    named.extend(markers(plan, query.dependencies(plan).functions)?);
+                }
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
                     ..

@@ -85,6 +85,7 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
             Some(lock().as_bytes()),
             Default::default(),
             configured,
+            true,
         )
         .unwrap()
     };
@@ -168,13 +169,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
     }
 }
 
@@ -215,7 +216,7 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
 }
 
 #[test]
@@ -277,6 +278,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -297,6 +299,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -479,7 +482,8 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
-            false
+            false,
+            true
         )
         .is_none()
     );
