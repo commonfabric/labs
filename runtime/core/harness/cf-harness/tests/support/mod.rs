@@ -176,6 +176,12 @@ impl World {
         world
     }
 
+    /// Checks that model request `index` gives `reason` for a refused call.
+    pub fn refused(&self, index: usize, reason: &str) {
+        let asked = String::from_utf8_lossy(&self.gateway.recorded()[index].body).into_owned();
+        assert!(asked.contains(reason), "{asked}");
+    }
+
     /// Writes the profile into the home under the name `main`.
     pub fn write_profiles(&self) {
         let set = ProfileSet {
@@ -269,8 +275,10 @@ impl World {
             .unwrap();
         let mut errors = BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
-        errors.read_line(&mut line).unwrap();
-        assert!(line.contains("listening"), "{line}");
+        // A run the process could not resume may be reported first.
+        while !line.contains("listening") {
+            assert!(errors.read_line(&mut line).unwrap() > 0, "{line}");
+        }
         std::thread::spawn(move || std::io::copy(&mut errors, &mut std::io::sink()));
         Listening {
             child,

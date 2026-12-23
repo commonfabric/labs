@@ -24,6 +24,9 @@ T-CLIENT-36
 # any package.
 T-CLIENT-37
 
+# Labels and policy: what a delegate writes for a principal (LABEL-112).
+T-LABEL-45
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2
@@ -52,3 +55,20 @@ T-XSPACE-19
 # Labels: what one row of a list reveals about another. Run by
 # exec/tests/execution/row_labels.rs.
 T-LABEL-44
+
+# Addresses: the two forms of a link's path (ADDR-21). Written in
+# runtime/client/src/address/address.test.ts, in the shell's row-shell tests
+# and in server/tests/builds_assets.rs, outside any package.
+T-ADDR-11
+
+# Effects and agents: the answers to the requests of each row are stored with
+# no viewer. Run by server/tests/gesture_delivery.rs.
+T-EFFECT-23
+
+# Core execution: a core with later data versions (CORE-113).
+T-CORE-20
+
+# Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
+# LIFE-93), which are not built.
+T-LIFE-26
+T-LIFE-27

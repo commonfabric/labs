@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
@@ -238,8 +239,57 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        let mut pending = vec![function];
+        let mut seen = Set::new();
+        let mut found = false;
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = &self.plan.functions[id.0 as usize];
+                pending.extend(&function.calls);
+                function.body.operations(&mut |op| {
+                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                });
+            }
+        }
+        found
+    }
+
+    /// Reports whether a handler changes state of the session. Only the
+    /// browser applies such a change (CLIENT-54).
+    pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
+        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        // The type names the row also where a child pattern writes a field of
+        // its parent, which is no slot of the child's own state.
+        let refers = |input: &InputId| {
+            let input = &self.plan.inputs[input];
+            let TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::Collection { row_type }
+                    | RefKind::Output { row_type },
+            } = &self.plan.types[input.ty.0 as usize]
+            else {
+                return false;
+            };
+            let mut relations = self.plan.relations.values();
+            input.scope == Some(Scope::PerSession)
+                || relations.any(|r| r.row_type == *row_type && r.scope == Scope::PerSession)
+        };
+        let effects = &h.effects;
+        let mut written = effects.writes_through_parameters.keys();
+        effects.creates.iter().chain(&effects.removes).any(session)
+            || effects.writes.iter().any(|field| session(&field.relation))
+            || written.any(|param| h.state.get(param).is_some_and(refers))
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
         if self.reviewable(id)
+            || self.server_only(h.function)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -2407,14 +2457,7 @@ impl<'a> Lower<'a, '_> {
             if !presentation
                 && pipeline.is_none()
                 && collection_output
-                && !self
-                    .graph
-                    .facts
-                    .issue_attributes
-                    .keys()
-                    .any(|(module, start)| {
-                        module == file && (e.span().start..e.span().end).contains(start)
-                    })
+                && !self.contains_request(&f, e)
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -2535,6 +2578,7 @@ impl<'a> Lower<'a, '_> {
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
+                    let path = schema::output_path(Some(&self.lock), &path, role);
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
                 if field.attributes.iter().any(|(role, _)| {
@@ -3634,6 +3678,14 @@ fn block_operands(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        Request {
+            arguments, owner, ..
+        } => {
+            arguments.iter_mut().for_each(&mut visit);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
         Issue {
             event, key, owner, ..
         } => {

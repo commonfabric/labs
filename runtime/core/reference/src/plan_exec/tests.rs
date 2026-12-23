@@ -10,7 +10,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
 };
-use commonfabric_core_oplib::{Fuel, collections::Family};
+use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
 use super::*;
 
@@ -305,6 +305,8 @@ struct Fixture {
     viewer: Clearance,
     world: World,
     row: RowKey,
+    origin: EventOrigin,
+    delegate: Option<&'static str>,
 }
 
 impl Fixture {
@@ -370,6 +372,8 @@ impl Fixture {
             viewer,
             world,
             row,
+            origin: EventOrigin::default(),
+            delegate: None,
         }
     }
 
@@ -416,7 +420,8 @@ impl Fixture {
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
         ]);
         let environment = Environment {
-            origin: Default::default(),
+            delegate: self.delegate,
+            origin: self.origin,
             world,
             clearance: &self.reader,
             reader: Some(&TestReader),
@@ -1081,6 +1086,7 @@ fn unknown_label_handles_fail_closed() {
         fixture.public(Value::Number(Number::new(0.0))),
     ];
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -1170,6 +1176,7 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
     ));
     let args = [false, true].map(|secret| fixture.hidden(Value::Bool(secret)));
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -2086,7 +2093,11 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
         ContextValue::Principal,
         fixture.public(Value::Principal(text("alice"))),
     );
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         plan.policies.insert(
             id,
             PolicyDef {
@@ -2118,6 +2129,13 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     },
                 ),
                 (
+                    atom_kind::AUTHORED_FOR,
+                    IntegrityAtom::AuthoredFor {
+                        principal: subject.into(),
+                        delegate: "agent".into(),
+                    },
+                ),
+                (
                     atom_kind::REPRESENTS_PRINCIPAL,
                     IntegrityAtom::RepresentsPrincipal {
                         subject: subject.into(),
@@ -2141,11 +2159,112 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     .unwrap()
                     .label = label;
                 let run = fixture.run(&plan, main, vec![fixture.link()], 256);
-                if claim == kind && subject == "alice" {
+                let met = claim == kind
+                    || (claim, kind) == (atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR);
+                if met && subject == "alice" {
                     assert_eq!(*run.result.unwrap().value, Value::Int(9));
                 } else {
                     assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn t_label_45_a_write_claims_only_what_its_origin_shows() {
+    let by = IntegrityAtom::AuthoredBy {
+        sender: "alice".into(),
+        message_id: None,
+    };
+    let for_alice = IntegrityAtom::AuthoredFor {
+        principal: "alice".into(),
+        delegate: "agent".into(),
+    };
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    };
+    for (origin, delegate, authored) in [
+        (EventOrigin::Session, None, Some(by)),
+        (EventOrigin::Delegate, Some("agent"), Some(for_alice)),
+        (EventOrigin::Delegate, None, None),
+        (EventOrigin::Engine, None, None),
+    ] {
+        for kind in [atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR] {
+            let mut fixture = Fixture::new();
+            fixture.origin = origin;
+            fixture.delegate = delegate;
+            let alice = fixture.public(Value::Principal(text("alice")));
+            fixture
+                .world
+                .context
+                .insert(ContextValue::Principal, alice.clone());
+
+            let mut plan = plan();
+            let claim = |kind| PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: BTreeMap::new(),
+                evidence: BTreeMap::new(),
+            };
+            plan.policies.insert(
+                PolicyId(0),
+                PolicyDef {
+                    integrity: IntegrityExpr::None,
+                    confidentiality: Confidentiality {
+                        clauses: BTreeSet::new(),
+                    },
+                    authorship: Some(claim(kind)),
+                    represented_principal: Some(claim(atom_kind::REPRESENTS_PRINCIPAL)),
+                    authorized_writers: None,
+                },
+            );
+            let principal = add_type(&mut plan, TypeDef::Principal);
+            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+                panic!()
+            };
+            fields.get_mut(&FIELD).unwrap().ty = principal;
+            let field = plan
+                .relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&FIELD)
+                .unwrap();
+            field.ty.ty = principal;
+            field.floor = Some(PolicyId(0));
+
+            let mut body = Body::new(&[ROW]);
+            let row = body.add(
+                Operation::RowCreate {
+                    relation: RELATION,
+                    site: SiteId([2; 32]),
+                    record: v(0),
+                },
+                Some(OTHER),
+            );
+            let create = handler(&mut plan, body.finish(ret(row.0)), &[]);
+            plan.handlers
+                .get_mut(&create)
+                .unwrap()
+                .effects
+                .creates
+                .insert(RELATION);
+
+            let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, alice)])));
+            let run = fixture.run(&plan, create, vec![record], 256);
+            assert!(run.result.is_ok(), "{origin:?}: {:?}", run.result);
+            let Change::Create(_, row) = &run.changes[0].change else {
+                panic!()
+            };
+            let represented = (origin != EventOrigin::Engine).then(|| represents.clone());
+            let expected: Vec<_> = authored.clone().into_iter().chain(represented).collect();
+            let label = fixture.labels.resolve(&row.fields[&FIELD].label).unwrap();
+            assert_eq!(label.integrity().len(), expected.len(), "{origin:?} {kind}");
+            for atom in &expected {
+                assert!(label.integrity().contains(atom), "{origin:?} {kind}");
             }
         }
     }
@@ -2457,6 +2576,122 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn a_byte_conversion_gives_bytes_text_or_the_reason_of_a_refusal() {
+    let public = LabelDictionary::new().public();
+    let run = |op, value| {
+        let value = Datum::new(value, public.clone());
+        LibraryOp::Bytes(op).run(&[value], None, &public, &mut Fuel::new(1_000))
+    };
+    let (bytes, hex) = (Value::Bytes(Bytes(vec![0, 255])), Value::Text(text("00ff")));
+    for (op, value, expected) in [
+        (Profile::BytesFromHex, hex.clone(), Ok(bytes.clone())),
+        (Profile::BytesToHex, bytes, Ok(hex)),
+        (
+            Profile::BytesFromHex,
+            Value::Text(text("0")),
+            Err(RunFault::FailedAssertion(text(
+                "Uint8Array.fromHex expects two hexadecimal digits for each byte",
+            ))),
+        ),
+        (
+            Profile::BytesToHex,
+            Value::Null,
+            Err(RunFault::InvalidValue),
+        ),
+    ] {
+        assert_eq!(run(op, value), expected);
+    }
+}
+
+#[test]
+fn an_unknown_item_decodes_or_gives_the_reason_with_the_label_of_the_text() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let unknown = add_type(&mut plan, TypeDef::Opaque);
+    let mut record = |second| {
+        let field = |ty| FieldType {
+            ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let fields = [(0, field(TEXT)), (1, field(second))].into();
+        add_type(&mut plan, TypeDef::Record { fields })
+    };
+    let cases = [(0, record(NUMBER)), (1, record(TEXT))].into();
+    let outcome = add_type(&mut plan, TypeDef::Union { cases });
+    let base = plan.constants.len() as u32;
+    let shape = |ty| Constant::Json {
+        ty,
+        shape: JsonShape::Scalar,
+    };
+    plan.constants.extend([unknown, NUMBER].map(shape));
+    let call = |op, argument, shape| Operation::Library {
+        op,
+        arguments: vec![argument],
+        regex: Some(ConstantId(base + shape)),
+    };
+    let mut reader = |op, shape, ty| {
+        let mut body = Body::new(&[TEXT]);
+        let item = body.add(call(LibraryOpId::JSON_PARSE, v(0), 0), Some(unknown));
+        let read = body.add(call(op, item, shape), Some(ty));
+        handler(&mut plan, body.finish(ret(read.0)), &[])
+    };
+    let decode = reader(LibraryOpId::JSON_DECODE, 1, outcome);
+    let write = reader(LibraryOpId::JSON_STRINGIFY, 0, TEXT);
+    let secret = fixture.secret.clone();
+    let result = |tag, first: &str, second| {
+        let datum = |value| Datum::new(value, secret.clone());
+        let fields = [(0, datum(Value::Text(text(first)))), (1, datum(second))];
+        let payload = datum(Value::Record(fields.into()));
+        Value::Union { tag, payload }
+    };
+    let reason = "decode: expected a number, found a string";
+    for (handler, source, expected) in [
+        (
+            decode,
+            " 7.0",
+            result(0, "fulfilled", Value::Number(Number::new(7.0))),
+        ),
+        (
+            decode,
+            r#""a""#,
+            result(1, reason, Value::Text(text("rejected"))),
+        ),
+        (
+            write,
+            r#"{"b": 1.0, "a": [ ]}"#,
+            Value::Text(text(r#"{"a":[],"b":1}"#)),
+        ),
+    ] {
+        let event = fixture.hidden(Value::Text(text(source)));
+        let run = fixture.run(&plan, handler, vec![event], 100_000);
+        let found = run.result.unwrap();
+        assert_eq!(*found.value, expected);
+        assert_eq!(found.label, secret);
+    }
+
+    // The reader takes only an unknown value, and it pays for its work.
+    let mut body = Body::new(&[TEXT]);
+    let read = body.add(call(LibraryOpId::JSON_DECODE, v(0), 1), Some(outcome));
+    let wrong = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let event = fixture.hidden(Value::Text(text("7")));
+    let run = fixture.run(&plan, wrong, vec![event.clone()], 100_000);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidValue);
+    let enough = (0..1_000)
+        .find(
+            |&fuel| match fixture.run(&plan, decode, vec![event.clone()], fuel).result {
+                Ok(_) => true,
+                Err(observed) => {
+                    assert_eq!(observed.fault, RunFault::FuelExhausted, "{fuel}");
+                    false
+                }
+            },
+        )
+        .unwrap();
+    assert!(enough > 10);
 }
 
 #[test]
