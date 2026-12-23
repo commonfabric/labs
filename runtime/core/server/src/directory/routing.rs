@@ -4213,6 +4213,7 @@ impl Shared {
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
                     let mut d = p.describe(m, access, peer, &live.core, names)?;
+                    d.system = super::system::standalone(p.hash);
                     for e in &mut d.exports {
                         if e.callable.is_some() {
                             e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {

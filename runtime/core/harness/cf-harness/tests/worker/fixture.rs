@@ -640,6 +640,7 @@ impl Worker {
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
                     plan_hash: PLAN,
+                    system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,

@@ -23,12 +23,8 @@ async fn t_read_9_and_t_effect_18() {
     let app = Inbox::bind(&mut owner, home, lock).await;
     let panel = include_str!("../../../../shell/src/row/proposals.ts");
     assert!(panel.contains(&lock.lineage));
-    let hash = hex::encode(PROPOSALS.hash().0);
-    assert!(
-        panel.contains(&hash),
-        "The reviewed proposals plan must be {hash}"
-    );
     assert_eq!(app.description.plan_hash, PROPOSALS.hash());
+    assert!(app.description.system);
     for e in &app.description.exports {
         if e.callable.is_some() {
             assert_eq!(
@@ -151,6 +147,44 @@ async fn t_read_9_and_t_effect_18() {
             _ => "expired",
         };
         assert_value(&frame.deltas[0].delta, Value::text(&status.into()));
+    }
+    server.stop().await;
+}
+
+/// T-READ-9. The mark names the server's own plan. A lock gives an edited
+/// source the same lineage, and the same source without it gets another one.
+#[tokio::test]
+async fn only_the_servers_own_plan_has_the_system_mark() {
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let edited = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    assert_ne!(edited, PROPOSALS_SOURCE);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut s = server.connect(1).await;
+    for (n, source, bytes) in [
+        (
+            1,
+            edited.as_str(),
+            Some(lock.to_json().unwrap().into_bytes()),
+        ),
+        (10, PROPOSALS_SOURCE, None),
+    ] {
+        let home = (id(n), create(&mut s, &genesis(n, 1, 7)).await);
+        let same_lineage = bytes.is_some();
+        let (saved, _) = save(&mut s, home, source, bytes, options(1, Condition::First)).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        let lock = std::str::from_utf8(&lock).unwrap();
+        let lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+        let described = Inbox::bind(&mut s, home, &lock).await.description;
+        assert_eq!(
+            described.lineage == PROPOSALS.plan.header.lineage,
+            same_lineage
+        );
+        assert_ne!(described.plan_hash, PROPOSALS.hash());
+        assert!(!described.system);
+        assert!(described.exports.iter().all(|e| !e.needs_person));
     }
     server.stop().await;
 }

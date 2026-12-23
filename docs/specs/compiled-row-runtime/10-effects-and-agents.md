@@ -477,7 +477,10 @@ declared input and result types.
   it `approved`, `rejected` or `expired`. The decision stores its
   settlement reference and reaches subscribers through the same view.
   Approval records the decision. The target verb still checks its own
-  authority and evidence.
+  authority and evidence. The shell finds the instance by its lineage and
+  offers a decision only where the server's description says that it supplies
+  the plan ([READ-4](19-interface-and-reads.md#describing)). The evidence
+  names the plan and the instance that the person was shown.
 
 ### The agent harness
 
