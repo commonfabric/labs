@@ -381,6 +381,11 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
   one row of a list, change VIEW-110 for the second case, and count the events
   that stay held.
+- **Tool calls of a dialog.** An answer to a request reaches an author's code
+  only through a view or a rule, so what it causes runs as the creator of the
+  instance, or as a person with `PerUser` (VIEW-90). A tool call of
+  `llmDialog` is an event to an author's handler, and has to follow the same
+  rule once the server runs dialogs. Today only tests run them.
 
 ## Not in this plan
 
