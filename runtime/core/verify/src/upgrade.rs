@@ -9,6 +9,7 @@ use commonfabric_core_kernel as kernel;
 
 use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
 mod writers;
 use UpgradeRejection::*;

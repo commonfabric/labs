@@ -928,6 +928,22 @@ fn every_protection_is_listed_as_relaxed_and_as_tightened() {
         plan.functions[0].result_label = label;
     });
     assert_eq!(stated, [(ConfidentialityRelaxed, "stated label", None)]);
+    // The label names the same policy, and the policy other readers.
+    let [few, many] = [readers(&["ada"]), readers(&["ada", "bo", "di"])].map(|readers| {
+        let mut plan = plan();
+        let policy = PolicyId(30);
+        plan.policies.insert(policy, readers);
+        plan.functions[0].result_label = LabelExpr::Declared { policy };
+        plan
+    });
+    assert_eq!(
+        between(&few, &many),
+        [(ConfidentialityRelaxed, "stated label", None)]
+    );
+    assert_eq!(
+        between(&many, &few),
+        [(ConfidentialityTightened, "stated label", None)]
+    );
 
     // What evidence is asked for: of a caller, a gesture, an event, the data
     // that it refers to, a stored value, and a value in a function.
@@ -1407,6 +1423,26 @@ fn every_kind_of_change_is_listed_at_its_number() {
             plan.interface.record_names = names.into_iter().collect();
         }),
         [(Interface, "exports", None)]
+    );
+    // Two fields of one type change places. A stored record has no names, so
+    // the new code reads the first value as the second.
+    let [old, new] = [["width", "height"], ["height", "width"]].map(|names| {
+        let mut plan = plan();
+        let record = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Record {
+            fields: [(0, typed(INT)), (1, typed(INT))].into(),
+        });
+        field(&mut plan).ty = typed(record);
+        let names = [(record, names.map(Text::from).into())];
+        plan.interface.record_names = names.into_iter().collect();
+        plan
+    });
+    assert_eq!(
+        between(&old, &new),
+        [
+            (Stored, "field type", Some(2)),
+            (Interface, "exports", None)
+        ]
     );
     let contract = |allow_skip| MinimumInterface {
         inputs: Default::default(),

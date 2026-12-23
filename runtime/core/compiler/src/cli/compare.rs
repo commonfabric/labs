@@ -63,7 +63,7 @@ fn place(locks: [&LockSnapshot<'_>; 2], id: u32) -> Option<String> {
     // number that has been retired since.
     let find = |id| {
         let found = locks.iter().filter_map(|lock| lock.describe(id));
-        found.max_by_key(|(_, name)| name.is_some())
+        found.min_by_key(|(_, name)| name.is_none())
     };
     let (scope, name) = find(id)?;
     let name = name.unwrap_or("?");

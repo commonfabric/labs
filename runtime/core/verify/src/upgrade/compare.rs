@@ -474,7 +474,14 @@ impl<'a> Pair<'a> {
             })
         };
         match (a, b) {
-            (Record { fields: x }, Record { fields: y }) => self.fields(part, at, x, y, seen),
+            (Record { fields: x }, Record { fields: y }) => {
+                // Stored records and code find a field by its slot. Another
+                // name at a slot is a difference, whatever its type is.
+                let names = self.old.interface.record_names.get(&old);
+                let others = self.new.interface.record_names.get(&new);
+                let named = names.zip(others).is_none_or(|(x, y)| x == y);
+                self.fields(part, at, x, y, seen) && named
+            }
             (Row { fields: x }, Row { fields: y }) => self.fields(part, at, x, y, seen),
             (Union { cases: x }, Union { cases: y }) => {
                 let mut both = zip(x, y)
@@ -953,8 +960,20 @@ impl<'a> Pair<'a> {
             let labels = plan.labels.values().chain(functions).chain(requests);
             labels.flat_map(|label| terms(label).0).collect()
         };
-        if stated(self.old) != stated(self.new) {
+        let (x, y) = (stated(self.old), stated(self.new));
+        if x != y {
             self.note(Kind::ConfidentialityRelaxed, "stated label", None);
+        }
+        // A policy can keep its number and name other readers.
+        for &id in x.intersection(&y) {
+            let floor = |plan| policy(plan, Some(id)).map(|p| &p.confidentiality);
+            let (x, y) = (floor(self.old), floor(self.new));
+            if !restricts(x, y) {
+                self.note(Kind::ConfidentialityRelaxed, "stated label", None);
+            }
+            if !restricts(y, x) {
+                self.note(Kind::ConfidentialityTightened, "stated label", None);
+            }
         }
     }
 
