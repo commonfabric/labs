@@ -12,7 +12,7 @@ mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, trigger};
 
-pub(crate) struct Candidate {
+pub struct Candidate {
     /// The row that the call site belongs to.
     pub owner: Option<Id>,
     /// The time before which the event is not sent, where the call states one.
@@ -26,7 +26,7 @@ type Events = PlanTable<Id, Candidate>;
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
-    pub(crate) events: Rc<RefCell<Events>>,
+    pub events: Rc<RefCell<Events>>,
 }
 
 impl Candidates {

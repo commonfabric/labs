@@ -4629,14 +4629,14 @@ export const Work=pattern((s:PatternState<State>)=>({
     app.query(query);
     let events = candidates.events.take();
     assert_eq!(events.len(), 2);
-    for (_, (owner, event)) in events {
-        let Value::Record(fields) = &*event.value else {
+    for (_, candidate) in events {
+        let Value::Record(fields) = &*candidate.event.value else {
             panic!()
         };
         let Value::Array(parts) = &*fields[&0].value else {
             panic!()
         };
-        let writer = if owner.unwrap().as_bytes()[0] == 1 {
+        let writer = if candidate.owner.unwrap().as_bytes()[0] == 1 {
             "alice"
         } else {
             "bob"
