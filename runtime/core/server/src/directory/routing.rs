@@ -14634,7 +14634,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         })?;
         turn.slot.update(|mut live| {
             let created = space.created as i64;
-            let place = Some((&[34; 32], live.position + 1));
+            let place = Some((&[34; 32][..], live.position + 1));
             let made = live.core.instantiate_event(
                 second.session,
                 space.plan.header.lineage,
