@@ -313,7 +313,7 @@ fn shown(row: &Datum) -> String {
         panic!("{row:?}")
     };
     match unwrap_present((*fields[&0].value).clone()) {
-        Value::Text(value) => value.to_string(),
+        Value::Text(value) => String::from_utf16(&value.to_utf16()).unwrap(),
         Value::Number(value) => f64::from_bits(value.bits()).to_string(),
         value => panic!("{value:?}"),
     }
