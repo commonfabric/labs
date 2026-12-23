@@ -54,7 +54,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | #10909 open, #10911 merged |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40); to be run again by the confirmer |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
-| SIDE-22 | The message of a handler that throws is not shown in the browser | see #11015 | #11015 | Draft in review |
+| SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Draft in review |
 | SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | | After its work on SIDE-31 |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
