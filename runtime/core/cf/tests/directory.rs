@@ -892,6 +892,62 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
 }
 
 #[test]
+fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let agent = did(2);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ]);
+    let link = Delegation::decode(&fs::read(s.dir.path().join("agent.link")).unwrap()).unwrap();
+    assert_eq!(link.kind, Kind::ActsFor);
+    assert_eq!(link.expires, Some(link.not_before + 30 * 86_400_000));
+    let read = ["members", home, "--delegation", "agent.link"];
+    s.run(2, &read, 0);
+    s.ok(&["delegation", "revoke", home, &hex::encode(link.id)]);
+    let refused = s.command(2, &read).output().unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
+fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
+    let s = Server::start();
+    let agent = did(2);
+    let authority = s.origin.strip_prefix("ws://").unwrap();
+    let home = &format!("cf://{authority}/{}", did(1));
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ];
+    // The home does not exist yet.
+    s.run(1, &issue, 11);
+    assert!(!s.dir.path().join("agent.link").exists());
+    assert_eq!(s.ok(&["create", "--home"])["address"], **home);
+    let end = (now() + 40 * 86_400_000).to_string();
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
+    let message = refused["message"].as_str().unwrap();
+    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!s.dir.path().join("agent.link").exists());
+    s.ok(&issue);
+    s.run(2, &["members", home, "--delegation", "agent.link"], 0);
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();

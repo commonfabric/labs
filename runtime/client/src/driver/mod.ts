@@ -84,6 +84,13 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {}
 
+/** A directory request that the server had no capacity to answer yet. */
+export class DirectoryBusy extends Error {
+  constructor() {
+    super("Directory busy");
+  }
+}
+
 /** One retained main batch. */
 export type HistoryTick = { position: bigint; timeMs: bigint };
 
@@ -457,7 +464,7 @@ export class RowDriver {
   async spaceInstance() {
     if (this.#reserved) return this.#reserved.instance;
     const target = await this.resolve(this.#reservedAddress());
-    if (target.kind === "unavailable") throw new Error("Directory busy");
+    if (target.kind === "unavailable") throw new DirectoryBusy();
     if (
       target.kind !== "found" || target.space !== this.#space ||
       target.target.kind !== "instance"
@@ -1122,7 +1129,7 @@ export class RowDriver {
         message.subId === 0
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
-        if (message.reason === "busy") throw new Error("Directory busy");
+        if (message.reason === "busy") throw new DirectoryBusy();
         throw new RowUnavailable("Request refused");
       }
       if (

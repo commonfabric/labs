@@ -469,7 +469,11 @@ from, and what the engine does not hold for it.
   6. An offer to each subject, as the table above builds one, with a
      reference to the root.
   7. The control's event, with a reference to the root and the subjects
-     that were granted.
+     that were granted. The new space can be on another server than the
+     instance that receives the event. An answer that leaves the event
+     unsettled ([XSPACE-66](12-across-spaces-and-servers.md)) has the client
+     send the same event again under the same identifier, for a bounded
+     time. After that the run stays in the home space to be resumed.
 
   Each step has a read that shows whether it took effect (SHARE-20). A
   client that resumes a run holds evidence for no grant, because evidence
