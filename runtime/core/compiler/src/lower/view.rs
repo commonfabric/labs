@@ -3,11 +3,13 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
 mod list;
 mod presence;
 mod selection;
+mod shared;
 mod style;
 
 const COLLECTION_MUTATION: &str =
@@ -1599,6 +1601,17 @@ impl<'a> Lower<'a, '_> {
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
+                        if vector {
+                            return Err(self.graph.error(
+                                &f.file,
+                                a.span,
+                                "PLAN-7",
+                                format!(
+                                    "A drawing handles no events. Put `{key}` on an element \
+                                     around it."
+                                ),
+                            ));
+                        }
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
@@ -1620,16 +1633,14 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
-                    if key == "style" {
+                    if key == "style" && !vector {
                         self.style(f, p, e)?
-                    } else if vector
-                        && matches!(key, "aria-label" | "aria-hidden" | "role")
-                        && let Expression::StringLiteral(s) = e.get_inner_expression()
-                    {
-                        let ty = self.ty(TypeDef::String);
-                        let value = crate::frontend::literal(s);
+                    } else if vector {
+                        let (ty, value) = drawn(e)
+                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                        let ty = self.ty(ty);
                         Attribute::Constant {
-                            value: self.constant(ty, Literal::String { value }),
+                            value: self.constant(ty, value),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -1747,6 +1758,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported attribute value")),
             };
+            if vector
+                && let Attribute::Constant { value } = value
+                && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
+                && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
+            {
+                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+            }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
@@ -3034,6 +3052,7 @@ struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
     check_writes: bool,
+    check_faults: bool,
 }
 
 impl<'a> ProjectionEffects<'a> {
@@ -3042,6 +3061,15 @@ impl<'a> ProjectionEffects<'a> {
             functions,
             visiting: Set::new(),
             check_writes: true,
+            check_faults: true,
+        }
+    }
+
+    /// Reports only writes, for a computation that still runs elsewhere.
+    fn writes(functions: &'a [Function]) -> Self {
+        Self {
+            check_faults: false,
+            ..Self::new(functions)
         }
     }
 
@@ -3069,7 +3097,7 @@ impl<'a> ProjectionEffects<'a> {
         block: &Block,
         mut private: Set<ValueId>,
     ) -> std::ops::ControlFlow<(), bool> {
-        if matches!(block.exit, Exit::Fault { .. }) {
+        if self.check_faults && matches!(block.exit, Exit::Fault { .. }) {
             return std::ops::ControlFlow::Break(());
         }
         let mut next = block.parameters.len() as u32;
@@ -3171,13 +3199,29 @@ fn needs_iteration(block: &Block) -> bool {
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
-    keep: Option<ValueId>,
+    keep: impl IntoIterator<Item = ValueId>,
 ) -> Result<Map<ValueId, ValueId>> {
-    compact_slots(
-        Compaction::Projection(functions),
-        block,
-        Set::from_iter(keep),
-    )
+    let mode = Compaction::Projection {
+        functions,
+        callback: None,
+    };
+    compact_slots(mode, block, Set::from_iter(keep))
+}
+
+/// Also moves the position where the callback begins in the outer block.
+fn compact_callback(
+    functions: &[Function],
+    block: &mut Block,
+    item: ValueId,
+    callback: usize,
+) -> Result<(Map<ValueId, ValueId>, usize)> {
+    let position = std::cell::Cell::new(callback);
+    let mode = Compaction::Projection {
+        functions,
+        callback: Some(&position),
+    };
+    let ids = compact_slots(mode, block, Set::from([item]))?;
+    Ok((ids, position.get()))
 }
 
 /// Keeps every instruction and its site in a handler or helper. A read
@@ -3275,7 +3319,10 @@ fn visit_frames(
 
 #[derive(Clone, Copy)]
 enum Compaction<'a> {
-    Projection(&'a [Function]),
+    Projection {
+        functions: &'a [Function],
+        callback: Option<&'a std::cell::Cell<usize>>,
+    },
     Arguments(&'a Set<ValueId>),
 }
 
@@ -3307,18 +3354,34 @@ fn compact_slots(
             ));
         }
     }
+    let inner = match mode {
+        Compaction::Projection { functions, .. } => Compaction::Projection {
+            functions,
+            callback: None,
+        },
+        mode => mode,
+    };
     for ins in &mut block.instructions {
         // An arm or loop initially forwards every slot. Prune those
         // arguments before counting uses so unused forwarding does not
         // make a fresh accumulator look shared.
         visit_frames(&mut ins.operation, |args, body| {
-            let ids = compact_slots(mode, body, Set::new())?;
+            let ids = compact_slots(inner, body, Set::new())?;
             prune(args, &ids);
             Ok(())
         })?;
     }
     match mode {
-        Compaction::Projection(functions) => retain_projection(functions, block, &mut live)?,
+        Compaction::Projection {
+            functions,
+            callback,
+        } => {
+            let kept = retain_projection(functions, block, &mut live)?;
+            if let Some(callback) = callback {
+                let before = &kept[..callback.get()];
+                callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
         Compaction::Arguments(unused) => {
             let results = block
                 .instructions
@@ -3343,7 +3406,7 @@ fn compact_slots(
     for ins in &mut block.instructions {
         block_operands(
             &mut ins.operation,
-            matches!(mode, Compaction::Projection(_)),
+            matches!(mode, Compaction::Projection { .. }),
             rename,
         )?
     }
@@ -3362,11 +3425,12 @@ fn compact_slots(
     Ok(ids)
 }
 
+/// Reports which instructions remain.
 fn retain_projection(
     functions: &[Function],
     block: &mut Block,
     live: &mut Set<ValueId>,
-) -> Result<()> {
+) -> Result<Vec<bool>> {
     // A dead slot can alias a live collection. A fresh allocation is
     // private at its first use if no later operation reads it. An earlier
     // use could have stored it in a record or another collection.
@@ -3414,8 +3478,10 @@ fn retain_projection(
             live.insert(*v);
         })?;
     }
-    block.instructions.retain(|_| retained.pop().unwrap());
-    Ok(())
+    retained.reverse();
+    let mut kept = retained.iter();
+    block.instructions.retain(|_| *kept.next().unwrap());
+    Ok(retained)
 }
 
 pub(super) fn compact_helper(
@@ -3448,7 +3514,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3691,7 +3757,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }
@@ -3751,6 +3816,18 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a literal attribute of a drawing. The template holds a number as text.
+fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let value = match (e.get_inner_expression(), scalar(e)) {
+        (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (_, Some((_, Literal::Number { value }))) => {
+            to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
+        }
+        (_, literal) => return literal,
+    };
+    Some((TypeDef::String, Literal::String { value }))
 }
 
 /// Reads a number or a boolean written directly as a component property.

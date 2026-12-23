@@ -808,7 +808,10 @@ impl Machine<'_, '_, '_> {
                     // A membership probe observes the requested collection even for
                     // a reference owned by another relation of the same row type.
                     if key.relation != *relation {
-                        let label = self.relation_existence(*relation)?;
+                        let label = self.row_existence(&crate::RowKey {
+                            relation: *relation,
+                            id: key.id,
+                        })?;
                         self.use_read_label(&label)?;
                         Value::Undefined
                     } else if self.exists(&link)? {
@@ -1196,7 +1199,8 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    event.label = self.operation_label()?;
+                    let used = self.operation_label()?;
+                    event.label = Self::join(self.labels, &event.label, &used)?;
                     pending
                         .events
                         .borrow_mut()

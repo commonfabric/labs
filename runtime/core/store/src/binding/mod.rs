@@ -11,7 +11,7 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
-mod probe;
+pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
     any(target_os = "macos", target_os = "linux")
@@ -60,7 +60,7 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
-use crate::park::{lock, wal};
+use crate::park::{lock, synced, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout,
 };
@@ -163,7 +163,7 @@ impl fmt::Display for Error {
                 formatter.write_str("Text search index retired during rebuild")
             }
             Self::CommitOutcomeIndeterminate => {
-                formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
+                formatter.write_str("The commit outcome is indeterminate until the store reopens")
             }
             Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
             Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
@@ -728,6 +728,7 @@ impl Store {
             let page_size = page_size(&db)?;
             (db, None, page_size, head)
         } else {
+            synced::prepare(&path)?;
             let db = Database::open(
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -907,6 +908,7 @@ impl Store {
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
         if self.lock.is_some() && self.checkpointer.is_none() {
+            synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
             let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -1336,7 +1338,8 @@ impl Store {
         self.write_bounded(WAL_BATCH_FRAMES, write)
     }
 
-    /// Applies the sequencer's frame ceiling to a batch or its history trim.
+    /// Applies the sequencer's frame ceiling to a batch, its history trim, or a
+    /// request or response of the outbox, which can be as large as a batch.
     pub(crate) fn write_batch<T>(
         &mut self,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
@@ -3060,6 +3063,56 @@ mod tests {
             );
             assert_eq!(store.take_work().transactions, 0, "{failure:?}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_13_commit_outcome_is_indeterminate_if_its_record_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unrecorded");
+        let mut store = Store::open_locked(&path, None, true).unwrap();
+        write_position(&mut store, 1).unwrap();
+        let error = probe::with_failed_fullfsync(probe::FullSyncFailure::SyncedRecord, || {
+            write_position(&mut store, 2)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::CommitOutcomeIndeterminate),
+            "{error:?}"
+        );
+        drop(store);
+        // The commit reached the disk before its record failed.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.reader().unwrap().read(read_position).unwrap(),
+            [2_u64.to_le_bytes()]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_13_a_checkpoint_syncs_the_record_and_a_commit_only_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recorded");
+        let mut store = Store::open(&path).unwrap();
+        write_position(&mut store, 1).unwrap();
+        store.take_work();
+        let record = lock::sidecar(&path, "-synced");
+        let before = std::fs::read(&record).unwrap();
+        write_position(&mut store, 2).unwrap();
+        assert_ne!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(store.take_work().syncs, 1);
+        let syncs = |store: &Store| {
+            store.take_checkpoint_work().unwrap();
+            store.checkpointer().unwrap().backfill().unwrap();
+            store.take_checkpoint_work().unwrap().syncs
+        };
+        // The WAL, the record, and the database file.
+        assert_eq!(syncs(&store), 3);
+        assert_eq!(syncs(&store), 0);
+        std::fs::remove_file(record).unwrap();
+        write_position(&mut store, 3).unwrap();
+        assert_eq!(syncs(&store), 2);
     }
 
     #[test]
