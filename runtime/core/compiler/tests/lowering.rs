@@ -1707,8 +1707,8 @@ fn each_output_reads_the_periods_that_it_names() {
     "#;
     let (_, p) = accepted(&request(src));
     for (id, output) in &p.interface.outputs {
-        let name = output.name.current.to_string();
-        let expected: &[u64] = match name.as_str() {
+        let name = std::str::from_utf8(output.name.current.index_key()).unwrap();
+        let expected: &[u64] = match name {
             "quarter" | "evening" | "next" | "[UI]" => &[900],
             "hour" | "same" => &[3600],
             "both" => &[900, 3600],
@@ -1760,6 +1760,37 @@ export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>({{
         };
         assert_eq!(errors[0].rule, "LANG-47", "{period}: {errors:?}");
         assert_eq!((errors[0].line, errors[0].column), (3, 9), "{period}");
+    }
+}
+
+#[test]
+fn time_is_called_where_a_pattern_needs_it() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{pattern,type PatternContext,type PatternState}} from '@commonfabric/pattern-language';
+const soon=(clock:PatternContext['time'])=>clock({{minutes:15}});
+export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
+        ))
+    };
+    for body in [
+        "({now:time({minutes:15})})",
+        "{const later=(n:number)=>time({minutes:15})+n; return {now:later(60)};}",
+        "({now:time({minutes:15})>s.count?time({hours:1}):0})",
+    ] {
+        accepted(&source(body));
+    }
+    for body in [
+        "({now:time})",
+        "({now:time?1:2})",
+        "{const clock=time; return {now:clock({minutes:15})};}",
+        "({now:soon(time)})",
+    ] {
+        let error = refused(&source(body), "LANG-47");
+        assert!(
+            error.message.starts_with("Call `time`"),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.line, 3, "{body}");
     }
 }
 

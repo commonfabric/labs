@@ -1307,6 +1307,12 @@ impl<'a> Lower<'a, '_> {
                         trace,
                     ))
                 }
+                Binding::ContextField(name) if f.pure && name == "time" => Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "LANG-47",
+                    "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on",
+                )),
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
                         .context
