@@ -2390,14 +2390,17 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
     assert_value(&direct_delta(&mut watcher).await, text("one A"));
     shows(open(&server, 2, app, &page).await, "one A");
     commit(&mut owner, other, 25, SpaceVerb::Revoke(person(2))).await;
-    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut watcher).await).unwrap();
-    assert!(frame.deltas.is_empty());
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].sub_id, 1);
-    assert!(matches!(
-        open(&server, 2, optional, &gate).await,
-        ServerMessage::Refusal(_)
-    ));
+    // The comparison with a refused role has no answer, so the page stays open,
+    // reads nothing from the card and shows nothing in its place (VIEW-79).
+    let emptied = direct_delta(&mut watcher).await;
+    let ServerMessage::First(first) = open(&server, 2, optional, &gate).await else {
+        panic!("The page does not need the card")
+    };
+    let opened = [first.rows, first.dictionaries.identifiers].concat();
+    for shown in ["private", "one A"] {
+        assert!(!contains_value(&emptied, text(shown)), "{shown}");
+        assert!(!contains_value(&opened, text(shown)), "{shown}");
+    }
     let mut reader = watch(&server, 1, app, &page, "one A").await;
     bind_title(&mut owner, target, app.1, &page, 7, text("two ")).await;
     assert_value(&direct_delta(&mut reader).await, text("two A"));

@@ -246,7 +246,8 @@ access to the board. To display a fallback to viewers who cannot read it, check
 `isRefused(myRole(state.board)) || myRole(state.board) === "sender"` before
 reading from it. A viewer with no role cannot read the query, and the role is
 then refused. A comparison with a refused value has no answer, so without
-`isRefused` the page shows nothing at that place.
+`isRefused` the page shows nothing at that place. In the `filter` of a list, a
+comparison without an answer makes the whole view unavailable.
 
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the

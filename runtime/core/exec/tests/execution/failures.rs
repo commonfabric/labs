@@ -377,7 +377,19 @@ fn a_comparison_with_an_unavailable_value_fails() {
     let identity = SpaceIdentity::new(&[42; 32]);
     let bindings = Default::default();
     let writers = Default::default();
-    // Row 1 holds the values, and the others hold a reason in their place.
+    // Row 1 holds the values, and the others hold a reason in their place. The
+    // viewer may read every row, each under another label.
+    let mut readers = |names: &[&str]| {
+        let clause = names.iter().map(|&name| Atom::User(name.into())).collect();
+        let label = Label {
+            confidentiality: vec![clause],
+            integrity: vec![],
+        };
+        labels.intern(label).unwrap()
+    };
+    let refused = readers(&["reader"]);
+    let pending = readers(&["reader", "other"]);
+    let row_labels = [labels.public(), refused, pending];
     let mut world = world(&labels);
     world.existence.insert(held, labels.public());
     let row = |index| RowKey {
@@ -388,7 +400,7 @@ fn a_comparison_with_an_unavailable_value_fails() {
     for (index, reason) in [None].into_iter().chain(reasons.map(Some)).enumerate() {
         let fields = compared.iter().map(|(_, id, value)| {
             let value = reason.map_or_else(|| value.clone(), Value::Reason);
-            (*id, Datum::new(value, labels.public()))
+            (*id, Datum::new(value, row_labels[index].clone()))
         });
         let content = Row {
             existence: labels.public(),
@@ -428,6 +440,10 @@ fn a_comparison_with_an_unavailable_value_fails() {
                     format!("{:?}", actual.result),
                     format!("{:?}", expected.result)
                 );
+                if let Err(fault) = &actual.result {
+                    let [left, right] = [left, right].map(|row| &row_labels[row as usize - 1]);
+                    assert_eq!(fault.label, labels.join_ids(left, right).unwrap());
+                }
                 let answer = actual.result.map(|equal| (*equal.value).clone()).ok();
                 let answers = (left, right) == (1, 1);
                 assert_eq!(answer, answers.then_some(Value::Bool(true)));
