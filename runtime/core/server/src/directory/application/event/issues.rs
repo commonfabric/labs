@@ -752,6 +752,10 @@ impl Live {
                     continue;
                 };
                 let requests = projected.requests.take();
+                if let Some(requests) = &requests {
+                    let waiting = requests.take_waiting();
+                    restore::record_causes(self.core.store(), &waiting, began)?;
+                }
                 let Sent {
                     events,
                     failed: rows,
@@ -803,10 +807,6 @@ impl Live {
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
-                if let Some(requests) = &requests {
-                    let waiting = requests.take_waiting();
-                    restore::record_causes(self.core.store(), &waiting, began)?;
-                }
                 // Nothing is asked for a creator who has lost access.
                 if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {

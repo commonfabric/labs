@@ -165,6 +165,8 @@ struct Projected {
     absent: bool,
     /// The response is absent, pending or failed.
     unsettled: bool,
+    /// The response is absent or pending, so an answer can come.
+    waits: bool,
 }
 
 /// Collects the requests of one projection. The runner sends them afterward.
@@ -199,6 +201,7 @@ impl Host for Requests {
             label: label.clone(),
             absent: false,
             unsettled: false,
+            waits: false,
         });
         Ok(key)
     }
@@ -220,14 +223,16 @@ impl Host for Requests {
             request.owners.push(asked.owner);
             request.absent = true;
             request.unsettled = true;
+            request.waits = true;
         }
         Ok(())
     }
 
-    fn unsettled(&self, asked: Asked, _: bool) {
+    fn unsettled(&self, asked: Asked, pending: bool) {
         if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
             request.owners.push(asked.owner);
             request.unsettled = true;
+            request.waits |= pending;
         }
     }
 }
@@ -428,11 +433,6 @@ impl Runner<'_> {
             consumer,
             row: key.row_id(&snap.identity),
         };
-        if let Some(cause) = cause {
-            for (key, _) in &asked {
-                self.rules.wait(key.row_id(&snap.identity), cause);
-            }
-        }
         for (&id, (site, sink_id)) in &projected.sites {
             let sent = Vec::from_iter(asked.iter().filter(|(_, r)| r.rule == id));
             let requests = self.effects.requests.entry((index, id));
@@ -503,6 +503,12 @@ impl Runner<'_> {
                 Some(DerivedFailure::Sink(_)) => "Denied",
             };
             refused.insert(*key, error);
+        }
+        if let Some(cause) = cause {
+            let asked = asked.iter().filter(|(_, request)| request.waits);
+            for (key, _) in asked.filter(|(key, _)| !refused.contains_key(key)) {
+                self.rules.wait(key.row_id(&snap.identity), cause);
+            }
         }
         Ok(refused)
     }
