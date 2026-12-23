@@ -1524,6 +1524,7 @@ impl Ty {
             T::Regex(_) => "RegExp",
             T::Set(_) => "Set",
             T::Map(..) => "Map",
+            T::Bytes => "Bytes",
             T::Builtin(n) if n == "Array" => "ArrayConstructor",
             T::Builtin(n) if n == "Number" => "NumberConstructor",
             T::Builtin(n) => n,

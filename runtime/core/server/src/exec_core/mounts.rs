@@ -137,6 +137,9 @@ pub(crate) trait Source {
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
+    /// Takes the end of the current period that `view` of a child plan reads. A
+    /// member reports its own periods.
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId);
     fn release(
         &mut self,
         plan: &ExecutablePlan,
@@ -378,6 +381,9 @@ pub(crate) fn collect<'a>(
                 window: Default::default(),
             };
             let member = matches!(node, TemplateNode::MemberView { .. });
+            if !member {
+                source.expires(&verified, view);
+            }
             let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
             let arrays;
             if member {
@@ -590,14 +596,7 @@ fn application(
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
-    let array_input = |id| {
-        let ty = child.inputs.get(&id)?.ty;
-        let ty = match child.types[ty.0 as usize] {
-            TypeDef::Optional { value } => value,
-            _ => ty,
-        };
-        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
-    };
+    let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
@@ -632,8 +631,12 @@ fn application(
     }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
-            relations.insert(key.relation);
+        let mut pending = vec![&value];
+        while let Some(value) = pending.pop() {
+            if let Value::Reference(Reference::Row(key)) = &*value.value {
+                relations.insert(key.relation);
+            }
+            pending.extend(value.children());
         }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays
@@ -649,6 +652,7 @@ fn application(
         }
     }
     relations.retain(|id| child.relations.contains_key(id));
+    crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
@@ -675,6 +679,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
@@ -769,6 +774,11 @@ impl Source for Windows<'_, '_> {
         Some(self.read.host.assets.clone())
     }
 
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId) {
+        let expiry = ProviderExpiry::shown(plan, view, self.read.policy.time);
+        self.demand.expiry.include(expiry);
+    }
+
     fn member(&mut self, id: Id, _: &mut LabelDictionary, depth: usize) -> Option<Member> {
         let read = self.read;
         let visible =
@@ -816,6 +826,9 @@ impl Source for Windows<'_, '_> {
         read.roots
             .check_local(read.actor, read.labels, guard.classes.keys().copied())
             .ok()?;
+        self.demand
+            .expiry
+            .include(ProviderExpiry::plan(&verified, policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);

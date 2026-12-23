@@ -2439,6 +2439,10 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Bytes => Err(f.fail(
+                "bytes cannot be compared directly. Compare their text, as in \
+                 a.toHex() === b.toHex()",
+            )),
             TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }

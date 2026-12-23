@@ -3,6 +3,8 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 use super::*;
 
 mod golden;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod wire;
 
 const ROW: TypeId = TypeId(7);
@@ -2005,6 +2007,69 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
     );
 }
 
+#[test]
+fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let direct = atom(atom_kind::AUTHORED_BY, ContextValue::Principal);
+    let either = atom(atom_kind::AUTHORED_FOR, ContextValue::Principal);
+    assert!(direct.implies(&direct));
+    assert!(either.implies(&either));
+    assert!(direct.implies(&either));
+    assert!(!either.implies(&direct));
+
+    let represents = atom(atom_kind::REPRESENTS_PRINCIPAL, ContextValue::Principal);
+    assert!(!direct.implies(&represents));
+    assert!(!represents.implies(&either));
+    let other = PolicyAtom {
+        parameters: vec![AtomParameter::Int { value: 1 }],
+        ..either.clone()
+    };
+    assert!(!direct.implies(&other));
+}
+
+#[test]
+fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Int { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = |atoms: &[PolicyAtom]| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: atoms
+                .iter()
+                .map(|atom| PolicyClause {
+                    alternatives: [atom.clone()].into(),
+                })
+                .collect(),
+        }),
+    };
+    let first = atom(atom_kind::HANDLER, 1);
+    let owner = atom(atom_kind::OWNER_PRINCIPAL, 0);
+    let one = policy(&[first.clone(), owner.clone()]);
+    assert_eq!(one.sole_handler(), Some(HandlerId(1)));
+    assert!(one.has_write_conditions());
+    assert_eq!(one.condition(atom_kind::OWNER_PRINCIPAL), Some(&owner));
+    assert_eq!(one.condition(atom_kind::UI_ACTION), None);
+
+    let two = policy(&[first, atom(atom_kind::HANDLER, 2)]);
+    assert_eq!(two.sole_handler(), None);
+    assert!(!two.has_write_conditions());
+    assert_eq!(policy(&[]).sole_handler(), None);
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {
@@ -3116,4 +3181,16 @@ fn only_a_module_policy_atom_refers_to_a_module() {
     let mut short = atom;
     short.parameters.pop();
     assert_eq!(short.module_reference(), None);
+}
+
+#[test]
+fn only_the_date_and_a_time_bucket_have_a_period() {
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    assert_eq!(ViewInput::CurrentDate.period(), Some(86_400));
+    assert_eq!(bucket(3600).period(), Some(3600));
+    // The verifier refuses this bucket. Without a length it never ends.
+    assert_eq!(bucket(0).period(), None);
+    assert_eq!(ViewInput::Viewer.period(), None);
+    let expiry = ViewInput::NextExpiry { relation: RELATION };
+    assert_eq!(expiry.period(), None);
 }

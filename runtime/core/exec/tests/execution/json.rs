@@ -91,6 +91,10 @@ impl App {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
 
+    pub(super) fn plan(&self) -> &ExecutablePlan {
+        self.installed.verified().executable()
+    }
+
     fn handler(&self, name: &str) -> HandlerId {
         HandlerId(self.compiled.updated_lock.handlers.active[&format!("entry#{name}")])
     }
@@ -124,15 +128,23 @@ impl App {
         let run = eval
             .trace_handler(handler, args.clone(), 1, &mut self.labels, 1_000_000)
             .unwrap();
-        let clearance = Clearance::new(
-            &make_principal(0, &[Atom::User(viewer.into())]),
-            &[],
-            MemoPosition::default(),
-        );
+        let clearance = clearance(viewer);
         let outcome = eval
             .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
             .err();
         (run, outcome)
+    }
+
+    /// Returns the refusal that `viewer` receives if `run` stores a file of a
+    /// space other than `space`.
+    pub(super) fn refuse_foreign_files(
+        &mut self,
+        run: &Run,
+        space: &[u8; 32],
+        viewer: &str,
+    ) -> Option<Disposition> {
+        let plan = self.installed.verified().executable();
+        run.refuse_foreign_files(space, plan, &clearance(viewer), &mut self.labels)
     }
 
     pub(super) fn load(&mut self, source: &str) -> Run {
@@ -211,7 +223,13 @@ impl App {
     }
 }
 
-fn text(value: &str) -> Value {
+fn clearance(viewer: &str) -> Clearance {
+    let person = [Atom::User(viewer.into())];
+    let viewer = make_principal(0, &person);
+    Clearance::new(&viewer, &[], MemoPosition::default())
+}
+
+pub(super) fn text(value: &str) -> Value {
     Value::Text(value.into())
 }
 

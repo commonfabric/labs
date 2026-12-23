@@ -1,5 +1,6 @@
 //! Evaluate trigger queries with the causing session's projection. Marker
 //! rows and handler writes share the sequencer transaction.
+use super::super::demand::Reader;
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan},
@@ -7,6 +8,7 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure, Sent},
     outbox::idempotency_key,
@@ -392,14 +394,13 @@ impl Live {
         let actor = writer.actor;
         for target in targets {
             self = self.with_ingress()?;
-            let time = now() as i64;
-
+            let time = self.application.sequencing.event_time(self.core.store())?;
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                 actor,
                 target,
                 target.owning_row.map(|key| key.to_vec()),
-                time,
-                time,
+                now() as i64,
+                now() as i64,
             )?
             else {
                 return Err("Missing refusal ingress".into());
@@ -526,6 +527,9 @@ impl Live {
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
+        if let Some(requests) = &projected.requests {
+            requests.wait_over_rate();
+        }
         let sent = issues::trigger(
             verified,
             &mut projected.world,
@@ -644,6 +648,7 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
+                let requests = projected.requests.take();
                 let Sent {
                     events,
                     failed: rows,
@@ -692,11 +697,24 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
+                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                if !missing.is_empty() {
+                    let reader = Reader {
+                        actor,
+                        peer,
+                        consumer: Consumer::Rule(id.0.into()),
+                    };
+                    let (sent, held);
+                    (self, sent, held) =
+                        self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
+                    changed |= sent;
+                    retry = retry.into_iter().chain(held).min();
+                }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
                 let allowance = Allowance::at(&rule.budget, time);
@@ -798,8 +816,8 @@ impl Live {
                             actor,
                             target,
                             first.then(|| marker.to_vec()),
-                            time,
-                            time,
+                            now() as i64,
+                            now() as i64,
                         )? {
                             Some(Admission::New(entry)) => entry,
                             // The server stopped between the two passes.
@@ -1186,14 +1204,17 @@ impl Live {
             values.insert(slot as u32, text);
         }
         self = self.with_ingress()?;
-        let time = now() as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
         );
-        let Some(Admission::New(entry)) =
-            self.application
-                .reserved()?
-                .admit(actor, target, Some(retry.to_vec()), time, time)?
+        let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            actor,
+            target,
+            Some(retry.to_vec()),
+            now() as i64,
+            now() as i64,
+        )?
         else {
             return Ok(self);
         };
