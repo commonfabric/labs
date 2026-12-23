@@ -69,6 +69,8 @@ pub struct Pattern {
     pub history: Vec<(u8, u64)>,
     pub until: u64,
     pub result: Option<String>,
+    /// The requester has canceled the request.
+    pub canceled: bool,
 }
 
 impl Pattern {
@@ -87,6 +89,7 @@ impl Pattern {
             history: vec![],
             until: 0,
             result: None,
+            canceled: false,
         }
     }
 
@@ -206,7 +209,9 @@ impl Pattern {
             .iter()
             .map(|&(n, at)| Some(Data::Record([(0, seconds(at)), (1, principal(n))].into())))
             .collect();
-        let status = if self.result.is_some() {
+        let status = if self.canceled {
+            "canceled"
+        } else if self.result.is_some() {
             "completed"
         } else if self.history.is_empty() {
             "pending"
@@ -349,6 +354,7 @@ impl Pattern {
         let accepted = worker.elevated == self.response.is_some()
             && self.requester == 1
             && self.result.is_none()
+            && !self.canceled
             && match event.handler {
                 CLAIM => self.until <= time && worker.lease <= 45_000,
                 RENEW => self.holds(worker.signer) && worker.lease <= 45_000,
@@ -580,18 +586,31 @@ impl Worker {
     }
 
     pub fn superseded(&mut self) {
+        self.reports("superseded");
+    }
+
+    /// Waits until the worker's standard error contains `text`.
+    pub fn reports(&mut self, text: &'static str) {
         let stderr = self.child.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains("superseded") {
-                    let _ = tx.send(());
+                if tx.send(line).is_err() {
                     break;
                 }
             }
         });
-        rx.recv_timeout(super::support::LIMIT)
-            .expect("a durable superseded failure");
+        let deadline = std::time::Instant::now() + super::support::LIMIT;
+        let mut said = vec![];
+        while let Ok(line) =
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            if line.contains(text) {
+                return;
+            }
+            said.push(line);
+        }
+        panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
     fn next(&mut self) -> ClientMessage {
@@ -687,6 +706,25 @@ impl Worker {
     }
 
     pub fn event(&mut self, handler: u32) -> EventMessage {
+        let e = self.any_event();
+        assert_eq!(e.handler, handler);
+        e
+    }
+
+    /// Reads an event of `handler` and accepts every renewal before it. A
+    /// slow machine can take longer than a short lease leaves between two.
+    pub fn event_after_renewals(&mut self, handler: u32, pattern: &mut Pattern) -> EventMessage {
+        loop {
+            let e = self.any_event();
+            if e.handler == handler {
+                return e;
+            }
+            assert_eq!(e.handler, RENEW);
+            assert!(pattern.apply(self, &e, ""));
+        }
+    }
+
+    fn any_event(&mut self) -> EventMessage {
         let e = loop {
             match self.next() {
                 ClientMessage::Event(e) => break e,
@@ -698,7 +736,6 @@ impl Worker {
                 _ => panic!("Expected event"),
             }
         };
-        assert_eq!(e.handler, handler);
         assert_eq!(e.instance, INSTANCE);
         assert_eq!(e.plan, Some(PLAN.0));
         e
