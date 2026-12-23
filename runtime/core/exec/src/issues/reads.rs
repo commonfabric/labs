@@ -16,11 +16,16 @@ pub struct Reads {
 /// a response, or rows of another instance.
 pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     let query = plan.queries.get(&query)?;
-    let mut all_logged = true;
-    let walked = query.walk_dependencies(plan, |q, _| all_logged &= logged(q));
-    let functions = walked.functions;
-    if !all_logged {
+    let functions = query.dependencies(plan).functions;
+    if !logged(query) {
         return None;
+    }
+    for id in &functions {
+        for read in &plan.functions.get(id.0 as usize)?.effects.reads.queries {
+            if !logged(plan.queries.get(read)?) {
+                return None;
+            }
+        }
     }
     let mut reads = Reads {
         relations: BTreeSet::new(),
@@ -101,7 +106,8 @@ fn reachable(
 
 /// Whether the rows of its relations decide the result of `query` for every
 /// reader. Other operators read presence, another pattern, or an index that
-/// can change without a commit. A query that skips rows omits the ones that
+/// can change without a commit. A lookup in the result of another query would
+/// need a look at that query too. A query that skips rows omits the ones that
 /// its reader may not see.
 fn logged(query: &QueryDef) -> bool {
     query.row_set_mode == RowSetMode::Strict
@@ -121,7 +127,12 @@ fn logged(query: &QueryDef) -> bool {
                     | Operator::ApplyWithArguments { .. }
                     | Operator::Distinct { .. }
                     | Operator::PointRead { .. }
-                    | Operator::CollectionPointRead { .. }
+                    | Operator::CollectionPointRead {
+                        collection: CollectionSource::Relation { .. }
+                            | CollectionSource::Binding { .. }
+                            | CollectionSource::Field { .. },
+                        ..
+                    }
                     | Operator::Project { .. }
                     | Operator::Sort { .. }
                     | Operator::FirstRows { .. }
@@ -310,6 +321,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             .unwrap();
         let effects = &mut plan.functions[function.0 as usize].effects;
         effects.reads.queries.insert(id);
+        assert!(reads(&plan, query).is_none());
+        plan.queries.get_mut(&id).unwrap().row_set_mode = RowSetMode::Strict;
+        assert!(reads(&plan, query).is_some());
+        let trigger = plan.queries.get_mut(&query).unwrap();
+        trigger.nodes.push(QueryNode {
+            row_type: trigger.output.row_type,
+            operator: Operator::CollectionPointRead {
+                collection: CollectionSource::Query { query: id },
+                reference: QueryArgument::Parameter { id: ParameterId(0) },
+            },
+        });
         assert!(reads(&plan, query).is_none());
     }
 
