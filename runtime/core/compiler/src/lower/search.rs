@@ -1,5 +1,7 @@
-//! Projects search keys, invokes the profile ranker and joins positions to
-//! their original rows. Query operators also need the position for identity.
+//! Lowers the functions of the authoring module that the operation library
+//! computes. For a search it projects the keys, invokes the profile ranker and
+//! joins positions to their original rows. Query operators also need the
+//! position for identity.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 

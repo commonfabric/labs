@@ -175,7 +175,7 @@
       "inputs": [
         "<a href=/x><img src=a.png alt='An ] image'></a><img src=t.gif width=1 height=1>wow!<a href=b>c</a> hi!<img src=q>"
       ],
-      "output": "[![An \\] image](a.png)](/x)wow\\![c](b) hi\\!![](q)"
+      "output": "[![An &#93; image](a.png)](/x)wow\\![c](b) hi!![](q)"
     },
     {
       "operation": "htmlToMarkdown",
@@ -259,14 +259,14 @@
       "inputs": [
         "www.z.example&lt;script&gt;alert(1)&lt;/script&gt;"
       ],
-      "output": "www.z.example&lt;script>alert(1)&lt;/script>"
+      "output": "[www.z.example](http://www.z.example)&lt;script>alert(1)&lt;/script>"
     },
     {
       "operation": "htmlToMarkdown",
       "inputs": [
         "a &lt; b, 1&lt;2, &lt;b> and &lt;<i>!--</i>"
       ],
-      "output": "a < b, 1<2, &lt;b> and &lt;*!--*"
+      "output": "a < b, 1&lt;2, &lt;b> and &lt;*!--*"
     },
     {
       "operation": "htmlToMarkdown",
@@ -294,7 +294,7 @@
       "inputs": [
         "(https://z.example/a_b?c=1&amp;d=2) and https://z.example/(a)*"
       ],
-      "output": "(https://z.example/a_b?c=1&d=2) and https://z.example/(a)\\*"
+      "output": "(https://z.example/a_b?c=1&d=2) and <https://z.example/(a)>\\*"
     },
     {
       "operation": "htmlToMarkdown",
@@ -428,6 +428,153 @@
         "<pre>a<img src=/i alt=b>c</pre>"
       ],
       "output": "```\nabc\n```"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<h1>Title</h2><p>one<p>two"
+      ],
+      "output": "# Title\n\none\n\ntwo"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<h1 hidden>a</h2>b <h2>c<h3>d</h3>e"
+      ],
+      "output": "b\n\n## c\n\n### d\n\ne"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<a hidden href=/x>x<a href=/y>y</a> rest"
+      ],
+      "output": "[y](/y) rest"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<span hidden><div>x</span>y</div>z"
+      ],
+      "output": "a"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p style='display:none !important;display:block'>a<p style='display:none x'>b<p style='visibility:hidden'>c<p style='visibility:collapse!important'>d<p style='display:none;display:inline!x'>e"
+      ],
+      "output": "b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<dialog>a</dialog><dialog open>b</dialog>"
+      ],
+      "output": "b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<svg><g></p>b"
+      ],
+      "output": "a\n\nb"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<math><semantics><mi>x</mi><annotation>y</annotation></semantics></math>"
+      ],
+      "output": "x"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<a href=/l><code>x`](http://z.example)</code></a>"
+      ],
+      "output": "[x\\`\\]\\(http://z.example)](/l)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b><code>x`** [y](http://z.example)</code></b>"
+      ],
+      "output": "**x\\`\\*\\* \\[y\\](<http://z.example>)**"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<i><code>a* [y](http://z.example) \\</code></i> <code>\\</code>"
+      ],
+      "output": "*a\\* \\[y\\](<http://z.example>) \\\\* `\\`"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "Order at https://z.example! www.z.example/~a/_b_, HTTP://z.example/_c_ <a>ftp://z.example/_d_</a>"
+      ],
+      "output": "Order at https://z.example! [www.z.example/\\~a/\\_b\\_](http://www.z.example/~a/_b_), <HTTP://z.example/_c_> <ftp://z.example/_d_>"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b>Sale!</b>&zwnj; now &shy;<b>(x)</b> “<b>Hi.</b>”"
+      ],
+      "output": "**Sale!** ‌ now ­ **(x)** “**Hi.**”"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<img src=/i height=1><img src=/i hidden><img src=/i style=display:none><a href=tel:+1>t</a>"
+      ],
+      "output": "[t](tel:+1)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<a href='/a|b\\c'>x</a><p>| a"
+      ],
+      "output": "[x](/a%7Cb%5Cc)\n\n\\| a"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<pre class=language-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>x</pre>"
+      ],
+      "output": "```\nx\n```"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<ul><li>a</ul><ul><li><hr></ul>"
+      ],
+      "output": "- a\n\n* ---"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote><blockquote>x"
+      ],
+      "output": "> > > > > > > > > > > > > > > > x"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "https://z.example/_a_&lt;http://z.example/_b_>, (www.z.example/_c_) http://z.example/d* http://* www.*"
+      ],
+      "output": "<https://z.example/_a_>&lt;<http://z.example/_b_>>, ([www.z.example/\\_c\\_](http://www.z.example/_c_)) <http://z.example/d>\\* http://\\* www.\\*"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<a href=/l><code>a\\[x\\](/y)</code></a> <img src=/i alt='a [x](/y)'>"
+      ],
+      "output": "[a\\\\\\[x\\\\\\]\\(/y)](/l) ![a \\[x\\]\\(/y)](/i)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "https://z.example/a<br>www.z.example<br>b"
+      ],
+      "output": "https://z.example/a \\\nwww.z.example \\\nb"
     }
   ]
 }

@@ -544,6 +544,9 @@ fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
     assert!(String::from_utf16_lossy(&markdown.to_utf16()).ends_with("- [word](/a)"));
     let hostile = "<b><!--".repeat(1_048_576 / 7);
     assert!(app.load(&hostile).result.is_ok());
+    assert!(app.load(&"word ".repeat(90_000)).result.is_ok());
+    let refused = app.load(&"word ".repeat(110_000)).result.unwrap_err();
+    assert_eq!(refused.fault, RunFault::FuelExhausted);
 }
 
 #[test]

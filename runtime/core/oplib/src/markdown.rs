@@ -410,7 +410,10 @@ impl<'a> Writer<'a> {
             return foreign;
         }
         let mut kind = kind(name);
-        if attribute("hidden").is_some() || attribute("style").is_some_and(|s| concealed(&s)) {
+        if attribute("hidden").is_some()
+            || attribute("style").is_some_and(|s| concealed(&s))
+            || (name == b"dialog" && attribute("open").is_none())
+        {
             kind = Kind::Hidden;
         }
         self.implied_ends(name);
@@ -429,7 +432,10 @@ impl<'a> Writer<'a> {
                 };
             }
         }
-        if self.open.len() >= DEPTH && (kind != Kind::Hidden || self.hidden()) {
+        // A hidden element is always followed, so its content stays hidden, and
+        // has as many levels of its own.
+        let deep = if self.hidden() { 2 * DEPTH } else { DEPTH };
+        if self.open.len() >= deep && (kind != Kind::Hidden || self.hidden()) {
             if !kind.inline() {
                 self.boundary();
             }
@@ -539,7 +545,7 @@ impl<'a> Writer<'a> {
                 &[b"thead", b"tbody", b"tfoot", b"tr", b"caption"],
                 &[b"table"],
             ),
-            b"a" if !self.links.is_empty() => (&[b"a"], &[]),
+            b"a" => (&[b"a"], &[]),
             b"option" => (&[b"option"], &[b"select", b"datalist"]),
             b"optgroup" => (&[b"optgroup", b"option"], &[b"select", b"datalist"]),
             b"rp" | b"rt" => (&[b"rp", b"rt"], &[b"ruby"]),
@@ -557,6 +563,10 @@ impl<'a> Writer<'a> {
             && let Some(at) = self.find(&[b"p"], &[b"button"])
         {
             self.close(at);
+        }
+        let heading = |name: &[u8]| matches!(kind(name), Kind::Heading(_));
+        if heading(name) && self.open.last().is_some_and(|open| heading(&open.name)) {
+            self.close(self.open.len() - 1);
         }
     }
 
@@ -598,6 +608,11 @@ impl<'a> Writer<'a> {
 
     fn end(&mut self, name: &[u8]) {
         self.pre_begins = false;
+        if matches!(name, b"br" | b"p") {
+            while let Some(at) = self.drawing() {
+                self.close(at);
+            }
+        }
         if name == b"br" && !self.hidden() {
             self.void(name, |_| None);
         }
@@ -609,16 +624,32 @@ impl<'a> Writer<'a> {
         {
             self.close(at);
         }
-        let Some(at) = self.find(&[name], &[]) else {
+        // The end of one heading ends any other.
+        const HEADINGS: [&[u8]; 6] = [b"h1", b"h2", b"h3", b"h4", b"h5", b"h6"];
+        let names = if HEADINGS.contains(&name) {
+            &HEADINGS[..]
+        } else {
+            &[name]
+        };
+        let Some(at) = self.find(names, &[]) else {
             if name == b"p" && !self.hidden() {
                 self.boundary();
             }
             return;
         };
         // The end of formatting leaves the blocks inside it open.
-        if self.open[at].kind != Kind::Hidden && kind(name).inline() {
-            self.remove(at);
-        } else {
+        if self.open[at].kind != Kind::Hidden {
+            if kind(name).inline() {
+                self.remove(at);
+            } else {
+                self.close(at);
+            }
+            return;
+        }
+        // A `span` does not end while a block inside it is open.
+        self.steps += (self.open.len() - at) as u64;
+        let block = |open: &Open| !kind(&open.name).inline();
+        if kind(name) != Kind::Inline || !self.open[at + 1..].iter().any(block) {
             self.close(at);
         }
     }
@@ -677,7 +708,11 @@ impl<'a> Writer<'a> {
                 }
                 self.boundary();
                 if !self.grid() {
-                    self.block("***");
+                    // `* ***` is one rule, not a rule in an item.
+                    let star = self.indents.iter().any(|indent| {
+                        matches!(indent, Indent::Item { marker, written: false } if marker == "* ")
+                    });
+                    self.block(if star { "---" } else { "***" });
                 }
             }
             b"img" => {
@@ -705,6 +740,10 @@ impl<'a> Writer<'a> {
                         text.push(' ');
                     }
                     escape(&mut text, word, false, true, true);
+                }
+                if self.opened.contains(&Mark::Link) {
+                    // Some readers drop the `\` before a bracket in a link.
+                    text = text.replace("\\[", "&#91;").replace("\\]", "&#93;");
                 }
                 write!(self.line, "![{text}]({url})").unwrap();
             }
@@ -745,36 +784,15 @@ impl<'a> Writer<'a> {
             };
             if self.marks.code == 0 {
                 // A link cannot hold another one.
-                let address = match self.links.is_empty() {
-                    true => address(word),
-                    false => None,
-                };
-                self.sync(match &address {
+                let linked = self.links.last().is_some_and(|(id, url)| {
+                    url.is_some() || (*id == self.linked && self.opened.contains(&Mark::Link))
+                });
+                let addresses = if linked { vec![] } else { addresses(word) };
+                self.sync(match addresses.first() {
                     Some(address) if address.start == 0 => '<',
                     _ => next,
                 });
-                let first = self.line.is_empty() || self.line.ends_with('\n');
-                let linked = !self.links.is_empty();
-                // An address can begin in the word before.
-                let mut known = self.line.char_indices().nth_back(2).map_or(0, |(at, _)| at);
-                let mut from = 0;
-                if let Some(address) = address {
-                    escape(&mut self.line, &word[..address.start], first, true, false);
-                    from = address.end;
-                    write!(self.line, "<{}>", &word[address]).unwrap();
-                    known = self.line.len();
-                    self.bare = false;
-                }
-                let first = first && from == 0;
-                escape(
-                    &mut self.line,
-                    &word[from..],
-                    first,
-                    rest.is_empty(),
-                    linked,
-                );
-                let end = self.line[known..].to_ascii_lowercase();
-                self.bare |= end.contains("www.") || end.contains("://");
+                self.word(word, &addresses, rest.is_empty());
                 continue;
             }
             let same = !self.code.is_empty()
@@ -790,6 +808,43 @@ impl<'a> Writer<'a> {
             self.space = false;
             self.code_ended = false;
             self.code.push_str(word);
+        }
+    }
+
+    /// Writes a word that is not code. `joined` is true where other text can
+    /// follow without a space.
+    fn word(&mut self, word: &str, addresses: &[Range<usize>], joined: bool) {
+        let mut first = self.line.is_empty() || self.line.ends_with('\n');
+        let linked = self.opened.contains(&Mark::Link);
+        // An address can begin in the word before.
+        let mut known = self.line.char_indices().nth_back(2).map_or(0, |(at, _)| at);
+        let mut from = 0;
+        for place in addresses {
+            escape(&mut self.line, &word[from..place.start], first, true, false);
+            (first, from) = (false, place.end);
+            let address = &word[place.clone()];
+            if address.contains("://") {
+                write!(self.line, "<{address}>").unwrap();
+            } else {
+                // Only an address with a scheme can stand between `<` and `>`.
+                self.escape_exclamation();
+                self.line.push('[');
+                escape(&mut self.line, address, false, false, true);
+                let url = destination(&format!("http://{address}")).unwrap_or_default();
+                write!(self.line, "]({url})").unwrap();
+            }
+            known = self.line.len();
+            self.bare = false;
+        }
+        escape(&mut self.line, &word[from..], first, joined, linked);
+        let end = self.line[known..].to_ascii_lowercase();
+        self.bare |= end.contains("www.") || end.contains("://");
+    }
+
+    /// Keeps a `!` before a `[` from making an image of a link.
+    fn escape_exclamation(&mut self) {
+        if self.line.ends_with('!') {
+            self.line.insert(self.line.len() - 1, '\\');
         }
     }
 
@@ -834,7 +889,8 @@ impl<'a> Writer<'a> {
         if let Some(before) = before {
             let marks = self.line.len() > start || !open.is_empty() || matches!(next, '`' | '[');
             if self.breaks > 0 && !self.grid() && self.heading().is_none() {
-                self.line.push_str("\\\n");
+                // Some readers take a `\` for a part of the address before it.
+                self.line.push_str(if self.bare { " \\\n" } else { "\\\n" });
                 self.bare = false;
             } else if self.space
                 || self.breaks > 0
@@ -847,6 +903,9 @@ impl<'a> Writer<'a> {
         }
         self.space = false;
         self.breaks = 0;
+        if open.starts_with('[') {
+            self.escape_exclamation();
+        }
         self.line.push_str(&open);
         if new.contains(&Mark::Link)
             && let Some((id, Some(url))) = self.links.last_mut().map(|(id, url)| (*id, url.take()))
@@ -872,6 +931,25 @@ impl<'a> Writer<'a> {
     fn end_code(&mut self) {
         let code = std::mem::take(&mut self.code);
         if code.is_empty() {
+            return;
+        }
+        // Some readers do not see where such code ends, and look for marks and
+        // links in it. In a link they drop the `\` before a bracket.
+        let linked = self.opened.contains(&Mark::Link);
+        let dropped = linked && (code.contains("\\[") || code.contains("\\]"));
+        let marked = !self.opened.is_empty() || code.contains(['*', '_', '~', '[']);
+        if dropped
+            || marked && code.contains('`')
+            || !self.opened.is_empty() && code.ends_with('\\')
+        {
+            for (at, word) in code.split(' ').enumerate() {
+                if at > 0 {
+                    self.line.push(' ');
+                    self.bare = false;
+                }
+                let addresses = if linked { vec![] } else { addresses(word) };
+                self.word(word, &addresses, true);
+            }
             return;
         }
         let fence = "`".repeat(ticks(&code) + 1);
@@ -1001,6 +1079,21 @@ impl<'a> Writer<'a> {
         table.cells = 0;
     }
 
+    /// Adds to the result, after paying for it.
+    fn write(&mut self, text: &str) {
+        if self.fault.is_some() {
+            return;
+        }
+        self.units += text.encode_utf16().count();
+        if let Err(fault) = self.fuel.charge(text.len() as u64) {
+            self.fault = Some(fault);
+        } else if self.units > self.limit {
+            self.fault = Some(Fault::Range);
+        } else {
+            self.out.push_str(text);
+        }
+    }
+
     /// Writes one block with its quote marks and list markers.
     fn block(&mut self, text: &str) {
         if text.is_empty() || self.fault.is_some() {
@@ -1029,7 +1122,7 @@ impl<'a> Writer<'a> {
                         matches!(marker.as_str(), "- " | "* " | "1. " | "1) ")
                     }
                 });
-            self.out.push('\n');
+            self.write("\n");
             if !tight {
                 let mut blank = String::new();
                 for indent in &self.indents[..self.shared] {
@@ -1040,8 +1133,8 @@ impl<'a> Writer<'a> {
                         }
                     }
                 }
-                self.out.push_str(blank.trim_end());
-                self.out.push('\n');
+                self.write(blank.trim_end());
+                self.write("\n");
             }
         }
         let mut first = String::new();
@@ -1067,19 +1160,12 @@ impl<'a> Writer<'a> {
             } else {
                 prefix
             };
-            if let Err(fault) = self.fuel.charge((prefix.len() + line.len() + 1) as u64) {
-                self.fault = Some(fault);
-                return;
-            }
-            let start = self.out.len();
             if at > 0 {
-                self.out.push('\n');
+                self.write("\n");
             }
-            self.out.push_str(prefix);
-            self.out.push_str(line);
-            self.units += self.out[start..].encode_utf16().count();
-            if self.units > self.limit {
-                self.fault = Some(Fault::Range);
+            self.write(prefix);
+            self.write(line);
+            if self.fault.is_some() {
                 return;
             }
         }
@@ -1098,20 +1184,30 @@ fn number(text: String) -> Option<u32> {
 }
 
 /// Whether an element's own style hides it. The last rule for a property
-/// counts.
+/// counts, and one with `!important` before any other.
 fn concealed(style: &str) -> bool {
-    let (mut display, mut visibility) = (false, false);
+    let style = style.to_ascii_lowercase();
+    // For `display` and `visibility`, whether the element is hidden and
+    // whether the rule is important.
+    let mut rules = [(false, false); 2];
     for (name, value) in style.split(';').filter_map(|rule| rule.split_once(':')) {
-        let is = |text: &str, wanted: &str| text.trim().eq_ignore_ascii_case(wanted);
-        let value = value.trim().split_ascii_whitespace().next().unwrap_or("");
-        let value = value.split('!').next().unwrap_or("");
-        if is(name, "display") {
-            display = is(value, "none");
-        } else if is(name, "visibility") {
-            visibility = is(value, "hidden");
+        let (value, important) = match value.split_once('!') {
+            None => (value.trim(), false),
+            Some((value, mark)) if mark.trim() == "important" => (value.trim(), true),
+            Some(_) => continue,
+        };
+        let (rule, hides) = match name.trim() {
+            "display" => (0, value == "none"),
+            "visibility" => (1, matches!(value, "hidden" | "collapse")),
+            _ => continue,
+        };
+        // A browser ignores a rule with an invalid value.
+        let valid = hides || !value.split_whitespace().any(|word| word == "none");
+        if valid && !value.is_empty() && (important || !rules[rule].1) {
+            rules[rule] = (hides, important);
         }
     }
-    display || visibility
+    rules.iter().any(|(hidden, _)| *hidden)
 }
 
 /// Drops the control characters that are not white space.
@@ -1124,32 +1220,50 @@ fn printable(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// The place of a web address in a word, if escaping would change it. Some
-/// readers of Markdown make a link of an address, and then read an escape as
-/// part of it. Between `<` and `>` every reader takes the address as it is.
-fn address(word: &str) -> Option<Range<usize>> {
-    let start = ["https://", "http://"]
-        .iter()
-        .filter_map(|scheme| word.find(scheme))
-        .min()?;
-    if word[..start].ends_with(char::is_alphanumeric) {
-        return None;
+/// The places of the web addresses in a word that escaping would change, or
+/// the text after them. Some readers of Markdown make a link of an address, and
+/// then read an escape as part of it. They read no escape between `<` and `>`.
+fn addresses(word: &str) -> Vec<Range<usize>> {
+    let lower = word.to_ascii_lowercase();
+    let mut found = vec![];
+    let mut end = 0;
+    // A reader looks for the end of an address up to the next `<`.
+    for part in word.split_inclusive('<') {
+        let mut from = end;
+        end += part.len();
+        let mut escaped = String::new();
+        escape(&mut escaped, part, false, true, false);
+        if escaped == part {
+            continue;
+        }
+        for text in part.trim_end_matches('<').split('>') {
+            let begins = |scheme| lower[from..from + text.len()].match_indices(scheme).next();
+            let begins = ["https://", "http://", "ftp://", "www."].map(begins);
+            if let Some((start, scheme)) = begins.into_iter().flatten().min() {
+                let address = without_end(&text[start..]);
+                if address.len() > scheme.len() {
+                    found.push(from + start..from + start + address.len());
+                }
+            }
+            from += text.len() + 1;
+        }
     }
-    let found = &word[start..];
-    let mut found = &found[..found.find(['<', '>']).unwrap_or(found.len())];
-    let count = |c: char| found.matches(c).count();
+    found
+}
+
+/// An address without the punctuation that ends the sentence around it.
+fn without_end(mut address: &str) -> &str {
+    let count = |c: char| address.matches(c).count();
     let mut unopened = count(')').saturating_sub(count('('));
-    while let Some(last) = found.chars().next_back() {
+    while let Some(last) = address.chars().next_back() {
         let closes = last == ')' && unopened > 0;
         if !closes && !matches!(last, '?' | '!' | '.' | ',' | ':' | ';' | '*' | '\'' | '"') {
             break;
         }
         unopened -= usize::from(closes);
-        found = &found[..found.len() - 1];
+        address = &address[..address.len() - 1];
     }
-    let mut escaped = String::new();
-    escape(&mut escaped, found, false, false, false);
-    (escaped != found).then(|| start..start + found.len())
+    address
 }
 
 /// The name of a programming language that a class states.
@@ -1170,6 +1284,15 @@ fn language(class: String) -> String {
         .into()
 }
 
+/// Whether Markdown can take a character for a letter. That is every character
+/// that is neither a space nor punctuation, such as a joiner of no width.
+fn letter(c: char) -> bool {
+    c.is_alphanumeric()
+        || !(c.is_ascii()
+            || c.is_whitespace()
+            || matches!(c, '\u{ab}' | '\u{bb}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{205e}'))
+}
+
 /// Whether Markdown reads these marks as marks without a space between them.
 /// Marks do not end after punctuation, or begin before it, when they touch a
 /// letter on their other side.
@@ -1188,11 +1311,15 @@ fn read_as_marks(before: char, ends: &str, begins: &str, next: char) -> bool {
             .take_while(|c| **c == mark)
             .count();
         if matches!(mark, '*' | '~') {
-            let left = text[at - 1].is_alphanumeric();
-            let right = text[at + run].is_alphanumeric();
+            let (left, right) = (text[at - 1], text[at + run]);
+            // Some readers take a `~` beside a `*` for a letter.
+            let letter = |c| letter(c) || mark == '*' && c == '~';
             // A longer run that ends some marks and begins others is ambiguous.
             let both = at < middle && at + run > middle && run > 3;
-            if both || (at < middle && !left && right) || (at + run > middle && left && !right) {
+            if both
+                || (at < middle && !left.is_alphanumeric() && letter(right))
+                || (at + run > middle && letter(left) && !right.is_alphanumeric())
+            {
                 return false;
             }
         }
@@ -1254,12 +1381,10 @@ fn escape(out: &mut String, word: &str, first: bool, joined: bool, linked: bool)
         let next = chars.peek().map(|(_, c)| *c);
         let alone = first && out.len() == start;
         let special = match c {
-            // A reader that makes a link of an address without marks can take
-            // `\` as a part of it, and the `<` after it as the start of a tag.
-            '<' if next.map_or(joined, |c| {
-                c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')
-            }) =>
-            {
+            // Before a space it is only text. Elsewhere some readers take the
+            // text up to the next `>` for a tag, or a `\` before it for a part
+            // of an address.
+            '<' if joined || next.is_some() => {
                 out.push_str("&lt;");
                 continue;
             }
@@ -1269,8 +1394,6 @@ fn escape(out: &mut String, word: &str, first: bool, joined: bool, linked: bool)
             '(' => linked && out.ends_with(']'),
             // A row of `:-` below another line makes a table of both.
             ':' => alone && next.is_none_or(|c| c == '-'),
-            // A link can follow.
-            '!' => joined && next.is_none(),
             '_' => {
                 !(next.is_some_and(char::is_alphanumeric)
                     && out.chars().next_back().is_some_and(char::is_alphanumeric))
@@ -1330,13 +1453,13 @@ mod tests {
             from_html(&html.into(), &mut fuel).unwrap();
             (1 << 30) - fuel.remaining()
         };
-        assert_eq!(used(&"word ".repeat(1000)), 5000 + 4999 + 1);
+        assert_eq!(used(&"word ".repeat(1000)), 5000 + 4999);
         // Each end tag is compared with one open element.
         assert_eq!(used(&"<b></b>".repeat(1600)), 7 * 1600 + 100);
         // The marks before each line count too.
         let quoted = format!("<blockquote><pre>{}x", "\n".repeat(1000));
-        assert_eq!(used(&quoted), 1018 + 6 + 999 * 2 + 4 + 6);
-        let refused = from_html(&"word ".repeat(1000).as_str().into(), &mut Fuel::new(9999));
+        assert_eq!(used(&quoted), 1018 + 6 + 999 * 2 + 4 + 5);
+        let refused = from_html(&"word ".repeat(1000).as_str().into(), &mut Fuel::new(9998));
         assert_eq!(refused, Err(Fault::Fuel));
     }
 
@@ -1371,6 +1494,10 @@ mod tests {
         let longest = MAX_STRING_UNITS / 2;
         assert_eq!(stars(longest).unwrap().to_utf16().len(), MAX_STRING_UNITS);
         assert_eq!(stars(longest + 1), Err(Fault::Range));
+        // The empty lines between blocks count too.
+        let rules = "x<hr>".repeat(100);
+        assert_eq!(converted(&rules, 798).unwrap().len(), 798);
+        assert_eq!(converted(&rules, 797), Err(Fault::Range));
     }
 
     /// Each piece of markup is repeated far beyond the nesting that is
@@ -1435,6 +1562,8 @@ mod tests {
             ("<div hidden>{}</div>after", "<b>"),
             ("<div hidden>{}</div>after", "<p><i>x"),
             ("<video>{}</video>after", "<source><div>"),
+            ("<div hidden>{}hidden</div>after", "<div>a</div>"),
+            ("<li hidden>{}hidden</li>after", "<ul><li>x</ul>"),
         ]
         .map(|(html, piece)| (html.replace("{}", &piece.repeat(600)), "after"))
         {
@@ -1449,9 +1578,10 @@ mod tests {
         assert_eq!(converted(&deep, usize::MAX).unwrap(), "one\n\ntwo");
     }
 
-    /// Random markup always gives a result, and the same one each time.
+    /// Random markup always gives a result, for work within a fixed multiple of
+    /// its length.
     #[test]
-    fn random_markup_gives_one_result() {
+    fn random_markup_gives_a_result_for_bounded_work() {
         let pieces = [
             "<b>",
             "</b>",
@@ -1508,8 +1638,9 @@ mod tests {
         };
         for _ in 0..3000 {
             let html: String = (0..next(60)).map(|_| pieces[next(pieces.len())]).collect();
-            let markdown = converted(&html, usize::MAX).unwrap();
-            assert_eq!(converted(&html, usize::MAX), Ok(markdown), "{html}");
+            let mut fuel = Fuel::new(20 * html.len() as u64 + 20);
+            let markdown = from_html(&html.as_str().into(), &mut fuel);
+            assert!(markdown.is_ok(), "{html}");
         }
     }
 }

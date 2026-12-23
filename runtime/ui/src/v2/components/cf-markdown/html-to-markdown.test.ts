@@ -19,10 +19,18 @@ function tokens(markdown: string): Token[] {
   return found;
 }
 
-/** The text with its references resolved, to compare an address. */
-function decoded(text: string): string {
+/** An address or a page with its references, escapes and case resolved. */
+function plain(text: string): string {
   return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">")
     .replace(/&(?:amp|#38);/g, "&").toLowerCase();
+}
+
+/** The addresses in the `href` and `src` attributes of a page. */
+function attributes(html: string): string[] {
+  return Array.from(
+    html.matchAll(/(?:href|src)=(?:'([^']*)'|"([^"]*)"|([^\s>]*))/gi),
+    (match) => plain(match[1] ?? match[2] ?? match[3]),
+  );
 }
 
 describe("the Markdown of htmlToMarkdown", () => {
@@ -36,10 +44,17 @@ describe("the Markdown of htmlToMarkdown", () => {
           expect(token.type).not.toBe("html");
           expect(token.type).not.toBe("def");
           if (token.type !== "link" && token.type !== "image") continue;
-          const address = token.href.replace(/^(http|mailto):(\/\/)?/, "");
-          expect(decoded(html)).toContain(
-            decoded(decodeURI(address).replaceAll("\\", "")),
+          const address = plain(
+            decodeURI(token.href).replaceAll("\\&", "&")
+              .replaceAll("%7C", "|").replaceAll("%5C", "\\"),
           );
+          if (attributes(html).includes(address)) continue;
+          // Any other link shows the address that it goes to.
+          expect(token.type).toBe("link");
+          const shown = plain(token.text).replace(/\\(?=[!-/:-@[-`{-~])/g, "");
+          expect(address.replace(/^(http|mailto):(\/\/)?/, ""))
+            .toBe(shown.replace(/^http:\/\//, ""));
+          expect(plain(html)).toContain(shown);
         }
       },
     );

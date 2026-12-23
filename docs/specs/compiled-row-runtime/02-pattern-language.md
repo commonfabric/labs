@@ -1689,13 +1689,19 @@ declarations. Compiling a pattern requires no TypeScript type check.
     Markdown would read as formatting is escaped.
   - It leaves out scripts, styles, comments, templates, `noscript`, form
     fields, drawings, media and embedded frames, elements with the `hidden`
-    attribute, and elements whose own `style` hides them. It reads no style
+    attribute, a `dialog` that is not `open`, and elements whose own `style`
+    hides them. It keeps the text of a button. It reads no style
     sheet, so content that a page hides in another way is kept. It does not
     find the main content of a page, and it is not a filter for text that
     tries to mislead a reader or a model.
   - A table becomes a Markdown table when its first cell is a `th`. The cells
     of another table are paragraphs, because mail and older pages use tables
-    for layout.
+    for layout. Markdown has only text in a table's cells, so lists,
+    paragraphs and rules in them become text.
+  - A space is added beside bold, italic, struck or code text where Markdown
+    would otherwise not see the end of it. Code text that a reader of Markdown
+    could take for a link becomes ordinary text. A link around several blocks
+    stays on the first one.
   - A link or image keeps its address if that is relative or has the scheme
     `http`, `https`, `mailto`, `tel` or `cid`. Otherwise only its text is
     kept. A relative address stays relative. An image one pixel wide or high

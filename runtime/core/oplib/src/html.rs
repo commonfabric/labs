@@ -2,9 +2,6 @@
 //! The caller says which elements stand in a drawing or a formula, because
 //! that depends on the elements around them.
 //!
-//! A tokenizer from a crate is three times as large in the browser build. The
-//! tests compare this one with such a crate.
-//!
 //! Comments, declarations and parse errors are skipped. Text inside `script`,
 //! `style` and similar elements comes out as one raw text. The content of
 //! `title` and `textarea` does too, so its character references stay as they
@@ -48,6 +45,7 @@ impl Tag<'_> {
     }
 }
 
+/// Reads the tokens of a text from its start to its end.
 pub struct Tokens<'a> {
     rest: &'a str,
     /// The start tag whose content is read as raw text.
@@ -58,6 +56,7 @@ pub struct Tokens<'a> {
 }
 
 impl<'a> Tokens<'a> {
+    /// Starts outside any element.
     pub fn new(html: &'a str) -> Self {
         Self {
             rest: html,
@@ -75,7 +74,8 @@ impl<'a> Tokens<'a> {
     /// Reads a tag after its `<` or `</`. A tag without an end is dropped with
     /// everything after it.
     fn tag(&mut self, from: &'a str) -> Option<Tag<'a>> {
-        let (name, after) = from.split_at(name_end(from));
+        let end = from.bytes().position(ends_name);
+        let (name, after) = from.split_at(end.unwrap_or(from.len()));
         let mut attributes = Attributes::new(after);
         attributes.by_ref().for_each(drop);
         let Attributes { left, closed } = attributes;
@@ -170,10 +170,8 @@ fn space(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 
-/// The end of a tag's name.
-fn name_end(from: &str) -> usize {
-    let end = |byte: u8| space(byte) || matches!(byte, b'/' | b'>');
-    from.bytes().position(end).unwrap_or(from.len())
+fn ends_name(byte: u8) -> bool {
+    space(byte) || matches!(byte, b'/' | b'>')
 }
 
 /// The length of a comment or a declaration after its `<`.
@@ -211,8 +209,10 @@ fn end_tags<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + '
 
 /// Whether a tag with this name starts here.
 fn names(from: &str, name: &str) -> bool {
-    let end = name_end(from);
-    end < from.len() && from[..end].eq_ignore_ascii_case(name)
+    let (from, name) = (from.as_bytes(), name.as_bytes());
+    from.get(..name.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(name))
+        && from.get(name.len()).is_some_and(|&byte| ends_name(byte))
 }
 
 /// The end tag of a `script`. Inside `<!--` and `-->`, a `<script>` and its
@@ -581,6 +581,8 @@ mod tests {
             ("<a b='", "&copy"),
             ("<script>", "<!--</script"),
             ("<script><!--", "<script></script>"),
+            ("<script><!--", "<"),
+            ("<script>", "<!--"),
             ("<xmp>", "</xmp"),
         ] {
             let html = format!("{before}{}", piece.repeat((1 << 20) / piece.len()));
