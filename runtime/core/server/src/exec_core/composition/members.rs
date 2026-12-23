@@ -567,6 +567,37 @@ impl Frame {
         }
     }
 
+    /// Returns why an export with too many values is unavailable. Its size
+    /// decided that, so the reason has the label of everything that was
+    /// counted: the rows, and also their `contents` if the count reached them.
+    fn over_limit(
+        &self,
+        output: &QueryOutput,
+        floor: Option<&TimedLabel>,
+        contents: bool,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Unreadable> {
+        let mut label = output.existence.clone();
+        if let Some(floor) = floor {
+            label = labels.join_ids(&label, floor)?;
+        }
+        let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
+        // Places that share a value share the labels inside it.
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(datum) = counted.pop() {
+            label = labels.join_ids(&label, &datum.label)?;
+            if contents && seen.insert(std::rc::Rc::as_ptr(&datum.value)) {
+                counted.extend(datum.children());
+            }
+        }
+        let reason = Reason::Error {
+            kind: "Limit".into(),
+            message: String::new(),
+        };
+        let reason = Unavailable { label, reason }.deliver(self.session.clearance(), labels);
+        Ok(Unreadable::Refused(reason.label))
+    }
+
     /// Resolve both representations of an array in the provider's dictionary,
     /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
@@ -611,24 +642,31 @@ impl Frame {
                 return Ok(Err(Unreadable::Refused(unavailable.label)));
             }
         };
-        checked(commonfabric_core_exec::eval::member::bare_fields(
+        let floor = match decl.plan.views[&view].label {
+            LabelExpr::Declared { policy } => Some(
+                self.world
+                    .policies
+                    .get(&policy)
+                    .ok_or("Missing export policy")?,
+            ),
+            _ => None,
+        };
+        match commonfabric_core_exec::eval::member::bare_fields(
             decl.plan.executable(),
             decl.plan.views[&view].query,
             &mut output,
             labels,
-        ))?;
+            &mut 16_777_216,
+        ) {
+            Err(commonfabric_core_exec::Refusal::Limit) => {
+                report_export(decl, view, true);
+                return Ok(Err(self.over_limit(&output, floor, true, labels)?));
+            }
+            value => checked(value)?,
+        }
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
-            let floor = match decl.plan.views[&view].label {
-                LabelExpr::Declared { policy } => Some(
-                    self.world
-                        .policies
-                        .get(&policy)
-                        .ok_or("Missing export policy")?,
-                ),
-                _ => None,
-            };
             let datum = match commonfabric_core_exec::eval::member::result(
                 shape,
                 &output,
@@ -636,31 +674,12 @@ impl Frame {
                 labels,
                 &mut 16_777_216,
             ) {
-                // The size of the list decided this, so the reason has the
-                // label of everything that was counted. Too many rows end the
-                // count before it reaches their contents.
+                // Too many rows end the count before it reaches their contents.
                 Err(commonfabric_core_exec::Refusal::Limit) => {
                     report_export(decl, view, true);
-                    let mut label = output.existence.clone();
-                    if let Some(floor) = floor {
-                        label = labels.join_ids(&label, floor)?;
-                    }
                     let contents =
                         output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
-                    let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
-                    while let Some(datum) = counted.pop() {
-                        label = labels.join_ids(&label, &datum.label)?;
-                        if contents {
-                            counted.extend(datum.children());
-                        }
-                    }
-                    let reason = Reason::Error {
-                        kind: "Limit".into(),
-                        message: String::new(),
-                    };
-                    let reason =
-                        Unavailable { label, reason }.deliver(self.session.clearance(), labels);
-                    return Ok(Err(Unreadable::Refused(reason.label)));
+                    return Ok(Err(self.over_limit(&output, floor, contents, labels)?));
                 }
                 value => checked(value)?,
             };
@@ -694,12 +713,7 @@ impl Frame {
                 datum.label = labels.join_ids(&datum.label, shape)?;
             }
         }
-        if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
-            let floor = self
-                .world
-                .policies
-                .get(&policy)
-                .ok_or("Missing export policy")?;
+        if let Some(floor) = floor {
             datum.label = labels.join_ids(&datum.label, floor)?;
         }
         // A direct singleton copy carries the original field's evidence. Comparing

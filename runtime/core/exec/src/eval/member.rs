@@ -195,6 +195,7 @@ fn translate(
                 match fields.get(&column.source) {
                     // A computed field can be present and `undefined`.
                     Some(v) if column.optional && *v.value == Value::Undefined => {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
                         result.insert(column.target, v.clone());
                     }
                     Some(v) => {
@@ -229,18 +230,20 @@ fn translate(
 
 /// Puts every optional record field of a provider's rows in the form an input
 /// holds: the bare value, or no value. A pattern computes such a field as
-/// `Some`, whose label moves to the value it holds.
+/// `Some`, whose label moves to the value it holds. Each value that it visits
+/// counts in `remaining`.
 pub fn bare_fields(
     plan: &ExecutablePlan,
     query: QueryId,
     output: &mut QueryOutput,
     labels: &mut LabelDictionary,
+    remaining: &mut u64,
 ) -> Result<(), Refusal> {
     let row_type = plan.queries[&query].output.row_type;
     if !has_optional_fields(&plan.types, row_type) {
         return Ok(());
     }
-    let mut bare = Bare::new(&plan.types, labels);
+    let mut bare = Bare::new(&plan.types, labels, remaining);
     for row in &mut output.rows {
         if let Some(record) = bare.datum(row_type, &row.record)? {
             row.record = record;
@@ -281,22 +284,25 @@ type Shared = (Rc<Value>, Option<Datum>);
 struct Bare<'a> {
     types: &'a [TypeDef],
     labels: &'a mut LabelDictionary,
+    remaining: &'a mut u64,
     /// The results for values that several places share. A few nested records
     /// can hold one value at exponentially many places.
     shared: BTreeMap<(TypeId, *const Value), Shared>,
 }
 
 impl<'a> Bare<'a> {
-    fn new(types: &'a [TypeDef], labels: &'a mut LabelDictionary) -> Self {
+    fn new(types: &'a [TypeDef], labels: &'a mut LabelDictionary, remaining: &'a mut u64) -> Self {
         Self {
             types,
             labels,
+            remaining,
             shared: BTreeMap::new(),
         }
     }
 
     /// Returns `None` for a value that has the form already.
     fn datum(&mut self, ty: TypeId, value: &Datum) -> Result<Option<Datum>, Refusal> {
+        *self.remaining = self.remaining.checked_sub(1).ok_or(Refusal::Limit)?;
         let key = (ty, Rc::as_ptr(&value.value));
         let changed = if let Some((_, changed)) = self.shared.get(&key) {
             changed.clone()
@@ -593,8 +599,8 @@ impl QuerySource {
                 let [parameter] = query.parameters.as_slice() else {
                     return Err(Refusal::InvalidInput);
                 };
-                let changed =
-                    Bare::new(&reader.plan.types, labels).datum(parameter.ty, &args[0])?;
+                let changed = Bare::new(&reader.plan.types, labels, remaining)
+                    .datum(parameter.ty, &args[0])?;
                 let argument = changed.as_ref().unwrap_or(&args[0]);
                 let argument = translate(argument, &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
@@ -637,7 +643,13 @@ impl QuerySource {
             *remaining = remaining
                 .checked_sub(counters.fuel_used)
                 .ok_or(Refusal::Limit)?;
-            bare_fields(plan.executable(), view.query, &mut output, dictionary)?;
+            bare_fields(
+                plan.executable(),
+                view.query,
+                &mut output,
+                dictionary,
+                remaining,
+            )?;
             let floor = match view.label {
                 LabelExpr::Declared { policy } => {
                     Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
@@ -806,7 +818,7 @@ mod tests {
             };
             // Only a computed value that is present changes.
             let given = source(given);
-            let changed = Bare::new(&types, &mut labels)
+            let changed = Bare::new(&types, &mut labels, &mut 20)
                 .datum(TypeId(2), &given)
                 .unwrap();
             assert_eq!(changed, input.map(|v| source(Some(v))));
@@ -844,8 +856,12 @@ mod tests {
             });
             value = new(Value::Record([(0, value.clone()), (1, value)].into()));
         }
-        let mut bare = Bare::new(&types, &mut labels);
-        let mut value = bare.datum(TypeId(41), &value).unwrap().unwrap();
+        // The outer record, two places in each of forty, and the number.
+        let mut change = |mut remaining| {
+            Bare::new(&types, &mut labels, &mut remaining).datum(TypeId(41), &value)
+        };
+        assert!(matches!(change(81), Err(Refusal::Limit)));
+        let mut value = change(82).unwrap().unwrap();
         for _ in 1..=40 {
             let Value::Record(fields) = &*value.value else {
                 panic!("not a record");
@@ -855,6 +871,27 @@ mod tests {
             value = next;
         }
         assert_eq!(value, new(Value::Record([(0, new(Value::Int(7)))].into())));
+    }
+
+    #[test]
+    fn an_absent_value_counts_whether_or_not_its_field_is_present() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 3,
+            target: 0,
+            optional: true,
+            value: Translation::Copy,
+        }]);
+        let present = (3, Datum::new(Value::Undefined, public.clone()));
+        for fields in [[].into(), [present].into()] {
+            let record = Datum::new(Value::Record(fields), public.clone());
+            assert!(matches!(
+                translate(&record, &shape, &mut labels, &mut 1),
+                Err(Refusal::Limit)
+            ));
+            assert!(translate(&record, &shape, &mut labels, &mut 2).is_ok());
+        }
     }
 
     #[test]
