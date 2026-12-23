@@ -7013,7 +7013,7 @@ interface State {
 const remember = handler<{ text: string }, State>(({ text }, s) => { s.seen = s.seen + text; });
 export const Work = pattern((s: PatternState<State>) => {
     const mine = once<PerUser<boolean>>(remember(s), s.version > 0 ? { text: "x" } : undefined, s.version);
-    return { remember: remember(s), [UI]: <p>{mine.pending ? "Waiting" : s.seen}</p> };
+    return { remember: remember(s), seen: s.seen, [UI]: <p>{mine.pending ? "Waiting" : s.seen}</p> };
 });
 "#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
