@@ -8,7 +8,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
-use harness_loop::{ModelResponse, NativeTool, Options, RequestedCall};
+use harness_loop::{Canceled, ModelResponse, NativeTool, Options, RequestedCall};
 use harness_records::{
     Boundary, CallId, Check, Class, Disposition, Ending, EnforcementMode, Event, EventBody,
     EventId, EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, ProfileOwed,
@@ -1092,6 +1092,31 @@ async fn agent_18_a_restart_at_the_deadline_or_without_resume_closes_a_sent_chan
             }
         }
     }
+}
+
+#[tokio::test]
+async fn run_27_interrupting_a_superseded_run_asks_no_provider_about_a_sent_call() {
+    let (mut world, session) = started(send(Some(60_000), true), None).await;
+    tokio::select! {
+        biased;
+        () = world.called(None) => {}
+        _ = world.harness.drive(&session) => panic!("the call never ends"),
+    }
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    let lease = Canceled::new();
+    lease.supersede();
+    world.harness.adopt(&session, lease);
+
+    let report = world.harness.interrupt(&session).await.unwrap();
+
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("the run must fail");
+    };
+    assert_eq!(failure.class, Class::superseded());
+    assert_eq!(world.kit.received.lock().unwrap().len(), 1);
+    assert!(world.kit.canceled.lock().unwrap().is_empty());
+    assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

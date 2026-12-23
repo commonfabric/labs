@@ -524,6 +524,95 @@ describe("sinks", () => {
     expect(path.getAttribute("d")).toBe("M0 1L2 3Z");
   });
 
+  it("names or hides an SVG for assistive technology", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("div", [
+        element("svg", [], [
+          ["role", { kind: "Constant", value: 0 }],
+          ["aria-label", { kind: "Constant", value: 1 }],
+        ]),
+        element("svg", [], [["aria-hidden", { kind: "Constant", value: 2 }]]),
+      ])),
+      new Map<number, unknown>([[0, "img"], [1, "Full moon"], [2, true]]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [named, hidden] = root.descendants("svg");
+    expect(named.getAttribute("role")).toBe("img");
+    expect(named.getAttribute("aria-label")).toBe("Full moon");
+    expect(hidden.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("writes changing ARIA values on native elements", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("p", [], [
+          ["aria-expanded", { kind: "Hole", hole: 0 }],
+          ["aria-level", { kind: "Constant", value: 0 }],
+        ]),
+        [{ kind: "Attribute" }],
+      ),
+      new Map([[0, 2]]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [paragraph] = root.descendants("p");
+    expect(paragraph.getAttribute("aria-level")).toBe("2");
+    for (
+      const [value, written] of [
+        [false, "false"],
+        [true, "true"],
+        [3, "3"],
+        ["mixed", "mixed"],
+        [undefined, null],
+      ] as const
+    ) {
+      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
+      expect(paragraph.getAttribute("aria-expanded")).toBe(written);
+    }
+  });
+
+  it("rejects ARIA attributes that change elements outside their own", () => {
+    for (
+      const name of [
+        "aria-activedescendant",
+        "aria-flowto",
+        "aria-modal",
+        "aria-owns",
+      ]
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("p", [], [[name, { kind: "Hole", hole: 0 }]]),
+          [{ kind: "Attribute" }],
+        ),
+      );
+      renderer.apply([mount(1, 1)]);
+      expect(renderer.apply([setHole(1, 0, "true")])).toEqual([{
+        kind: "sink-violation",
+        changeIndex: 0,
+        templateKey: key(1),
+        hole: 0,
+      }]);
+      expect(root.descendants("p")[0].getAttribute(name)).toBeNull();
+    }
+  });
+
+  it("rejects an interactive role on an SVG", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("svg", [], [["role", { kind: "Constant", value: 0 }]])),
+      new Map([[0, "button"]]),
+    );
+    expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");
+    expect(root.childNodes).toEqual([]);
+  });
+
   it("rejects nonstatic, executable and resource-bearing SVG nodes", () => {
     for (
       const child of [
