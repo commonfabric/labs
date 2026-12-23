@@ -15,7 +15,7 @@ under its influence stays legible.
 
 The registry this is designed against is `https://www.skills.sh/`. What that
 registry actually exposes was surveyed on 2026-08-28 and recorded in
-[`../history/packages/cf-harness/skills-sh-surface-2026-08-28.md`](../packages/cf-harness/skills-sh-surface-2026-08-28.md).
+[`../packages/cf-harness/skills-sh-surface-2026-08-28.md`](../packages/cf-harness/skills-sh-surface-2026-08-28.md).
 The survey changed this design rather than confirming it; the changes are
 called out where they bite.
 

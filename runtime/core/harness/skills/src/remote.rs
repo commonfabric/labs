@@ -3,10 +3,12 @@
 //! was written by a stranger, so each is bounded and cleaned here.
 
 use crate::registry::{manifest, valid_name};
+use crate::store::digests;
 use harness_records::{Class, Digest};
 use harness_web::{Reach, ReadError};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha1::{Digest as _, Sha1};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -191,6 +193,14 @@ struct Entry {
     kind: String,
     sha: String,
     size: Option<u64>,
+}
+
+/// Git's name for a file's content. A tree lists each file by it.
+pub(crate) fn blob_id(bytes: &[u8]) -> String {
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", bytes.len()));
+    hash.update(bytes);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `path` below `directory`, where the empty directory is the root.
@@ -409,29 +419,31 @@ impl Remote {
         Ok((json!({"skills":skills,"rejected":rejected}), url))
     }
 
-    /// Reads several files of the repository, a few at a time.
+    /// Reads several files of the repository, a few at a time. Each entry's
+    /// path is below `base`.
     async fn fetch_all(
         &self,
         base: &str,
-        paths: Vec<(String, u64)>,
+        entries: Vec<Entry>,
     ) -> Result<BTreeMap<String, Vec<u8>>, Refusal> {
         let mut files = BTreeMap::new();
-        let mut waiting = paths.into_iter();
+        let mut waiting = entries.into_iter();
         let mut active = JoinSet::new();
         loop {
             while active.len() < AT_ONCE
-                && let Some((path, size)) = waiting.next()
+                && let Some(entry) = waiting.next()
             {
-                let url = joined(base, &path);
+                let url = joined(base, &entry.path);
                 let reach = self.reach;
                 active.spawn(async move {
-                    let bytes = fetch(url.clone(), "*/*", size as usize, reach).await?;
-                    // The commit's tree gives the size, so an error page
-                    // sent with a success status is not taken for the file.
-                    if bytes.len() as u64 != size {
+                    let size = entry.size.unwrap_or(0) as usize;
+                    let bytes = fetch(url.clone(), "*/*", size, reach).await?;
+                    // The commit's tree names the content, so nothing else
+                    // that the file service sends is taken for the file.
+                    if blob_id(&bytes) != entry.sha {
                         return Err(unreadable(&url));
                     }
-                    Ok((path, bytes))
+                    Ok((entry.path, bytes))
                 });
             }
             let Some(done) = active.join_next().await else {
@@ -461,7 +473,7 @@ impl Remote {
                     None if e.path == "SKILL.md" => "",
                     _ => return None,
                 };
-                location(directory).then(|| (directory.to_owned(), e.size.unwrap_or(u64::MAX)))
+                location(directory).then(|| (directory.to_owned(), e.clone()))
             })
             .collect();
         let named = |directory: &str| {
@@ -522,9 +534,9 @@ impl Remote {
         &self,
         id: &Id,
         base: &str,
-        mut manifests: Vec<(String, u64)>,
+        mut manifests: Vec<(String, Entry)>,
     ) -> Result<Vec<String>, Refusal> {
-        manifests.retain(|(_, size)| *size <= FILE_BYTES);
+        manifests.retain(|(_, e)| e.size.is_some_and(|size| size <= FILE_BYTES));
         if manifests.len() > MANIFESTS {
             return Err(Refusal::new(
                 "not-found",
@@ -533,12 +545,9 @@ impl Remote {
                 ),
             ));
         }
-        let paths = manifests
-            .into_iter()
-            .map(|(directory, size)| (joined(&directory, "SKILL.md"), size))
-            .collect();
+        let entries = manifests.into_iter().map(|(_, entry)| entry).collect();
         Ok(self
-            .fetch_all(base, paths)
+            .fetch_all(base, entries)
             .await?
             .into_iter()
             .filter(|(_, bytes)| manifest(bytes).is_some_and(|m| m.name == id.skill))
@@ -588,11 +597,7 @@ impl Remote {
             .map_err(|r| if r.url.is_none() { r.at(&url) } else { r })?;
         let entries = payload(&tree.tree, &directory).map_err(|r| r.at(&url))?;
         let source = joined(&base, &directory);
-        let paths = entries
-            .into_iter()
-            .map(|e| (e.path, e.size.unwrap_or(0)))
-            .collect();
-        let files = self.fetch_all(&source, paths).await?;
+        let files = self.fetch_all(&source, entries).await?;
         let m = manifest(&files["SKILL.md"])
             .filter(|m| valid_name(&m.name))
             .ok_or_else(|| {
@@ -625,9 +630,6 @@ fn text(bytes: &[u8]) -> bool {
 
 impl Fetched {
     pub fn digests(&self) -> BTreeMap<String, Digest> {
-        self.files
-            .iter()
-            .map(|(path, bytes)| (path.clone(), Digest::of(bytes)))
-            .collect()
+        digests(&self.files)
     }
 }

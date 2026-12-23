@@ -96,6 +96,14 @@ fn names(path: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Each file's digest. A skill's own digest is that of this map.
+pub(crate) fn digests(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Digest> {
+    files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Digest::of(bytes)))
+        .collect()
+}
+
 /// Writes `bytes` under a name no reader can see half written, also after a
 /// power loss. Content is not synced, since its digests show a loss.
 fn publish(stage: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -162,7 +170,7 @@ impl Store {
         let record: Record =
             serde_json::from_slice(&read(sessions, &format!("{session}/{name}"))?)?;
         let digest = Digest::of(&serde_json::to_vec(&record.files)?);
-        if digest != record.digest {
+        if digest != record.digest || !record.files.contains_key("SKILL.md") {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(record)
@@ -223,7 +231,10 @@ impl Store {
         record: &Record,
         files: &BTreeMap<String, Vec<u8>>,
     ) -> io::Result<()> {
-        if !component(session.as_str()) {
+        if !component(session.as_str())
+            || digests(files) != record.files
+            || Digest::of(&serde_json::to_vec(&record.files)?) != record.digest
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let _lock = self.lock()?;

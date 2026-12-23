@@ -279,14 +279,15 @@ impl Acquisition {
             .acquire(&id, input["directory"].as_str())
             .await?;
         let files = fetched.digests();
-        let digest = Digest::of(&serde_json::to_vec(&files).unwrap());
+        let listed = serde_json::to_vec(&files).unwrap();
+        let digest = Digest::of(&listed);
         let record = Record {
             id: id.to_string(),
             name: fetched.name,
             description: fetched.description,
             commit: fetched.commit,
             directory: fetched.directory,
-            origin: origin(&fetched.source, digest.as_str().as_bytes()),
+            origin: origin(&fetched.source, &listed),
             source: fetched.source,
             acquired_ms: now().as_millis() as u64,
             digest,

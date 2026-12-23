@@ -582,11 +582,13 @@ sandbox names an interpreter, since files are kept without their executable bit:
 
 A session keeps up to 32 acquisitions, for later turns and after a restart. A
 child whose profile has the second entry with the same store reads them too.
-They are removed with the session (see
-[retention](#export-audit-and-retention)), by a harness that runs with the same
-`work_root`. A work root that is no longer used keeps its acquisitions in the
-store. A file that changed on disk is refused with the class `changed`, and
-acquiring the skill again replaces it.
+Closing a session does not remove them. Without `retention` in
+`configuration.json` they stay. With it, a harness that runs with the same
+`work_root` removes a session's records with the session (see
+[retention](#export-audit-and-retention)), and the content of a skill once no
+session's record names it. A work root that is no longer used keeps its
+acquisitions in the store. A file that changed on disk is refused with the class
+`changed`, and acquiring the skill again replaces it.
 
 An entry with the destination `tool-endpoint` takes a registry on this machine
 instead, at `http://127.0.0.1:PORT`.

@@ -324,7 +324,8 @@ tools. It is a mediator for what a process in the container read.
   hold what the model read, so a search is under AGENT-56.
 - **TOOL-48.** `acquire_skill` is a change, under AGENT-29 to AGENT-31 and
   AGENT-56. It resolves the default branch of the skill's repository to a
-  commit once, and every later request names that commit. It admits the
+  commit once, and every later request names that commit. It checks each
+  file against the content that the commit's tree names. It admits the
   regular files below the skill's directory, within bounds on their number,
   size, depth and names. A link, a submodule, a hidden file, a path that a
   file system could read as another, or a listing the host cut short refuses

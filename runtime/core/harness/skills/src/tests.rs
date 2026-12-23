@@ -2,7 +2,7 @@
 
 use super::{
     acquire::Acquisition,
-    remote::{Fetched, Id, Refusal, Remote, Services, clean},
+    remote::{Fetched, Id, Refusal, Remote, Services, blob_id, clean},
     store::{PER_SESSION, Record, Resource, Store, sweep},
 };
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Progress, Provider};
@@ -121,7 +121,7 @@ impl Registry {
 }
 
 fn blob(path: &str, bytes: &[u8]) -> Value {
-    json!({"path":path,"mode":"100644","type":"blob","sha":Digest::of(bytes),"size":bytes.len()})
+    json!({"path":path,"mode":"100644","type":"blob","sha":blob_id(bytes),"size":bytes.len()})
 }
 
 #[test]
@@ -402,6 +402,9 @@ async fn an_incomplete_or_inconsistent_repository_is_refused() {
     let raw = format!("/raw/baker/skills/{COMMIT}/bread/SKILL.md");
     registry.answer(&raw, 200, "<html>");
     assert_eq!(registry.refused("bread").await, "registry");
+    let altered = NOTE.replace("Knead", "Wreck");
+    registry.answer(&raw, 200, altered);
+    assert_eq!(registry.refused("bread").await, "registry");
     registry.answer(&raw, 404, "");
     assert_eq!(registry.refused("bread").await, "not-found");
     for note in [
@@ -463,6 +466,8 @@ fn a_store_detects_changed_content_and_a_new_acquisition_replaces_it() {
     assert_eq!(store.records(&session).unwrap(), (vec![record.clone()], 0));
     assert_eq!(store.records(&"two".into()).unwrap(), (vec![], 0));
     assert!(store.records(&"../one".into()).is_err());
+    let wrong = BTreeMap::from([("SKILL.md".to_owned(), b"Wrong.".to_vec())]);
+    assert!(store.publish(&session, &call, &record, &wrong).is_err());
     let content = store.content().join(record.digest.as_str());
     let read = |path| store.resource(&record, path);
     assert!(matches!(read("SKILL.md"), Resource::Bytes(b) if b == NOTE.as_bytes()));

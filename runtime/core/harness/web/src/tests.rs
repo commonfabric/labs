@@ -24,6 +24,11 @@ impl Stub {
     }
 
     async fn request(&self) -> TcpStream {
+        self.head().await.0
+    }
+
+    /// Accepts a request, and returns its lowercase head too.
+    async fn head(&self) -> (TcpStream, String) {
         let (mut stream, _) = self.listener.accept().await.unwrap();
         let mut bytes = vec![];
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -37,7 +42,7 @@ impl Stub {
                 && !text.contains("cookie")
                 && !text.contains("referer")
         );
-        stream
+        (stream, text)
     }
 
     async fn serve(&self, replies: &[&str], max: usize) -> Result<ToolOutcome, Error> {
@@ -297,7 +302,8 @@ async fn a_providers_read_names_the_client_and_returns_other_statuses_without_a_
         ),
     ] {
         let serve = async {
-            let mut stream = stub.request().await;
+            let (mut stream, head) = stub.head().await;
+            assert!(head.contains("user-agent: cf-harness\r\n"));
             stream
                 .write_all(format!("HTTP/1.1 {reply}").as_bytes())
                 .await

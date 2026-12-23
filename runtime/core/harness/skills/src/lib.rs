@@ -453,15 +453,21 @@ impl Provider for Skills {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| fault("The skills provider is closed."))?;
+            let conversation = &call.context.conversation;
+            let reads = call.tool.as_str() == "read_skill_resource";
             let mut outcome = self.perform(&registry, call).await;
-            // A join keeps only the integrity both sides have, so acquired
-            // text takes none from this entry's label.
+            // Acquired text takes no integrity from this entry's label. One
+            // file keeps the fact of its own ingest, and a listing mixes
+            // material that shares no such fact.
             let ingested = outcome.label.take();
-            let label = join_labels(&self.label.0, &call.context.conversation.0);
-            outcome.label = Some(Label(match ingested {
-                Some(ingested) => join_labels(&label, &ingested.0),
-                None => label,
-            }));
+            let mut label = join_labels(&self.label.0, &conversation.0);
+            if let Some(ingested) = ingested {
+                label = join_labels(&label, &ingested.0);
+                if reads {
+                    label.integrity = ingested.0.integrity;
+                }
+            }
+            outcome.label = Some(Label(label));
             Ok(outcome)
         })
     }

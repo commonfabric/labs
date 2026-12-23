@@ -1229,6 +1229,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha1",
  "tempfile",
  "time",
  "tokio",

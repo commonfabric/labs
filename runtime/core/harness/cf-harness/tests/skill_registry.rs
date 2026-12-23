@@ -47,7 +47,7 @@ impl Registry {
                 let request = String::from_utf8(request).unwrap();
                 let target = request.split(' ').nth(1).unwrap_or_default().to_owned();
                 let path = target.split('?').next().unwrap();
-                let blob = |path: &str, text: &str| json!({"path":path,"mode":"100755","type":"blob","sha":"x","size":text.len()});
+                let blob = |path: &str, sha: &str, text: &str| json!({"path":path,"mode":"100755","type":"blob","sha":sha,"size":text.len()});
                 let raw = format!("/raw/baker/skills/{COMMIT}/skills/bread");
                 let body = if path == "/search" {
                     json!({"skills":[{"id":ID,"source":"baker/skills","name":"bread",
@@ -57,8 +57,8 @@ impl Registry {
                     COMMIT.into()
                 } else if path == format!("/api/repos/baker/skills/git/trees/{COMMIT}") {
                     json!({"truncated":false,"tree":[
-                        blob("skills/bread/SKILL.md", NOTE),
-                        blob("skills/bread/scripts/bake.sh", SCRIPT),
+                        blob("skills/bread/SKILL.md", "36033a4a8581829880494610b26b6131e8305d17", NOTE),
+                        blob("skills/bread/scripts/bake.sh", "1fdf17af29ac70ae3ddf7eafb0143ac7b0910bb0", SCRIPT),
                         {"path":"skills/linked/SKILL.md","mode":"100644","type":"blob","sha":"x","size":1},
                         {"path":"skills/linked/keys","mode":"120000","type":"blob","sha":"x","size":1}
                     ]})
@@ -302,9 +302,12 @@ esac
         .filter(|event| event["kind"] == "tool-call-outcome")
         .map(|event| event["body"]["raw"]["label"].clone())
         .collect();
-    assert_ne!(labels[3], json!(Label::default()), "{labels:?}");
-    assert_eq!(labels[2]["integrity"], labels[3]["integrity"]);
-    assert_ne!(labels[1]["integrity"], labels[3]["integrity"]);
+    let ingested = &labels[3]["integrity"][0]["external_ingest"];
+    let url = ingested["url"].as_str().unwrap();
+    assert!(url.ends_with("/skills/bread/SKILL.md"), "{labels:?}");
+    let digest_of_text = format!("sha256:{}", Digest::of(NOTE.as_bytes()).as_str());
+    assert_eq!(ingested["value_digest"], digest_of_text);
+    assert_eq!(labels[2]["integrity"], json!([]));
 
     // A later process restores the session with what it acquired.
     let asked = registry.asked();
