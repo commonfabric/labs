@@ -933,9 +933,9 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(
                 file,
                 body.params.span,
-                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
-                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
-                 `PerSpace` field, and change `PerSession` state in another handler.",
+                "This handler calls htmlToMarkdown or parseMail, so only the server runs it, and \
+                 the server does not keep changes to `PerSession` state. Store the result in a \
+                 `PerUser` or `PerSpace` field, and change `PerSession` state in another handler.",
             ));
         }
         self.plan.handlers.insert(id, handler);

@@ -180,8 +180,8 @@ impl<'a> Checker<'a, '_> {
             if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
                 return Err(c.error(
                     expr.span(),
-                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
-                     the server. Send the HTML, and convert it in the handler.",
+                    "The browser computes what this event sends, and htmlToMarkdown and parseMail \
+                     run only on the server. Send the source, and convert it in the handler.",
                 ));
             }
             if !matches!(

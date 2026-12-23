@@ -639,9 +639,9 @@ impl<'a> Checker<'a, '_> {
                 ),
                 _ => self.error(
                     site,
-                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
-                     which runs only on the server. Move the call to a handler, and store the \
-                     result.",
+                    "A view or derived value cannot call a function that uses htmlToMarkdown or \
+                     parseMail, which run only on the server. Move the call to a handler, and \
+                     store the result.",
                 ),
             };
         }
@@ -894,6 +894,11 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::String)?;
                 self.change(Effect::SERVER, s);
                 T::String
+            }
+            ("parseMail", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                self.change(Effect::SERVER, s);
+                self.named(Origin::Author("Mail".into()), &[], s)?
             }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;

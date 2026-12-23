@@ -5,12 +5,14 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["text", "search", "unicode-normalization", "html"]
+default = ["text", "search", "unicode-normalization", "html", "mail"]
 # Shared tooling builds select the full operation surface through server.
 browser = []
-server = ["search", "dep:serde_json", "unicode-normalization", "html"]
-# The converter from HTML. The browser build leaves it out.
+server = ["search", "dep:serde_json", "unicode-normalization", "html", "mail"]
+# The converter from HTML, and the mail reader with its character sets. The
+# browser build leaves them out.
 html = ["dep:html5gum"]
+mail = ["dep:mailparse", "dep:encoding_rs", "dep:quoted_printable"]
 search = []
 text = []
 
@@ -22,6 +24,9 @@ html5gum = { version = "=0.9.2", default-features = false, optional = true }
 libm = { version = "=0.2.15", default-features = false, features = ["force-soft-floats"] }
 sha2 = { version = "0.10", default-features = false }
 unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }
+mailparse = { version = "=0.19.0", optional = true }
+encoding_rs = { version = "=0.8.44", default-features = false, features = ["alloc"], optional = true }
+quoted_printable = { version = "=0.5.2", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 serde_json = "1"

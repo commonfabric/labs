@@ -21,6 +21,21 @@ mod bytes;
 pub mod collections;
 #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 mod compact;
+#[cfg(feature = "mail")]
+mod mail;
+#[cfg(not(feature = "mail"))]
+mod mail {
+    use crate::{
+        Fuel,
+        collections::{Data, Error},
+    };
+
+    /// The browser build has no mail reader. The compiler allows the operation
+    /// only in a handler, and the browser does not predict that handler.
+    pub(crate) fn parse(_: Vec<Data>, _: &mut Fuel) -> Result<Data, Error> {
+        Err(Error::UnknownOperation)
+    }
+}
 #[cfg(feature = "html")]
 mod html;
 #[cfg(feature = "html")]

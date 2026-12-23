@@ -658,6 +658,13 @@ impl<'a> Lower<'a, '_> {
         if name == "decode" {
             return self.decode(f, c, args[0]);
         }
+        if name == "parseMail" {
+            let raw = self.expr(f, args[0])?;
+            let mail = self.graph.checked(&f.file, c.span)?.clone();
+            let mail = self.scalar(&mail)?;
+            let mail = self.plan.types[mail.0 as usize].clone();
+            return Ok(self.library(f, Op::ParseMail, mail, vec![raw]));
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {

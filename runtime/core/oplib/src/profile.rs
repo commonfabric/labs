@@ -3,7 +3,7 @@
 use crate::{
     Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
-    markdown,
+    mail, markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     value::ScalarValue,
@@ -135,6 +135,24 @@ const HOMOGENEOUS_RECORD: Shape = RecordOf(&ITEM);
 const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
+const ADDRESSES: Shape = Array(&Record(&[String, OPTIONAL_STRING]));
+const MAIL: Shape = Record(&[
+    Array(&Record(&[Bytes, OPTIONAL_STRING, OPTIONAL_STRING, String])),
+    ADDRESSES,
+    ADDRESSES,
+    Optional(&Number),
+    ADDRESSES,
+    Array(&Record(&[String, String])),
+    OPTIONAL_STRING,
+    STRINGS,
+    OPTIONAL_STRING,
+    STRINGS,
+    STRINGS,
+    ADDRESSES,
+    OPTIONAL_STRING,
+    OPTIONAL_STRING,
+    ADDRESSES,
+]);
 #[cfg(feature = "text")]
 const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, String, RegExpGroups]);
 
@@ -173,7 +191,7 @@ impl BootstrapLibraryOp {
     /// Reports whether the browser build leaves the operation out. Then only a
     /// handler can use it, and the browser does not predict that handler.
     pub fn server_only(id: u32) -> bool {
-        id == Self::HtmlToMarkdown as u32
+        [Self::HtmlToMarkdown as u32, Self::ParseMail as u32].contains(&id)
     }
 }
 
@@ -373,6 +391,7 @@ profile! {
     114 => HtmlToMarkdown [String] [] None, String, None,
         Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
     115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
+    116 => ParseMail [Bytes] [] None, MAIL, None, Execute::Direct(mail::parse);
 }
 
 /// Looks up an operation by its portable profile ID.

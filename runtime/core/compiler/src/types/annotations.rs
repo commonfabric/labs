@@ -1157,6 +1157,38 @@ impl<'a> Checker<'a, '_> {
                     ("result", T::Vector(t.clone().into()).optional()),
                     ("error", T::String.optional()),
                 ]),
+                ("Mail", []) => {
+                    let mut named = |name: &str| self.named(Origin::Author(name.into()), &[], s);
+                    let addresses = named("MailAddress")?.array();
+                    let attachments = named("MailAttachment")?.array();
+                    let header = T::record([("name", T::String), ("value", T::String)]);
+                    T::record([
+                        ("headers", header.array()),
+                        ("from", addresses.clone()),
+                        ("replyTo", addresses.clone()),
+                        ("to", addresses.clone()),
+                        ("cc", addresses.clone()),
+                        ("bcc", addresses),
+                        ("subject", T::String.optional()),
+                        ("date", T::Number.optional()),
+                        ("messageId", T::String.optional()),
+                        ("inReplyTo", T::String.array()),
+                        ("references", T::String.array()),
+                        ("text", T::String.optional()),
+                        ("html", T::String.optional()),
+                        ("attachments", attachments),
+                        ("problems", T::String.array()),
+                    ])
+                }
+                ("MailAddress", []) => {
+                    T::record([("name", T::String.optional()), ("address", T::String)])
+                }
+                ("MailAttachment", []) => T::record([
+                    ("filename", T::String.optional()),
+                    ("mimeType", T::String),
+                    ("contentId", T::String.optional()),
+                    ("content", T::Bytes),
+                ]),
                 ("SearchSpan", []) => T::record([
                     ("field", T::Number),
                     ("start", T::Number),

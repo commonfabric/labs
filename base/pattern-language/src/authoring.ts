@@ -280,6 +280,49 @@ export declare function onInsert(
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
 
+/** One address in a header of a mail message. */
+export interface MailAddress {
+  name?: string;
+  address: string;
+}
+
+/** A part of a mail message that is not its text. */
+export interface MailAttachment {
+  filename?: string;
+  mimeType: string;
+  /** The name by which the HTML of the message refers to the part. */
+  contentId?: string;
+  content: Uint8Array;
+}
+
+/** What `parseMail` reads from a message. Texts are decoded. */
+export interface Mail {
+  /** Every header in the order of the message. */
+  headers: { name: string; value: string }[];
+  from: MailAddress[];
+  replyTo: MailAddress[];
+  to: MailAddress[];
+  cc: MailAddress[];
+  bcc: MailAddress[];
+  subject?: string;
+  /** The time in the `Date` header, in milliseconds since 1970. */
+  date?: number;
+  messageId?: string;
+  inReplyTo: string[];
+  references: string[];
+  text?: string;
+  html?: string;
+  attachments: MailAttachment[];
+  /** What could not be read, in plain sentences. */
+  problems: string[];
+}
+
+/**
+ * Reads a mail message as RFC 5322 and MIME define it. A malformed message
+ * gives the parts that could be read. Only a handler can call it.
+ */
+export declare function parseMail(raw: Uint8Array): Mail;
+
 /** Reads the one subject attested by the projected label. */
 export declare function principalOf(
   value: unknown,
