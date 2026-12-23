@@ -16,6 +16,8 @@ use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
 
+pub(crate) mod standing;
+
 /// RULING-PENDING(IDENT-18) The home-space owner supplies a monotone view
 /// and appends records outside reversible row history. An unavailable view
 /// returns None. Implementations must not call back into the session registry.
