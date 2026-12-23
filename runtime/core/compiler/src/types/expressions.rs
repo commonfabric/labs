@@ -232,30 +232,51 @@ impl<'a> Checker<'a, '_> {
         error
     }
 
-    /// Forgets what is known about a value and about the records around it.
-    fn forget_value(&mut self, (root, path): &Path) {
-        self.flow
-            .facts
-            .retain(|(other, fields), _| other != root || !path.starts_with(fields));
+    /// The type of `e` after a test that finds a value which the known type
+    /// `ty` can exclude. Then the code after the test never runs, or it runs in
+    /// a later round of a loop, which starts from the declared type. So this
+    /// forgets what is known about the value, and then about the records around
+    /// it, until the type has such a value.
+    fn found(
+        &mut self,
+        e: &'a Expression<'a>,
+        (root, fields): &Path,
+        mut ty: Ty,
+        excluded: impl Fn(&mut Self, &Ty) -> Result<bool>,
+    ) -> Result<Ty> {
+        for length in (0..=fields.len()).rev() {
+            if !excluded(self, &ty)? {
+                break;
+            }
+            self.flow.facts.unreachable = true;
+            let path = (root.clone(), fields[..length].to_vec());
+            let Some(known) = self.flow.facts.remove(&path) else {
+                continue;
+            };
+            ty = match self.expr(e, None) {
+                Ok(ty) => ty,
+                // Only what is known about the record shows that it has the field.
+                Err(_) => {
+                    self.flow.facts.insert(path, known);
+                    self.expr(e, None)?
+                }
+            };
+        }
+        Ok(ty)
     }
 
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
         let Some(path) = self.path(e) else {
             return Ok(());
         };
-        let mut ty = self.expr(e, None)?;
-        // The test finds a value that the known type excludes. That happens in
-        // a later round of a loop, which starts from the declared type.
-        let excluded = if equal {
-            !self.equality_overlap(&ty, v)?
-        } else {
-            ty == *v && matches!(v, T::Undefined | T::Null | T::Literal(_))
-        };
-        if excluded {
-            self.flow.facts.unreachable = true;
-            self.forget_value(&path);
-            ty = self.expr(e, None)?;
-        }
+        let ty = self.expr(e, None)?;
+        let ty = self.found(e, &path, ty, |checker, ty| {
+            Ok(if equal {
+                !checker.equality_overlap(ty, v)?
+            } else {
+                ty == v && matches!(v, T::Undefined | T::Null | T::Literal(_))
+            })
+        })?;
         let narrowed = match (&ty, v) {
             (T::Optional(t), T::Undefined) | (T::Nullable(t), T::Null) => {
                 if equal {
@@ -382,12 +403,9 @@ impl<'a> Checker<'a, '_> {
             }
             _ => {
                 if yes && let Some(p) = self.path(e) {
-                    let mut ty = self.expr(e, None)?;
-                    if matches!(ty, T::Undefined | T::Null) {
-                        self.flow.facts.unreachable = true;
-                        self.forget_value(&p);
-                        ty = self.expr(e, None)?;
-                    }
+                    let ty = self.expr(e, None)?;
+                    let ty =
+                        self.found(e, &p, ty, |_, ty| Ok(matches!(ty, T::Undefined | T::Null)))?;
                     self.flow.facts.insert(p, ty.present());
                 }
             }
