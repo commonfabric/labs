@@ -338,27 +338,50 @@ over authenticated peer connections as follows:
      refused as `budget`.
   3. The calling space records the outcome in the batch that removes the
      call, and answers the sessions that wait for it.
+
+  One person's calls from one space to another run in the order they were
+  made. They do not wait for the calls of another person or to another space.
 - **XSPACE-67.** A call carries what the person did and nothing that is
   stored beside the view. Its argument can hold constants, text the person
   typed, their identity, the event's time, and values that the called
   instance itself exports to the view through an optional reference. A call is
   refused as `policy` if its argument, or a condition in its handler, can
-  depend on other data of the calling space. Whether a second reference is
-  set, and which instance it names, is such data. The runtime decides this
-  from the plan, so the refusal does not depend on the data. A button's own
-  visibility is not such a condition. Confidentiality does not cross with a
-  call, because the checks above have admitted it. Integrity crosses with
-  each field (XSPACE-42), with two exceptions: a certificate that the
-  caller's plan issued, and the evidence that the person wrote the value,
-  because the view can have chosen it.
+  depend on other data of the calling space. The runtime decides this from
+  the plan and from which inputs the instance was created with, so the
+  refusal does not depend on the data.
+  1. Whether a second reference is set, and which instance it names, is other
+     data of the calling space.
+  2. The person's act is a click, or an input, change, key or submit event of
+     a form or of a control that they type into or choose with: `input`,
+     `textarea`, `select`, `cf-input`, `cf-textarea`, `cf-checkbox`,
+     `cf-select`, `cf-submit-input` and `cf-message-input`. A handler that a
+     view binds to any other event cannot make these calls. A component can
+     raise such an event when the page opens or its content changes, and the
+     code of a guest can raise its events at any time. The text of a URL
+     parameter is not text the person typed, because a link can set it.
+  3. A handler can use session state if every handler that writes session
+     state stores only what a call can carry, and the instance was not created
+     with a value for it.
+  4. A control's own visibility is not a condition of its handler. A press
+     therefore tells the called space which of the offered constants the
+     person chose, and a view that offers different ones by a stored condition
+     can disclose a few bits of it with each press.
+
+  Confidentiality does not cross with a call, because the checks above have
+  admitted it. Integrity crosses with each field (XSPACE-42), with two
+  exceptions: a certificate that the caller's plan issued, and the evidence
+  that the person wrote the value, because the view can have chosen it.
 - **XSPACE-68.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
   caller learns whether the call committed, or the class of the refusal. The
   called space's refusal text stays there. The called space keeps its retry
-  record for the retry window (STORE-17) and refuses a call that arrives later
-  as `expired`. The class then says that the outcome is not known, because an
-  earlier delivery can have run.
+  record for the retry window (STORE-17). It looks for that record before it
+  looks for the verb, so a call that committed is reported as committed after
+  its instance was upgraded or removed. A call that arrives after the window, or
+  after the called space was deleted, is refused as `expired`. The class then
+  says that the outcome is not known, because an earlier delivery can have
+  run.
 - **XSPACE-69.** These calls are refused with a class the person is shown: a
   call from a rule, a response, a branch, a delegated session, or a replayed
   event; an argument that holds a reference, a file, or reviewed text; a verb
@@ -367,7 +390,7 @@ over authenticated peer connections as follows:
   or of an instance that an agent works on; and a space that this server does
   not hold. A call waits without an outcome while the called space cannot run
   it, or if that space leaves this server after the call is recorded. A person
-  can have 32 calls without an outcome in one space.
+  can have 32 calls without an outcome from one space to another.
 
 ### Two commits
 

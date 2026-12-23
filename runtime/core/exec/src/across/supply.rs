@@ -23,7 +23,12 @@ pub enum Carried {
 }
 
 /// Returns what an event that `handler` sends to another instance can carry.
-pub fn carried(plan: &ExecutablePlan, handler: HandlerId) -> Carried {
+/// `bound` names the inputs whose values the instance was created with.
+pub fn carried(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    bound: impl IntoIterator<Item = InputId>,
+) -> Carried {
     let conditions = conditions(plan);
     let analysis = |session| Analysis {
         plan,
@@ -39,11 +44,17 @@ pub fn carried(plan: &ExecutablePlan, handler: HandlerId) -> Carried {
     if called.len() > 1 {
         return Carried::Saved;
     }
-    // A session field holds only supplied values if every handler that writes
-    // one stores only supplied values, assuming the same of what it reads.
-    let session = analysis(true)
-        .supplies_session()
-        .is_some_and(|references| references.is_subset(&called));
+    // A session field holds only supplied values if the instance was created
+    // without one, and every handler that writes one stores only supplied
+    // values, assuming the same of what it reads.
+    let given = bound.into_iter().any(|input| {
+        let input = plan.inputs.get(&input);
+        input.is_none_or(|input| input.scope == Some(Scope::PerSession))
+    });
+    let session = !given
+        && analysis(true)
+            .supplies_session()
+            .is_some_and(|references| references.is_subset(&called));
     analysis(session).handler(handler)
 }
 
@@ -238,6 +249,29 @@ fn conditions(plan: &ExecutablePlan) -> Conditions {
     found
 }
 
+/// Whether an event of a control can only be the act of the person who uses
+/// it. A component can send others when the page opens or its content changes,
+/// and a guest's code sends them when it likes.
+fn acts(node: &TemplateNode, event: &Text) -> bool {
+    let (TemplateNode::Element { tag, .. } | TemplateNode::Component { component: tag, .. }) = node
+    else {
+        return false;
+    };
+    matches!(
+        (tag.index_key(), event.index_key()),
+        (_, b"click")
+            | (b"input" | b"textarea" | b"select", b"input" | b"change")
+            | (b"form" | b"cf-submit-input", b"submit")
+            | (
+                b"cf-input" | b"cf-textarea",
+                b"cf-input" | b"cf-change" | b"cf-keydown" | b"cf-submit"
+            )
+            | (b"cf-checkbox", b"cf-change")
+            | (b"cf-select", b"cf-change" | b"change")
+            | (b"cf-message-input", b"cf-send")
+    )
+}
+
 impl Analysis<'_> {
     fn handler(&self, id: HandlerId) -> Carried {
         let Some(def) = self.plan.handlers.get(&id) else {
@@ -392,9 +426,6 @@ impl Analysis<'_> {
             .filter(|(_, field)| !self.is_instance(field.ty))
             .map(|(&field, _)| field)
             .collect();
-        if values.is_empty() {
-            return Carried::Nothing;
-        }
         let internal = self.plan.rules.values().any(|rule| rule.handler == id)
             || self.plan.effects.values().any(|e| e.receiver == id)
             || self.plan.handlers.values().any(|other| {
@@ -404,7 +435,7 @@ impl Analysis<'_> {
                         .iter()
                         .any(|s| matches!(s, EventTarget::VerbParameter { .. }))
             });
-        if internal || !self.plan.sub_plans.is_empty() {
+        if internal || self.lends(id) || !values.is_empty() && !self.plan.sub_plans.is_empty() {
             return Carried::Saved;
         }
         // Only a handler without state, which the compiler makes for a button
@@ -419,18 +450,18 @@ impl Analysis<'_> {
             _ => None,
         };
         let mut carried = Carried::Nothing;
-        self.bindings(&mut |template, node, binding| {
+        self.bindings(&mut |template, node, event, binding| {
             let found = match &binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. }
                     if *handler == id =>
                 {
-                    self.binding(template, node, binding, &values, receiver)
+                    self.binding(template, node, event, binding, &values, receiver)
                 }
                 // The template's context can resolve this to any handler.
                 EventBindingTarget::VerbRef { .. } => {
                     let values: Vec<_> = binding.arguments.keys().copied().collect();
-                    self.binding(template, node, binding, &values, None)
+                    self.binding(template, node, event, binding, &values, None)
                 }
                 _ => return,
             };
@@ -439,8 +470,37 @@ impl Analysis<'_> {
         carried
     }
 
+    /// Whether the plan passes a verb for `id` to a nested component, whose
+    /// own plan decides what sends it.
+    fn lends(&self, id: HandlerId) -> bool {
+        fn names(binding: &Binding, id: HandlerId) -> bool {
+            match binding {
+                Binding::Verb { handler, state } => {
+                    *handler == id || state.values().any(|binding| names(binding, id))
+                }
+                _ => false,
+            }
+        }
+        let mut pending: Vec<_> = self.plan.templates.values().map(|t| &t.root).collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Application { bindings, .. }
+                    if bindings.values().any(|binding| names(binding, id)) =>
+                {
+                    return true;
+                }
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => pending.extend(children),
+                _ => {}
+            }
+        }
+        let mut sites = self.plan.sub_plans.values();
+        sites.any(|site| site.bindings.values().any(|binding| names(binding, id)))
+    }
+
     /// Visits every event that a template of this plan can send.
-    fn bindings(&self, visit: &mut dyn FnMut(TemplateId, &TemplateNode, &EventBinding)) {
+    fn bindings(&self, visit: &mut dyn FnMut(TemplateId, &TemplateNode, &Text, &EventBinding)) {
         for (&id, template) in self.plan.templates.iter() {
             let mut pending = vec![&template.root];
             while let Some(node) = pending.pop() {
@@ -456,8 +516,8 @@ impl Analysis<'_> {
                     _ => (None, &[][..]),
                 };
                 pending.extend(children);
-                for binding in events.into_iter().flat_map(|e| e.values()) {
-                    visit(id, node, binding);
+                for (event, binding) in events.into_iter().flatten() {
+                    visit(id, node, event, binding);
                 }
             }
         }
@@ -467,11 +527,12 @@ impl Analysis<'_> {
         &self,
         id: TemplateId,
         node: &TemplateNode,
+        event: &Text,
         binding: &EventBinding,
         values: &[FieldId],
         receiver: Option<FieldId>,
     ) -> Carried {
-        if !binding.lookups.is_empty() {
+        if !acts(node, event) || !binding.lookups.is_empty() {
             return Carried::Saved;
         }
         let row = std::cell::OnceCell::new();
@@ -592,11 +653,11 @@ impl Analysis<'_> {
             supplied &= self.handler(id) == Carried::Nothing;
             references.extend(self.references(id, def));
         }
-        self.bindings(&mut |template, node, binding| {
+        self.bindings(&mut |template, node, event, binding| {
             if matches!(binding.target, EventBindingTarget::FieldRef { .. }) {
                 let values: Vec<_> = binding.arguments.keys().copied().collect();
                 supplied &=
-                    self.binding(template, node, binding, &values, None) == Carried::Nothing;
+                    self.binding(template, node, event, binding, &values, None) == Carried::Nothing;
             }
         });
         supplied.then_some(references)

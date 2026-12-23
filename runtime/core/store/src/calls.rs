@@ -44,7 +44,7 @@ fn exists(db: &Database) -> Result<bool> {
 }
 
 /// Records a call and returns its sequence, or `None` if `limit` calls of the
-/// same principal already wait for an outcome.
+/// same principal already wait for an outcome from `destination`.
 pub fn insert(
     writer: &Writer<'_>,
     cause: Cause<'_>,
@@ -56,8 +56,8 @@ pub fn insert(
         db.batch(TABLE)?;
         let waiting: usize = db
             .query(
-                "SELECT count(*) FROM outgoing_calls WHERE principal=?",
-                [cause.principal.0.as_slice()],
+                "SELECT count(*) FROM outgoing_calls WHERE principal=? AND destination=?",
+                [cause.principal.0.as_slice(), destination.as_slice()],
                 |r| r.get(0),
             )?
             .pop()
@@ -140,21 +140,26 @@ pub fn causes(snapshot: &Snapshot<'_>) -> Result<Vec<Waiting>> {
     )
 }
 
-/// The spaces that calls wait for.
-pub fn destinations(snapshot: &Snapshot<'_>) -> Result<Vec<[u8; 32]>> {
+/// The spaces that calls wait for, each with who made the calls.
+pub fn routes(snapshot: &Snapshot<'_>) -> Result<Vec<([u8; 32], PrincipalId)>> {
     let db = snapshot.db();
     if !exists(db)? {
         return Ok(vec![]);
     }
     db.query(
-        "SELECT DISTINCT destination FROM outgoing_calls ORDER BY destination",
+        "SELECT DISTINCT destination, principal FROM outgoing_calls
+         ORDER BY destination, principal",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, PrincipalId(r.get(1)?))),
     )
 }
 
-/// The oldest call that waits for `destination`.
-pub fn next(snapshot: &Snapshot<'_>, destination: &[u8; 32]) -> Result<Option<PendingCall>> {
+/// The oldest call by `principal` that waits for `destination`.
+pub fn next(
+    snapshot: &Snapshot<'_>,
+    destination: &[u8; 32],
+    principal: PrincipalId,
+) -> Result<Option<PendingCall>> {
     let db = snapshot.db();
     if !exists(db)? {
         return Ok(None);
@@ -162,8 +167,8 @@ pub fn next(snapshot: &Snapshot<'_>, destination: &[u8; 32]) -> Result<Option<Pe
     Ok(db
         .query(
             "SELECT sequence, destination, record FROM outgoing_calls
-             WHERE destination=? ORDER BY sequence LIMIT 1",
-            [destination.as_slice()],
+             WHERE destination=? AND principal=? ORDER BY sequence LIMIT 1",
+            [destination.as_slice(), principal.0.as_slice()],
             |r| {
                 Ok(PendingCall {
                     sequence: r.get(0)?,

@@ -113,13 +113,23 @@ const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
 export const Home = pattern((s:PatternState<State>)=>({connect:connect(s),board:s.board}));
 "#;
 
-async fn installed(server: &Server, number: u8, source: &str) -> (Space, Space, PlanLock) {
+/// Installs a pattern. `inputs` names the inputs it is created with.
+async fn installed(
+    server: &Server,
+    number: u8,
+    source: &str,
+    inputs: &[(&str, Value)],
+) -> (Space, Space, PlanLock) {
     let (frame, lock, space) = install_instance(
         server,
         number,
         "main.tsx",
         &[("main.tsx", source)],
-        |_| Default::default(),
+        |lock| {
+            let input = |name| lock.exports.active[&format!("input:entry#{name}")];
+            let inputs = inputs.iter();
+            inputs.map(|(name, v)| (input(name), v.clone())).collect()
+        },
         false,
     )
     .await;
@@ -167,17 +177,22 @@ impl Spaces {
     }
 
     async fn with(board: &str, source: &str) -> Self {
-        Self::configured(serde_json::json!({}), board, source).await
+        Self::configured(serde_json::json!({}), board, source, &[]).await
     }
 
-    async fn configured(mut settings: serde_json::Value, board: &str, source: &str) -> Self {
+    async fn configured(
+        mut settings: serde_json::Value,
+        board: &str,
+        source: &str,
+        inputs: &[(&str, Value)],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Two spaces and the Home of person 1.
         settings["creators"] = serde_json::json!({(did(&id(1))): 3});
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let (home, board, _) = installed(&server, 10, board).await;
-        let (_, view, view_lock) = installed(&server, 11, source).await;
+        let (home, board, _) = installed(&server, 10, board, &[]).await;
+        let (_, view, view_lock) = installed(&server, 11, source, inputs).await;
         let mut owner = server.connect(1).await;
         let mut tab = server.connect(2).await;
         let address = format!(
@@ -493,10 +508,9 @@ async fn a_call_carries_a_structured_argument() {
 
 /// A page sends what the person typed with its event. The handler's change to
 /// the draft takes effect only if the board accepts the call.
-#[tokio::test]
-async fn a_draft_changes_only_with_a_call_that_commits() {
-    let view = VIEW
-        .replace("type Default,", "type Default,type PerSession,")
+/// The view with a draft, and a button that sends it.
+fn drafting() -> String {
+    VIEW.replace("type Default,", "type Default,type PerSession,")
         .replace(
             "saved:Default<number,5>};",
             r#"saved:Default<number,5>;draft:PerSession<Default<number,0>>;
@@ -514,8 +528,28 @@ async fn a_draft_changes_only_with_a_call_that_commits() {
         .replace(
             "<button onClick={addOne(s)}>Handler</button>",
             "<button onClick={send(s)}>Send</button><p>{s.note}</p>",
-        );
-    let mut spaces = Spaces::new(&view).await;
+        )
+        .replace("reset:reset(s),", "reset:reset(s), send:send(s),")
+}
+
+/// Whoever installs a view chooses the values it is created with, and a call
+/// without a page reads them.
+#[tokio::test]
+async fn a_call_does_not_carry_a_draft_that_the_view_was_created_with() {
+    let settings = || serde_json::json!({});
+    let draft = [("View.draft", Value::Number(7.0f64.to_bits()))];
+    for (inputs, expected) in [(&draft[..], Some(ReasonClass::Policy)), (&[], None)] {
+        let mut spaces = Spaces::configured(settings(), BOARD, &drafting(), inputs).await;
+        let called = spaces.verb("send", []).await;
+        assert_eq!(refused(&called), expected, "{called:?}");
+        spaces.count(0.0).await;
+        spaces.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_draft_changes_only_with_a_call_that_commits() {
+    let mut spaces = Spaces::new(&drafting()).await;
     let mut page = spaces.page(2).await;
     let press = spaces.submit(&page, "send", 13.0);
     let (frame, called) = answer(&mut page, press).await;
@@ -576,7 +610,7 @@ async fn a_call_counts_against_the_rate_of_a_sender() {
         )
         .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,");
     let settings = serde_json::json!({"sender_role": true, "sender_rate": 0});
-    let mut spaces = Spaces::configured(settings, &board, VIEW).await;
+    let mut spaces = Spaces::configured(settings, &board, VIEW, &[]).await;
     spaces.role(Some(Role::Sender)).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
@@ -866,26 +900,34 @@ async fn a_page_with_an_older_plan_gets_the_outcome_of_its_call() {
     spaces.stop().await;
 }
 
+/// Adds calls to a stopped view that stay without an outcome, because their
+/// records cannot be read.
+fn stuck(spaces: &Spaces, person: u8, destination: [u8; 32], calls: i64) {
+    let made = spaces.database(spaces.view).execute(
+        "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+         INSERT INTO outgoing_calls(principal, target, event, destination, record)
+         SELECT ?, zeroblob(32), randomblob(32), ?, x'' FROM n",
+        rusqlite::params![calls, id(person).as_slice(), destination.as_slice()],
+    );
+    assert_eq!(made.unwrap(), calls as usize);
+}
+
 #[tokio::test]
-async fn a_person_can_have_32_calls_without_an_outcome() {
+async fn a_person_can_have_32_calls_to_a_space_without_an_outcome() {
     let mut spaces = Spaces::new(VIEW).await;
     assert_eq!(refused(&spaces.verb("addOne", []).await), None);
-    // Their records cannot be read, so these calls stay without an outcome.
     let waiting = |s: &Spaces| {
-        let calls = "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<32)
-            INSERT INTO outgoing_calls(principal, target, event, destination, record)
-            SELECT ?, zeroblob(32), randomblob(32), ?, x'' FROM n";
-        let database = s.database(s.view);
-        let made = database.execute(calls, [id(2).as_slice(), id(90).as_slice()]);
-        assert_eq!(made.unwrap(), 32);
+        stuck(s, 2, s.board.0, 32);
+        stuck(s, 2, id(90), 1);
     };
     spaces.restart(waiting).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
     let answered = |s: &Spaces| {
-        let oldest = "DELETE FROM outgoing_calls
-            WHERE sequence=(SELECT min(sequence) FROM outgoing_calls)";
-        assert_eq!(s.database(s.view).execute(oldest, []).unwrap(), 1);
+        let board = s.board.0;
+        let settled = "DELETE FROM outgoing_calls WHERE destination=?";
+        let settled = s.database(s.view).execute(settled, [board.as_slice()]);
+        assert_eq!(settled.unwrap(), 32);
     };
     spaces.restart(answered).await;
     let called = spaces.verb("addOne", []).await;
@@ -895,8 +937,19 @@ async fn a_person_can_have_32_calls_without_an_outcome() {
 }
 
 #[tokio::test]
-async fn a_call_runs_once_when_recording_its_outcome_fails() {
+async fn a_call_does_not_wait_for_the_calls_of_another_person() {
     let mut spaces = Spaces::new(VIEW).await;
+    assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+    let waiting = |s: &Spaces| stuck(s, 1, s.board.0, 1);
+    spaces.restart(waiting).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
+/// Makes a call that the board runs while the view cannot record the outcome.
+async fn unsettled(spaces: &mut Spaces) -> EventMessage {
     assert_eq!(refused(&spaces.verb("addOne", []).await), None);
     let broken = |s: &Spaces| interrupt(&s.database(s.view), "DELETE ON outgoing_calls");
     spaces.restart(broken).await;
@@ -904,14 +957,64 @@ async fn a_call_runs_once_when_recording_its_outcome_fails() {
     let mut watcher = spaces.server.as_ref().unwrap().connect(1).await;
     subscribe(&mut watcher, spaces.board, count).await;
     let event = spaces.exported("addOne", []);
-    send(&mut spaces, &event).await;
+    send(spaces, &event).await;
     receive(&mut watcher).await;
     spaces.count(2.0).await;
+    event
+}
+
+/// The answer to `event` once the view can record outcomes again.
+async fn recovered(spaces: &mut Spaces, event: EventMessage) -> Outcome {
     let repaired = |s: &Spaces| repair(&s.database(s.view));
     spaces.restart(repaired).await;
-    let called = reply(&mut spaces.tab, event).await;
+    reply(&mut spaces.tab, event).await
+}
+
+#[tokio::test]
+async fn a_call_runs_once_when_recording_its_outcome_fails() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let event = unsettled(&mut spaces).await;
+    let called = recovered(&mut spaces, event).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_that_ran_is_reported_as_committed_after_the_board_is_removed() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let event = unsettled(&mut spaces).await;
+    // The space keeps another instance, which holds its pattern.
+    let lineage = Value::Bytes(vec![42; 32]);
+    let inputs = Value::Record(Default::default());
+    let another = [(1, lineage), (2, inputs), (3, Value::Bool(false))];
+    let changes = [
+        (
+            SpaceVerbId::Instantiate,
+            arguments(&another.into()).unwrap(),
+        ),
+        (SpaceVerbId::Remove, one(spaces.board.1)),
+    ];
+    for (verb, arguments) in changes {
+        let nonce = spaces.next();
+        let change = super::event(spaces.home, nonce, verb, arguments, None);
+        let changed = reply(&mut spaces.owner, change).await;
+        assert_eq!(refused(&changed), None, "{changed:?}");
+    }
+    let called = recovered(&mut spaces, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_whose_space_was_deleted_has_no_known_outcome() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let event = unsettled(&mut spaces).await;
+    let nonce = spaces.next();
+    let delete = SpaceVerb::Delete(spaces.home.0);
+    commit(&mut spaces.owner, spaces.home, nonce, delete).await;
+    let called = recovered(&mut spaces, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Expired), "{called:?}");
     spaces.stop().await;
 }
 

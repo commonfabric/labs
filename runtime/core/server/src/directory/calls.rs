@@ -12,11 +12,17 @@ use super::{
     routing::{RuleCause, RuleWriter},
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::Role;
+use commonfabric_core_exec::space_instance::{PrincipalId, Role};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
-/// The calling space and the called space.
-pub(super) type Pair = (SpaceId, SpaceId);
+/// The calls by one person from one space to another. They run in the order
+/// they were made, and do not wait for the calls of anybody else.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Route {
+    source: SpaceId,
+    destination: SpaceId,
+    person: PrincipalId,
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Progress {
@@ -31,11 +37,22 @@ impl Shared {
     pub(super) fn deliver_calls(
         self: &Arc<Self>,
         source: SpaceId,
-        destinations: &BTreeSet<SpaceId>,
+        routes: &BTreeSet<(SpaceId, PrincipalId)>,
     ) {
-        for &destination in destinations {
-            self.start_calls((source, destination));
+        for &(destination, person) in routes {
+            self.start_calls(Route {
+                source,
+                destination,
+                person,
+            });
         }
+    }
+
+    /// Whether a task is delivering calls that `source` made.
+    pub(super) fn delivers_calls(&self, source: SpaceId) -> bool {
+        let calling = self.calling.lock().unwrap();
+        let mut routes = calling.iter();
+        routes.any(|(route, progress)| route.source == source && *progress == Progress::Running)
     }
 
     /// Continues the deliveries that stopped at `space` or on the way to it.
@@ -45,24 +62,27 @@ impl Shared {
             .lock()
             .unwrap()
             .iter()
-            .filter(|((source, destination), progress)| {
-                **progress == Progress::Stalled && (*source == space || *destination == space)
+            .filter(|(route, progress)| {
+                **progress == Progress::Stalled
+                    && (route.source == space || route.destination == space)
             })
-            .map(|(&pair, _)| pair)
+            .map(|(&route, _)| route)
             .collect();
-        for pair in stalled {
-            self.start_calls(pair);
+        for route in stalled {
+            self.start_calls(route);
         }
     }
 
-    fn start_calls(self: &Arc<Self>, pair: Pair) {
-        let earlier = self.calling.lock().unwrap().insert(pair, Progress::Running);
+    fn start_calls(self: &Arc<Self>, route: Route) {
+        let mut calling = self.calling.lock().unwrap();
+        let earlier = calling.insert(route, Progress::Running);
+        drop(calling);
         if earlier == Some(Progress::Running) {
             return;
         }
         let shared = self.clone();
         self.tasks.spawn(async move {
-            if let Err(error) = shared.deliver_between(pair).await
+            if let Err(error) = shared.deliver_along(route).await
                 && !shared.stop.is_cancelled()
             {
                 crate::auth::log_error("Cross-space call delivery failed", error);
@@ -70,36 +90,40 @@ impl Shared {
         });
     }
 
-    fn stall_calls(&self, pair: Pair) {
-        self.calling.lock().unwrap().insert(pair, Progress::Stalled);
+    fn stall_calls(&self, route: Route) {
+        let mut calling = self.calling.lock().unwrap();
+        calling.insert(route, Progress::Stalled);
     }
 
-    async fn deliver_between(self: &Arc<Self>, pair: Pair) -> HostResult<()> {
-        let (source, destination) = pair;
+    async fn deliver_along(self: &Arc<Self>, route: Route) -> HostResult<()> {
+        let Route {
+            source,
+            destination,
+            person,
+        } = route;
         loop {
             let next = move |shared: &Arc<Self>, turn: &mut Turn| {
                 let delivery = match turn.slot.live.as_ref() {
-                    Some(live) => live.next_call(&destination)?,
+                    Some(live) => live.next_call(&destination, person)?,
                     None => None,
                 };
                 // Under this turn, a new call finds either this task or none.
                 if delivery.is_none() {
-                    shared.calling.lock().unwrap().remove(&pair);
+                    shared.calling.lock().unwrap().remove(&route);
                 }
                 Ok(delivery)
             };
-            let Some(delivery) = self.call_turn(pair, source, next).await? else {
+            let Some(delivery) = self.call_turn(route, source, next).await? else {
                 return Ok(());
             };
             let receive = |shared: &Arc<Self>, turn: &mut Turn| {
                 let answer = shared.receive_call(turn, &delivery)?;
                 Ok((delivery, answer))
             };
-            let (delivery, answer) = self.call_turn(pair, destination, receive).await?;
-            let person = delivery.principal().0;
+            let (delivery, answer) = self.call_turn(route, destination, receive).await?;
             let answer = match answer {
                 Some(answer) => answer,
-                None if self.turn_once_admitted(person).await.is_some() => continue,
+                None if self.open_home(route).await? => continue,
                 None => Answer::refused(ReasonClass::Unavailable),
             };
             let settle = |shared: &Arc<Self>, turn: &mut Turn| {
@@ -112,21 +136,46 @@ impl Shared {
                     Ok(live)
                 })
             };
-            self.call_turn(pair, source, settle).await?;
+            self.call_turn(route, source, settle).await?;
         }
     }
 
+    /// Opens the caller's Home when that space has a turn to give, so that the
+    /// next attempt finds it published. Returns whether this server holds it.
+    async fn open_home(self: &Arc<Self>, route: Route) -> HostResult<bool> {
+        let Some(turn) = self.turn_once_admitted(route.person.0).await else {
+            return Ok(false);
+        };
+        let permit = self.deliveries.clone().acquire_owned().await?;
+        let shared = self.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            shared.publish_loaded(turn)
+        });
+        let opened = opened.await;
+        opened
+            .map_err(Into::into)
+            .flatten()
+            .inspect_err(|_| self.stall_calls(route))?;
+        Ok(true)
+    }
+
     /// Takes one step of a delivery under the turn of the space `id`. A step
-    /// that fails stalls the pair.
+    /// that fails stalls the route.
     async fn call_turn<T: Send + 'static>(
         self: &Arc<Self>,
-        pair: Pair,
+        route: Route,
         id: SpaceId,
         step: impl FnOnce(&Arc<Self>, &mut Turn) -> HostResult<T> + Send + 'static,
     ) -> HostResult<T> {
         // The turn comes before the worker, as in the delivery of effects.
         let Some(mut turn) = self.turn_once_admitted(id).await else {
-            self.stall_calls(pair);
+            if id == route.source {
+                // The calls left with the space that made them.
+                self.calling.lock().unwrap().remove(&route);
+            } else {
+                self.stall_calls(route);
+            }
             return Err("Space is not on this server".into());
         };
         let permit = self.deliveries.clone().acquire_owned().await?;
@@ -140,7 +189,7 @@ impl Shared {
             // The space can reopen once this turn ends, and then continues
             // the deliveries that have stalled.
             if result.is_err() {
-                shared.stall_calls(pair);
+                shared.stall_calls(route);
             }
             turn.slot.last_activity = Instant::now();
             if turn
@@ -155,7 +204,7 @@ impl Shared {
         })
         .await
         .unwrap_or_else(|error| {
-            self.stall_calls(pair);
+            self.stall_calls(route);
             Err(error.into())
         })
     }
@@ -167,9 +216,13 @@ impl Shared {
         turn: &mut Turn,
         delivery: &Delivery,
     ) -> HostResult<Option<Answer>> {
-        let Some(live) = turn.slot.live.as_ref() else {
-            return Ok(Some(Answer::refused(ReasonClass::NotFound)));
+        // An earlier delivery can have run before the space was deleted.
+        let Some(live) = turn.slot.live.as_mut() else {
+            return Ok(Some(Answer::refused(ReasonClass::Expired)));
         };
+        if let Some(answer) = live.settled_call(delivery)? {
+            return Ok(Some(answer));
+        }
         let id = turn.id;
         let person = delivery.principal().0;
         if person != id

@@ -2142,7 +2142,7 @@ impl Shared {
         }
         slot.last_activity = std::time::Instant::now();
         if let Some(live) = slot.live.as_ref() {
-            self.deliver_calls(id, &live.application.calls.destinations);
+            self.deliver_calls(id, &live.application.calls.routes);
         }
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
             if self.gate.is_some() && turn.permit.is_none() {
@@ -3157,7 +3157,7 @@ impl Shared {
                 }
                 turn.slot.wake(&shared, id)?;
                 if let Some(live) = turn.slot.live.as_ref() {
-                    shared.deliver_calls(id, &live.application.calls.destinations);
+                    shared.deliver_calls(id, &live.application.calls.routes);
                 }
                 while turn
                     .slot

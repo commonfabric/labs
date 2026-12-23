@@ -388,13 +388,21 @@ checks it as for a call made there. If it refuses, the person sees the kind of
 refusal. The text of an error thrown by the board stays in its space, so check
 what you can in your own view.
 
-A call carries what the person did. Its argument can use constants, text the
-person typed and, if the reference is optional as above, the board's own
-exports. The server refuses a call as `policy` if its argument, or a condition
-in its handler, uses data saved beside your view. That includes whether another
-reference is set. The condition that shows a button does not count. A handler
-that calls another space makes that one call and can change `PerSession`
-state, such as clearing a draft. It writes nothing else.
+A call carries what the person did. Start it from a click, or from an input,
+change or submit event of a form control. The server refuses a call from any
+other event, such as scrolling or an event of a guest. Its argument can use
+constants, text the person typed and, if the reference is optional as above,
+the board's own exports.
+
+The server refuses a call as `policy` if its argument, or a condition in its
+handler, uses data saved beside your view. That includes whether another
+reference is set. Put such a condition around the button instead. A
+`PerSession` draft counts as typed text if form controls and constants are all
+that your handlers store in `PerSession` state, and the instance was created
+without a value for it. The value of a `cf-url-param` is not typed text.
+
+A handler that calls another space makes that one call and can change
+`PerSession` state, such as clearing a draft. It writes nothing else.
 
 [XSPACE-66 to XSPACE-69](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 list what is refused, including verbs that need a reviewed gesture and spaces

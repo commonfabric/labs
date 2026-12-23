@@ -33,8 +33,8 @@ fn a_space_without_calls_waits_for_nothing() {
     store
         .read(|s| {
             assert_eq!(calls::waiting(s, cause(1, b"a"))?, None);
-            assert_eq!(calls::next(s, &NEAR)?, None);
-            assert!(calls::destinations(s)?.is_empty());
+            assert_eq!(calls::next(s, &NEAR, PrincipalId([1; 32]))?, None);
+            assert!(calls::routes(s)?.is_empty());
             Ok(())
         })
         .unwrap();
@@ -52,17 +52,21 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
-    let next = |store: &Store, destination| store.read(|s| calls::next(s, destination)).unwrap();
+    let (one, two) = (PrincipalId([1; 32]), PrincipalId([2; 32]));
+    let next = |store: &Store, destination, person| {
+        let next = store.read(|s| calls::next(s, destination, person));
+        next.unwrap()
+    };
     assert_eq!(
-        store.read(calls::destinations).unwrap(),
-        [NEAR, FAR],
+        store.read(calls::routes).unwrap(),
+        [(NEAR, one), (FAR, two)],
         "both destinations wait"
     );
     let waiting = |store: &Store, cause| store.read(|s| calls::waiting(s, cause)).unwrap();
     assert_eq!(waiting(&store, cause(1, b"b")), Some(second));
     assert_eq!(waiting(&store, cause(2, b"b")), None);
     assert_eq!(
-        next(&store, &NEAR),
+        next(&store, &NEAR, one),
         Some(PendingCall {
             sequence: first,
             destination: NEAR,
@@ -70,10 +74,11 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
         }),
         "the older call is first"
     );
+    assert_eq!(next(&store, &NEAR, two), None, "the other person's calls");
 
     store.write(|w| calls::remove(w, first)).unwrap();
-    assert_eq!(next(&store, &NEAR).unwrap().sequence, second);
-    assert_eq!(next(&store, &FAR).unwrap().sequence, other);
+    assert_eq!(next(&store, &NEAR, one).unwrap().sequence, second);
+    assert_eq!(next(&store, &FAR, two).unwrap().sequence, other);
     assert_eq!(waiting(&store, cause(1, b"a")), None);
 }
 
@@ -87,12 +92,13 @@ fn a_sequence_is_not_reused() {
 }
 
 #[test]
-fn a_principal_waits_for_a_limited_number_of_calls() {
+fn a_principal_waits_for_a_limited_number_of_calls_to_each_destination() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
     let first = insert(&mut store, cause(1, b"a"), NEAR).unwrap();
-    insert(&mut store, cause(1, b"b"), FAR).unwrap();
+    insert(&mut store, cause(1, b"b"), NEAR).unwrap();
     assert_eq!(insert(&mut store, cause(1, b"c"), NEAR), None);
+    assert!(insert(&mut store, cause(1, b"d"), FAR).is_some());
     assert!(insert(&mut store, cause(2, b"c"), NEAR).is_some());
     store.write(|w| calls::remove(w, first)).unwrap();
     assert!(insert(&mut store, cause(1, b"c"), NEAR).is_some());

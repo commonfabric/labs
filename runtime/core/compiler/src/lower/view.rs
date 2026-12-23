@@ -3340,44 +3340,82 @@ fn block_operands(
 ) -> Result<()> {
     use Operation::*;
     if projection
-        && matches!(
+        && !matches!(
             op,
-            Context { .. }
-                | PatternRef { .. }
-                | RowCreate { .. }
-                | RowRemove { .. }
-                | Enqueue { .. }
-                | Send { .. }
-                | Copy { .. }
-                | FieldSet { .. }
-                | RowSet { .. }
-                | RowMoveAfter { .. }
-                | SendVerb { .. }
-                | SendMember { .. }
-                | Distance { .. }
-                | InstanceCreate { .. }
-                | InstanceCreateRef { .. }
-                | PatternBind { .. }
-                | ReasonOf { .. }
-                | Null
-                | IntNegate { .. }
-                | DecimalNegate { .. }
-                | UnionTag { .. }
-                | MapSize { .. }
-                | RowExists { .. }
-                | CollectionRead { .. }
-                | OutputRead { .. }
-                | DecimalArithmetic { .. }
-                | DecimalCompare { .. }
-                | CollectionAppend { .. }
-                | CollectionRemove { .. }
-                | CollectionPointRead { .. }
-                | RecordWith { .. }
-                | CollectionInsert { .. }
-                | CollectionMove { .. }
-                | TextSearch { .. }
-                | Nearest { .. }
-                | QueryRef { .. }
+            RowSeek { .. }
+                | Constant { .. }
+                | RowScan { .. }
+                | OptionalNone
+                | LocalGet { .. }
+                | Block { .. }
+                | If { .. }
+                | Switch { .. }
+                | Loop { .. }
+                | RequireIntegrity { .. }
+                | NumberArithmetic { .. }
+                | NumberCompare { .. }
+                | IntCompare { .. }
+                | IntArithmetic { .. }
+                | EnumEq { .. }
+                | BoolEq { .. }
+                | BlobEq { .. }
+                | RefEq { .. }
+                | ArrayPush { .. }
+                | ArrayGet { .. }
+                | MapGet { .. }
+                | MapHas { .. }
+                | MapDelete { .. }
+                | SetDelete { .. }
+                | SetHas { .. }
+                | SetAdd { .. }
+                | SearchRanks { .. }
+                | LabelMeets { .. }
+                | FieldGet { .. }
+                | ToVector { .. }
+                | ContextNumber { .. }
+                | ReasonIs { .. }
+                | OptionalIsSome { .. }
+                | OptionalSome { .. }
+                | OptionalGet { .. }
+                | Not { .. }
+                | BlobType { .. }
+                | BlobSize { .. }
+                | NumberNegate { .. }
+                | ArrayLen { .. }
+                | Convert { .. }
+                | RowProbe { .. }
+                | RowResolve { .. }
+                | RowGet { .. }
+                | RecordGet { .. }
+                | SetValues { .. }
+                | MapEntries { .. }
+                | SetSize { .. }
+                | SetClear { .. }
+                | MapClear { .. }
+                | ArrayPop { .. }
+                | ArrayShift { .. }
+                | Embedding { .. }
+                | LocalSet { .. }
+                | UnionGet { .. }
+                | UnionNew { .. }
+                | ArrayReverse { .. }
+                | Issue { .. }
+                | MyRole { .. }
+                | PrincipalOf { .. }
+                | ArrayNew { .. }
+                | ArrayConcat { .. }
+                | Library { .. }
+                | Query { .. }
+                | Call { .. }
+                | SetNew { .. }
+                | RecordNew { .. }
+                | ArraySort { .. }
+                | ArraySet { .. }
+                | ArraySplice { .. }
+                | ArrayFill { .. }
+                | ArraySlice { .. }
+                | MapNew { .. }
+                | MapSet { .. }
         )
     {
         return Err(Error::error(

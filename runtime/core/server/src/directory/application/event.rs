@@ -2540,7 +2540,7 @@ impl Execution<'_> {
             supplied = Some(argument);
         }
         let exporter = if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
-            self.admit_exports(plan, handler, &mut world, &external, &mut labels)
+            self.admit_exports(plan, handler, instance, &mut world, &external, &mut labels)
         } else {
             None
         };
@@ -2911,8 +2911,9 @@ impl Execution<'_> {
                 }
             }
         }
-        // A template-free invocation starts with session defaults. Its draft
-        // resets, like a mounted editor's, never enter the durable overlay.
+        // An invocation without a page starts with the session values that the
+        // instance was created with, or their defaults. Its draft resets, like
+        // a mounted editor's, never enter the durable overlay.
         if matches!(input, Input::Verb(..) | Input::Call(_)) {
             run.changes.retain(|entry| match &entry.change {
                 Change::Set(k, ..)
@@ -2963,6 +2964,7 @@ impl Execution<'_> {
             input,
             installed,
             handler,
+            instance,
             &run.changes,
             &effects.external,
             exporter,

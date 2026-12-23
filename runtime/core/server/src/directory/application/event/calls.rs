@@ -29,14 +29,15 @@ use commonfabric_core_store::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Weak};
 
-/// The number of calls by one person that can wait in a space for an outcome.
+/// The number of calls by one person that can wait in a space for an outcome
+/// from one other space.
 const WAITING_CALLS: usize = 32;
 
 /// The calls this space made that have no outcome yet.
 #[derive(Default)]
 pub(in crate::directory) struct Calls {
-    /// The spaces that a recorded call waits for.
-    pub destinations: BTreeSet<SpaceId>,
+    /// The spaces that a recorded call waits for, and who made it.
+    pub routes: BTreeSet<(SpaceId, PrincipalId)>,
     /// The sessions to answer, by the sequence of the call. They are not
     /// durable. A client that reconnects sends its event or a query again.
     callers: BTreeMap<u64, Vec<Caller>>,
@@ -266,6 +267,18 @@ impl Execution<'_> {
         })
     }
 
+    /// What a call by a handler of `instance` can carry.
+    fn carries(
+        &self,
+        plan: &ExecutablePlan,
+        handler: HandlerId,
+        instance: SpaceId,
+    ) -> HostResult<Carried> {
+        let id = Id::from_bytes(instance);
+        let bound = self.reader.borrow_mut().read(|s| s.bindings(id))?;
+        Ok(carried(plan, handler, bound.into_keys()))
+    }
+
     /// Lets a handler return exports to the space it read them from: raises
     /// the ceiling of its calls to that space's readers. Returns the space,
     /// or `None` if the handler can also read exports from anywhere else.
@@ -273,6 +286,7 @@ impl Execution<'_> {
         &self,
         plan: &ExecutablePlan,
         handler: HandlerId,
+        instance: SpaceId,
         world: &mut World,
         known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
@@ -302,7 +316,9 @@ impl Execution<'_> {
             .into_iter()
             .map(|id| self.elsewhere(known, id).map(|at| at.space));
         let space = spaces.next()??;
-        if spaces.any(|other| other != Some(space)) || carried(plan, handler) != Carried::Exports {
+        if spaces.any(|other| other != Some(space))
+            || self.carries(plan, handler, instance).ok()? != Carried::Exports
+        {
             return None;
         }
         let ceiling = labels.intern(self.live?.audience(space)?).ok()?;
@@ -328,6 +344,7 @@ impl Execution<'_> {
         input: Input<'_>,
         installed: &InstancePlan,
         handler: HandlerId,
+        instance: SpaceId,
         changes: &[Staged],
         known: &BTreeMap<Id, ExternalInstance>,
         exporter: Option<SpaceId>,
@@ -362,7 +379,8 @@ impl Execution<'_> {
         // conditions depend on is not released (§8.9.2).
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/159
         let plan = &installed.plan;
-        let released = match carried(plan, handler) {
+        let carries = self.carries(plan, handler, instance);
+        let released = match carries.map_err(|_| ReasonClass::Unavailable)? {
             Carried::Nothing => true,
             Carried::Exports => exporter == Some(to.space),
             Carried::Saved => false,
@@ -484,7 +502,7 @@ impl Call {
 impl super::super::Worker {
     /// Whether the space has effects or calls that wait to be delivered.
     pub(in crate::directory) fn undelivered(&self) -> bool {
-        self.pending || !self.calls.destinations.is_empty()
+        self.pending || !self.calls.routes.is_empty()
     }
 
     /// Takes up the calls that waited when the space was last closed.
@@ -492,9 +510,8 @@ impl super::super::Worker {
         &mut self,
         reader: &mut binding::Reader,
     ) -> HostResult<()> {
-        let (destinations, causes) =
-            reader.read(|s| Ok((table::destinations(s)?, table::causes(s)?)))?;
-        self.calls.destinations = destinations.into_iter().collect();
+        let (routes, causes) = reader.read(|s| Ok((table::routes(s)?, table::causes(s)?)))?;
+        self.calls.routes = routes.into_iter().collect();
         for cause in causes {
             self.receipts
                 .wait(Retry::new(cause.principal.0, cause.target, &cause.event));
@@ -644,7 +661,7 @@ impl Live {
     /// The sequence of the call that an event made, while it waits for an
     /// outcome.
     fn waiting_call(&self, peer: &Peer, message: &EventMessage) -> HostResult<Option<u64>> {
-        if self.application.calls.destinations.is_empty() {
+        if self.application.calls.routes.is_empty() {
             return Ok(None);
         }
         let target = message.outcome_target().ok_or("Invalid invocation site")?;
@@ -753,7 +770,7 @@ impl Live {
         };
         self.application.receipts.wait(record.retry());
         let calls = &mut self.application.calls;
-        calls.destinations.insert(space);
+        calls.routes.insert((space, cause.principal));
         calls.callers.insert(
             sequence,
             vec![Caller {
@@ -765,15 +782,16 @@ impl Live {
         Ok((self, None))
     }
 
-    /// The oldest call that waits for `destination`.
+    /// The oldest call by `person` that waits for `destination`.
     pub(in crate::directory) fn next_call(
         &self,
         destination: &SpaceId,
+        person: PrincipalId,
     ) -> HostResult<Option<Delivery>> {
         let Some(pending) = self
             .reader
             .borrow_mut()
-            .read(|s| table::next(s, destination))?
+            .read(|s| table::next(s, destination, person))?
         else {
             return Ok(None);
         };
@@ -814,9 +832,29 @@ impl Live {
         ))
     }
 
+    /// The outcome of a call that an earlier delivery settled here, whatever
+    /// happened to the called instance since. The answer is `expired` if this
+    /// space may have removed the record of one.
+    pub(in crate::directory) fn settled_call(
+        &mut self,
+        delivery: &Delivery,
+    ) -> HostResult<Option<Answer>> {
+        let receipts = &mut self.application.receipts;
+        let store = self.core.store();
+        if let Some((target, outcome)) =
+            receipts.recorded(store, delivery.principal(), delivery.key)?
+        {
+            return self
+                .answer(delivery.principal(), &target, outcome)
+                .map(Some);
+        }
+        let expired = delivery.call.admitted_at_ms < receipts.trimmed_before_ms();
+        Ok(expired.then(|| Answer::refused(ReasonClass::Expired)))
+    }
+
     /// Runs a call that another space recorded, under the access its caller
-    /// has here now. A repeated delivery gets the recorded outcome. `charge`
-    /// returns whether the caller's rate here admits one more event.
+    /// has here now. [`Self::settled_call`] has found no earlier outcome.
+    /// `charge` returns whether the caller's rate here admits one more event.
     pub(in crate::directory) fn receive_call(
         mut self,
         delivery: &Delivery,
@@ -856,15 +894,6 @@ impl Live {
             handler: verb.0,
             owning_row: None,
         };
-        let retry = Retry::new(actor.0, content_hash(&target.encode()), &delivery.key);
-        if let Some(outcome) = self
-            .application
-            .receipts
-            .recorded(self.core.store(), retry)?
-        {
-            let answer = self.answer(retry, target.instance, outcome)?;
-            return Ok((self, answer));
-        }
 
         // From here on the event passes the checks of a direct call.
         let handler = export.handler;
@@ -1000,25 +1029,21 @@ impl Live {
         else {
             return Err("Missing call receipt".into());
         };
-        let answer = self.answer(retry, target.instance, *receipt)?;
+        let answer = self.answer(actor, &target.encode(), *receipt)?;
         Ok((self, answer))
     }
 
     /// Reduces an outcome to what the person who made the call may learn.
     fn answer(
         &self,
-        retry: Retry,
-        instance: SpaceId,
+        actor: PrincipalId,
+        target: &[u8],
         mut receipt: call::Outcome,
     ) -> HostResult<Answer> {
         let observation = receipt.observation.as_ref().map(|o| o.label.clone());
-        self.application.receipts.deliver_to(
-            self.core.store(),
-            PrincipalId(retry.principal),
-            instance,
-            retry.target,
-            &mut receipt,
-        )?;
+        self.application
+            .receipts
+            .deliver_to(self.core.store(), actor, target, &mut receipt)?;
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,
@@ -1113,12 +1138,8 @@ impl Live {
             return Err("Missing call receipt".into());
         };
         self.application.receipts.settled(&retry);
-        self.application.calls.destinations = self
-            .reader
-            .borrow_mut()
-            .read(table::destinations)?
-            .into_iter()
-            .collect();
+        let routes = self.reader.borrow_mut().read(table::routes)?;
+        self.application.calls.routes = routes.into_iter().collect();
         let committed = matches!(receipt.disposition, Disposition::Committed { .. });
         let mut origin = DeliveryOrigin::Other;
         let mut edited = false;

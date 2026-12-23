@@ -4405,11 +4405,12 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
 }
 
 /// The digest preserves the handler and owning row in a fixed-width query.
+/// The target is last so that a range finds an event without it.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Retry {
     pub principal: [u8; 32],
-    pub target: [u8; 32],
     pub event: [u8; 32],
+    pub target: [u8; 32],
 }
 
 impl Retry {
@@ -4465,6 +4466,16 @@ impl ReceiptIndex {
         generation: u64,
         key: Retry,
     ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
+        self.lookup_in(snapshot, generation, key..=key)
+    }
+
+    /// Finds the first event whose key is in the range.
+    fn lookup_in(
+        &mut self,
+        snapshot: &binding::Snapshot<'_>,
+        generation: u64,
+        keys: std::ops::RangeInclusive<Retry>,
+    ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
         use commonfabric_core_store::log;
         let head = snapshot.image_positions()?;
         if head.generation != generation {
@@ -4495,7 +4506,7 @@ impl ReceiptIndex {
             }
             self.through = batch;
         }
-        let Some(&batch) = self.batches.get(&key) else {
+        let Some((&key, &batch)) = self.batches.range(keys).next() else {
             return Ok(None);
         };
         let record = read(batch)?;
@@ -4624,17 +4635,25 @@ impl Receipts {
         self.pending.lock().expect("outcome admissions").remove(key);
     }
 
-    /// Finds an event's receipt for the host, before any delivery check.
+    /// Finds the target and receipt of an event by its 32-byte identifier, for
+    /// the host and before any delivery check.
     pub(crate) fn recorded(
         &mut self,
         store: &Store,
-        key: Retry,
-    ) -> HostResult<Option<call::Outcome>> {
-        let event = store.read(|s| Ok(self.index.lookup(s, self.generation, key)))??;
-        Ok(match event.map(|event| event.outcome) {
-            Some(EventOutcome::Invocation { receipt, .. }) => Some(*receipt),
+        principal: PrincipalId,
+        event: [u8; 32],
+    ) -> HostResult<Option<(Vec<u8>, call::Outcome)>> {
+        let key = |target| Retry {
+            principal: principal.0,
+            event,
+            target,
+        };
+        let keys = key([0; 32])..=key([u8::MAX; 32]);
+        let event = store.read(|s| Ok(self.index.lookup_in(s, self.generation, keys)))??;
+        Ok(event.and_then(|event| match event.outcome {
+            EventOutcome::Invocation { receipt, .. } => Some((event.target, *receipt)),
             _ => None,
-        })
+        }))
     }
 
     /// Shares live authority and admissions with an independent history cursor.
@@ -4696,7 +4715,7 @@ impl Receipts {
         Ok(Some(self.trimmed_before_ms()))
     }
 
-    fn trimmed_before_ms(&self) -> i64 {
+    pub(crate) fn trimmed_before_ms(&self) -> i64 {
         if self.index.floor <= 1 {
             0
         } else {
@@ -4801,10 +4820,13 @@ impl Receipts {
         &self,
         store: &Store,
         actor: PrincipalId,
-        instance: [u8; 32],
-        target: [u8; 32],
+        target: &[u8],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
+        let instance = *target
+            .first_chunk()
+            .ok_or(binding::Error::Format("Invalid event target"))?;
+        let target = commonfabric_core_ir::bundle::content_hash(target);
         store
             .read(|s| {
                 Ok(check_delivery(

@@ -8,7 +8,7 @@ use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
-    type PerSession,type Wish,UI} from "@commonfabric/pattern-language";
+    type PerSession,type Wish,guest,UI} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{n:number;title:string;page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
 type State = {
     board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
@@ -25,17 +25,36 @@ fn call(handlers: &str, markup: &str) -> Carried {
 
 /// The same with more fields in the view's state.
 fn call_with(state: &str, handlers: &str, markup: &str) -> Carried {
-    let declarations = DECLARATIONS.replace("board?:Board;", &format!("board?:Board; {state}"));
+    let plan = view(state, handlers, markup);
+    carried(&plan, caller(&plan), [])
+}
+
+fn view(state: &str, declarations: &str, markup: &str) -> ExecutablePlan {
     let source = format!(
-        "{declarations}{handlers}
+        "{}{declarations}
 export const View = pattern((s:PatternState<State>)=>{{
     const {{board,other}}=s;
     return {{[UI]:<div>{markup}</div>}};
-}});"
+}});",
+        DECLARATIONS.replace("board?:Board;", &format!("board?:Board; {state}"))
     );
+    let guest = [
+        (
+            "contract.ts",
+            "export interface Contract { inputs:{saved:number};verbs:{act:void} }",
+        ),
+        ("index.html", "<main></main>"),
+        ("guest.js", "// guest"),
+    ];
+    let modules = guest
+        .into_iter()
+        .filter(|_| source.contains("./contract.ts"))
+        .map(|(name, text)| (name.into(), text.into()))
+        .chain([("main.tsx".into(), source.clone())])
+        .collect();
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source)].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -48,9 +67,27 @@ export const View = pattern((s:PatternState<State>)=>{{
     else {
         panic!("{response:?}")
     };
-    let installed =
-        InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
-    let plan = installed.verified().executable();
+    let mut nested = vec![];
+    for link in &compiled.links {
+        let hash = PlanHash(link.plan_hash);
+        let plan = InstalledPlan::install_with_imports(
+            &link.plan_bytes,
+            hash,
+            &nested.iter().collect::<Vec<_>>(),
+        );
+        nested.push(plan.unwrap());
+    }
+    let hash = PlanHash(compiled.plan_hash);
+    let imports: Vec<_> = nested.iter().collect();
+    InstalledPlan::install_with_imports(&compiled.plan_bytes, hash, &imports)
+        .unwrap()
+        .verified()
+        .executable()
+        .clone()
+}
+
+/// The plan's only handler that calls another instance.
+fn caller(plan: &ExecutablePlan) -> HandlerId {
     let callers: Vec<_> = plan
         .handlers
         .iter()
@@ -65,7 +102,7 @@ export const View = pattern((s:PatternState<State>)=>{{
     let [caller] = callers.as_slice() else {
         panic!("expected one calling handler, found {callers:?}")
     };
-    carried(plan, *caller)
+    *caller
 }
 
 fn button(argument: &str) -> Carried {
@@ -88,6 +125,11 @@ fn handler(statement: &str) -> Carried {
     )
 }
 
+/// A handler that calls the board with a constant.
+const ADD: &str = r#"const add = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.add({by:1});
+});"#;
 const EDIT: &str = "const edit = handler<{value:string},State>(({value},s)=>{s.draft=value;});";
 const SEND: &str = r#"const send = handler<void,State>((_,s)=>{
     if (s.board===undefined) throw new Error("Not connected.");
@@ -252,4 +294,92 @@ fn a_draft_that_can_hold_stored_data_is_not_supplied() {
         Carried::Saved,
         "the control starts with stored data"
     );
+}
+
+/// A view can choose when these events happen, by what it shows.
+#[test]
+fn an_event_that_nobody_caused_carries_what_the_view_shows() {
+    for control in [
+        "<cf-vscroll snapToBottom oncf-scroll={add(s)}><p>{s.note}</p></cf-vscroll>",
+        "<div onPointerMove={add(s)}>Board</div>",
+        "<cf-input value={s.draft} oncf-focus={add(s)}/>",
+    ] {
+        assert_eq!(call(ADD, control), Carried::Saved, "{control}");
+    }
+}
+
+#[test]
+fn a_press_or_an_edit_is_the_persons_act() {
+    for control in [
+        "<button onClick={add(s)}>Add</button>",
+        "<cf-button onClick={add(s)}>Add</cf-button>",
+        "<form onSubmit={add(s)}><button>Add</button></form>",
+        "<input onChange={add(s)}/>",
+        "<cf-input oncf-submit={add(s)}/>",
+        "<cf-checkbox oncf-change={add(s)}/>",
+    ] {
+        assert_eq!(call(ADD, control), Carried::Nothing, "{control}");
+    }
+}
+
+/// A guest's code receives stored data and sends events when it likes.
+#[test]
+fn a_guest_carries_what_the_view_gives_it() {
+    let declarations = format!(
+        r#"import type {{Contract}} from "./contract.ts";
+        const Board3D = guest<Contract>({{document:"./index.html",script:"./guest.js"}});{ADD}"#
+    );
+    let markup = r#"<Board3D saved={s.saved} onAct={add(s)} title="Board"/>"#;
+    assert_eq!(call(&declarations, markup), Carried::Saved);
+}
+
+/// The nested component decides itself when it uses the verb.
+#[test]
+fn a_verb_that_a_nested_component_receives_carries_what_that_component_shows() {
+    let declarations = r#"const add = handler<{},State>((_,s)=>{
+            if (s.board===undefined) throw new Error("Not connected.");
+            s.board.add({by:1});
+        });
+        const Child = pattern((s:PatternState<{act:Verb<{}>}>)=>({
+            [UI]:<button onClick={()=>s.act({})}>Go</button>
+        }));"#;
+    assert_eq!(call(declarations, "<Child act={add(s)}/>"), Carried::Saved);
+}
+
+#[test]
+fn a_nested_component_does_not_change_what_other_verbs_carry() {
+    let child = "const Child = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{s.size}</p>}));";
+    let markup = "<Child size={s.saved}/><button onClick={add(s)}>Add</button>";
+    assert_eq!(call(&format!("{ADD}{child}"), markup), Carried::Nothing);
+}
+
+/// A link that the view shows can put stored data into its own address.
+#[test]
+fn a_draft_from_the_address_of_the_page_is_not_supplied() {
+    let markup = r#"<cf-url-param name="note" value={s.draft} oncf-change={edit(s)}/>
+        <button onClick={send(s)}>Send</button>"#;
+    assert_eq!(call(&format!("{EDIT}{SEND}"), markup), Carried::Saved);
+}
+
+/// Whoever creates an instance chooses the values of its inputs.
+#[test]
+fn a_draft_that_the_instance_was_created_with_is_not_supplied() {
+    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+        <button onClick={send(s)}>Send</button>";
+    let plan = view("", &format!("{EDIT}{SEND}"), markup);
+    let inputs = |scope| {
+        let of_scope = plan
+            .inputs
+            .iter()
+            .filter(move |(_, def)| def.scope == scope);
+        of_scope.map(|(&input, _)| input).collect::<Vec<_>>()
+    };
+    let session = inputs(Some(Scope::PerSession));
+    assert!(!session.is_empty());
+    for input in session {
+        assert_eq!(carried(&plan, caller(&plan), [input]), Carried::Saved);
+    }
+    let others = inputs(None);
+    assert!(!others.is_empty());
+    assert_eq!(carried(&plan, caller(&plan), others), Carried::Nothing);
 }

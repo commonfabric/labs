@@ -321,7 +321,7 @@ impl SpaceSlot {
         if let Some(live) = &mut self.live
             && self.last_activity.elapsed() >= idle_after
             && self.delivering.is_none()
-            && !live.application.undelivered()
+            && !live.application.pending
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
@@ -896,7 +896,7 @@ pub(crate) struct Shared {
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     /// The deliveries of calls between spaces that have not finished.
-    pub(super) calling: Mutex<BTreeMap<super::calls::Pair, super::calls::Progress>>,
+    pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1943,6 +1943,10 @@ impl Shared {
             if self.registry.lock().unwrap().slots[&id].callers != 1 {
                 continue;
             }
+            // Calls that have stalled continue when either space reopens.
+            if self.delivers_calls(id) {
+                continue;
+            }
             match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,
@@ -1999,7 +2003,7 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let mut turn = match self.available(id) {
+            let turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
                     let exists_in_cluster =
@@ -2014,12 +2018,19 @@ impl Shared {
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(reason.into()),
             };
-            turn.slot.discover(self, id)?;
-            if turn.slot.home(id) {
-                turn.slot.wake(self, id)?;
-            } else if matches!(turn.slot.record, Registration::Unknown) {
-                self.homes.unregistered(id);
-            }
+            self.publish_loaded(turn)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the space that has the turn if it is a Home, which publishes it.
+    pub(super) fn publish_loaded(&self, mut turn: Turn) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.discover(self, id)?;
+        if turn.slot.home(id) {
+            turn.slot.wake(self, id)?;
+        } else if matches!(turn.slot.record, Registration::Unknown) {
+            self.homes.unregistered(id);
         }
         Ok(())
     }
