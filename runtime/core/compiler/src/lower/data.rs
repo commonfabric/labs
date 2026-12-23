@@ -159,7 +159,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::FunctionLocal {
                 ty: FunctionType::Null,
             } => "null".into(),
-            TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
+            TypeDef::Opaque => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
             TypeDef::UnavailableReason => "UnavailableReason".into(),

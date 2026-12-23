@@ -153,7 +153,7 @@ impl App {
                 Edit::Set(_, id, value) if *id == field => Some(value.clone()),
                 _ => None,
             })
-            .unwrap()
+            .unwrap_or_else(|| panic!("nothing was written: {:?}", run.result))
     }
 }
 
@@ -297,8 +297,7 @@ fn json_text_leaves_out_an_absent_field_and_keeps_the_place_of_an_element() {
 #[test]
 fn json_keeps_null_apart_from_a_missing_field() {
     let body = r#"
-        type Order = { closed: string | null; note?: string | null; tag?: string };
-        const order: Order = JSON.parse(text);
+        const order: { closed: string | null; note?: string | null; tag?: string } = JSON.parse(text);
         const show = (x: string | null | undefined): string =>
             x === undefined ? "absent " : x === null ? "null " : "<" + x + "> ";
         s.out = show(order.closed) + show(order.note) + show(order.tag) + JSON.stringify(order);

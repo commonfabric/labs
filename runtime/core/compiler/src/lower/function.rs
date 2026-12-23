@@ -2745,7 +2745,9 @@ impl<'a> Lower<'a, '_> {
                 {
                     self.action(f, &st.expression)?;
                 } else {
-                    let v = if let Some(ty) = f.returns {
+                    let v = if let Some(ty) = f.returns
+                        && self.admits_null(ty)
+                    {
                         self.expected(f, &st.expression, ty)?
                     } else {
                         self.expr(f, &st.expression)?

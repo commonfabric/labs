@@ -2845,7 +2845,7 @@ fn a_scalar_conditional_with_null_is_not_an_empty_view() {
     refused(&request(source), "PLAN-61");
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
-    refused(&request(&view.replace("null", "(null as null)")), "PLAN-61");
+    refused(&request(&view.replace("null", "(null as null)")), "PLAN-14");
 }
 
 #[test]
