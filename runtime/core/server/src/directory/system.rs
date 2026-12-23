@@ -175,8 +175,9 @@ pub(super) fn decisions() -> [Surface; 3] {
         kind: super::SurfaceKind::Verb,
         verb: PROPOSALS.verb(name),
         template: hex(&PROPOSALS.hash().0),
-        action: format!("{name} proposal"),
-        purpose: "Decide a Home proposal".into(),
+        // The shell has no template to number the action, so it signs the verb.
+        action: PROPOSALS.verb(name).to_string(),
+        purpose: format!("{name} a Home proposal"),
         inputs: [(0, "proposalId".into()), (1, "settlement".into())].into(),
     })
 }

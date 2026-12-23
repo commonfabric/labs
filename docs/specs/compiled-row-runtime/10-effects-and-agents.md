@@ -480,7 +480,10 @@ declared input and result types.
   authority and evidence. The shell finds the instance by its lineage and
   offers a decision only where the server's description says that it supplies
   the plan ([READ-4](19-interface-and-reads.md#describing)). The evidence
-  names the plan and the instance that the person was shown.
+  names the plan and the instance that the person was shown. These verbs have
+  no template. The verb's number is the action node of the evidence, the
+  proposal ID and the settlement reference are its inputs, and it discloses
+  no binding.
 
 ### The agent harness
 
@@ -774,7 +777,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
   them. An unsigned owner decision fails. Signed approval, rejection and
-  expiration by ID each reach the agent's open subscription.
+  expiration by ID each reach the agent's open subscription. The shell signs
+  each decision together with its event. Evidence for another proposal is
+  refused, and so is a second use of the same evidence.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

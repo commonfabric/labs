@@ -4,6 +4,8 @@ use commonfabric_core_identity::Covered;
 use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
 use serde_json::json;
 
+include!("signed.rs");
+
 #[tokio::test]
 async fn t_read_9_and_t_effect_18() {
     let dir = tempfile::tempdir().unwrap();
@@ -113,7 +115,7 @@ async fn t_read_9_and_t_effect_18() {
         let plan = hex::encode(app.description.plan_hash.0);
         let payload = json!({
             "plan_hash":plan, "template_hash":plan,
-            "action_node":format!("{decision} proposal"),
+            "action_node":m.handler.to_string(),
             "instance":instance, "owning_row":instance,
             "positions":{"space":position},
             "disclosed_digest":hex::encode(content_hash(b"[]")),
@@ -187,4 +189,208 @@ async fn only_the_servers_own_plan_has_the_system_mark() {
         assert!(described.exports.iter().all(|e| !e.needs_person));
     }
     server.stop().await;
+}
+
+/// T-EFFECT-18. The shell signs its confirmation together with the call and
+/// asks the server for no nonce.
+#[tokio::test]
+async fn a_signed_confirmation_decides_a_home_proposal_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let (saved, _) = save(
+        &mut owner,
+        home,
+        PROPOSALS_SOURCE,
+        Some(lock.to_json().unwrap().into_bytes()),
+        options(1, Condition::First),
+    )
+    .await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let app = Inbox::bind(&mut owner, home, lock).await;
+    let (mut shell, session) = signed_socket(&server).await;
+    for (n, decision, status) in [
+        (10, "approve", "approved"),
+        (20, "reject", "rejected"),
+        (30, "expire", "expired"),
+    ] {
+        let pid = format!("proposal-{n}");
+        let fields = ["{}", &did(&id(1)), &pid, "Order", "bakery", "order"];
+        let mut offer = app.call(n, "propose");
+        offer.arguments = texts(&fields);
+        assert_eq!(result(&invoke(&mut owner, offer).await), &Value::Unit);
+        let handler = app.export(decision);
+        // A confirmation of another proposal, and one that was used before.
+        let mut refusals = vec![(n + 1, "other", n + 1)];
+        if n > 10 {
+            refusals.push((n + 2, &pid, n - 7));
+        }
+        for (n, confirmed, nonce) in refusals {
+            let first = shown(&mut shell, &app, n).await;
+            let signed = confirmation(&session, &first, &app, handler, n, &pid, confirmed, nonce);
+            let refused = decide(&mut shell, signed).await;
+            assert!(
+                matches!(&refused.replies[0].kind, Outcome::Receipt(r)
+                    if matches!(&r.disposition, Disposition::Refused { reason }
+                        if reason.class() == ReasonClass::Evidence)),
+                "{decision}: {:?}",
+                refused.replies[0]
+            );
+        }
+        let first = shown(&mut shell, &app, n).await;
+        let signed = confirmation(&session, &first, &app, handler, n + 3, &pid, &pid, n + 3);
+        let decided = decide(&mut shell, signed).await;
+        assert_eq!(result(&decided), &Value::Unit, "{decision}");
+        let stored = rows(&mut owner, app.app, app.export("proposals"), None).await;
+        assert_value(&stored, Value::text(&status.into()));
+    }
+    server.stop().await;
+}
+
+/// The proposals as the person sees them, on a subscription of its own.
+async fn shown(shell: &mut Socket, app: &Inbox, n: u8) -> FirstMessage {
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: n.into(),
+        request_id: n.into(),
+        space: app.app.0.to_vec(),
+        instance: app.app.1.to_vec(),
+        view: app.export("proposals"),
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 20,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    let request = request.encode().unwrap();
+    shell.send(Message::Binary(request.into())).await.unwrap();
+    loop {
+        match ServerMessage::decode(&receive(shell).await).unwrap() {
+            ServerMessage::First(first) => return first,
+            ServerMessage::Frame(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+async fn decide(shell: &mut Socket, signed: Vec<u8>) -> FrameMessage {
+    shell.send(Message::Binary(signed.into())).await.unwrap();
+    loop {
+        let (frame, _) = FrameMessage::decode_batch(&receive(shell).await).unwrap();
+        if !frame.replies.is_empty() {
+            return frame;
+        }
+    }
+}
+
+fn texts(fields: &[&str]) -> Vec<u8> {
+    arguments(
+        &fields
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, Value::text(&(*v).into())))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// The invocation that `proposalEvent` of the shell signs for a decision. The
+/// person confirms `confirmed`, and the call names `proposal`.
+#[allow(clippy::too_many_arguments)]
+fn confirmation(
+    session: &wire::Session,
+    first: &FirstMessage,
+    app: &Inbox,
+    handler: u32,
+    n: u8,
+    proposal: &str,
+    confirmed: &str,
+    nonce: u8,
+) -> Vec<u8> {
+    use commonfabric_core_kernel::trusted::interaction::{
+        Binding, Review, discloses_digest, snapshot_digest,
+    };
+    let instance = app.app.1;
+    let plan = app.description.plan_hash.0;
+    let created = now();
+    let settlement = hex::encode([n; 32]);
+    let mut positions = json!({"space":first.positions.space});
+    let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
+    if let Some(user) = first.positions.user {
+        positions["user"] = json!(user);
+        rendered_positions.extend(user.to_le_bytes());
+    }
+    let payload = json!({
+        "plan_hash":hex::encode(plan), "template_hash":hex::encode(plan),
+        "action_node":handler.to_string(),
+        "instance":hex::encode(instance), "owning_row":hex::encode(instance),
+        "positions":positions,
+        "disclosed_digest":hex::encode(content_hash(b"[]")),
+        "user_inputs":{"proposalId":confirmed,"settlement":settlement},
+        "nonce":hex::encode([nonce; 32]),
+        "gesture_time":created
+    })
+    .to_string();
+    let mut path = first.sub_id.to_le_bytes().to_vec();
+    path.extend(app.export("proposals").to_le_bytes());
+    path.extend(payload.as_bytes());
+    let inputs =
+        [("proposalId", confirmed), ("settlement", &settlement)].map(|(name, value)| Binding {
+            name: name.as_bytes(),
+            value: value.as_bytes(),
+            label: &[],
+            provenance: &[],
+            threshold: &[],
+        });
+    let review = Review {
+        template_hash: plan,
+        action_node: handler,
+        path,
+        instance_handle: instance.to_vec(),
+        row_handle: instance.to_vec(),
+        rendered_positions,
+        render_seq: first.seq,
+        snapshot_digest: snapshot_digest(&[], sha256).unwrap(),
+        discloses_digest: discloses_digest(&[], sha256).unwrap(),
+        inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+    };
+    let mut signed = wire::Signed {
+        request_id: n.into(),
+        session_slot: session.session_slot,
+        space: key(1).public_key().to_vec(),
+        signature: vec![],
+        body: wire::Body::Invoke(wire::Invocation {
+            client_event_id: vec![n; 32],
+            event_seq: n.into(),
+            created_at_ms: created,
+            branch: None,
+            action: wire::Action::Event(Box::new(wire::Event {
+                target: wire::Target {
+                    instance,
+                    handler,
+                    owning_row: None,
+                },
+                plan_hash: plan,
+                arguments: texts(&[proposal, &settlement]),
+                authority: wire::Authority::Reviewed(Box::new(review)),
+                dependencies: vec![],
+                session_scope_values: vec![0; 4],
+                sealed_burst: None,
+                after_burst_id: None,
+            })),
+        }),
+    };
+    signed.signature = key(1)
+        .try_sign_cose(
+            &signed
+                .payload(session.session_anchor, None, sha256)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_vec();
+    signed.encode().unwrap()
 }
