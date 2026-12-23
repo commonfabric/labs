@@ -7,7 +7,7 @@ use commonfabric_core_ir::identity::Id;
 use std::sync::LazyLock;
 
 const SPACE: SpaceId = [0x77; 32];
-const HOME: SpaceId = [0x11; 32];
+const HERE: SpaceId = [0x11; 32];
 const ADA: Viewer = (PrincipalId([1; 32]), [2; 32]);
 
 /// A cache, the session that admits its viewer, and a clock.
@@ -39,7 +39,7 @@ fn key(instance: u8) -> ImageKey {
         viewer: ADA.0,
         authority: ADA.1,
         exports: Arc::new(["name".to_owned()].into()),
-        path: [HOME].into(),
+        path: [HERE].into(),
     }
 }
 
@@ -204,7 +204,7 @@ fn a_newer_epoch_or_generation_replaces_every_older_image() {
     let (mut held, one) = (Held::new(), key(1));
     // Another path leads to a stream of its own.
     let two = ImageKey {
-        path: [HOME, [0x12; 32]].into(),
+        path: [HERE, [0x12; 32]].into(),
         ..key(2)
     };
     let (first, second) = (held.need(&one), held.need(&two));
@@ -343,8 +343,8 @@ fn a_cycle_or_a_path_that_is_too_long_is_unavailable_at_once() {
     };
     let long = |n: u8| (1..=n).map(|n| [n; 32]).collect::<Vec<_>>();
     for unaskable in [
-        path(vec![HOME, SPACE]),
-        path(vec![HOME, [2; 32], HOME]),
+        path(vec![HERE, SPACE]),
+        path(vec![HERE, [2; 32], HERE]),
         path(long(17)),
         named(vec![String::new()]),
         named(vec!["x".repeat(257)]),

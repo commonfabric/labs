@@ -26,7 +26,7 @@ use tokio::{
 };
 
 const SPACE: SpaceId = [0x77; 32];
-const HOME: SpaceId = [0x11; 32];
+const HERE: SpaceId = [0x11; 32];
 const VIEWER: PrincipalId = PrincipalId([1; 32]);
 const AUTHORITY: [u8; 32] = [2; 32];
 const TICK: Duration = Duration::from_millis(1);
@@ -108,7 +108,7 @@ fn key(instance: u8) -> ImageKey {
         viewer: VIEWER,
         authority: AUTHORITY,
         exports: Arc::new(["name".to_owned()].into()),
-        path: [HOME].into(),
+        path: [HERE].into(),
     }
 }
 
@@ -168,7 +168,7 @@ impl Consumer {
         let Some(Request::Open(open)) = source.next().await else {
             panic!("Expected an open")
         };
-        assert_eq!((open.space, open.visited_path), (SPACE, vec![HOME]));
+        assert_eq!((open.space, open.visited_path), (SPACE, vec![HERE]));
         let wire::ViewerEvidence::ForwardedSession(evidence) = open.viewer_evidence else {
             panic!("Expected a forwarded session")
         };

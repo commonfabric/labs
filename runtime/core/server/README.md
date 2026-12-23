@@ -484,10 +484,9 @@ never reads a remote value.
 A consumer renews every 5 seconds. It shows an image for at most 15 seconds
 after it sent the renewal that confirmed the image, however late the answer
 came. A refusal removes the image at once. A lost stream is opened again with a
-growing delay, and its images stay until they lapse. An image goes unwanted
-when no open view reads its space and no turn has read it for 10 seconds.
-`Limits` bounds the images and bytes held in total, and the images held for one
-viewer.
+growing delay, and its images stay until they lapse. An image goes unwanted when
+no open view reads its space and no turn has read it for 10 seconds. `Limits`
+bounds the images and bytes held in total, and the images held for one viewer.
 
 The consumer forwards evidence only while the session that brought it is open.
 Only a session that a router opened over the interconnect brings evidence, so a
