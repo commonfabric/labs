@@ -157,7 +157,10 @@ with it.
   to update the lock, and the change to the lock is then part of the
   reviewed change. A save returns the lock as the compile changed it to
   whoever saved (LIFE-54). A compiler change that would renumber an
-  unchanged pattern fails the same check.
+  unchanged pattern fails the same check. A lock can list a name that the
+  compiler made for a declaration and no longer needs, such as the input of
+  a response. The name keeps its number while the declaration is in the
+  source, so no author has to decide about it when the compiler changes.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site

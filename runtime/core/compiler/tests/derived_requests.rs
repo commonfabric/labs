@@ -956,3 +956,75 @@ export const Digest=pattern((s:PatternState<State>)=>{
             .all(|p| p.source != ParameterSource::Caller)
     );
 }
+
+#[test]
+fn a_lock_keeps_the_input_of_a_response_while_the_request_is_there() {
+    let source = |request: &str, output: &str| {
+        format!(
+            r#"import {{ fetchText, llmDialog, pattern, type PatternState }} from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{{ path: string }}>) => {{
+  {request}
+  return {{ path: s.path, {output} }};
+}});"#
+        )
+    };
+    let fetch = "const page = fetchText({ url: s.path });";
+    let plain = source(fetch, "text: page.result");
+    let name = "response:entry#default/request/0";
+    let number = 7;
+    let recompile = |lock: &PlanLock, source: &str, lock_mode| {
+        compile_in_process(&CompileRequest {
+            lock: Some(lock.clone()),
+            lock_mode,
+            ..request(source)
+        })
+    };
+    let compiled =
+        |lock: &PlanLock, source: &str, lock_mode| match recompile(lock, source, lock_mode) {
+            CompileResponse::Analyzed {
+                executable: Some(plan),
+                diagnostics,
+                ..
+            } if diagnostics.is_empty() => plan,
+            response => panic!("{response:?}"),
+        };
+    let first = accepted(&plain);
+    let mut stored = first.updated_lock.clone();
+    assert!(!stored.exports.active.contains_key(name));
+    stored.exports.active.insert(name.into(), number);
+
+    let checked = compiled(&stored, &plain, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
+    let waiting = source(fetch, "text: page.result, waiting: page.pending");
+    let added = compiled(&stored, &waiting, LockMode::Update).updated_lock;
+    assert_eq!(added.exports.active[name], number);
+    assert!(added.exports.retired.is_empty());
+
+    // An author still decides about an output of their own, and only about it.
+    let renamed = source(fetch, "waiting: page.pending");
+    let CompileResponse::Rejected(errors) = recompile(&stored, &renamed, LockMode::Update) else {
+        panic!("a removed output needs a decision")
+    };
+    assert_eq!(errors[0].rule, "PLAN-11");
+    assert!(!errors[0].message.contains(name), "{}", errors[0].message);
+
+    // Without the request the number retires, and no later declaration gets it.
+    let without = source("", "");
+    let removed = compiled(&stored, &without, LockMode::Update).updated_lock;
+    assert!(!removed.exports.active.contains_key(name));
+    assert!(removed.exports.retired.contains(&number));
+    let dialog = source(
+        r#"const chat = llmDialog({ system: "help" });"#,
+        "pending: chat.pending",
+    );
+    let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
+    assert_ne!(with_dialog.exports.active[name], number);
+
+    // A dialog does have the input, so dropping one is a change to the lock.
+    assert!(matches!(
+        recompile(&with_dialog, &without, LockMode::Check),
+        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
+    ));
+}
