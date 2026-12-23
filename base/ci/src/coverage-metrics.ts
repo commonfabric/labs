@@ -8,7 +8,11 @@
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import * as posix from "@std/path/posix";
-import { type LcovFileCoverage, parseLcovReports } from "./lcov.ts";
+import {
+  addLcovReport,
+  type LcovFileCoverage,
+  parseLcovReports,
+} from "./lcov.ts";
 import { normalizeLcovInstancePaths } from "./write-coverage-lcov.ts";
 import type {
   CoverageMember,
@@ -131,13 +135,15 @@ export function sourceFilesUnder(
   return files;
 }
 
-/**
- * What one measured set's figure is read from, where `lcov` is the joined
- * LCOV of everything the set's units produced.
- */
+/** What one measured set's figure is read from. */
 export interface MeasuredSetDebtOptions {
   rootDir: string;
-  lcov: string;
+
+  /**
+   * What the set's units covered, over every report they produced, keyed
+   * the way `parseLcov()` keys it.
+   */
+  coverage: ReadonlyMap<string, LcovFileCoverage>;
 
   /** Which files count, and which of their lines. */
   sources: CoverageSources;
@@ -153,14 +159,14 @@ export interface MeasuredSetDebtOptions {
   members: readonly CoverageMember[];
 }
 
-/** What one measured set's report came to over its member's lines. */
+/** What one measured set's coverage came to over its member's lines. */
 export interface MeasuredSetDebt {
-  /** Tracked source lines of the member nothing in the report covered. */
+  /** Tracked source lines of the member that nothing covered. */
   uncoveredLines: number;
 
   /**
-   * How many of the member's files the report has a record for. Zero
-   * says the report measured nothing rather than that it covered
+   * How many of the member's files the coverage has a record for. Zero
+   * says the set measured nothing rather than that it covered
    * nothing, which are different things and call for different
    * treatment.
    */
@@ -168,11 +174,11 @@ export interface MeasuredSetDebt {
 }
 
 /**
- * What one measured set's report says about its member: the tracked
- * source lines of `member` that the report has no covering record for,
+ * What one measured set's coverage says about its member: the tracked
+ * source lines of `member` that the coverage has no covering record for,
  * and how many of the member's files it has a record for at all.
  *
- * A file the report leaves out is charged by the same rule the
+ * A file the coverage leaves out is charged by the same rule the
  * repository-wide metric uses, which reads the absence as a file no test
  * in this set loaded. That reading holds here whatever else the run did,
  * because a measured set runs every one of its units.
@@ -183,11 +189,7 @@ export async function collectMeasuredSetDebt(
   const sourceFiles = await collectMemberSourceFiles(options);
   const scored = await collectFileCoverageDebt({
     sourceFiles,
-    coverage: parseLcov(
-      options.lcov,
-      options.rootDir,
-      options.sources.instrumented,
-    ),
+    coverage: options.coverage,
     sources: options.sources,
   });
   return {
@@ -438,7 +440,7 @@ export function trackedSourceLineNumbers(content: string): number[] {
  * as a lane's report names a file of the repository. The source files a
  * reader looks up are keyed by joining to `rootDir` as well.
  */
-export function lcovKey(rootDir: string, sourcePath: string): string {
+function lcovKey(rootDir: string, sourcePath: string): string {
   return path.isAbsolute(sourcePath)
     ? path.normalize(sourcePath)
     : path.join(rootDir, sourcePath);
@@ -464,6 +466,31 @@ export function parseLcov(
     instrumented,
     mapPath: (sourcePath) => lcovKey(rootDir, sourcePath),
   });
+}
+
+/**
+ * Reads the LCOV reports in the files at `paths`, each the way
+ * {@linkcode parseLcov} reads one, into one map. Records of one source file
+ * accumulate into the same entry whether one report holds them or several
+ * do, and the order of `paths` changes nothing.
+ *
+ * @throws where a file cannot be read.
+ */
+export async function readLcovReports(
+  paths: Iterable<string>,
+  rootDir: string,
+  instrumented: CoverageSources["instrumented"],
+): Promise<Map<string, LcovFileCoverage>> {
+  // We hold the text of one report at a time, because a run's reports joined
+  // can be longer than the longest string a process can hold.
+  const coverage = new Map<string, LcovFileCoverage>();
+  for (const at of paths) {
+    addLcovReport(coverage, await Deno.readTextFile(at), {
+      instrumented,
+      mapPath: (sourcePath) => lcovKey(rootDir, sourcePath),
+    });
+  }
+  return coverage;
 }
 
 /**

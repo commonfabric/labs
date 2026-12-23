@@ -2463,7 +2463,7 @@ impl Execution<'_> {
                         &verified,
                         (id, interface, &mut mark),
                         external.get(&id).copied(),
-                        &mut labels,
+                        (&mut labels, &mut Default::default()),
                     )
                     .ok_or(ReasonClass::NotFound)?;
                 }

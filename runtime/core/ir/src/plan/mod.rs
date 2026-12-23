@@ -145,6 +145,7 @@ macro_rules! identifiers {
 mod codec;
 mod exchange;
 mod function;
+mod json;
 mod map;
 mod policy;
 mod query;
@@ -152,6 +153,7 @@ mod template;
 
 pub use exchange::*;
 pub use function::*;
+pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
@@ -561,6 +563,36 @@ tagged! {
                       dot_all: bool, unicode: bool },
         2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
                           dot_all: bool },
+        3 => Json { ty: TypeId, shape: JsonShape },
+    }
+}
+
+tagged! {
+    /// The JSON form of a type. It holds the field names and literal values
+    /// that the type table omits. Another shape is named by its constant,
+    /// which precedes this one.
+    JsonShape {
+        // Every value of a scalar or enum type.
+        0 => Scalar,
+        // Only the listed values of a scalar type.
+        1 => Literals { values: Vec<Literal> },
+        2 => Array { element: ConstantId },
+        3 => Optional { value: ConstantId },
+        // Fields by record slot, in ascending order of their names.
+        4 => Record { fields: Vec<JsonField> },
+        // A JSON array with one element for each record slot.
+        5 => Tuple { elements: Vec<ConstantId> },
+        // The first case that has a scalar value reads it.
+        6 => Union { cases: Vec<ConstantId> },
+        // Records that a required string field tells apart.
+        7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+    }
+}
+
+record! {
+    JsonField {
+        name: Text,
+        shape: ConstantId,
     }
 }
 
@@ -592,7 +624,7 @@ impl Constant {
                 multiline,
                 dot_all,
             } => (source, global, ignore_case, multiline, dot_all, false, true),
-            Self::Value { .. } => return None,
+            Self::Value { .. } | Self::Json { .. } => return None,
         };
         let flags = [
             (b'g', *global),
@@ -790,6 +822,11 @@ pub struct InterfaceDef {
     pub index_reads: PlanMap<QueryId, IndexRead>,
     pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
     pub transformations: PlanMap<FunctionId, Transformation>,
+    /// Field names are local to each record type. Consumers use the names
+    /// to translate a structural subset between independent plans.
+    pub record_names: PlanMap<TypeId, Vec<Text>>,
+    /// Each row contributes an element, including when there are zero rows.
+    pub sequences: PlanKeys<ViewId>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
@@ -841,6 +878,13 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+}
+
+impl MinimumInterface {
+    /// The web presentation also has a query declaration, with no caller argument.
+    pub fn has_member_queries(&self) -> bool {
+        self.queries.values().any(|q| !q.parameters.is_empty())
+    }
 }
 
 impl InterfaceDef {
@@ -983,6 +1027,11 @@ impl Wire for InterfaceDef {
         } else if self.delegate_mount.is_some() {
             return Err(CodecError::InvalidInteger);
         }
+        if !self.record_names.is_empty() || !self.sequences.is_empty() {
+            writer.tag(0xf2)?;
+            self.record_names.write(writer)?;
+            self.sequences.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1115,6 +1164,14 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.delegate = Some(Wire::read(reader)?);
             interface.delegate_mount = Wire::read(reader)?;
+        }
+        if reader.peek_tag() == Some(0xf2) {
+            reader.tag()?;
+            interface.record_names = Wire::read(reader)?;
+            interface.sequences = Wire::read(reader)?;
+            if interface.record_names.is_empty() && interface.sequences.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
         }
         Ok(interface)
     }

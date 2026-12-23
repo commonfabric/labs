@@ -6,8 +6,11 @@
 use super::*;
 use crate::{DID_LEN, Form, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, Signature, cose};
 
-/// The purpose of the signed bytes of a delegation.
-const DELEGATION: &[u8] = b"cf-row/delegation-v2\0";
+/// The purpose of the signed bytes of a delegation that names its server.
+const DELEGATION: &[u8] = b"cf-row/delegation-v3\0";
+/// The purpose of one that names none: a control statement, or a delegation
+/// that a release statement or a store carries.
+const UNBOUND_DELEGATION: &[u8] = b"cf-row/delegation-v2\0";
 const REVOCATION: &[u8] = b"cf-row/revocation-v2\0";
 /// The purposes of the earlier version ([`Form::Earlier`]). A record of that
 /// version opened with its purpose and held no `COSE_Sign1`.
@@ -267,14 +270,19 @@ impl<K: WireKind> SignedDelegation<K> {
     /// delegation's `COSE_Sign1`.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut out = match self.form {
-            Form::Current => DELEGATION,
-            Form::Earlier => EARLIER_DELEGATION,
+        let mut out = match (self.form, &self.server) {
+            (Form::Current, Some(_)) => DELEGATION,
+            (Form::Current, None) => UNBOUND_DELEGATION,
+            (Form::Earlier, None) => EARLIER_DELEGATION,
+            (Form::Earlier, Some(_)) => return Err(Invalid),
         }
         .to_vec();
         out.extend(self.id);
         out.extend(self.issuer.as_str().as_bytes());
         out.extend(self.delegate.as_str().as_bytes());
+        if let Some(server) = &self.server {
+            out.extend(server.as_str().as_bytes());
+        }
         out.push(self.kind.tag());
         let scope = self.scope.encode()?;
         out.extend((scope.len() as u32).to_le_bytes());
@@ -352,14 +360,17 @@ impl<K: WireKind> SignedDelegation<K> {
             signature,
             key: held,
         } = read(bytes, EARLIER_DELEGATION, stored)?;
+        let bound = form == Form::Current && statement.starts_with(DELEGATION);
         let purpose = match form {
-            Form::Current => DELEGATION,
+            Form::Current if bound => DELEGATION,
+            Form::Current => UNBOUND_DELEGATION,
             Form::Earlier => EARLIER_DELEGATION,
         };
         let mut r = Reader::new(statement, purpose)?;
         let id = r.fixed()?;
         let issuer = r.did()?;
         let delegate = r.did()?;
+        let server = bound.then(|| r.did()).transpose()?;
         let kind = K::decode_tag(r.byte()?)?;
         let scope = {
             let n = u32::from_le_bytes(r.fixed()?) as usize;
@@ -383,6 +394,7 @@ impl<K: WireKind> SignedDelegation<K> {
             id,
             issuer,
             delegate,
+            server,
             kind,
             scope,
             not_before,
