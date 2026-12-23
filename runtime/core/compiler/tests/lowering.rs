@@ -1775,6 +1775,48 @@ fn child_handler_keeps_the_parents_supplied_state() {
 }
 
 #[test]
+fn child_verb_accepts_an_absent_or_supplied_note_and_checks_each_field() {
+    let source = r#"
+        import {UI,pattern,handler,type PatternState,type Verb} from '@commonfabric/pattern-language';
+        type Change = { stepId:string; status:"open"|"done"; note?:string };
+        type State = { message:string };
+        const change = handler<Change,State>(({note},s)=>{s.message=note??"none";});
+        export const Controls = pattern((s:PatternState<{set:Verb<Change>;draft?:string}>)=>({
+            [UI]:<div>
+                <button onClick={()=>s.set({stepId:"s1",status:"open"})}>Open</button>
+                <button onClick={()=>s.set({stepId:"s2",status:"done",note:s.draft})}>Done</button>
+            </div>
+        }));
+        export const App = pattern((s:PatternState<State>)=>({
+            [UI]:<Controls set={change(s)} draft={s.message}/>
+        }));
+    "#;
+    linked(&request(source));
+    for invalid in [
+        source.replace(r#"stepId:"s1","#, ""),
+        source.replace("note:s.draft", "note:42"),
+    ] {
+        refused(&request(&invalid), "Type error");
+    }
+}
+
+#[test]
+fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
+    accepted(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+        type Board = {set:Verb<{id:string;note?:string}>};
+        type State = {board:InstanceRef<Board>; draft?:string};
+        const send = handler<void,State>((_,s)=>{s.board.set({id:"a",note:s.draft});});
+        export const App = pattern((s:PatternState<State>)=>({
+            send:send(s),
+            [UI]:<button onClick={()=>s.board.set({id:"a"})}>Clear</button>
+        }));
+    "#,
+    ));
+}
+
+#[test]
 fn child_verb_captures_only_the_compacted_handler_arguments() {
     use commonfabric_core_ir::plan::{Binding, InputId, ParameterId, TemplateNode};
     let (app, plan) = linked(&request(
@@ -8959,6 +9001,61 @@ fn t_lang_31_links_opened_and_title() {
             "{to}"
         );
     }
+}
+
+#[test]
+fn static_lists_mount_a_stable_child_at_each_position() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
+export const App=pattern((s:PatternState<{}>)=>({
+    [UI]:<div>{["Steps","Topics","PRs","Steps"].map(t=><Leaf text={t}/>)}</div>
+}));
+export default App;
+"#,
+    );
+    let (before, plan) = linked(&req);
+    assert_eq!(plan.sub_plans.len(), 4);
+    let ids = plan
+        .sub_plans
+        .values()
+        .map(|s| s.site)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 4);
+    req.lock = Some(before.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace("Topics", "Updates");
+    assert_eq!(plan.sub_plans, linked(&req).1.sub_plans);
+    req.lock = None;
+    req.lock_mode = LockMode::Init;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace(
+        "<Leaf text={t}/>",
+        "<div>{[1,2].map(i=><Leaf text={t}/>)}</div>",
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 8);
+}
+
+#[test]
+fn reading_a_mapped_child_title_shares_its_mount() {
+    let req = request(
+        r#"
+import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Child=pattern((s:PatternState<{name:string}>)=>({
+    [TITLE]:s.name,[UI]:<span>{s.name}</span>
+}));
+export const App=pattern((s:PatternState<{name:string}>)=>({
+    [UI]:<div>{[1,2].map(i=>{
+        const child=Child({name:s.name});
+        return <div title={child[TITLE]}>{child[UI]}</div>;
+    })}</div>
+}));
+export default App;
+"#,
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 2);
 }
 
 #[test]

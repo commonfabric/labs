@@ -190,7 +190,11 @@ impl<'a> Lower<'a, '_> {
                 let trace = [self.influence(&inner, "event", m.span, None, true)].into();
                 values.insert(
                     field,
-                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                    inner.push(
+                        self.read_type(&def),
+                        Operation::RowGet { row: row.id, field },
+                        trace,
+                    ),
                 );
             }
             let target = values.remove(&receiver).unwrap();
@@ -570,7 +574,8 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown event field"))?
                             as u32,
                     );
-                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    let want = self.read_type(&fields[&id]);
+                    let value = self.expected(f, &prop.value, want)?;
                     arguments.insert(
                         id,
                         EventArgument::Column {
