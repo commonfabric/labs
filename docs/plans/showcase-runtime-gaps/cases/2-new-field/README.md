@@ -17,3 +17,19 @@ Seen on main `cdacc08e42` for all three scopes, and on `7044af10a1` for `PerSpac
 The instance was made with `cf instantiate --root` and no bindings. labs#10898 repairs this symptom for exactly that case, and says that other instances were not affected. Run the steps on that branch first, for a root and for an instance that is not one.
 
 `one/` is the first version. Each `two-…/` is a second version.
+
+`cf instantiate --root` is refused with `guard` unless the space was made for that lineage. These commands run the steps for a root. Each also takes `--key FILE`, and `CF_SERVER` names your server.
+
+```sh
+stage=$(cf create | jq -r .address)
+lineage=$(cf save "$stage" one/main.tsx --first --lock one.lock | jq -r .lineage)
+space=$(cf create --root "$lineage" | jq -r .address)
+cf save "$space" one/main.tsx --first --lock one.lock
+app=$(cf instantiate "$space" "$lineage" --root | jq -r .instance)
+cf grant "$space" everyone writer # asks for "yes" in a terminal
+cf call "$app/add" '{"by":1}'
+cf save "$space" two-PerSpace/main.tsx --update-lock --lock one.lock
+cf call "$app/add" '{"by":1}'
+```
+
+For an instance that is not a root, use `$stage` as the space and leave out the second `create`, the second `save --first` and `--root`.
