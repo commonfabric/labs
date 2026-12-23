@@ -105,7 +105,8 @@ source with the plan.
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
   tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8), also where the author has no function to write.
+  (LIFE-8). A tightened confidentiality label needs one too, although its author
+  writes no function.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.

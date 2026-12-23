@@ -108,36 +108,82 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 
 #[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
-    let source = |scope: &str, body: &str, control: &str| {
+    let source = |fields: &str, body: &str, view: &str| {
         request(&format!(
             r#"
 import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
 type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
-interface State {{ query: {scope}; all: PerSession<Default<boolean, false>> }}
-const edit=handler<{{ detail: {{ value: string }} }}, State>((event, s) => {{ {body} }});
-export default pattern((s: PatternState<State>) => ({{ [UI]: <div>
-  {control}
-</div> }}));"#
+interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSession<Default<boolean, false>> }}
+type Typed={{ detail: {{ value: string }} }};
+const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
+const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
+const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
+export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>
+  {view}
+</div> }}; }});"#
         ))
     };
-    let private = "PerSession<Private<Default<string, \"\">>>";
-    let setter = "s.query = event.detail.value;";
-    let both = "s.query = event.detail.value; s.all = false;";
-    for control in ["cf-input", "cf-textarea"] {
-        let bound = format!("<{control} value={{s.query}} oncf-input={{edit(s)}} />");
-        accepted(&source(private, setter, &bound));
-        accepted(&source("PerSession<Default<string, \"\">>", both, &bound));
-        for (body, control) in [
-            (both, bound),
-            (setter, format!("<{control} value={{s.query}} />")),
+    let private = |scope: &str| format!("query: {scope}<Private<Default<string, \"\">>>");
+    let shown = |fields: &str, body: &str, view: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let request = source(fields, body, &view.replace("TAG", tag));
+            assert!(
+                !matches!(parity(&request), CompileResponse::Rejected(_)),
+                "{fields} {body} {view}"
+            );
+        }
+    };
+    let blank = |fields: &str, view: &str, advice: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let error = refused(&source(fields, "", &view.replace("TAG", tag)), "CLIENT-62");
+            assert_eq!(error.line, 10, "{view}: {error:?}");
+            assert!(error.message.contains(advice), "{view}: {error:?}");
+        }
+    };
+    let one = "one edit handler that writes its text to `query`";
+    let draft = "in a `PerUser` or `PerSession` field";
+    for scope in ["PerSession", "PerUser"] {
+        let fields = private(scope);
+        for view in [
+            "<TAG value={s.query} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-change={set(s)} />",
+            "<TAG value={s.query ?? ''} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : set(s)} />",
+            "<div onClick={s.all ? undefined : both(s)}><TAG value={s.query} oncf-input={set(s)} /></div>",
+            // A public field, and values that can hold public text.
+            "<TAG value={s.title} oncf-input={name(s)} />",
+            "<TAG value={s.all ? s.query : s.title} oncf-input={name(s)} />",
+            "<p title={s.title}>{s.query}<TAG /></p>",
         ] {
-            let error = refused(&source(private, body, &control), "CLIENT-62");
-            assert_eq!(error.line, 7, "{error:?}");
-            assert!(error.message.contains("private `query`"), "{error:?}");
+            shown(&fields, "", view);
+        }
+        shown(
+            &fields,
+            "const form = { query: s.query, title: s.title };",
+            "<TAG value={form.title} oncf-input={name(s)} />",
+        );
+        for view in [
+            "<TAG value={s.query} />",
+            "<TAG value={s.query} oncf-input={both(s)} />",
+            "<TAG value={s.query || 'none'} oncf-input={both(s)} />",
+            "<TAG value={s.query} oncf-input={name(s)} />",
+            "<TAG value={s.query} oncf-input={set(s)} oncf-change={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : both(s)} />",
+            "<div onClick={s.all ? undefined : both(s)}><TAG value={s.query} /></div>",
+        ] {
+            blank(&fields, view, one);
         }
     }
-    // Other elements show the text to the viewer it belongs to.
-    accepted(&source(private, both, "<p>{s.query}</p>"));
+    let control = "<TAG value={s.query} oncf-input={set(s)} />";
+    let shared = "query: Private<Default<string, \"\">>";
+    blank(shared, control, draft);
+    let public = "query: PerSession<Default<string, \"\">>";
+    shown(public, "", "<TAG value={s.query} oncf-input={both(s)} />");
+    // The first control in the source is reported, also inside a branch.
+    let view =
+        "{s.all ? <cf-input value={s.query} /> : null}<b />\n<cf-textarea value={s.query} />";
+    let error = refused(&source(&private("PerUser"), "", view), "CLIENT-62");
+    assert_eq!(error.line, 10, "{error:?}");
 }
 
 #[test]

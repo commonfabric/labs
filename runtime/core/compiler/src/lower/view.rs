@@ -60,8 +60,7 @@ struct Projection {
     disclosures: Vec<Vec<ValueId>>,
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
-    /// The values of text controls that only their own editor may show.
-    restricted: Vec<(HoleId, Error)>,
+    private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
 }
 
@@ -90,7 +89,7 @@ impl Projection {
             disclosures: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
-            restricted: vec![],
+            private_texts: vec![],
             deferred: Map::new(),
         }
     }
@@ -808,10 +807,10 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.prediction_holes(&mut root, &p.affected);
-        self.restricted.extend(
-            std::mem::take(&mut p.restricted)
+        self.private_texts.extend(
+            std::mem::take(&mut p.private_texts)
                 .into_iter()
-                .map(|(hole, at)| (id, hole, at)),
+                .map(|(hole, text)| (id, hole, text)),
         );
         if !p.editors.is_empty() {
             self.plan
@@ -1380,6 +1379,64 @@ impl<'a> Lower<'a, '_> {
         Ok(node)
     }
 
+    /// The private field that a text control shows, directly or with a literal
+    /// for an empty one. Other values can hold public text, so they pass.
+    fn private_text(
+        &self,
+        f: &Frame,
+        tag: &str,
+        e: &Expression,
+        value: &Value,
+    ) -> Option<PrivateText> {
+        if !matches!(tag, "cf-input" | "cf-textarea") {
+            return None;
+        }
+        let mut shown = e.get_inner_expression();
+        while let Expression::LogicalExpression(choice) = shown
+            && matches!(choice.operator.as_str(), "??" | "||")
+            && matches!(
+                choice.right.get_inner_expression(),
+                Expression::StringLiteral(_)
+            )
+        {
+            shown = choice.left.get_inner_expression();
+        }
+        let Binding::Field(name) = self.binding(f, shown)? else {
+            return None;
+        };
+        let slot = self.state.get(&name)?;
+        let relation = &self.plan.relations[&slot.relation];
+        value.trace.iter().find(|read| {
+            let policy = read
+                .policy
+                .and_then(|id| self.plan.policies.get(&PolicyId(id)));
+            read.read == name && policy.is_some_and(flow::restricts_readers)
+        })?;
+        let personal = matches!(relation.scope, Scope::PerUser | Scope::PerSession);
+        let mut ty = &self.plan.types[value.ty.0 as usize];
+        while let TypeDef::Optional { value } = ty {
+            ty = &self.plan.types[value.0 as usize];
+        }
+        let advice = if personal && *ty == TypeDef::String {
+            format!(
+                "Give the control one edit handler that writes its text to `{name}` and does \
+                 nothing else, and derive other values in the view"
+            )
+        } else {
+            format!(
+                "Edit a private text in a `PerUser` or `PerSession` field, and write `{name}` \
+                 in another handler"
+            )
+        };
+        let message = format!("`{tag}` would stay blank, because `{name}` is private. {advice}");
+        Some(PrivateText {
+            row_type: relation.row_type,
+            field: slot.field?,
+            personal,
+            error: self.graph.error(&f.file, e.span(), "CLIENT-62", message),
+        })
+    }
+
     fn event_tree(
         &mut self,
         f: &mut Frame,
@@ -1412,6 +1469,7 @@ impl<'a> Lower<'a, '_> {
         p.affected.clone_from(&shared.affected);
         // Shared children keep their editor and disclosure bindings in each arm.
         p.editors.clone_from(&shared.editors);
+        p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1633,31 +1691,12 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
-                        let restricted = match tag {
-                            "cf-input" | "cf-textarea" if key == "value" => value
-                                .trace
-                                .iter()
-                                .find(|read| {
-                                    let policy = read
-                                        .policy
-                                        .and_then(|id| self.plan.policies.get(&PolicyId(id)));
-                                    policy.is_some_and(flow::restricts_readers)
-                                })
-                                .cloned(),
+                        let private = match key {
+                            "value" => self.private_text(f, tag, e, &value),
                             _ => None,
                         };
                         let hole = p.hole(value, sink);
-                        if let Some(read) = restricted {
-                            let message = format!(
-                                "`{tag}` cannot show the private `{0}`, because the control \
-                                 does not edit just that field. Bind an edit handler that \
-                                 writes the text to `{0}` and does nothing else, and derive \
-                                 other values in the view",
-                                read.read
-                            );
-                            let at = self.graph.error(&f.file, e.span(), "CLIENT-62", message);
-                            p.restricted.push((hole, at));
-                        }
+                        p.private_texts.extend(private.map(|text| (hole, text)));
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
