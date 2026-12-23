@@ -147,6 +147,8 @@ mod json;
 mod map;
 mod policy;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod template;
 
 pub use exchange::*;
@@ -155,6 +157,8 @@ pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use search::StoredTextSearch;
 pub use template::*;
 
 identifiers!(u32;
