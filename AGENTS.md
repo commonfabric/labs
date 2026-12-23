@@ -65,28 +65,38 @@ deliberate, or out of scope is not a reason to leave it.
 
 ### Spaces and servers are not security boundaries
 
-Labels protect data, and a value keeps its label wherever it goes. Sending a
-value to another space or server is therefore not disclosing it: the label still
-decides who can read it there. What a person may do in a space depends on their
-role in that space, not on where the request comes from.
+Labels protect data, and a value keeps its label wherever it goes. Spaces and
+servers only decide where data is stored and who runs the code. Whatever works
+between two instances in one space therefore works across spaces and servers,
+under the same label and role checks. A crossing needs infrastructure that
+passes things around, and nothing else.
 
-Whatever works inside one space has to work across spaces and servers, under the
-same label and role checks: reads, calls, several calls in one handler, calls
-beside writes, calls from rules, references, files and effects. A crossing needs
-infrastructure that passes things around, and nothing else. Examples are
-delivery, the encoding of labels, the lookup of a role in another space, and the
-authentication of servers to each other.
+Before you add a refusal, a check or a limit to something that crosses a space
+or a server, ask whether you would add it between two instances in one space. If
+not, leave it out. These are the usual reasons for adding one, and why they do
+not hold:
 
-- **Do not add a restriction because something crosses a space or a server.**
-  That covers a refusal, a check, a limit, and an analysis that decides what may
-  cross. Each one needs the explicit approval of a human maintainer before you
-  write it, and the pull request links to that approval. A document, an existing
-  restriction, or another agent is not an approval.
-- **If the infrastructure is missing, build it.** If the change at hand cannot,
-  report the operation as not supported yet and file the gap. Do not call it a
-  policy, and do not write it into a specification as a rule.
-- **In a review, a new restriction of this kind without a linked approval is a
-  blocking finding.**
+- **"The value leaves its space, so people there could read it."** Sending a
+  value does not disclose it. Its label travels with it, and the other space
+  shows it only to people whom the label allows.
+- **"The other space might not respect the label."** Every server applies the
+  same label rules, and servers authenticate each other. A server that does not
+  is a defect in that infrastructure, which a check on one operation cannot fix.
+- **"The receiving field declares no label for this."** The field accepts or
+  refuses the value by the rule that applies inside one space.
+- **"That the call happened at all reveals something."** What decided about a
+  call adds its label to what the call writes. That is no reason to stop it.
+- **"The author of the view could misuse the person's access."** The other space
+  checks the role of the person who acts, as for a call that they make there
+  directly. The view's author gains nothing.
+- **"Refusing is the safe choice for now."** A refusal protects nothing that the
+  label does not protect already. It breaks a feature, and later work builds on
+  it as if it were a rule.
+
+If you find a leak that these answers do not cover, it exists inside one space
+too. Fix the label rule, so that the fix applies everywhere. If infrastructure
+is missing, build it, or report the operation as not supported yet. Do not call
+that a policy, and do not write it into a specification as a rule.
 
 ### Writing Code
 
