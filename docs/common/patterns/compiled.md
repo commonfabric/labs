@@ -781,9 +781,16 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The call runs as the person whose change caused it.
+
+Write `once<PerUser<Result>>(verb, event)` for a call that each person makes for
+themselves, such as filling in a page that they open for the first time. It is
+sent the first time that the person opens a page that reads the call, or changes
+something themselves, while `event` has a value. It runs as that person.
+
+Members can share a list in which one of them may not read every row, or not
+every result of a call. Write the callback so that this does not stop the other
+rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on

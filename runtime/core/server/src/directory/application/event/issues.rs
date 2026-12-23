@@ -63,6 +63,34 @@ fn refusal(outcome: &EventOutcome) -> Option<ReasonClass> {
     }
 }
 
+/// Whether a page of `view` reads the call of `rule`: in its own query, or in
+/// that of a list that its template holds.
+fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
+    let lists = crate::exec_core::cursor::mounted(plan, view, false);
+    lists
+        .into_iter()
+        .flat_map(|(views, _)| views)
+        .chain([view])
+        .filter_map(|id| plan.views.get(&id))
+        .any(|view| plan.queries[&view.query].issues(plan, rule))
+}
+
+impl InstancePlan {
+    /// Whether `view` reads a call in the user scope. A person's first read of
+    /// such a call sends its event (LANG-136).
+    pub(in crate::directory) fn sends_on_read(&self, view: ViewId) -> bool {
+        self.plan.rules.iter().any(|(&id, rule)| {
+            matches!(
+                rule.principal,
+                RulePrincipal::Writer {
+                    scope: Scope::PerUser,
+                    ..
+                }
+            ) && reads_call(&self.plan, view, id)
+        })
+    }
+}
+
 impl super::super::Subscription {
     pub(in crate::directory) fn user_issues(
         &self,
@@ -71,22 +99,7 @@ impl super::super::Subscription {
     ) -> Option<([u8; 32], InstancePlan, ViewId)> {
         let installed = self.current(live, peer, None)?;
         installed
-            .plan
-            .rules
-            .iter()
-            .any(|(&id, r)| {
-                matches!(
-                    r.principal,
-                    RulePrincipal::Writer {
-                        scope: Scope::PerUser,
-                        ..
-                    }
-                ) && installed
-                    .plan
-                    .views
-                    .get(&self.window.slot)
-                    .is_some_and(|v| installed.plan.queries[&v.query].issues(&installed.plan, id))
-            })
+            .sends_on_read(self.window.slot)
             .then(|| (self.instance(), installed, self.window.slot))
     }
 }
@@ -427,26 +440,27 @@ impl Live {
         Ok(self)
     }
 
-    /// Sends the events of the calls that `view` reads, or of every call in the
-    /// space scope. Returns whether any was sent, and when the next event over
-    /// its allowance may be.
-    pub(in crate::directory) fn fire_issues(
+    /// Sends the events of the calls in the user scope that `view` reads for
+    /// `peer`, and publishes what they changed. Returns whether they changed
+    /// anything, and when the next event over its allowance may be sent.
+    pub(in crate::directory) fn fire_read_issues(
         self,
-        peer: Option<&Peer>,
-        actor: PrincipalId,
-        instance: [u8; 32],
-        installed: &InstancePlan,
-        view: Option<ViewId>,
+        peer: &Peer,
+        (instance, installed, view): ([u8; 32], &InstancePlan, ViewId),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
-        self.evaluate_issues(
-            peer,
-            actor,
+        let (mut live, changed, held) = self.evaluate_issues(
+            Some(peer),
+            peer.session.principal,
             (instance, installed),
-            view,
+            Some(view),
             (None, None),
             settings,
-        )
+        )?;
+        if changed {
+            live.publish_response(instance)?;
+        }
+        Ok((live, changed, held))
     }
 
     /// Tells the operator that a rule, or some rows of its list, did not run for
@@ -586,9 +600,7 @@ impl Live {
                 if view.is_none() && source.is_none() && scope != Scope::PerSpace {
                     continue;
                 }
-                if view.is_some_and(|v| {
-                    scope != Scope::PerUser || !plan.queries[&plan.views[&v].query].issues(plan, id)
-                }) {
+                if view.is_some_and(|v| scope != Scope::PerUser || !reads_call(plan, v, id)) {
                     continue;
                 }
                 // A retry owes the events that it was kept for.

@@ -2194,3 +2194,84 @@ const close = "#,
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+const VISITS: &str = r#"
+import {
+  handler, once, pattern, UI, type Default, type PatternState, type PerUser,
+} from "@commonfabric/pattern-language";
+
+type State = { visits: Default<number, 0>; rooms: Default<{ name: string }[], []> };
+const Dot = pattern(({ size }: { size: number }) => ({ [UI]: <i>{size}</i> }));
+const visit = handler<{ by: number }, State>(({ by }, s) => { s.visits += by; });
+const add = handler<void, State>((_, s) => { s.rooms.push({ name: "hall" }); });
+export const Topics = pattern((s: PatternState<State>) => {
+  CALL
+  return {
+    visit: visit(s),
+    [UI]: <div>
+      {`visits: ${s.visits}`}
+      <button onClick={add(s)}>Add</button>
+      PAGE
+    </div>,
+  };
+});
+"#;
+const SEND: &str = r#"once<PerUser<boolean>>(visit(s), { by: 1 }).pending ? "waits" : "sent""#;
+
+/// Runs the steps of a test, which wait for an update of a page.
+async fn before_timeout(steps: impl Future<Output = ()>) {
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(60), steps).await;
+    assert!(sent.is_ok(), "no event was sent");
+}
+
+/// A person's first read of a call in the user scope sends its event
+/// (LANG-136), also where the queue delivers the page.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
+    for page in ["{state}", "{state}<Dot size={8} />"] {
+        let source = VISITS
+            .replace("CALL", &format!("const state = {SEND};"))
+            .replace("PAGE", page);
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+        before_timeout(async {
+            let (mut page, _) = open(1).await;
+            expect_update(&mut page, None, "visits: 1").await;
+            // The same person's next page has nothing to send.
+            let (_again, _) = open(1).await;
+            let (mut other, _) = open(2).await;
+            expect_update(&mut other, None, "visits: 2").await;
+            expect_update(&mut page, None, "visits: 2").await;
+        })
+        .await;
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+    }
+}
+
+/// A list of a page has a query of its own.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_of_its_lists() {
+    let list = format!("{{s.rooms.map((room) => <p>{{room.name}}{{{SEND}}}</p>)}}");
+    let source = VISITS.replace("CALL", "").replace("PAGE", &list);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+    before_timeout(async {
+        // The change of the first person sends the event for that person.
+        let (mut page, _) = open(1).await;
+        let event = click(&page, hash, &lock, "add", 1);
+        let outcome = settle(&mut page, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let (mut other, _) = open(2).await;
+        expect_update(&mut other, None, "visits: 2").await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+}
