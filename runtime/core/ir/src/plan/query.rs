@@ -364,10 +364,10 @@ impl QueryArgument {
 
     /// The function whose results a projection's rows share.
     pub fn shared_function(arguments: &[Self]) -> Option<FunctionId> {
-        match Self::split_shared(arguments).1.first()? {
+        arguments.iter().find_map(|argument| match argument {
             Self::Shared { function, .. } => Some(*function),
             _ => None,
-        }
+        })
     }
 
     fn computation(&self) -> Option<FunctionId> {
