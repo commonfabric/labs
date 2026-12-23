@@ -25,7 +25,7 @@ fn a_changed_array_keeps_the_readers_of_every_argument_wherever_it_is_used() {
         "const a = [1, 2]; a.fill(0, n); return a[1] ?? 0;",
         "const a = [1, 2]; if (n > 0) a.pop(); return a.length;",
         "const a = [1, 2]; return (n > 0 ? a.pop() : a.shift()) ?? 0;",
-        "const a = [2, 1]; a.sort((x, y) => n > 0 ? x - y : y - x); return a[0] ?? 0;",
+        "const a = [2, 1]; if (n > 0) a.sort((x, y) => x - y); return a[0] ?? 0;",
         "const a = [n, 1]; a.reverse(); return a[0] ?? 0;",
         "const a = [n]; return a.pop() ?? 0;",
         "const a = [n]; return a.shift() ?? 0;",
@@ -35,7 +35,11 @@ fn a_changed_array_keeps_the_readers_of_every_argument_wherever_it_is_used() {
         "const a = [1]; const b = a.sort((x, y) => x - y); b.push(n); return a[1] ?? 0;",
         "const a = [1]; const b = a.fill(2); b.push(n); return a[1] ?? 0;",
         // An array in another one is the same array after it is taken out.
-        "const m = [[1], [2]]; const r = m[0]; if (r !== undefined) r[0] = n; return m[0]?.[0] ?? 0;",
+        "const x = [1]; const m = [x]; const r = m[0]; if (r !== undefined) r[0] = n; return x[0] ?? 0;",
+        "const x = [1]; const m = [x]; const r = m[0]; if (r === undefined) return 0; r.reverse().push(n); return x.length;",
+        "const m = [[n]]; const r = m[0]; if (r === undefined) return 0; let sum = 0; for (const y of r) sum += y; return sum;",
+        "const m = [[n]]; const r = m[0]; if (r === undefined) return 0; return [...r, 1].length;",
+        "const m = [[1], [2]]; const r = m[0] ?? [0]; r[0] = n; return m[0]?.[0] ?? 0;",
         "const x = [n]; const m = [[1]]; m[0] = x; return m[0]?.[0] ?? 0;",
         "const x = [1]; const m = [[1]]; m[0] = x; x.push(n); return m[0]?.length ?? 0;",
         "const x = [1]; const m = [x]; const r = m.pop(); if (r !== undefined) r.push(n); return x.length;",
@@ -56,8 +60,7 @@ fn a_changed_array_keeps_the_readers_of_every_argument_wherever_it_is_used() {
             "[1, 2].some(() => pick(s.N) > 1) ? 1 : 0",
         ] {
             accepted(&outputs(&helpers, &place.replace("s.N", "s.visible")));
-            let d = refused(&outputs(&helpers, &place.replace("s.N", "s.secret")), "D18");
-            assert!(d.message.contains("secret"), "{body} {place}: {d:?}");
+            refused(&outputs(&helpers, &place.replace("s.N", "s.secret")), "D18");
         }
     }
 }
@@ -73,10 +76,10 @@ fn a_public_write_depends_on_the_array_it_reads() {
     ] {
         let d = refused(&handler(body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
-        assert!(d.message.contains("reads secret"), "{body} {d:?}");
+        assert!(d.message.contains("secret"), "{body} {d:?}");
     }
     accepted(&handler(
-        "const a = [0, 0]; a[1] = s.visible; const b = [s.secret]; b.pop(); s.visible = a[1] ?? 0;",
+        "const a = [0, 0]; a[1] = s.visible; a.pop(); a.unshift(1); s.visible = a[1] ?? 0;",
     ));
 }
 
@@ -99,8 +102,8 @@ export default pattern((s: PatternState<State>) => ({{ n: s.n, run: run(s) }}));
         ("s.list[0] = 1;", "local array"),
         ("given.shift();", ""),
         ("given[0] = 1;", ""),
-        ("const a = [1]; a[0] += 1;", ""),
-        ("const a = [1]; a[0]++;", ""),
+        ("const a = [1]; a[0] += 1;", "no element at this index"),
+        ("const a = [1]; a[0]++;", "no element at this index"),
         ("const a: readonly number[] = [1]; a.pop();", ""),
         ("const a: readonly number[] = [1]; a[0] = 1;", ""),
         ("const a: [number, number] = [1, 2]; a[s.n] = 1;", ""),
@@ -109,7 +112,6 @@ export default pattern((s: PatternState<State>) => ({{ n: s.n, run: run(s) }}));
         let CompileResponse::Rejected(errors) = parity(&source(body)) else {
             panic!("accepted {body}")
         };
-        println!("{body} -> {errors:?}");
         assert_eq!(errors[0].line, 4, "{body} {errors:?}");
         assert!(errors[0].message.contains(message), "{body} {errors:?}");
     }

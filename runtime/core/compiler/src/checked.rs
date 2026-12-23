@@ -12,8 +12,11 @@ use crate::{
     places::Projection,
     resolve::{self, Body, Graph},
     spans::{GetSpan, Span},
-    types::{Key, Ty},
+    types::{Key, Ty, finite},
 };
+
+/// How many paths through a handler the explanation follows at once.
+pub(crate) const MAX_PATHS: usize = 16;
 
 /// Half-open byte range in the original module, before helper expansion.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -157,6 +160,11 @@ pub(crate) enum Op {
         key: Key,
         body: Block,
     },
+    /// Runs `body` above the value that the cases of a `switch` test. A `break`
+    /// ends it, and it takes that value from the stack.
+    Switch {
+        body: Block,
+    },
     Break,
     Continue,
     Return,
@@ -174,6 +182,14 @@ pub(crate) enum Op {
         summary: Rc<Summary>,
         arguments: Vec<Span>,
     },
+}
+
+/// Whether the method moves, replaces or removes elements of its array.
+pub(crate) fn changes_array(method: &str) -> bool {
+    matches!(
+        method,
+        "pop" | "shift" | "unshift" | "splice" | "reverse" | "fill" | "sort"
+    )
 }
 
 /// A helper's symbols and operations are shared. Actual values, incoming

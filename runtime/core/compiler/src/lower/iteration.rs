@@ -509,6 +509,7 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("use a loop binding"));
         };
         let rows = self.expr(f, &st.right)?;
+        let rows = self.present(f, rows)?;
         self.walk(
             f,
             rows,
@@ -1578,7 +1579,12 @@ impl<'a> Lower<'a, '_> {
                 trace,
             )
         } else {
-            self.expr(f, source)?
+            let value = self.expr(f, source)?;
+            if matches!(receiver.as_ref(), Ty::Array(..) | Ty::Map(..) | Ty::Set(_)) {
+                self.present(f, value)?
+            } else {
+                value
+            }
         };
         let mut args = args.as_slice();
         let mut name = name.as_str();
@@ -2342,6 +2348,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         let index = self.expr(f, &m.expression)?;
         f.refresh(&mut array);
+        let array = self.present(f, array)?;
         let array = self.widen_enum(f, array)?;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             if self.plan.types[array.ty.0 as usize] != TypeDef::String {
@@ -2352,6 +2359,9 @@ impl<'a> Lower<'a, '_> {
             return Ok(self.library(f, Op::StringIndex, result, vec![array, index]));
         };
         if !crate::frontend::first_segment(m) {
+            if !matches!(self.graph.checked(&f.file, m.span)?, Ty::Optional(_)) {
+                return Err(f.fail("use `at(0)` for the first row outside a `map` over the groups"));
+            }
             return self.array_element(f, array, index);
         }
         let mut trace = array.trace;
@@ -2404,7 +2414,8 @@ impl<'a> Lower<'a, '_> {
         m: &'a ComputedMemberExpression<'a>,
         value: &'a Expression<'a>,
     ) -> Result<()> {
-        let mut array = self.expr(f, &m.object)?;
+        let array = self.expr(f, &m.object)?;
+        let mut array = self.present(f, array)?;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("assign an element of an array by its index"));
         };
@@ -2453,7 +2464,7 @@ impl<'a> Lower<'a, '_> {
             no: Box::new(inside.into_arm()),
         });
         // What follows runs only if the array has the index.
-        data::some_reads(&mut f.branch, &decided);
+        f.branch.extend(decided);
         Ok(())
     }
 

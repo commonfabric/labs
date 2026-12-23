@@ -111,7 +111,7 @@ fn code_after_the_end_of_a_case_is_refused() {
 }
 
 /// Two outputs with different readers, where Bob may not read the secret.
-fn outputs(helpers: &str, open: &str) -> CompileRequest {
+pub(super) fn outputs(helpers: &str, open: &str) -> CompileRequest {
     request(&format!(
         r#"import {{pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
 type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];

@@ -70,7 +70,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The changes to fields in `span`, and whether one is a call.
-    fn changes_in(&self, span: Span) -> Option<bool> {
+    pub(super) fn changes_in(&self, span: Span) -> Option<bool> {
         let place = |position| (self.file.clone(), position);
         let changes = self.changes.range(place(span.start)..place(span.end));
         changes.map(|(_, call)| *call).max()
@@ -115,8 +115,8 @@ impl<'a> Checker<'a, '_> {
     /// the end of every round. So the loop is checked again without what the
     /// end of a round does not keep, until it keeps everything. `rest` is what
     /// follows the body and each `continue`. The loop ends only at a `break`,
-    /// and `round` and `rest` add the other ways out as breaks. Reports whether
-    /// there is no way out.
+    /// and `round` and `rest` add the other exits as breaks. Reports whether
+    /// there is no exit.
     pub(super) fn repeat(
         &mut self,
         span: Span,
@@ -232,30 +232,51 @@ impl<'a> Checker<'a, '_> {
         error
     }
 
-    /// Forgets what is known about a value and about the records around it.
-    fn forget_value(&mut self, (root, path): &Path) {
-        self.flow
-            .facts
-            .retain(|(other, fields), _| other != root || !path.starts_with(fields));
+    /// The type of `e` after a test that finds a value which the known type
+    /// `ty` can exclude. Then the code after the test never runs, or it runs in
+    /// a later round of a loop, which starts from the declared type. So this
+    /// forgets what is known about the value, and then about the records around
+    /// it, until the type has such a value.
+    fn found(
+        &mut self,
+        e: &'a Expression<'a>,
+        (root, fields): &Path,
+        mut ty: Ty,
+        excluded: impl Fn(&mut Self, &Ty) -> Result<bool>,
+    ) -> Result<Ty> {
+        for length in (0..=fields.len()).rev() {
+            if !excluded(self, &ty)? {
+                break;
+            }
+            self.flow.facts.unreachable = true;
+            let path = (root.clone(), fields[..length].to_vec());
+            let Some(known) = self.flow.facts.remove(&path) else {
+                continue;
+            };
+            ty = match self.expr(e, None) {
+                Ok(ty) => ty,
+                // Only what is known about the record shows that it has the field.
+                Err(_) => {
+                    self.flow.facts.insert(path, known);
+                    self.expr(e, None)?
+                }
+            };
+        }
+        Ok(ty)
     }
 
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
         let Some(path) = self.path(e) else {
             return Ok(());
         };
-        let mut ty = self.expr(e, None)?;
-        // The test finds a value that the known type excludes. That happens in
-        // a later round of a loop, which starts from the declared type.
-        let excluded = if equal {
-            !self.equality_overlap(&ty, v)?
-        } else {
-            ty == *v && matches!(v, T::Undefined | T::Null | T::Literal(_))
-        };
-        if excluded {
-            self.flow.facts.unreachable = true;
-            self.forget_value(&path);
-            ty = self.expr(e, None)?;
-        }
+        let ty = self.expr(e, None)?;
+        let ty = self.found(e, &path, ty, |checker, ty| {
+            Ok(if equal {
+                !checker.equality_overlap(ty, v)?
+            } else {
+                ty == v && matches!(v, T::Undefined | T::Null | T::Literal(_))
+            })
+        })?;
         let narrowed = match (&ty, v) {
             (T::Optional(t), T::Undefined) | (T::Nullable(t), T::Null) => {
                 if equal {
@@ -382,12 +403,9 @@ impl<'a> Checker<'a, '_> {
             }
             _ => {
                 if yes && let Some(p) = self.path(e) {
-                    let mut ty = self.expr(e, None)?;
-                    if matches!(ty, T::Undefined | T::Null) {
-                        self.flow.facts.unreachable = true;
-                        self.forget_value(&p);
-                        ty = self.expr(e, None)?;
-                    }
+                    let ty = self.expr(e, None)?;
+                    let ty =
+                        self.found(e, &p, ty, |_, ty| Ok(matches!(ty, T::Undefined | T::Null)))?;
                     self.flow.facts.insert(p, ty.present());
                 }
             }
@@ -572,7 +590,8 @@ impl<'a> Checker<'a, '_> {
                     && !matches!(key, T::Literal(_));
                 let ty = self.index(obj, key, x.span)?;
                 // An index can name no element.
-                if element && !write && !crate::frontend::first_segment(x) {
+                let present = crate::frontend::first_segment(x) || self.first_row(x);
+                if element && !write && !present {
                     ty.optional()
                 } else {
                     ty
@@ -611,6 +630,33 @@ impl<'a> Checker<'a, '_> {
         };
         matches!(self.source().decls.get(&key.1),Some(AstKind::VariableDeclarator(v))
             if v.kind==VariableDeclarationKind::Let && outer.start<=v.span.start && v.span.end<=outer.end)
+    }
+
+    /// Whether `m` reads the first stored row of a group in an order. A `map`
+    /// over the groups leaves out a group without rows (LANG-128).
+    fn first_row(&self, m: &ComputedMemberExpression) -> bool {
+        fn receiver<'e>(e: &'e Expression, method: &str) -> Option<&'e Expression<'e>> {
+            match e.get_inner_expression() {
+                Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+                    Expression::StaticMemberExpression(m) if m.property.name == method => {
+                        Some(m.object.get_inner_expression())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let first = matches!(m.expression.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.);
+        let rows = receiver(&m.object, "toSorted").and_then(|e| receiver(e, "filter"));
+        first
+            && rows.is_some_and(|rows| {
+                let span = rows.span();
+                let place = (self.file.clone(), span.start, span.end);
+                matches!(
+                    self.facts.expressions.get(&place),
+                    Some(T::Array(_, Mode::Collection))
+                )
+            })
     }
 
     /// Classifies an assignment. A name can hold a stored row, so a member
@@ -676,6 +722,20 @@ impl<'a> Checker<'a, '_> {
             | Expression::NewExpression(_) => Effect::LOCAL,
             _ => Effect::STATE,
         }
+    }
+
+    /// Refuses to change an element in place, because it can be missing.
+    fn present_target(&mut self, t: &'a SimpleAssignmentTarget<'a>, span: Span) -> Result<()> {
+        if let SimpleAssignmentTarget::ComputedMemberExpression(m) = t
+            && matches!(self.expr(&m.object, None)?, T::Array(..))
+        {
+            return Err(self.error(
+                span,
+                "The array can have no element at this index. Read it with a fallback, as in \
+                 `counts[i] = (counts[i] ?? 0) + 1`.",
+            ));
+        }
+        Ok(())
     }
 
     fn target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Ty> {
@@ -1162,6 +1222,9 @@ impl<'a> Checker<'a, '_> {
                     .as_simple_assignment_target()
                     .ok_or_else(|| c.bad(s, "write a single assignment"))?;
                 let t = c.target(left)?;
+                if a.operator.as_str() != "=" {
+                    c.present_target(left, s)?;
+                }
                 let target = if t == T::Text { &T::String } else { &t };
                 let mut v = c.checked(&a.right, target)?;
                 if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
@@ -1177,6 +1240,7 @@ impl<'a> Checker<'a, '_> {
             }
             UpdateExpression(u) => {
                 let t = c.target(&u.argument)?;
+                c.present_target(&u.argument, s)?;
                 c.assign(&u.argument, &t)?;
                 if !matches!(t, T::Number | T::Int) {
                     return Err(c.error(s, "expected a numeric target"));

@@ -3026,6 +3026,32 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
     assert!(plan.queries.values().any(|q| !q.guards.is_empty()));
 }
 
+#[test]
+fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument};
+    let (_, plan) = accepted(&request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Item { n:number }
+interface Input { xs:Wish<Item[],"home","items">; parts:Item[] }
+export const App=pattern((s:PatternState<Input>)=>{
+    const sizes=s.parts.map(p=>p.n+1);
+    return {[UI]:<ul>{isReady(s.xs)&&s.xs.map(x=>
+        <li>{sizes.filter(size=>size>x.n).length}</li>)}</ul>};
+});"#,
+    ));
+    let guarded = plan.queries.values().any(|query| {
+        query.nodes.iter().any(|node| {
+            let Operator::Project { arguments, .. } = &node.operator else {
+                return false;
+            };
+            QueryArgument::shared_function(arguments)
+                .is_some_and(|shared| query.guards.iter().any(|guard| guard.consumer == shared))
+        })
+    });
+    assert!(guarded);
+}
+
 #[path = "fixtures/v2.rs"]
 mod v2;
 
@@ -11431,3 +11457,6 @@ mod loops;
 
 #[path = "lowering/statements.rs"]
 mod statements;
+
+#[path = "lowering/arrays.rs"]
+mod arrays;

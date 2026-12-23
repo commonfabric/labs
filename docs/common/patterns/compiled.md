@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+A loop, search or lookup table above a list runs once for the list, however many
+rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
+compares with the row, runs for each row.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.
@@ -128,9 +132,6 @@ Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. Declare variables with `const` or
 `let`, not `var`.
-
-End a function that returns a value with `return`, also after a loop that only
-`return` leaves. Inside a `switch`, set a variable and return it afterwards.
 
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
@@ -234,8 +235,10 @@ The compiler reports a `switch` that leaves out a value of a union or a
 boolean. Add the missing cases or a `default`. A `switch` on a string or a
 number needs no `default`.
 
-A function that declares a result needs no `return` after a `switch` whose
-cases all return, or after `while (true)` without a `break`.
+A function that declares a result needs a `return` only where its end can be
+reached. It needs none after `while (true)` without a `break`, or after a
+`switch` whose cases all return, if the `switch` has a `default` or names every
+value.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.

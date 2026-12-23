@@ -664,6 +664,13 @@ impl<'a> Lower<'a, '_> {
                 )
                 .with_allocations(allocations))
             }
+            TypeDef::String if name == "length" => Ok(self.library(
+                f,
+                commonfabric_core_oplib::profile::BootstrapLibraryOp::StringLength,
+                TypeDef::Number,
+                vec![v],
+            )),
+            TypeDef::Array { .. } if name == "length" => Ok(self.array_length(f, v)),
             TypeDef::Set { .. } if name == "size" => {
                 let int = self.ty(TypeDef::Int);
                 let count = f.push(int, Operation::SetSize { set: v.id }, v.trace);
@@ -946,6 +953,7 @@ impl<'a> Lower<'a, '_> {
                     );
                     let v = if snapshot {
                         let source = self.expr(f, &spread.argument)?;
+                        let source = self.present(f, source)?;
                         let rows = self.collection_snapshot(f, source);
                         if rows.ty == ty {
                             rows
@@ -961,6 +969,7 @@ impl<'a> Lower<'a, '_> {
                         self.expected(f, &spread.argument, ty)?
                     } else {
                         let v = self.expr(f, &spread.argument)?;
+                        let v = self.present(f, v)?;
                         let item = self
                             .graph
                             .checked(&f.file, spread.argument.get_inner_expression().span())?
@@ -1436,13 +1445,12 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Lowers a `switch` that ends a function whose result has the type `ty`,
-    /// where each case ends in a `return` of its value.
+    /// Lowers a `switch` that ends a function. Gives the result of the function
+    /// if each case ends in a `return` of its value.
     pub(super) fn returned_switch(
         &mut self,
         f: &mut Frame,
         sw: &'a SwitchStatement<'a>,
-        ty: TypeId,
     ) -> Result<Option<Value>> {
         fn returns(statements: &[Statement]) -> bool {
             match statements.last() {
@@ -1451,12 +1459,18 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             }
         }
-        if sw.cases.iter().all(|case| returns(&case.consequent)) && self.selects_variant(f, sw)? {
-            self.select_variant(f, sw, Some(ty))
-        } else {
-            self.switch(f, sw)?;
-            Ok(None)
+        if let Some(ty) = f.returns
+            && sw.cases.iter().all(|case| returns(&case.consequent))
+            && self.selects_variant(f, sw)?
+        {
+            let value = self.select_variant(f, sw, Some(ty))?;
+            f.block.exit = Exit::Return {
+                value: value.as_ref().map(|v| v.id),
+            };
+            return Ok(value);
         }
+        self.switch(f, sw)?;
+        Ok(None)
     }
 
     /// Whether each case has statements of its own and names one variant of a
@@ -1526,6 +1540,15 @@ impl<'a> Lower<'a, '_> {
             f.merge_bindings(&arm, self.graph.budget)?;
             trace.extend(arm.branch.iter().cloned());
             arms.insert(tag, arm.into_arm());
+        }
+        // The type of a narrowed value excludes the variants without a case.
+        for tag in 0..variants.len() as u32 {
+            if !arms.contains_key(&tag) {
+                let mut arm = self.branch_frame(f, tag)?;
+                arm.block.result = result;
+                arm.block.exit = Exit::InvalidValue;
+                arms.insert(tag, arm.into_arm());
+            }
         }
         let op = Operation::Switch {
             value: union.id,
@@ -1687,8 +1710,8 @@ impl<'a> Lower<'a, '_> {
     }
 }
 
-/// Adds the reads of `branch` that were made on some of the ways to a place.
-pub(super) fn some_reads(reads: &mut Trace, branch: &Trace) {
+/// Adds the reads of `branch`, which were made on some of the paths to a place.
+fn some_reads(reads: &mut Trace, branch: &Trace) {
     for mut read in branch.difference(reads).cloned().collect::<Vec<_>>() {
         Rc::make_mut(&mut read).dynamic = true;
         reads.insert(read);

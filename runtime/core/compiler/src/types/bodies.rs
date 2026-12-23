@@ -426,6 +426,15 @@ impl<'a> Checker<'a, '_> {
         // A callback can assign the variables of the code around it.
         self.forget_assigned(body.span);
         if !ends {
+            if let Some(t) = &expected
+                && !self.assignable(&T::Undefined, t)?
+            {
+                return Err(self.error(
+                    body.span,
+                    "The function can end without a `return`, but its declared result \
+                     cannot be `undefined`. Return a value on every path.",
+                ));
+            }
             results.push(T::Undefined)
         }
         let result = if let Some(t) = expected {
@@ -546,7 +555,7 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
-    /// Checks a `switch` and reports whether every way through it leaves the
+    /// Checks a `switch` and reports whether every path through it leaves the
     /// code around it. Cases without statements share those of the next case.
     fn switch(
         &mut self,
@@ -556,10 +565,11 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<bool> {
         let ty = self.expr(&sw.discriminant, None)?;
         let mut left = alternatives(&ty);
-        // A string or a number can always have another value.
-        let finite = left.iter().all(single);
-        // What each case knows, and what holds where no case matched so far.
+        let finite = finite(&ty);
+        // What holds in each case, and where no case matched so far.
         let mut known = vec![];
+        // Whether the discriminant still has the value that the cases test.
+        let mut unchanged = true;
         let mut seen = vec![];
         for case in &sw.cases {
             let Some(test) = &case.test else {
@@ -572,11 +582,16 @@ impl<'a> Checker<'a, '_> {
             }
             self.comparable(&ty, &value, "===", test.span())?;
             left.retain(|t| *t != value);
+            unchanged &= self.changes_in(test.span()).is_none();
             let before = self.flow.facts.clone();
-            self.refine(&sw.discriminant, &value, true)?;
+            if unchanged {
+                self.refine(&sw.discriminant, &value, true)?;
+            }
             known.push(Some(std::mem::replace(&mut self.flow.facts, before)));
             if single(&value) {
-                self.refine(&sw.discriminant, &value, false)?;
+                if unchanged {
+                    self.refine(&sw.discriminant, &value, false)?;
+                }
                 seen.push(value);
             }
         }
@@ -825,6 +840,12 @@ fn single(ty: &Ty) -> bool {
     )
 }
 
+/// Whether the cases of a `switch` can name every value of the type. A string
+/// or a number can always have another value.
+pub(crate) fn finite(ty: &Ty) -> bool {
+    alternatives(ty).iter().all(single)
+}
+
 /// The types that a test for equality tells apart.
 fn alternatives(ty: &Ty) -> Vec<Ty> {
     match ty {
@@ -832,6 +853,7 @@ fn alternatives(ty: &Ty) -> Vec<Ty> {
         T::Bool => vec![T::Boolean(false), T::Boolean(true)],
         T::Optional(value) => [alternatives(value), vec![T::Undefined]].concat(),
         T::Nullable(value) => [alternatives(value), vec![T::Null]].concat(),
+        T::Parameter(_, Some(bound)) => alternatives(bound),
         _ => vec![ty.clone()],
     }
 }

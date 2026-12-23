@@ -292,12 +292,111 @@ impl<'a> Builder<'_, 'a, '_> {
                 });
                 return Ok(());
             }
+            Statement::SwitchStatement(sw) => {
+                self.expr(file, &sw.discriminant, out)?;
+                let body = self.cases(file, sw)?;
+                out.push(Step {
+                    span: sw.discriminant.span(),
+                    op: Op::Switch { body },
+                });
+                return Ok(());
+            }
             Statement::ContinueStatement(c) if c.label.is_none() => Op::Continue,
             Statement::BreakStatement(b) if b.label.is_none() => Op::Break,
             Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_) => return Ok(()),
             _ => return Err(unsupported(file, span, "statement")),
         };
         out.push(Step { span, op });
+        Ok(())
+    }
+    /// Lowers the cases of a `switch` to tests in their order. Each case runs
+    /// its statements and leaves. The statements of `default` come last, so a
+    /// case that shares them only skips the tests after it.
+    fn cases(&mut self, file: &str, sw: &'a SwitchStatement<'a>) -> Result<Block> {
+        if sw.cases.len() > MAX_PATHS {
+            return Err(unsupported(file, sw.span, "alternative limit"));
+        }
+        // Cases without statements belong to the next case that has some.
+        let groups: Vec<_> = sw
+            .cases
+            .split_inclusive(|case| !case.consequent.is_empty())
+            .collect();
+        let default = groups
+            .iter()
+            .position(|group| group.iter().any(|case| case.test.is_none()));
+        // Without a `default`, one of the cases matches each listed value.
+        let covered = default.is_none()
+            && matches!(self.graph.checked(file, sw.discriminant.span()), Ok(ty) if finite(ty));
+        let mut rest = vec![];
+        let mut last = vec![];
+        for (index, group) in groups.iter().enumerate().rev() {
+            let mut statements = vec![];
+            for st in &group[group.len() - 1].consequent {
+                self.statement(file, st, &mut statements)?;
+            }
+            if default == Some(index) {
+                last = std::mem::take(&mut statements);
+            } else {
+                statements.push(Step {
+                    span: group[group.len() - 1].span,
+                    op: Op::Break,
+                });
+            }
+            let mut tests = group.iter().filter_map(|case| case.test.as_ref());
+            let Some(first) = tests.next() else {
+                continue;
+            };
+            let mut block = vec![];
+            self.case(file, first, &mut block)?;
+            let mut span = first.span();
+            for test in tests {
+                block.push(Step { span, op: Op::Copy });
+                let mut no = vec![Step {
+                    span,
+                    op: Op::Discard,
+                }];
+                self.case(file, test, &mut no)?;
+                block.push(Step {
+                    span,
+                    op: Op::Branch {
+                        yes: vec![],
+                        no,
+                        select: true,
+                    },
+                });
+                span = test.span();
+            }
+            if covered && index + 1 == groups.len() {
+                block.push(Step {
+                    span,
+                    op: Op::Discard,
+                });
+                block.extend(statements);
+            } else {
+                block.push(Step {
+                    span,
+                    op: Op::Branch {
+                        yes: statements,
+                        no: rest,
+                        select: false,
+                    },
+                });
+            }
+            rest = block;
+        }
+        rest.extend(last);
+        Ok(rest)
+    }
+
+    /// Compares the value on the stack with one case and keeps it there.
+    fn case(&mut self, file: &str, test: &'a Expression<'a>, out: &mut Block) -> Result<()> {
+        let span = test.span();
+        out.push(Step { span, op: Op::Copy });
+        self.expr(file, test, out)?;
+        out.push(Step {
+            span,
+            op: Op::Combine("==="),
+        });
         Ok(())
     }
 }

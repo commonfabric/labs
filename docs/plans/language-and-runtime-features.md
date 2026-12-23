@@ -278,7 +278,7 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
-## Loops
+## Statements
 
 24. [x] **Loops in handlers and functions.** A handler, and a function at module
     scope, can repeat with `while`, `do ... while` and `for (;;)`, and use
@@ -288,10 +288,18 @@ result on every target
     end is refused and changes nothing, a write that everyone may read is
     refused after a jump that a private value decided, and an output of a
     pattern depends on such a value only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test a
+    literal union, a string, a number or a boolean, cases can share statements,
+    and a `return` can stand in a `switch` anywhere in a function (LANG-35,
+    LANG-72). A `for` loop can update two variables, and a function needs a
+    `return` only where its end can be reached.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error, and a write in or after
+    a `switch` depends on the values that decided it.
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 24 and 26 can start at once. Step 3
 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22
 follows 5. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
@@ -323,17 +331,13 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   `s.tasks.map((t) => ({ v: t.text }))`, the evaluator gives the row the label
   of `text`, and the reference interpreter labels only the field `v`. The
   evaluator is the stricter one. The two have to agree (T-CORE-4).
-- **Totals on some pages.** The server drops the withheld rows of an
-  `AllowListingSkip` collection before it evaluates some pages: a page that waits
-  for a generated answer, a page that reads the exports of members, and a page of
-  an instance that does not run the current plan of its lineage. A total there
-  may be too small where LABEL-39 wants a refusal. This comes from reading
-  `directory/application/mod.rs` and still needs a test.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
 - **A lasting record of omitted rows.** The server prints how many rows a list
-  left out. LABEL-84 wants a record that is written with the read.
+  left out, except on a page that it loads without those rows, such as a page
+  that waits for a generated answer. LABEL-84 wants a record that is written with
+  the read.
 
 ## Not in this plan
 

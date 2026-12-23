@@ -542,7 +542,7 @@
     ],
     [
       "ok",
-      "function first<T>(values:T[]):T{return values[0]} const count=first([1,2]); const name=first(['cake'])"
+      "function first<T>(values:T[]):T|undefined{return values[0]} const count=first([1,2]); const name=first(['cake'])"
     ],
     [
       "ok",
@@ -552,7 +552,7 @@
   "substitutions_and_guards": [
     [
       "ok",
-      "function f<T,U>(a:T[],g:(x:T)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x.length);"
+      "function f<T,U>(a:T[],g:(x:T|undefined)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x?.length??0);"
     ],
     [
       "ok",

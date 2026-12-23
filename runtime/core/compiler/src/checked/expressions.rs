@@ -222,7 +222,7 @@ impl<'a> Builder<'_, 'a, '_> {
                 let effect = matches!(
                     name.as_str(),
                     "set" | "add" | "delete" | "push" | "remove" | "moveAfter"
-                );
+                ) || changes_array(name);
                 if !matches!(
                     receiver.as_ref(),
                     Ty::Array(..) | Ty::Writable(_) | Ty::Map(..) | Ty::Set(_) | Ty::String
@@ -243,6 +243,8 @@ impl<'a> Builder<'_, 'a, '_> {
                 {
                     return Err(fail("method"));
                 }
+                // A comparator reads only the elements that it is given.
+                let count = if name == "sort" { 0 } else { count };
                 method = Some(Op::Method {
                     name: name.as_str().into(),
                     count,
@@ -272,7 +274,11 @@ impl<'a> Builder<'_, 'a, '_> {
             _ => return Err(fail("call target")),
         }
         let mut arguments = vec![];
-        for arg in &c.arguments {
+        let count = match &method {
+            Some(Op::Method { count, .. }) => *count,
+            _ => count,
+        };
+        for arg in &c.arguments[..count] {
             let arg = arg.as_expression().ok_or_else(|| fail("spread argument"))?;
             self.expr(file, arg, out)?;
             arguments.push(arg.span());

@@ -258,7 +258,13 @@ impl Walk<'_> {
         let key = match name.as_ref() {
             _ if !method => Place::Field(name.clone()),
             "push" | "add" => Place::Element,
+            name if changes_array(name) => Place::Element,
             _ => Place::Unknown,
+        };
+        let taken = if matches!(name.as_ref(), "pop" | "shift" | "splice") {
+            Some(self.project(path, file, span, &owner, Place::Element, false)?)
+        } else {
+            None
         };
         for (i, mut arg) in args.into_iter().enumerate() {
             let selector = method
@@ -275,7 +281,16 @@ impl Walk<'_> {
                     .heap
                     .snapshot(&arg.roots, &arg.reads, file, self.budget)?;
                 path.state.insert(name.clone(), staged);
-            } else if !direct && !selector && (i == 0 || name.as_ref() == "push") {
+            } else if !direct
+                && !selector
+                && match name.as_ref() {
+                    "push" | "unshift" => true,
+                    // The last argument comes first.
+                    "splice" => i + 2 < count,
+                    "fill" => i + 1 == count,
+                    _ => i == 0,
+                }
+            {
                 self.store(path, file, span, &owner.roots, key.clone(), &mut arg)?;
             }
             let inputs = arg.consume(path, file, self.budget)?;
@@ -356,12 +371,26 @@ impl Walk<'_> {
             self.stage(path, site, value, destination)?;
         }
         if method {
-            if name.as_ref() == "add" || (name.as_ref() == "set" && count == 2) {
+            if matches!(name.as_ref(), "add" | "reverse" | "fill" | "sort")
+                || (name.as_ref() == "set" && count == 2)
+            {
                 owner.length = None;
                 path.stack.push(owner);
             } else {
-                let mut result = Value::default();
-                if matches!(name.as_ref(), "push" | "delete") {
+                let mut result = taken.unwrap_or_default();
+                if name.as_ref() == "splice" {
+                    let roots = path.heap.fresh(file, self.budget)?;
+                    self.store(path, file, span, &roots, Place::Element, &mut result)?;
+                    result = Value {
+                        roots,
+                        presence: Presence::Present,
+                        ..Default::default()
+                    };
+                }
+                if matches!(
+                    name.as_ref(),
+                    "push" | "delete" | "pop" | "shift" | "unshift" | "splice"
+                ) {
                     path.heap
                         .read(&owner.roots, &mut result.reads, file, self.budget)?;
                 }
