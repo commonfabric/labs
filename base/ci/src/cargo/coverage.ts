@@ -92,8 +92,11 @@ export async function lcovOf(
   const stem = path.join(scratch, crypto.randomUUID());
   await Deno.writeTextFile(`${stem}.inputs`, profiles.join("\n") + "\n");
   const merged = `${stem}.profdata`;
+  // A process that is killed while it writes its profile leaves a damaged
+  // one. The merge names it in a warning and uses the others.
   await exec(tools.profdata, [
     "merge",
+    "--failure-mode=all",
     "-sparse",
     "-f",
     `${stem}.inputs`,
