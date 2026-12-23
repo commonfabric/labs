@@ -469,6 +469,14 @@ impl<'a> Lower<'a, '_> {
         self.not_null(f, v)
     }
 
+    /// The type of a value once it is present.
+    pub(super) fn payload(&self, ty: TypeId) -> TypeId {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        }
+    }
+
     pub(super) fn present_or(
         &mut self,
         f: &mut Frame,
