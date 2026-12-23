@@ -237,6 +237,21 @@ impl Worker {
         ))
     }
 
+    /// Calls `read` with the checked plan of `installed`. A plan that uses
+    /// other plans is checked together with them, from `store`.
+    pub(super) fn verified<T>(
+        &self,
+        store: Option<&Store>,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if installed.plan.sub_plans.is_empty() {
+            return read(&self.checked(installed)?.verified());
+        }
+        let assets = self.assets(store?, installed.hash).ok()?;
+        read(&assets.root(installed.hash)?.installed.verified())
+    }
+
     pub(super) fn assets(
         &self,
         store: &Store,
@@ -691,6 +706,22 @@ impl Live {
 }
 
 impl Execution<'_> {
+    /// Calls `read` with the checked plan of `installed` and of the plans that
+    /// it uses.
+    pub(super) fn verified<T>(
+        &self,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        match self.member_asset {
+            Some(asset) => read(&asset.installed.verified()),
+            None => {
+                let store = self.core.map(|core| core.store());
+                self.application.verified(store, installed, read)
+            }
+        }
+    }
+
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1792,18 +1823,20 @@ impl Execution<'_> {
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                let host = std::rc::Rc::new(Requests::new(
-                    &commonfabric_core_verify::verify_plan(plan).ok()?,
-                    &policy,
-                    &store,
-                    &caller,
-                    &self.application.effects,
-                    &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
-                ));
+                let host = std::rc::Rc::new(self.verified(installed, |verified| {
+                    Some(Requests::new(
+                        verified,
+                        &policy,
+                        &store,
+                        &caller,
+                        &self.application.effects,
+                        &|installer| {
+                            self.core
+                                .and_then(|core| core.role(installer))
+                                .is_some_and(|r| r.can_write())
+                        },
+                    ))
+                })?);
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request, so its views only wait (LIFE-21).
@@ -1829,31 +1862,17 @@ impl Execution<'_> {
             }
             let home_inputs = if fallback.needs_binding() {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                // A linked consumer needs the same verified imports for its
-                // Home parameters as it does for the view itself.
-                let assets;
-                let checked;
-                let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
-                    asset.installed.verified()
-                } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-                    assets = self
-                        .application
-                        .assets(self.core?.store(), installed.hash)
-                        .ok()?;
-                    assets.root(installed.hash)?.installed.verified()
-                } else {
-                    checked = self.application.checked(installed)?;
-                    checked.verified()
-                };
-                fallback
-                    .bind(
-                        &verified,
-                        &mut world,
-                        &caller,
-                        &self.application.identity,
-                        &mut labels,
-                    )
-                    .ok()?
+                self.verified(installed, |verified| {
+                    fallback
+                        .bind(
+                            verified,
+                            &mut world,
+                            &caller,
+                            &self.application.identity,
+                            &mut labels,
+                        )
+                        .ok()
+                })?
             } else {
                 BTreeMap::new()
             };

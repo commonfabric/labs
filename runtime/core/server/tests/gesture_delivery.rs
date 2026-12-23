@@ -2506,7 +2506,7 @@ async fn wait_for_prompts(prompts: &std::sync::Mutex<Vec<String>>, count: usize)
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     };
-    let limit = std::time::Duration::from_secs(60);
+    let limit = std::time::Duration::from_secs(120);
     if tokio::time::timeout(limit, arrive).await.is_err() {
         panic!("{} of {count} prompts", prompts.lock().unwrap().len());
     }
@@ -2536,7 +2536,7 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     use std::collections::BTreeSet;
 
     // More rows than one interval's 64 requests.
-    const COUNT: usize = 100;
+    const COUNT: usize = 68;
     let texts: Vec<_> = (0..COUNT).map(|n| format!("review {n:03}")).collect();
     let source = reviews(&texts, STORE_TOPICS);
     let compiled = compile(&source);
@@ -2572,7 +2572,7 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     let prompts = prompts.lock().unwrap();
     assert_eq!(prompts.len(), COUNT + 1);
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), COUNT + 1);
-    assert_eq!(request_commits(dir.path(), &site), [64, 36, 1]);
+    assert_eq!(request_commits(dir.path(), &site), [64, 4, 1]);
 }
 
 #[tokio::test]

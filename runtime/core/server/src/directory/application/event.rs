@@ -4156,10 +4156,10 @@ impl Live {
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
                     super::demand::resolve(
+                        &self,
                         installed,
                         reply.target.instance,
                         id,
-                        registry,
                         reply.queued.admitted_at_ms,
                     )
                     .filter(|(site, installer, binding)| {

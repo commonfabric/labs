@@ -85,14 +85,16 @@ pub(in crate::directory) struct Activation {
 
 /// Binds the compiler's linked effect, receiver and relation together.
 pub(super) fn resolve(
+    live: &Live,
     installed: &InstancePlan,
     instance: [u8; 32],
     id: RuleId,
-    registry: &Registry,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
-    resolve_site(&verified, instance, id, registry, time)
+    let application = &live.application;
+    application.verified(Some(live.core.store()), installed, |verified| {
+        resolve_site(verified, instance, id, &application.effects, time)
+    })
 }
 
 fn resolve_site(
@@ -150,13 +152,7 @@ impl Subscription {
         if installed.plan.reply(id).is_some() {
             return None;
         }
-        let (site, installer, binding) = resolve(
-            installed,
-            self.instance(),
-            id,
-            &live.application.effects,
-            time,
-        )?;
+        let (site, installer, binding) = resolve(live, installed, self.instance(), id, time)?;
         live.core
             .role(installer)?
             .can_write()
@@ -205,8 +201,7 @@ impl Subscription {
             if !direct && asked.is_empty() {
                 continue;
             }
-            let Some((site, installer, binding)) =
-                resolve(&installed, instance, id, &live.application.effects, time)
+            let Some((site, installer, binding)) = resolve(live, &installed, instance, id, time)
             else {
                 continue;
             };
@@ -275,8 +270,21 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
-        let verified = commonfabric_core_verify::verify_plan(&self.installed.plan)
-            .map_err(|_| ReasonClass::Invalid)?;
+        execution
+            .verified(&self.installed, |verified| {
+                Some(self.checked_arguments(verified, execution, reader, labels, fuel))
+            })
+            .unwrap_or(Err(ReasonClass::Invalid))
+    }
+
+    fn checked_arguments(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        execution: &Execution,
+        reader: &Reader,
+        labels: &mut LabelDictionary,
+        fuel: &mut u64,
+    ) -> Result<Vec<Datum>, ReasonClass> {
         let mut viewer = execution
             .project_for(
                 reader.actor,
@@ -290,7 +298,7 @@ impl Activation {
         let bindings = Default::default();
         let authority = Default::default();
         let eval = Evaluator::new(
-            &verified,
+            verified,
             &viewer.world,
             &session,
             &execution.application.identity,
@@ -334,7 +342,7 @@ impl Activation {
             return Ok(vec![transfer(&record, &viewer.labels, labels)?]);
         }
         let requests = Requests::new(
-            &verified,
+            verified,
             &viewer.policy,
             &viewer.classes,
             &session,
