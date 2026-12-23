@@ -34,6 +34,8 @@ provider entry stays valid while the port and the deployment are the same.
 A renewal revokes the link it replaces. If that link is for another
 deployment, for example after a run with another `--dir`, it stays valid
 there, and the command prints its ID and server so that you can revoke it.
+If a renewal fails, `agent.link` keeps the earlier link, and the command
+revokes the new one or, if that fails too, prints the ID of the new one.
 If the server refuses the agent's key, for example because you revoked it,
 the command names the key file and stops. Remove that file to give the agent
 a new key. The command also stops if it cannot read `agent.link`.

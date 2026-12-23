@@ -343,6 +343,7 @@ fn agent_provider(
 /// the server accepts, and writes the provider entry that uses it. The
 /// delegation that `agent.link` held until then is revoked. One that this
 /// home cannot revoke is returned with the entry's path if it is still valid.
+/// On a failure `agent.link` stays as it is, and the new delegation is revoked.
 async fn agent(
     client: &mut Client,
     local: &Path,
@@ -355,8 +356,8 @@ async fn agent(
     }
     let home = client.home_address()?.to_string();
     let link = local.join("agent.link");
-    let held = held(&link)?.filter(|old| old.holds_at(now()));
-    let (replaced, foreign) = match held {
+    let earlier = held(&link)?.filter(|old| old.holds_at(now()));
+    let (replaced, foreign) = match earlier {
         Some(old)
             if old.issuer == *client.principal()
                 && old.server.as_ref() == Some(client.deployment()) =>
@@ -376,17 +377,34 @@ async fn agent(
         grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
         out: out.clone(),
     };
-    change_delegation(client, &issue, key).await?;
-    opens_session(&agent, &out, ready).await?;
-    if let Some(old) = replaced {
-        let id = hex::encode(old.id);
-        let revoke = Delegation::Revoke {
-            home: home.clone(),
-            id,
-        };
-        change_delegation(client, &revoke, key).await?;
+    let revoke = |link: &Link| Delegation::Revoke {
+        home: home.clone(),
+        id: hex::encode(link.id),
+    };
+    let renewed = async {
+        change_delegation(client, &issue, key).await?;
+        opens_session(&agent, &out, ready).await?;
+        if let Some(old) = &replaced {
+            change_delegation(client, &revoke(old), key).await?;
+        }
+        Ok(fs::rename(&out, &link)?)
     }
-    fs::rename(out, &link)?;
+    .await;
+    if let Err(error) = renewed {
+        // The file is gone if the home refused to record the delegation.
+        let Ok(Some(new)) = held(&out) else {
+            return Err(error);
+        };
+        let Err(cause) = change_delegation(client, &revoke(&new), key).await else {
+            return Err(error);
+        };
+        return Err(format!(
+            "{error}\nThe new delegation {} is not revoked: {cause}\nRevoke it with \
+             `cf delegation revoke`.",
+            hex::encode(new.id)
+        )
+        .into());
+    }
     let provider = local.join("agent-provider.json");
     let entry = agent_provider(&home, &ready.identity, &agent, &link, local);
     replace_private(&provider, &serde_json::to_vec_pretty(&entry)?)?;
@@ -597,14 +615,30 @@ mod tests {
             ]
         );
 
+        // The agent cannot reach the server at this address. The new link is
+        // revoked, and the earlier one stays in use.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = at(&ready, listener.local_addr().unwrap());
+        drop(listener);
+        let error = agent(&mut client, local, &key, &closed).await.err();
+        let error = error.unwrap().to_string();
+        assert!(!error.contains("not revoked"), "{error}");
+        assert_eq!(held().id, second.id);
+        let links = listed(&mut client, &key).await;
+        assert_eq!(links.len(), 3);
+        let valid: Vec<_> = links.iter().filter(|(_, revoked)| !revoked).collect();
+        assert_eq!(valid, [&(hex::encode(second.id), false)]);
+
         let revoke = Delegation::Revoke {
             home: client.home_address().unwrap().to_string(),
             id: second.delegate.to_string(),
         };
         change_delegation(&mut client, &revoke, &key).await.unwrap();
-        let error = agent(&mut client, local, &key, &ready).await.err().unwrap();
+        let error = agent(&mut client, local, &key, &ready).await.err();
+        let error = error.unwrap().to_string();
         let agent_key = local.join("agent.key").display().to_string();
-        assert!(error.to_string().contains(&agent_key), "{error}");
+        assert!(error.contains(&agent_key), "{error}");
+        assert!(!error.contains("not revoked"), "{error}");
         assert_eq!(held().id, second.id);
 
         // A link for another deployment stays valid there, and is reported.
@@ -629,9 +663,34 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read(&path).unwrap(), b"no link");
-        drop(client);
-        ready.stop.send(()).unwrap();
-        server.await.unwrap().unwrap();
+
+        // The server stops after it has recorded the new link, so nothing
+        // can revoke that link.
+        fs::remove_file(&path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closing = at(&ready, listener.local_addr().unwrap());
+        let stop = async {
+            let _agent = listener.accept().await.unwrap();
+            ready.stop.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        };
+        let (renewed, ()) = tokio::join!(agent(&mut client, local, &key, &closing), stop);
+        let error = renewed.err().unwrap().to_string();
+        let (_, rest) = error.split_once("The new delegation ").expect(&error);
+        let (id, rest) = rest.split_once(' ').unwrap();
+        assert_eq!(hex::decode(id).unwrap().len(), 16, "{error}");
+        assert!(rest.starts_with("is not revoked"), "{error}");
+        assert!(!path.exists());
+    }
+
+    /// The server of `ready` as an agent sees it that looks for it at `address`.
+    fn at(ready: &Ready, address: std::net::SocketAddr) -> Ready {
+        Ready {
+            address,
+            identity: ready.identity.clone(),
+            acts_for_ms: ready.acts_for_ms,
+            stop: tokio::sync::oneshot::channel().0,
+        }
     }
 
     #[test]
