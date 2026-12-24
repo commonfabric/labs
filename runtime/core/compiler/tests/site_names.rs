@@ -438,6 +438,26 @@ fn a_name_has_the_input_or_the_attribute_that_a_request_supplies() {
     named(&lists(&body, "both"), "/const:both/key:first/once:say");
 }
 
+/// A property name can hold the characters that separate the parts of a path.
+#[test]
+fn a_property_name_does_not_look_like_a_path() {
+    let sent = r#"once(speak, {text: "one"}).pending"#;
+    let both = |value: &str| lists(&format!("const both = {{{value}}};"), "both");
+    let nested = both(&format!("a: {{b: {sent}}}"));
+    let one = both(&format!(r#""a/key:b": {sent}"#));
+    let (base, _) = named(&one, "/const:both/key:a%2Fkey%3Ab/once:say");
+    named(&nested, "/const:both/key:a/key:b/once:say");
+    let message = refused(compile(&nested, Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains("key:a/key:b"), "{message}");
+
+    // Nor does it look like the number of a request.
+    let (lock, _) = named(
+        &both(&format!(r#""x/request/0": {sent}"#)),
+        "/const:both/key:x%2Frequest%2F0/once:say",
+    );
+    assert!(!lock.numbers_sites());
+}
+
 #[test]
 fn a_reference_has_the_name_that_the_source_gives_it() {
     let apply = |tag: &str| notes(&["const {left: Left, right: Right} = s;"], tag);

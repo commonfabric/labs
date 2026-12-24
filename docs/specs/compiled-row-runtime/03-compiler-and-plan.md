@@ -178,8 +178,10 @@ with it.
   `const speak = say(s)`, is named by the handler. Any other constant is named
   by its own name and not by what it stands for, so another value for it
   changes no name. A constant that takes several fields out of a value is named
-  by all of them. Two sites with the same name are refused, and a constant for
-  each one gives them names.
+  by all of them. A property name can hold a character that separates the parts
+  of a name, such as `/`, and the lock then has the code of that character. Two
+  sites with the same name are refused, and a constant for each one gives them
+  names.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made

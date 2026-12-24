@@ -26,6 +26,21 @@ pub(super) fn state(params: &FormalParameters) -> Option<SymbolId> {
     id.symbol_id.get()
 }
 
+/// Returns a property name for use in a path. A property name can hold any
+/// character, so the characters that a path uses itself get their code, such as
+/// `%2F`.
+fn escaped(name: &str) -> String {
+    let mut text = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '/' | ':' | ',' | '.' | '[' | ']' | '%') {
+            text += &format!("%{:02X}", u32::from(c));
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
 /// The name that an expression is about, such as `tasks` for `s.tasks` and for
 /// `s.tasks.filter(open)`. An expression that chooses or joins has the names of
 /// all its sources. The state itself has no name.
@@ -45,9 +60,10 @@ fn last_name<'a>(
         let Some(property) = member.static_property_name() else {
             return object;
         };
+        let property = escaped(property);
         return Some(match object {
             Some(object) => format!("{object}.{property}"),
-            None => property.to_string(),
+            None => property,
         });
     }
     let call = match expr {
@@ -184,7 +200,7 @@ fn holder(node: &AstKind, start: u32) -> Option<String> {
                 PropertyKey::StaticMemberExpression(m) if p.computed => {
                     format!("[{}]", m.property.name)
                 }
-                key => key.static_name()?.into_owned(),
+                key => escaped(&key.static_name()?),
             };
             Some(format!("/key:{name}"))
         }
