@@ -52,7 +52,7 @@ pub(crate) struct PathReader<'a> {
 /// the path.
 pub(crate) struct ExportPath<'a> {
     seen: std::collections::BTreeSet<Identifier>,
-    reader: PathReader<'a>,
+    reader: &'a PathReader<'a>,
     label: Label,
 }
 
@@ -65,7 +65,7 @@ pub(crate) struct Passed<T> {
 }
 
 impl<'a> ExportPath<'a> {
-    pub(crate) fn new(reader: PathReader<'a>) -> Self {
+    pub(crate) fn new(reader: &'a PathReader<'a>) -> Self {
         Self {
             seen: Default::default(),
             reader,
@@ -314,7 +314,8 @@ impl Resolver<'_> {
                 if !self.active_owner(store, *id.as_bytes())? {
                     return Ok(None);
                 }
-                let mut path = ExportPath::new(self.path_reader());
+                let reader = self.path_reader();
+                let mut path = ExportPath::new(&reader);
                 loop {
                     let Target::Instance(i) = &target else {
                         return Ok(None);
@@ -639,17 +640,15 @@ pub(crate) fn instance_kind(
 
 #[test]
 fn export_paths_stop_at_cycles_and_at_the_edge_limit() {
-    let path = || {
-        ExportPath::new(PathReader {
-            name: String::new(),
-            admits: Box::new(|_, _| false),
-        })
+    let reader = PathReader {
+        name: String::new(),
+        admits: Box::new(|_, _| false),
     };
-    let mut cycle = path();
+    let mut cycle = ExportPath::new(&reader);
     assert!(cycle.visit([1; 32]));
     assert!(cycle.visit([2; 32]));
     assert!(!cycle.visit([1; 32]));
-    let mut deep = path();
+    let mut deep = ExportPath::new(&reader);
     for i in 0..16 {
         assert!(deep.visit([i; 32]));
     }

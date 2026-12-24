@@ -993,7 +993,8 @@ impl Live {
             }
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
-        let mut path = crate::resolve::ExportPath::new(self.path_reader(peer, None));
+        let reader = self.path_reader(peer, None);
+        let mut path = crate::resolve::ExportPath::new(&reader);
         let owner = loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
                 break None;

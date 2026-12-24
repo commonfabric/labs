@@ -753,7 +753,8 @@ impl Live {
                 };
                 let mut p = self.instance_plan(peer, entity, branch)?;
                 let kind = if let [name] = address.tokens() {
-                    let mut path = crate::resolve::ExportPath::new(self.path_reader(peer, branch));
+                    let reader = self.path_reader(peer, branch);
+                    let mut path = crate::resolve::ExportPath::new(&reader);
                     loop {
                         let locks = crate::resolve::lock::retained(
                             self.core.store(),

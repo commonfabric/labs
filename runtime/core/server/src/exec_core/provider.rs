@@ -20,6 +20,16 @@ use std::rc::Rc;
 type MemberText<'a> =
     dyn FnMut(Member, InterfaceId, ExportFieldId, &mut LabelDictionary) -> Option<Datum> + 'a;
 
+/// What one person can reach through the references of an image.
+struct Reach<'a> {
+    visible: &'a dyn Fn(Id) -> bool,
+    /// Whether the existence of an instance has a label of its own. Every
+    /// member of a wrapper asks this for the same instances.
+    protected: Box<dyn Fn(Id) -> HostResult<bool> + 'a>,
+    reader: crate::resolve::PathReader<'a>,
+    labels: &'a LabelStore,
+}
+
 pub(crate) struct Provider<'a> {
     plan: &'a ExecutablePlan,
     assets: &'a PlanAssets,
@@ -798,19 +808,16 @@ impl BrowserBindings {
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
         token: &str,
-        visible: &dyn Fn(Id) -> bool,
-        protected: &dyn Fn(Id) -> HostResult<bool>,
-        reader: crate::resolve::PathReader<'_>,
-        labels: &LabelStore,
+        reach: &Reach,
     ) -> HostResult<Passed<&'a commonfabric_core_store::instances::InstanceSource>> {
-        let mut path = crate::resolve::ExportPath::new(reader);
+        let mut path = crate::resolve::ExportPath::new(&reach.reader);
         let owner = loop {
             let id = Id::from_bytes(edge.instance);
             if !self
                 .directory_instances
                 .as_ref()
                 .is_some_and(|live| live.contains(&id))
-                || !visible(id)
+                || !(reach.visible)(id)
             {
                 break None;
             }
@@ -845,15 +852,52 @@ impl BrowserBindings {
                 .instance_inputs(edge.instance)
                 .find(|e| e.input == input.0 && e.consumer == edge.provider);
             let class = next.map_or(0, |next| next.label);
-            if !path.enter(&policies, roles, class, labels) {
+            if !path.enter(&policies, roles, class, reach.labels) {
                 break None;
             }
             match next {
-                Some(next) if !protected(Id::from_bytes(next.instance))? => edge = next,
+                Some(next) if !(reach.protected)(Id::from_bytes(next.instance))? => edge = next,
                 _ => break None,
             }
         };
         Ok(path.ends(owner))
+    }
+
+    fn reach<'a, 'store: 'a>(
+        &'a self,
+        actor: ActingSession,
+        time: u64,
+        labels: &'a LabelStore,
+        source: columns::Source<'a, 'store>,
+        visible: &'a dyn Fn(Id) -> bool,
+    ) -> Reach<'a> {
+        let known = std::cell::RefCell::new(BTreeMap::new());
+        let protected = move |id: Id| {
+            if let Some(&known) = known.borrow().get(&id) {
+                return Ok(known);
+            }
+            let class = existence_class(source, id)?;
+            known.borrow_mut().insert(id, class != 0);
+            Ok(class != 0)
+        };
+        let admits = move |label: &Label, labels: &LabelStore| {
+            FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                crate::describe::clearance_at(actor.principal, labels, time).allows(&shape)
+                    && self
+                        .roots
+                        .check_shapes(actor, labels, std::iter::once(Some(&shape)))
+                        .is_ok()
+            })
+        };
+        Reach {
+            visible,
+            protected: Box::new(protected),
+            reader: crate::resolve::PathReader {
+                name: subject(actor.principal),
+                admits: Box::new(admits),
+            },
+            labels,
+        }
     }
 
     /// Follows authenticated input edges in the reader's image. The provider
@@ -882,29 +926,7 @@ impl BrowserBindings {
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
-        let reads = || crate::resolve::PathReader {
-            name: subject(actor.principal),
-            admits: Box::new(|label, labels| {
-                FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                    crate::describe::clearance_at(actor.principal, labels, policy.time)
-                        .allows(&shape)
-                        && self
-                            .roots
-                            .check_shapes(actor, labels, std::iter::once(Some(&shape)))
-                            .is_ok()
-                })
-            }),
-        };
-        // Every member of a wrapper follows the same path.
-        let protected = std::cell::RefCell::new(BTreeMap::new());
-        let protected = |id: Id| {
-            if let Some(&known) = protected.borrow().get(&id) {
-                return Ok(known);
-            }
-            let known = existence_class(source, id)? != 0;
-            protected.borrow_mut().insert(id, known);
-            Ok(known)
-        };
+        let reach = self.reach(actor, policy.time, labels, source, visible);
         for edge in self.instance_inputs(policy.instance) {
             let reader = self
                 .programs
@@ -1051,11 +1073,9 @@ impl BrowserBindings {
                 );
                 HostResult::Ok(())
             };
-            let lookup =
-                |name: &str| self.field_provider(edge, name, visible, &protected, reads(), labels);
             if delegated {
                 parent.world.member_queries.remove(&(id, interface));
-                let passed = lookup("[UI]")?;
+                let passed = self.field_provider(edge, "[UI]", &reach)?;
                 let view = passed
                     .owner
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
@@ -1064,7 +1084,7 @@ impl BrowserBindings {
                 composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    let passed = lookup(&name)?;
+                    let passed = self.field_provider(edge, &name, &reach)?;
                     let Some(owner) = passed.owner else {
                         unavailable_field(parent, field, passed.label)?;
                         continue;
@@ -1086,7 +1106,7 @@ impl BrowserBindings {
                         continue;
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    let passed = lookup(&name)?;
+                    let passed = self.field_provider(edge, &name, &reach)?;
                     if let Some(owner) = passed.owner {
                         let (_, _, members) =
                             sources

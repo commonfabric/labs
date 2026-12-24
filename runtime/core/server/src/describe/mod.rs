@@ -312,15 +312,15 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
 
 /// Build and finish the complete description under one name budget.
 /// Finishing includes any frame overhead beyond the field names.
-pub(crate) fn describe_path<'r, T>(
+pub(crate) fn describe_path<T>(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
-    reader: impl Fn() -> crate::resolve::PathReader<'r>,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe, &mut Names) -> Option<(Declared, Described)>,
     mut finish: impl FnMut(Described) -> Option<T>,
 ) -> Option<T> {
     Names::project(|names| {
-        let description = assemble(store, request, reader(), |m| describe(m, names))?;
+        let description = assemble(store, request, reader, |m| describe(m, names))?;
         if names.retry {
             return None;
         }
@@ -335,7 +335,7 @@ pub(crate) fn describe_path<'r, T>(
 fn assemble(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
-    reader: crate::resolve::PathReader<'_>,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe) -> Option<(Declared, Described)>,
 ) -> Option<Described> {
     use commonfabric_core_abi::describe::ExportOrigin;
