@@ -258,6 +258,41 @@ function embedded({ owner, slot }: Destination): boolean {
   return slot?.kind === "slot";
 }
 
+/** A mounted control that asks for a review, with the values that it shows. */
+export interface ReviewTarget {
+  planHash: string;
+  templateHash: string;
+
+  /** Projection slot of the owning list, or zero for the subscription. */
+  windowId: number;
+
+  handler: number;
+  node: number;
+
+  /** Surface name from the signed template's constants. */
+  pattern: string;
+
+  /** Action name on this control. */
+  action: string;
+
+  /** Evidence names declared on the surface, in order. */
+  integrity: readonly string[];
+
+  owningRow?: string;
+  disclosed: Record<string, string>;
+  view: number;
+  columns: ReadonlyMap<string, number>;
+
+  /** Names of the disclosed string literal unions, by hole and tag. */
+  cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
+
+  /** A challenge protocol can prepare the binding before activation. */
+  onFocus: boolean;
+
+  /** Native submit events can originate outside the submitter. */
+  form: boolean;
+}
+
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
   /** Receives a checked address and the person's new-tab preference. */
@@ -278,44 +313,17 @@ export interface RendererOptions {
     plan: string,
   ) => Promise<void>;
 
-  /** Captures the confirmed disclosure while a browser control is pressed. */
+  /**
+   * Captures the confirmed disclosure while a browser control is pressed. The
+   * result says whether it is still the same, if that can be known now.
+   */
   readonly onReviewPress?: (
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
-  ) => (() => boolean) | undefined;
+    target: ReviewTarget,
+  ) => (() => boolean | undefined) | undefined;
 
-  readonly onReview?: (target: {
-    planHash: string;
-    templateHash: string;
-
-    /** Projection slot of the owning list, or zero for the subscription. */
-    windowId: number;
-
-    handler: number;
-    node: number;
-
-    /** Surface name from the signed template's constants. */
-    pattern: string;
-
-    /** Action name on this control. */
-    action: string;
-
-    /** Evidence names declared on the surface, in order. */
-    integrity: readonly string[];
-
-    owningRow?: string;
-    disclosed: Record<string, string>;
-    view: number;
-    columns: ReadonlyMap<string, number>;
-
-    /** Names of the disclosed string literal unions, by hole and tag. */
-    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
-
-    /** A challenge protocol can prepare the binding before activation. */
-    onFocus: boolean;
-
-    /** Native submit events can originate outside the submitter. */
-    form: boolean;
-  }) => ((event: RenderEvent) => void) | undefined;
+  readonly onReview?: (
+    target: ReviewTarget,
+  ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
@@ -527,7 +535,7 @@ export class Renderer {
       case "Refused":
         this.#options.onRefused?.(change);
         return;
-      case "Baseline":
+      case "Replaced":
         return;
       case "Unmount":
       case "SetHole":

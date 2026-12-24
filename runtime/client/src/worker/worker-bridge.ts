@@ -152,7 +152,8 @@ export function openWorkerCore(
           nowMs,
           ...(mode && { mode }),
         }, dispatched),
-      tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),
+      tick: (nowMs, behind) =>
+        call({ id: ++nextId, entry: "tick", nowMs, behind }),
       unsubscribe: (target) =>
         call({ id: ++nextId, entry: "unsubscribe", target }),
     },

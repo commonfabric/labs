@@ -3,6 +3,7 @@
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 
 import {
+  type Binding,
   ReviewLabels,
   saveOutcomeQuery,
   snapshotDigest,
@@ -70,7 +71,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation } from "../render/renderer.ts";
+import { activation, type ReviewTarget } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -229,6 +230,19 @@ interface Subscription {
   sessionValues?: Bytes;
 }
 
+/** The positions of a delivery, as signed evidence states them. */
+function reviewPositions({ space, user }: Positions): Review["positions"] {
+  return {
+    space: Number(space),
+    ...(user === undefined ? {} : { user: Number(user) }),
+  };
+}
+
+/** Whether two deliveries disclose the same values, labels and provenance. */
+function sameBindings(a: readonly Binding[], b?: readonly Binding[]) {
+  return !!b && snapshotDigest(a).toHex() === snapshotDigest(b).toHex();
+}
+
 function compareBytes(a: object, b: object) {
   if (!(a instanceof Uint8Array && b instanceof Uint8Array)) return undefined;
   if (a.length !== b.length) return false;
@@ -334,8 +348,10 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
-  /** How many new baselines of a shown view the page has painted. */
-  #baselines = 0;
+  /** The number of the page, which each `Replaced` change advances. */
+  #page = 0;
+  /** The pages on which people made the gestures that wait in the queue. */
+  readonly #waiting: number[] = [];
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -544,30 +560,31 @@ export class RowClientHost {
 
   // A delivery can change the labels or provenance behind unchanged
   // text. Only the reviewed bindings participate in this comparison.
-  #reviewPress(
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
-  ) {
-    if (!this.#connected) return () => false;
-    if (!this.#options.transport.welcome?.interaction) return;
+  // Its result is unknown until a new connection has delivered the view.
+  #reviewPress(target: ReviewTarget) {
+    if (this.#connected && !this.#options.transport.welcome?.interaction) {
+      return;
+    }
     const sub = this.#subscriptions.values().next().value;
-    if (!sub?.render || !this.#reviewReady(sub)) return () => false;
-    const epoch = this.#recoveryEpoch;
-    const labels = sub.render.labels;
-    const fields = { ...target, template: target.windowId };
-    const digest = () => {
-      const bindings = labels.bindings(fields, "confirmed");
-      return bindings && snapshotDigest(bindings).toHex();
+    const initial = sub && this.#disclosure(sub, target);
+    return () => {
+      if (!initial) return false;
+      if (!this.#reviewReady(sub)) return;
+      return sameBindings(initial, this.#disclosure(sub, target));
     };
-    const initial = digest();
-    return () =>
-      initial !== undefined && this.#reviewReady(sub) &&
-      this.#recoveryEpoch === epoch &&
-      this.#subscriptions.get(sub.view.subId) === sub &&
-      sub.render?.labels === labels && initial === digest();
+  }
+
+  /** What the latest delivery discloses, if the page shows the same values. */
+  #disclosure(sub: Subscription, target: ReviewTarget) {
+    if (this.#subscriptions.get(sub.view.subId) !== sub) return;
+    return sub.render?.labels.bindings(
+      { ...target, template: target.windowId },
+      "confirmed",
+    );
   }
 
   /** Pins the delivery at activation, or at focus for a server-issued challenge. */
-  #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
+  #review(target: ReviewTarget) {
     const confirm = this.#options.confirmReview;
     const transport = this.#options.transport;
     const direct = !!transport.welcome?.interaction &&
@@ -627,7 +644,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     return (event: RenderEvent) => {
       const mounted = activation(event);
-      const baselines = this.#baselines;
+      const page = this.#page;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -659,12 +676,7 @@ export class RowClientHost {
           action_node: String(target.node),
           instance,
           owning_row: owningRow,
-          positions: {
-            space: Number(positions.space),
-            ...(positions.user === undefined
-              ? {}
-              : { user: Number(positions.user) }),
-          },
+          positions: reviewPositions(positions),
           disclosed_bindings: target.disclosed,
           inputs: Object.keys(values),
           decision: {
@@ -690,7 +702,7 @@ export class RowClientHost {
             undefined,
             undefined,
             undefined,
-            baselines,
+            page,
           );
           return;
         }
@@ -725,17 +737,32 @@ export class RowClientHost {
           }
         }
         if (left()) return;
-        if (replaced()) return this.#refuseChanged();
-        const evidence = render
-          ? templateEvidence(render, sub.view, positions, proof.payload)
-          : encodeSignedGestureEvidence(proof);
+        if (!replaced()) {
+          const evidence = render
+            ? templateEvidence(render, sub.view, positions, proof.payload)
+            : encodeSignedGestureEvidence(proof);
+          this.#submit(event, evidence, undefined, undefined, prepared);
+          return;
+        }
+        // The server knows only the deliveries of the new connection. The
+        // person confirmed after the latest one, which must disclose the same.
+        const bindings = this.#reviewReady(sub) &&
+          this.#disclosure(sub, target);
+        if (
+          !render || !sub.render || !sub.positions || !bindings ||
+          !sameBindings(render.bindings, bindings)
+        ) return this.#refuseChanged();
+        const payload = JSON.stringify({
+          ...JSON.parse(proof.payload),
+          positions: reviewPositions(sub.positions),
+        });
+        const again = { seq: sub.render.seq, bindings };
         this.#submit(
           event,
-          evidence,
+          templateEvidence(again, sub.view, sub.positions, payload),
           undefined,
           undefined,
           prepared,
-          baselines,
         );
       }).catch(() => {
         if (left()) return;
@@ -823,14 +850,14 @@ export class RowClientHost {
     this.#submit(event, evidence);
   }
 
-  /** `baselines` is the page's count when the person made the gesture. */
+  /** `page` is the number of the page on which the person made the gesture. */
   #submit(
     event: RenderEvent,
     evidence?: Bytes,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
     prepared?: PreparedReview,
-    baselines = this.#baselines,
+    page = this.#page,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -838,11 +865,18 @@ export class RowClientHost {
     const edits = this.#renderer.pendingEdits;
     edits.start(event);
     const submit = () => {
+      this.#waiting.splice(this.#waiting.indexOf(page), 1);
       const { core, codec } = this.#options;
       if (this.#closing || signal?.aborted) return edits.finish(event);
+      if (evidence && epoch !== this.#recoveryEpoch) {
+        // The evidence names a delivery that the server has forgotten.
+        this.#refuseChanged();
+        submitted?.();
+        return edits.finish(event);
+      }
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event, this.#baselines - baselines);
+        bytes = codec.encodeGesture(event, this.#page - page);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -898,6 +932,9 @@ export class RowClientHost {
         () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
           const result = codec.decodeSubmit(payload);
+          // The reply still paints the other views of the page.
+          const left = result.event !== undefined &&
+            !this.#subscriptions.has(result.subId);
           if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
@@ -905,17 +942,15 @@ export class RowClientHost {
             ) {
               throw new Error("Reviewed invocation changed during commit");
             }
-          } else if (result.event && this.#subscriptions.has(result.subId)) {
+          } else if (result.event && !left) {
             register(result.subId, result.event);
           } else {
             displays.discard(event);
-            if (result.event) {
-              edits.finish(event);
-              return submitted?.();
-            }
           }
-          submitted?.(result);
-          if (result.event) edits.sent(event, result.event.clientEventId);
+          submitted?.(left ? undefined : result);
+          if (result.event && !left) {
+            edits.sent(event, result.event.clientEventId);
+          }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
@@ -934,6 +969,7 @@ export class RowClientHost {
       }
       return reply;
     };
+    this.#waiting.push(page);
     this.#enqueue(() => {
       // The reply to a gesture also contains what the core has yet to paint.
       // Paint that first, so that it cannot pass for the gesture's result.
@@ -2348,7 +2384,9 @@ export class RowClientHost {
     this.#turn++;
     const { core } = this.#options;
     const now = this.#clock.now();
-    return this.#enter("tick", () => core.tick(now), (payload) => {
+    const older = (page: number, other: number) => Math.min(page, other);
+    const behind = this.#page - this.#waiting.reduce(older, this.#page);
+    return this.#enter("tick", () => core.tick(now, behind), (payload) => {
       this.#applyTick(payload);
     });
   }
@@ -2380,7 +2418,7 @@ export class RowClientHost {
       );
     }
     for (const change of batch.changes) {
-      if (change.kind === "Baseline") this.#baselines++;
+      if (change.kind === "Replaced") this.#page++;
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }

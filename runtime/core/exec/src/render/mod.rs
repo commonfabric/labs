@@ -85,8 +85,10 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
-    /// The batch paints the new baseline of a view that the page already showed.
-    Baseline,
+    /// The batch starts a new page: an element that stays now stands for another
+    /// row or other values, or a view that the page already showed got a new
+    /// baseline.
+    Replaced,
     /// The element of a gesture is gone, or stands for another row or view.
     Outdated,
     /// A handler refused its gesture in the browser with this message.
@@ -654,8 +656,25 @@ fn collect_constants(
     }
 }
 
+/// Finds the binding of a gesture in the template that its element shows now.
+/// Returns nothing if the page changed: the element showed something else when
+/// the person made the gesture (`same` is false). Otherwise only a host can ask
+/// for a binding that the template lacks, so that is an error.
+pub(crate) fn gesture_binding<'a>(
+    template: &'a TemplateDef,
+    gesture: &crate::client::Gesture,
+    same: bool,
+) -> Result<Option<&'a EventBinding>, Refusal> {
+    match event_binding(&template.root, &mut (gesture.binding as usize)) {
+        Some((name, binding)) if *name == gesture.event_type => Ok(Some(binding)),
+        _ if !same => Ok(None),
+        Some(_) => Err(Refusal::Refused),
+        None => Err(Refusal::Missing),
+    }
+}
+
 /// The renderer's depth-first, per-template event index.
-pub(crate) fn event_binding<'a>(
+fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {

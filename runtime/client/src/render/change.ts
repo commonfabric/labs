@@ -96,8 +96,12 @@ export type Change =
     readonly event: unknown;
     readonly reason: Reason;
   }
-  /** The batch paints the new baseline of a view that the page already showed. */
-  | { readonly kind: "Baseline" };
+  /**
+   * The batch starts a new page: an element that stays now stands for another
+   * row or other values, or a view that the page already showed got a new
+   * baseline.
+   */
+  | { readonly kind: "Replaced" };
 
 /** A guest record carries the plan's numeric field order. */
 export type EventValue =

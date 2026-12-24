@@ -3893,7 +3893,7 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
     let renewed = core.tick(1000.).unwrap();
     assert_eq!(
         renewed.changes,
-        [Change::Baseline],
+        [Change::Replaced],
         "expected no DOM teardown on identical renewal baseline"
     );
 }

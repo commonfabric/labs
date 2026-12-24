@@ -28,11 +28,12 @@ export function ownsActivationPath(
   return true;
 }
 
-type Capture = () => (() => boolean) | undefined;
+type Capture = () => (() => boolean | undefined) | undefined;
 
 interface Press {
   control?: Capture;
-  unchanged: () => boolean;
+  /** Whether the disclosure is still the same, if that can be known now. */
+  unchanged: () => boolean | undefined;
   stale: boolean;
 }
 
@@ -86,7 +87,7 @@ export class ReviewPresses {
   validate() {
     if (!this.#keyboard && !this.#pointers.size) return;
     for (const press of this.#pending()) {
-      if (!press.stale && !press.unchanged()) this.#invalidate(press);
+      if (!press.stale && press.unchanged() === false) this.#invalidate(press);
     }
   }
 

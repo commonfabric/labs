@@ -162,6 +162,16 @@ pub fn endpoint(owner: Id, handler: HandlerId, input: InputId) -> Id {
     session_key(*owner.as_bytes(), RelationId(handler.0), input.0).id
 }
 
+/// What the verbs of an embedded view call. Their endpoints also change with the
+/// row that contains the view.
+fn routes(
+    verbs: &PlanTable<InputId, (Id, PlanHash, HandlerId)>,
+) -> impl Iterator<Item = (InputId, PlanHash, HandlerId)> {
+    verbs
+        .iter()
+        .map(|(&input, &(_, plan, handler))| (input, plan, handler))
+}
+
 /// Slots in template order, excluding nested templates, which own their slots.
 pub fn sites(root: &TemplateNode) -> Vec<&TemplateNode> {
     let mut pending = vec![root];
@@ -350,6 +360,8 @@ struct Entry {
     instance: Id,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
+    /// The first page on which its verbs call these handlers.
+    since: u32,
 }
 
 #[derive(Clone, Default)]
@@ -359,42 +371,67 @@ pub(super) struct Windows {
     addresses: Vec<(u32, InstanceRef)>,
     next: u32,
     texts: Vec<SlotRef>,
+    /// The number of the page that this builds.
+    page: u32,
+    /// Whether the verbs of an entry call other handlers than before.
+    replaced: bool,
 }
 
 impl Windows {
+    /// Starts to build a page ([`Trees::begin`](slots::Trees::begin)).
+    pub(super) fn begin(&mut self, page: u32, oldest: u32) {
+        self.renderer.begin(page, oldest);
+        (self.page, self.replaced) = (page, false);
+    }
+
+    pub(super) fn replaced(&self) -> bool {
+        self.replaced || self.renderer.replaced()
+    }
+
     pub(super) fn event(
         &self,
         gesture: &Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         id: u32,
-    ) -> Option<slots::EventSource> {
-        let (key, node) = self.renderer.mounted(&gesture.instance)?;
-        let entry = self.entries.iter().find(|e| e.id == key)?;
-        let plan = plans.get(&entry.plan)?.verified();
-        let def = &plan.templates[&node.template];
-        let (name, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))?;
-        if *name != gesture.event_type {
-            return None;
-        }
+        page: u32,
+    ) -> Result<Option<slots::EventSource>, Refusal> {
+        let Some((key, node)) = self.renderer.mounted(&gesture.instance) else {
+            return Ok(None);
+        };
+        let Some(entry) = self.entries.iter().find(|e| e.id == key) else {
+            return Ok(None);
+        };
+        let Some(plan) = plans.get(&entry.plan) else {
+            return Ok(None);
+        };
+        let plan = plan.verified();
+        let shown = node.on(page).filter(|_| entry.since <= page);
+        let template = &plan.templates[&node.template];
+        let Some(binding) = render::gesture_binding(template, gesture, shown.is_some())? else {
+            return Ok(None);
+        };
         let mut binding = binding.clone();
         let mut target = entry.plan;
         if let EventBindingTarget::VerbRef {
             reference: Binding::Input { input },
         } = binding.target
         {
-            let (_, host, handler) = *entry.verbs.get(&input)?;
+            let Some(&(_, host, handler)) = entry.verbs.get(&input) else {
+                return Ok(None);
+            };
             target = host;
             binding.target = EventBindingTarget::Handler { handler };
         }
-        Some(slots::EventSource {
+        Ok(Some(slots::EventSource {
             id,
             plan: entry.plan,
             instance: entry.instance.as_bytes().to_vec(),
             world: Default::default(),
             row: node.row.clone(),
+            shown: shown.map(|row| row.cloned()),
             binding,
             projected: Some(target),
-        })
+        }))
     }
 
     // Removing an ancestor disposes its entire subtree, including scalar slots.
@@ -701,14 +738,17 @@ impl Windows {
                 }
                 result => result?,
             };
-            let local = if let Some(pos) = old.iter().position(|e| {
+            let (local, since) = if let Some(pos) = old.iter().position(|e| {
                 e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
             }) && !replaced(&regions, &parent_slot.instance)
             {
-                old.swap_remove(pos).id
+                let old = old.swap_remove(pos);
+                let same = routes(&old.verbs).eq(routes(&verbs));
+                self.replaced |= !same;
+                (old.id, if same { old.since } else { self.page })
             } else {
                 self.next = self.next.checked_add(1).ok_or(Refusal::Limit)?;
-                self.next
+                (self.next, 0)
             };
             let batch = self.renderer.browser_scene(local, Some(scene))?;
             roots.templates.extend(batch.templates);
@@ -744,6 +784,7 @@ impl Windows {
                 instance: m.instance,
                 plan: m.plan,
                 verbs,
+                since,
             });
         }
         for place in undrawn {

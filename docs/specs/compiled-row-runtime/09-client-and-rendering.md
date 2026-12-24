@@ -97,17 +97,19 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it. If a view gets a new
-  baseline after a person made a gesture on it, or before the page has
-  painted that baseline, the gesture takes effect as long as its element
-  still stands for the same row and view. It uses the values that the page
-  showed. New baselines of other views do not matter. Otherwise, for example
-  because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the action
-  changed. It also refuses a gesture that two new baselines of its
-  view overtook, because it keeps only one earlier page, and a gesture that
-  carries evidence, because the evidence names a delivery that the page no
-  longer shows (CLIENT-65).
+  before a gesture where CLIENT-11 requires it. The page can change after a
+  person made a gesture and before the core takes it, because of an update, a
+  new baseline or an earlier gesture. The gesture then uses the values that
+  the page showed when the person made it, as long as its element still stands
+  for the same row and view. If the element has gone, for example because the
+  conditional part around it closed, or stands for another row or view, the
+  client refuses the gesture for lack of evidence and tells the person that
+  the action changed. The client keeps the earlier values of an element for as
+  long as a gesture that was made on them can wait. This holds for a gesture
+  with evidence too. CLIENT-65 says which delivery its evidence names. A
+  gesture that a separate confirmation follows counts as made at the
+  confirmation, and the server refuses it if the control then stands for
+  another action or row than the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is
@@ -1081,7 +1083,13 @@ collaboration were compared against the real-time targets:
   changes between press and activation, even if the original value
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
-  a confirmed view on the new connection.
+  a confirmed view on the new connection. A press that is held in the
+  meantime, or a separate confirmation that is open, stays valid if that
+  view discloses the same slice for the same control and owning row. The
+  evidence then names the delivery on the new connection. If the
+  connection ends after an activation and before the core has taken the
+  gesture, the browser refuses it, because the server accepts only a
+  delivery on the current connection that is older than the gesture.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112

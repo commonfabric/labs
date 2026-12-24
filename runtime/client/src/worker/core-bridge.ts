@@ -32,8 +32,11 @@ export interface CoreBridge {
     dispatched?: () => void,
   ): CoreReply;
 
-  /** Flushes released changes with the host's current time in milliseconds. */
-  tick(nowMs: number): CoreReply;
+  /**
+   * Flushes released changes with the host's current time in milliseconds.
+   * `behind` says how many pages old the oldest gesture is that still waits.
+   */
+  tick(nowMs: number, behind?: number): CoreReply;
 
   /** Releases one subscription or session. */
   unsubscribe(target: UnsubscribeTarget): CoreReply;

@@ -92,6 +92,11 @@ that it wrote is kept. The page shows the message to the person who acted, if
 that person may read the values that led to the `throw` and the page may show
 them.
 
+A press sends the values that the page showed to the person, also if an update
+or an earlier press has changed them since. A handler that counts adds to the
+stored value itself, as in `s.count += 1`, and does not take the sum from the
+button. Two quick presses then count twice.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.

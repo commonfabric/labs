@@ -280,7 +280,7 @@ fn moves_preserve_each_call_and_reinsertion_starts_empty() {
     let moved = core.tick(0.).unwrap();
     assert!(matches!(
         moved.changes.as_slice(),
-        [Change::ListMove { .. }]
+        [Change::ListMove { .. }, Change::Replaced]
     ));
     assert!(ja.upgrade().is_some() && jb.upgrade().is_some() && jc.upgrade().is_some());
     core.complete_model(a, &jc, Ok("wrong site".into()));
