@@ -379,6 +379,7 @@ export function deviceLogin(
 ) {
   let pending = initial;
   let active: ReturnType<typeof identityDialog> | undefined;
+  let signing = false;
   let remember: { server: Deployment; record: RecordStatement } | undefined;
   let now = () => BigInt(Date.now());
 
@@ -397,8 +398,9 @@ export function deviceLogin(
     }
     discardPending();
     pending = link;
-    if (remember) {
-      signIn(remember.server, remember.record).then((signed) => {
+    // A sign-in under way asks about the link before it ends.
+    if (remember && !signing) {
+      signInWithLinks(remember.server, remember.record).then((signed) => {
         signed?.connection?.socket.close();
         if (signed) location.reload();
       }).catch(report);
@@ -414,6 +416,33 @@ export function deviceLogin(
     discardPending();
   }
 
+  /**
+   * Signs in, and then asks about a link that arrived after the person had
+   * answered. The last identity that the person accepted counts. An error is
+   * reported when another answer remains, and is thrown otherwise.
+   */
+  async function signInWithLinks(...options: Parameters<typeof signIn>) {
+    let signed: Awaited<ReturnType<typeof signIn>>;
+    signing = true;
+    try {
+      do {
+        try {
+          const next = await signIn(...options);
+          if (next) {
+            signed?.connection?.socket.close();
+            signed = next;
+          }
+        } catch (error) {
+          if (!signed && pending.kind === "absent") throw error;
+          report(error);
+        }
+      } while (pending.kind !== "absent");
+      return signed;
+    } finally {
+      signing = false;
+    }
+  }
+
   /** Starts the delegation lifetime only once the user supplies a signer. */
   async function signIn(
     server: Deployment,
@@ -422,6 +451,7 @@ export function deviceLogin(
     firstView?: (device: DeviceIdentity) => string | undefined,
   ) {
     let connection: DeviceConnection | undefined;
+    let asked = false;
     try {
       const current = await DeviceIdentity.restore(
         localStorage,
@@ -435,7 +465,9 @@ export function deviceLogin(
       active = identityDialog(true, current?.principal, renewing);
       active.show(pending);
       pending = { kind: "absent" };
+      asked = true;
       const root = await active.answer;
+      active = undefined;
       if (!root) return;
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
@@ -464,8 +496,8 @@ export function deviceLogin(
       connection?.socket.close();
       throw error;
     } finally {
-      active = undefined;
-      discardPending();
+      // A link that is pending after the question arrived later.
+      if (!asked) discardPending();
     }
   }
 
@@ -480,7 +512,12 @@ export function deviceLogin(
     ) {
       if (server.now) now = server.now;
       remember = { server, record };
-      const signed = await signIn(server, record, end, firstView);
+      const signed = await signInWithLinks(
+        server,
+        record,
+        end,
+        firstView,
+      );
       if (signed) return signed;
       const device = await DeviceIdentity.restore(
         localStorage,
