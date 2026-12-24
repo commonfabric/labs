@@ -895,6 +895,8 @@ pub(crate) struct Shared {
     pub(super) cold: Mutex<super::catchup::Mounted>,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -1107,6 +1109,21 @@ impl Directory {
         Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
     }
 
+    /// As `gated`, with connectors for the effects of every space.
+    #[cfg(test)]
+    pub(super) fn gated_with_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        effects: Effects,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::new(effects),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
+    }
+
     /// Opens a directory that reads the spaces `gate` has no view of from
     /// `remote`.
     pub fn with_remote_view(
@@ -1237,6 +1254,8 @@ impl Directory {
             cold,
             #[cfg(test)]
             awaiting_projection: Default::default(),
+            #[cfg(test)]
+            awaited_sources: Default::default(),
             #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
@@ -1940,6 +1959,64 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    /// The turns of `spaces` for one read. Returns `None` if the gate refuses a
+    /// space, if one is fenced, or if the spaces are never free together.
+    pub(crate) async fn ordered_turns(
+        &self,
+        spaces: &BTreeSet<SpaceId>,
+    ) -> Option<BTreeMap<SpaceId, Turn>> {
+        const ATTEMPTS: usize = 8;
+        // The longest wait for one more space while this read holds others.
+        const LIMIT: Duration = Duration::from_millis(20);
+        self.adopt_runtime();
+        let mut awaited: Option<Turn> = None;
+        for _ in 0..ATTEMPTS {
+            let mut turns: BTreeMap<_, _> = awaited.take().map(|t| (t.id, t)).into_iter().collect();
+            let mut busy = None;
+            for &space in spaces {
+                let last = turns.last_key_value().map(|(&id, _)| id);
+                let turn = match last {
+                    _ if turns.contains_key(&space) => continue,
+                    None => self.projection_turn(space).await,
+                    // Reads wait for each other in ascending order alone, so
+                    // that no two of them wait in a circle.
+                    Some(last) if last < space => {
+                        let turn = self.projection_turn(space);
+                        let Ok(turn) = tokio::time::timeout(LIMIT, turn).await else {
+                            busy = Some(space);
+                            break;
+                        };
+                        turn
+                    }
+                    Some(_) => match self.available(space) {
+                        Ok(turn) => turn,
+                        Err(Unavailable::Busy) => {
+                            busy = Some(space);
+                            break;
+                        }
+                        Err(Unavailable::Refused(_)) => return None,
+                    },
+                };
+                turns.insert(space, turn);
+            }
+            if let Some(space) = busy {
+                // Keep the turn that this waits for, because the next one in a
+                // steady queue would take as long again.
+                drop(turns);
+                awaited = Some(self.projection_turn(space).await);
+                continue;
+            }
+            for (&space, turn) in &mut turns {
+                turn.permit = self.admit_local(space).ok()?;
+                if self.fenced(space) {
+                    return None;
+                }
+            }
+            return Some(turns);
+        }
+        None
     }
 
     // Queue behind earlier writers so a continuous stream cannot starve

@@ -2721,3 +2721,132 @@ async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
     assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
     assert_eq!(shelves.callers(), [person(1)]);
 }
+
+/// A list that anyone who may read it can add to.
+const VOTES: &str = r#"
+import {
+  type AdmitsSender, type Default, handler, pattern, type PatternState, type PerSession,
+  type Principal, type RequiresOwner, UI,
+} from "@commonfabric/pattern-language";
+
+type State = {
+  votes: Default<{ by: Principal; why: string }[], []>;
+  draft: PerSession<Default<string, "none">>;
+};
+const vote = handler<AdmitsSender<void>, State>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: s.draft });
+  s.draft = "none";
+});
+const hidden = handler<AdmitsSender<void>, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "hidden" });
+});
+const add = handler<void, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "added" });
+});
+const close = handler<RequiresOwner<void>, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "closed" });
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  vote: vote(s), add: add(s), close: close(s),
+  [UI]: <div>
+    <button onClick={vote(s)}>Vote</button>
+    <button onClick={hidden(s)}>Hidden</button>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.votes.map(item => <p>{item.why}</p>)}
+  </div>
+}));
+"#;
+
+// SHARE-22. A button admits the people that its exported verb admits.
+#[tokio::test]
+async fn a_readers_button_sends_a_verb_that_admits_readers() {
+    let (dir, hash, lock) = seed_pattern(VOTES);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let reader = Subject::Principal(PrincipalId(installed::id(3)));
+    store.set_member(reader, Some(Role::Reader)).unwrap();
+    store.park().unwrap();
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let relation = lock.relations.active["entry#Topics/PerSession"];
+    let field = FieldId(lock.fields[&relation].active["draft"]);
+    let mut outcomes = vec![];
+    // The writer goes first, so that the reader's page has rows. A button in a
+    // row of the list names that row in its event.
+    let mut listed = None;
+    for (member, id) in [(2, 1), (3, 11)] {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let (mut page, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
+        let buttons = ["vote", "hidden", "add", "close"].map(|name| (name, None));
+        let mut buttons = buttons.to_vec();
+        if let Some(row) = listed {
+            buttons.extend([("vote", Some(row)), ("hidden", Some(row))]);
+            buttons.push(("vote", Some([9; 32])));
+        }
+        for (id, (name, row)) in (id..).zip(buttons) {
+            let mut event = socket::browser_event(&page, 7, hash, &[id; 32]);
+            event.owning_row = row;
+            event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+            event.arguments.clear();
+            if name == "vote" {
+                let member = installed::id(member)[..4].try_into().unwrap();
+                let instance = event.instance.as_slice().try_into().unwrap();
+                let partition = u32::from_le_bytes(member).max(1);
+                let row = client::session_key(instance, RelationId(relation), partition);
+                let draft = Value::Text("my reason".into());
+                let draft = Datum::new(draft, LabelDictionary::new().public());
+                event.session_values.insert((row, field), draft);
+            }
+            let outcome = settle(&mut page, &event).await;
+            let class = match outcome {
+                Outcome::Committed { .. } => None,
+                Outcome::Refused { reason } | Outcome::Rejected { reason } => Some(reason.class()),
+                _ => panic!("{name}: {outcome:?}"),
+            };
+            outcomes.push((member, name, class));
+        }
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        listed = Some(stored_rows(dir.path(), &lock, "why").1[0].id);
+    }
+    assert_eq!(
+        outcomes,
+        [
+            (2, "vote", None),
+            (2, "hidden", None),
+            (2, "add", None),
+            (2, "close", Some(ReasonClass::Policy)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "add", Some(ReasonClass::NotFound)),
+            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "vote", Some(ReasonClass::NotFound)),
+        ]
+    );
+    let (columns, votes) = stored_rows(dir.path(), &lock, "why");
+    let text = |value: &str| {
+        let text = commonfabric_core_ir::plan::Text::from(value);
+        commonfabric_core_store::schema::Value::Text(text.index_key().to_vec())
+    };
+    let mut votes = votes
+        .iter()
+        .map(|row| {
+            (
+                row.fields[&columns["by"]].clone(),
+                row.fields[&columns["why"]].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    votes.sort_by_key(|vote| format!("{vote:?}"));
+    let mut expected = vec![
+        (person(3), text("my reason")),
+        (person(3), text("my reason")),
+        (person(2), text("my reason")),
+        (person(2), text("hidden")),
+        (person(2), text("added")),
+    ];
+    expected.sort_by_key(|vote| format!("{vote:?}"));
+    assert_eq!(votes, expected);
+}
