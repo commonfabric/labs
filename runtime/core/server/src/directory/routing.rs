@@ -1138,7 +1138,8 @@ impl Live {
 }
 
 // Only a live verified session can supply narrowed authority. Persist
-// its identity and attribution, never a reusable credential.
+// its identity and attribution, never a reusable credential. A record is a map,
+// in which an older server passes over a field that it does not know.
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,

@@ -964,7 +964,7 @@ impl Catalog {
         if targets.is_empty() {
             return Ok(());
         }
-        let bytes = rmp_serde::to_vec(writer)?;
+        let bytes = rmp_serde::to_vec_named(writer)?;
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
@@ -1296,6 +1296,42 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server goes back to the program before this one when a release fails.
+    #[test]
+    fn an_older_server_reads_the_stored_writers() -> HostResult<()> {
+        use commonfabric_core_store::{
+            binding::{Began, Store},
+            events::PrincipalId,
+            space::Provenance,
+        };
+        #[derive(serde::Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<SpaceId>,
+            proof: Option<Provenance>,
+        }
+        let dir = tempfile::tempdir()?;
+        let actor = PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::of_chain(Began {
+            person: actor,
+            by_time: true,
+        });
+        let consumers = BTreeSet::from([[2; 32]]);
+        let mut store = Store::open(dir.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        super::super::restore::stage_engine_intent(&store, &writer, &consumers)?;
+        let catalog = Catalog::open(dir.path(), false)?;
+        catalog.queue_rules([3; 32], (0, 1), &writer, &consumers)?;
+        let queued = "SELECT writer FROM rule_queue";
+        let queued: Vec<u8> = catalog.db().query_row(queued, [], |r| r.get(0))?;
+        for bytes in [store.engine_intent()?.unwrap().writer, queued] {
+            let older: Older = rmp_serde::from_slice(&bytes)?;
+            assert_eq!(older.actor, actor);
+            assert!(older.session.is_none() && older.proof.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_wake_keeps_an_earlier_one_and_accepts_every_time() -> HostResult<()> {

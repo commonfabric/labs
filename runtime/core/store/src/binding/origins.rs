@@ -66,10 +66,6 @@ impl Store {
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
             super::due::install(db)?;
-            let sql = "SELECT 1 FROM pragma_table_info('request_causes') WHERE name='by_time'";
-            if db.query(sql, [], |_| Ok(()))?.is_empty() {
-                db.batch(CAUSE_TIMES)?;
-            }
             if !db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",
@@ -120,7 +116,9 @@ impl Store {
     /// random seed of the event of a call that made the request.
     pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<Began>> {
         self.db.query(
-            "SELECT person,by_time FROM request_causes WHERE request=? ORDER BY rowid",
+            "SELECT person,EXISTS(SELECT 1 FROM timed_causes t
+                WHERE t.request=c.request AND t.person=c.person)
+             FROM request_causes c WHERE request=? ORDER BY c.rowid",
             [request],
             |r| {
                 Ok(Began {
@@ -258,9 +256,6 @@ fn interrupted_secure_scan_cleanup_resumes_before_schema_transition() -> Result<
     Ok(())
 }
 
-const CAUSE_TIMES: &str =
-    "ALTER TABLE request_causes ADD COLUMN by_time INTEGER NOT NULL DEFAULT 0;";
-
 const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS engine_intent(
         slot INTEGER PRIMARY KEY CHECK(slot=1),generation INTEGER,position INTEGER,
@@ -338,11 +333,9 @@ mod tests {
         store
             .transact(|db, _| {
                 for person in people {
+                    // A server without `timed_causes` uses this statement.
                     let row = params![[7u8; 32], person.0];
-                    db.execute(
-                        "INSERT INTO request_causes(request,person) VALUES(?,?)",
-                        row,
-                    )?;
+                    db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
                 }
                 Ok(())
             })

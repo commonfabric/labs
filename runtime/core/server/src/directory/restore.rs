@@ -1087,7 +1087,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            rmp_serde::to_vec_named(writer)?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
@@ -1445,11 +1445,13 @@ fn write_causes(
             tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
         }
         if let Some(began) = began {
-            tx.execute(
-                "INSERT INTO request_causes(request,person,by_time) VALUES(?,?,?)
-                 ON CONFLICT(request,person) DO UPDATE SET by_time=min(by_time,excluded.by_time)",
-                params![request, began.person.0, began.by_time],
-            )?;
+            let row = params![request, began.person.0];
+            let new = tx.execute("INSERT OR IGNORE INTO request_causes VALUES(?,?)", row)? == 1;
+            if !began.by_time {
+                tx.execute("DELETE FROM timed_causes WHERE request=? AND person=?", row)?;
+            } else if new {
+                tx.execute("INSERT INTO timed_causes VALUES(?,?)", row)?;
+            }
         }
     }
     tx.commit()?;
@@ -2149,8 +2151,23 @@ mod tests {
         record_causes(&store, &requests, third)?;
         record_causes(&store, &requests, second)?;
         assert_eq!(store.request_causes(&request)?, [second, third]);
+        // An act of a person counts more than a time that runs as them.
+        let timed = |began: Began| Began {
+            by_time: true,
+            ..began
+        };
+        record_causes(&store, &requests, timed(second))?;
+        record_causes(&store, &requests, timed(first))?;
+        let causes = [second, third, timed(first)];
+        assert_eq!(store.request_causes(&request)?, causes);
+        record_causes(&store, &requests, first)?;
+        assert_eq!(store.request_causes(&request)?, [second, third, first]);
+        replace_causes(&store, &requests, Some(timed(second)))?;
+        assert_eq!(store.request_causes(&request)?, [timed(second)]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
+        replace_causes(&store, &requests, Some(second))?;
+        assert_eq!(store.request_causes(&request)?, [second]);
         Ok(())
     }
 

@@ -256,6 +256,10 @@ pub(super) fn install(db: &Database) -> Result<()> {
 /// change, a creator can have the access again that a call needs.
 /// `Writer::note_restored` does this for the operations on the history. The count
 /// tells a change that is made during an evaluation from those before it.
+///
+/// `timed_causes` names the rows of `request_causes` whose chain a time began. It
+/// is a table of its own, because a server without it writes all columns of
+/// `request_causes`.
 const DUE_EVENTS: &str = "
       CREATE TABLE IF NOT EXISTS due_events(
         target BLOB PRIMARY KEY,instance BLOB NOT NULL,handler INTEGER NOT NULL,
@@ -264,6 +268,10 @@ const DUE_EVENTS: &str = "
       CREATE INDEX IF NOT EXISTS due_event_rules ON due_events(instance,rule);
       CREATE INDEX IF NOT EXISTS due_event_times ON due_events(at);
       CREATE TABLE IF NOT EXISTS issue_plans(hash BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS timed_causes(
+        request BLOB, person BLOB, PRIMARY KEY(request, person)) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS forget_timed_cause AFTER DELETE ON request_causes
+      BEGIN DELETE FROM timed_causes WHERE request=OLD.request AND person=OLD.person; END;
       CREATE TABLE IF NOT EXISTS unevaluated_instances(
         id BLOB PRIMARY KEY, changes INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS evaluate_made_instance AFTER INSERT ON instances
@@ -290,11 +298,13 @@ const DUE_EVENTS: &str = "
         ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;";
 
 /// The names of the tables, indexes and triggers above.
-pub(super) const DUE_NAMES: [&str; 10] = [
+pub(super) const DUE_NAMES: [&str; 12] = [
     "due_events",
     "due_event_rules",
     "due_event_times",
     "issue_plans",
+    "timed_causes",
+    "forget_timed_cause",
     "unevaluated_instances",
     "evaluate_made_instance",
     "evaluate_upgraded_instance",
