@@ -1906,7 +1906,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         commonfabric_core_abi::outcome::Disposition::Committed {
             result: commonfabric_core_abi::outcome::Shown::Value(Stored::Bytes(digest)),
             positions, minted,
-        } if digest.len() == 32 && minted.is_empty() && positions.user.is_none()));
+        } if digest.len() == 32 && minted.is_empty() && *positions == Default::default()));
     assert_eq!([frame_seq.min(save_seq), frame_seq.max(save_seq)], [4, 5]);
     let mut checked = save(25, text, Some(plan_hash));
     if let SourceMessage::SavePattern {
@@ -3306,8 +3306,7 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                         Stored::Unit
                     })
                 );
-                assert_eq!(positions.user, None);
-                assert!(positions.space > 0);
+                assert_eq!(*positions, Default::default());
             }
             drop(socket);
             server.close().await;

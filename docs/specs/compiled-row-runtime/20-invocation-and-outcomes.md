@@ -199,7 +199,7 @@ struct Outcome {
 
 enum Disposition {
     Committed {
-        positions: Positions,          // as STORE-45 allows this caller
+        positions: Positions,          // always 0 (CLIENT-15)
         result: Shown<Value>,          // of the verb's result type
         minted: Vec<Minted>,           // site, ordinal, identifier
     },
@@ -221,9 +221,9 @@ enum Shown<T> { Value(T), Withheld }
   may name (CLIENT-18). A verb that is meant to hand its caller a row it
   created returns the row as its result, so a row client needs no
   knowledge of sites.
-- **CALL-13.** An outcome names no ingress identifier and no batch number.
-  Both count events of other principals (STORE-44). The positions it names
-  are the ones STORE-45 and LABEL-81 let this caller see.
+- **CALL-13.** An outcome names no ingress identifier, no batch number, and no
+  position. All of them count events of other principals (STORE-44,
+  LABEL-81).
 - **CALL-14.** A refusal and a `rejected` response each carry a _reason_:
   one class from a closed list, and a detail where the class has one and
   the caller may be shown it. The classes are static identifiers.
@@ -306,7 +306,7 @@ may read is not withheld because another part is confidential.
   result is not available to them.
 - **CALL-17.** Where the sender may read the disposition and not the
   result, the outcome is committed with the result `Withheld`. The
-  positions and the minted entries the sender may read are still present.
+  minted entries the sender may read are still present.
   Rows the event wrote reach the sender's subscriptions through the
   delivery check of each delta, apart from the outcome.
 - **CALL-19.** A handler that must tell every caller that its action was
@@ -426,8 +426,7 @@ sends.
 
 1. The command sends `event`. The server admits it, runs it, syncs, and
    sends a `frame` with a committed outcome whose result is the new order.
-2. The command prints the order's address and the position, removes the
-   journal entry, and exits with status 0. For `Refused` it prints the
+2. The command prints the order's address, removes the journal entry, and exits with status 0. For `Refused` it prints the
    class and the detail it was given and exits with a status for that
    class. For `Undisclosed` it prints that the action was received and
    that its result is not available, and exits with a status of its own.
@@ -512,8 +511,7 @@ identifier and the step, and it keeps no journal.
   outcomes. Each disposition, each reason class of CALL-14 (including
   `expired-burst` and `stale-render`), and each budget bound of CALL-29
   (including `unsealed-chain` and `batch-pair`) is encoded and decoded.
-  Apart from the positions CALL-13 lets the caller see, no byte of any
-  outcome differs between two runs in which another principal sent a
+  No byte of any outcome differs between two runs in which another principal sent a
   different number of events to the space.
   A handler calls a verb of an instance that it finds in a field, a row of a
   list, its event, or session-scope state. The event of a button that is
@@ -543,7 +541,7 @@ identifier and the step, and it keeps no journal.
   does not send the event again.
 - **T-CALL-5. A result the sender cannot read.** A verb that branches on
   nothing confidential returns a confidential value. Its caller receives a
-  committed outcome with the result withheld, with positions, and with the
+  committed outcome with the result withheld and with the
   minted entry of a row it may read. A minted entry of a row whose
   existence the caller may not read is absent in both of two worlds that
   differ in whether that row was created.

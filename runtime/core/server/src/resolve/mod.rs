@@ -4,7 +4,7 @@ pub(crate) mod lock;
 mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
-    MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
+    RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
 };
 
 use crate::{

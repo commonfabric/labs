@@ -177,8 +177,7 @@ struct Export {
 ### Reading
 
 - **READ-10.** A `subscribe` with the flag `once` is a _read_. The server
-  returns one `first`, at a durable position that the `first`
-  states, and holds no subscription afterwards. The demand a read
+  returns one `first`, computed at one durable position, and holds no subscription afterwards. The demand a read
   creates ends when its response is sent. Apart from a `skip` read that
   drops a withheld contributor and records the durable audit event of
   [VIEW-10](07-queries-views-and-rules.md) and
@@ -207,7 +206,7 @@ struct Export {
   it was sent a reference to and has no view of. It returns one row and
   reads no relation by name.
 - **READ-14.** A subscription from a row client follows a view as a
-  browser's does, with the positions and the generation of
+  browser's does, with the generation of
   [CONN-15](17-connection-and-compatibility.md#keeping-a-session). A row
   client never learns of a change by reading again on a timer where it
   could subscribe. A subscription that the server can no longer serve
@@ -223,10 +222,8 @@ struct Export {
   when a row it would return is unreadable, unless the owning relation
   declares that unreadable rows are skipped. No listing returns a count,
   a cursor, or an order that depends on rows the reader may not read.
-- **READ-16.** A response carries positions only for the scope partitions
-  the read used ([CLIENT-15](09-client-and-rendering.md#the-protocol)),
-  and a position is visible only at the label of the writes that advance
-  it ([LABEL-81](08-labels-and-policy.md)). A window's response says
+- **READ-16.** A response tells no position
+  ([CLIENT-15](09-client-and-rendering.md#the-protocol)). A window's response says
   whether more rows follow and not how many.
 - **READ-17.** What each message of this module and of
   [Addresses](18-addresses.md) can reveal is bounded by the principal's
@@ -307,11 +304,11 @@ struct Export {
 - **T-READ-5. Listings.** For each view of the space instance and for a
   pattern's exported list, two worlds differ only in a row the reader
   may not read. A strict view refuses in both. A view whose relation
-  declares skipping returns equal bytes in both, including positions and
-  the mark that more rows follow.
+  declares skipping returns equal bytes in both, including the
+  mark that more rows follow.
 - **T-READ-6. Following.** A row client subscribes, is disconnected, and
-  subscribes again from its positions: it receives exactly the changes
-  it missed. Its access is revoked: it receives a `refusal`. It stops
+  subscribes again: it receives the window with the changes it missed. Its
+  access is revoked: it receives a `refusal`. It stops
   reading until its buffer overflows: it receives a `first`. In no case
   does it hold rows that differ from the server's without having been
   told.
@@ -366,7 +363,7 @@ Each is a row of [Rulings needed](08-labels-and-policy.md#rulings-needed).
   more than one.
 - **A read of a view at a stated position.** READ-10 reads at the newest
   durable position. A tool that reads two views and needs them at one
-  position reads them in one subscription or accepts two positions.
+  position reads them in one subscription.
 - **The size of an interface.** A pattern with hundreds of exports sends
   a large `described`. Whether `describe` should take a list of exports
   is decided by measurement.

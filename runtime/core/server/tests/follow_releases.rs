@@ -401,8 +401,7 @@ fn a_home_returns_to_released_source_after_a_local_change() {
     let returned = save(&released, "3");
     assert_eq!(returned["plan_hash"], release["plan_hash"]);
     assert_ne!(returned["lock"], release["lock"]);
-    let position = returned["receipt"]["position"].to_string();
-    s.call(1, &["branch", base, &position]);
+    s.call(1, &["branch", base, &s.newest_position(1, base)]);
     assert_eq!(
         save(&format!("{released}// A comment.\n"), "4")["revision"],
         5
@@ -975,8 +974,8 @@ async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
     let cli = setup(root);
     let source = personal();
     let mut home = RootSpace::home(root, &cli, &source);
-    let saved = home.save(&listed(&source));
-    let position = saved["receipt"]["position"].to_string();
+    home.save(&listed(&source));
+    let position = home.server.newest_position(1, &home.path);
     home.append("first");
     let (home, (instance, view)) = home.restart_after(&cli, |db, lock| {
         let instance = db.read(|s| s.root_instance()).unwrap().unwrap();
@@ -1182,7 +1181,7 @@ fn merge_release(delegated: bool) {
             &["grant", space, &did(approver), "owner", "--confirm-stdin"],
         );
     }
-    let follow = s.call(
+    s.call(
         1,
         &[
             "follow",
@@ -1198,7 +1197,8 @@ fn merge_release(delegated: bool) {
             "0",
         ],
     );
-    let branch = s.call(1, &["branch", space, &follow["position"].to_string()]);
+    let position = s.newest_position(1, space);
+    let branch = s.call(1, &["branch", space, &position]);
     let id = branch["branch"].as_u64().unwrap();
     let owner = SigningKey::from_seed(&[1; 32]);
     let signer = if delegated { 2 } else { 1 };

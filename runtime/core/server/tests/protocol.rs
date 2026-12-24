@@ -36,10 +36,7 @@ fn vectors() -> Vec<RowMessage> {
     use ServerMessage::{First, Frame, Refusal as Denial, Stream};
     let replies: Vec<_> = [
         Some(Disposition::Committed {
-            positions: call::Positions {
-                space: positions.space,
-                user: positions.user,
-            },
+            positions: Default::default(),
             result: Shown::Value(call::Value::Bytes(bytes.clone())),
             minted: vec![],
         }),

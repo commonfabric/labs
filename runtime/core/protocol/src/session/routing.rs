@@ -68,6 +68,64 @@ impl<'a> Routing<'a> {
     }
 }
 
+/// Sets every position in a `first` or a `frame` to 0 (CLIENT-15). The fields and
+/// the length of the message stay the same. Other messages carry no position.
+pub fn clear_positions(bytes: &mut [u8]) -> Result<()> {
+    const LIVE_CHANGES: u8 = 8;
+
+    let (kind, mut r) = Reader::message(bytes)?;
+    let mut fields = Vec::new();
+    match kind {
+        4 => {
+            r.take(16)?;
+            fields.push(position_fields(bytes, &mut r)?);
+        }
+        5 => {
+            r.u64()?;
+            for _ in 0..3 {
+                blob(&mut r)?;
+            }
+            for _ in 0..r.count(65536, 21)? {
+                r.take(8)?;
+                fields.push(position_fields(bytes, &mut r)?);
+                blob(&mut r)?;
+            }
+            for _ in 0..r.count(65536, 8)? {
+                blob(&mut r)?;
+                blob(&mut r)?;
+            }
+            for _ in 0..r.count(65536, 5)? {
+                if r.byte()? != LIVE_CHANGES {
+                    blob(&mut r)?;
+                    continue;
+                }
+                r.u32()?;
+                for _ in 0..r.count(65536, 26)? {
+                    r.take(13)?;
+                    fields.push(position_fields(bytes, &mut r)?);
+                    blob(&mut r)?;
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    for (space, user) in fields {
+        bytes[space..space + 8].fill(0);
+        if let Some(user) = user {
+            bytes[user..user + 8].fill(0);
+        }
+    }
+    Ok(())
+}
+
+/// Reads one set of positions, and returns where each of them starts.
+fn position_fields(bytes: &[u8], r: &mut Reader) -> Result<(usize, Option<usize>)> {
+    let space = bytes.len() - r.remaining().len();
+    positions(r)?;
+    let end = bytes.len() - r.remaining().len();
+    Ok((space, (end - space > 9).then_some(end - 8)))
+}
+
 fn inspect(bytes: &[u8]) -> Result<(usize, u32, Routing<'_>)> {
     let (kind, mut r) = Reader::message(bytes)?;
     skip_payload(kind, &mut r)?;

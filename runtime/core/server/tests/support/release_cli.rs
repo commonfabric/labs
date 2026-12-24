@@ -87,6 +87,16 @@ impl<'a> Server<'a> {
             .stdout(Stdio::piped());
         cmd
     }
+    /// The newest position in the space's history, which only an owner may list.
+    #[allow(dead_code)]
+    pub fn newest_position(&self, owner: u8, space: &str) -> String {
+        let listed = self.call(owner, &["history", space]);
+        assert_eq!(listed["more"], false);
+        let edits = listed["edits"].as_array().unwrap().iter();
+        let positions = edits.filter_map(|e| e["fields"]["1"].as_i64());
+        positions.max().unwrap().to_string()
+    }
+
     pub fn call(&self, n: u8, args: &[&str]) -> Value {
         let mut child = self
             .command(n, args)

@@ -65,7 +65,6 @@ enum ProjectionMode {
     Live,
     // Check the full instance against the ordered prefix on the same snapshot.
     Reference,
-    Historical,
 }
 
 pub(super) struct Read<'a> {
@@ -221,70 +220,6 @@ impl Read<'_> {
         Ok(())
     }
 
-    /// Whether a row that this reader may read was valid at `since` and has
-    /// expired by now. If `since` is not known, a row that expired at any time
-    /// counts. The reader can see the answer, so a row that is withheld from them
-    /// does not count.
-    fn lost_row(
-        &self,
-        plan: &ExecutablePlan,
-        relations: &BTreeSet<RelationId>,
-        since: impl FnOnce() -> HostResult<Option<u64>>,
-    ) -> HostResult<bool> {
-        let scope = self.host.reader(self.actor.principal, self.policy.instance);
-        let mut expired = Vec::new();
-        for &relation in relations {
-            let source = self.root.relation(key(plan, relation));
-            let source = source.ok_or("Unloaded relation")?;
-            for row in source.slots().filter_map(|slot| source.row_header(slot)) {
-                if let Some(end) = row.expiry.and_then(|end| u64::try_from(end).ok())
-                    && end < self.policy.time
-                    && scope.visible(plan, relation, &row)
-                {
-                    expired.push((end, relation, row.labels.existence));
-                }
-            }
-        }
-        if !expired.is_empty()
-            && let Some(time) = since()?
-        {
-            expired.retain(|&(end, ..)| end >= time);
-        }
-        if expired.is_empty() {
-            return Ok(false);
-        }
-        let mut labels = LabelDictionary::new();
-        labels.advance_positions(self.policy.position)?;
-        let mut classes = BTreeMap::new();
-        for (id, label) in table(self.labels, self.policy, &[])? {
-            classes.insert(id, labels.intern(label)?);
-        }
-        let mut world = commonfabric_core_exec::World::default();
-        checked(cfc::resolve(
-            plan,
-            self.policy,
-            &classes,
-            &mut labels,
-            &mut world,
-        ))?;
-        let (session, display) = checked(self.policy.session(self.session, 0, &labels))?;
-        for (_, relation, class) in expired {
-            let existence = labels.intern(portable_class(self.labels, class)?)?;
-            let membership = commonfabric_core_exec::runtime::Destination::Membership(relation);
-            let membership = &world.destinations[&membership].ceiling;
-            let mut readable = true;
-            for bound in [&world.existence[&relation], membership, &existence] {
-                for clearance in [session.clearance(), &display] {
-                    readable &= labels.can_access_id(clearance, bound)?;
-                }
-            }
-            if readable {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
@@ -404,7 +339,7 @@ impl Read<'_> {
                 0,
             )?;
         }
-        if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
+        if !demand.deferred.is_empty() {
             let missing: BTreeSet<_> = demand
                 .deferred
                 .values()
@@ -460,7 +395,6 @@ impl Read<'_> {
         mode: ProjectionMode,
         needed: &mut BTreeSet<RelationId>,
     ) -> HostResult<world::Output> {
-        let historical = mode == ProjectionMode::Historical;
         if demand.position != self.policy.position {
             demand.cache.park();
             demand.links = Default::default();
@@ -598,12 +532,8 @@ impl Read<'_> {
                     !projection.expired.contains(&relation)
                         && !self.policy.inputs.values().any(|f| f.relation == relation)
                 };
-                // SQLite indexes describe the head. Rewound projections read
-                // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
-                let ready = if historical {
-                    None
-                } else if !restrict_index {
+                let ready = if !restrict_index {
                     self.sites
                         .get(&lineage)
                         .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
@@ -697,9 +627,7 @@ impl Read<'_> {
                         .flatten()
                         .copied()
                         .filter(|r| {
-                            !historical
-                                && !projection.loaded.contains(r)
-                                && !projection.activated.contains(r)
+                            !projection.loaded.contains(r) && !projection.activated.contains(r)
                         })
                         .collect::<BTreeSet<_>>();
                     let mut evaluate = || {
@@ -707,8 +635,7 @@ impl Read<'_> {
                         let mut reader = &evaluator;
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
-                                if !historical
-                                    && !has_text
+                                if !has_text
                                     && plan.interface.field_scopes.is_empty()
                                     && !demand.display_views.contains(&id) =>
                             {
@@ -885,7 +812,7 @@ impl Read<'_> {
                     demand.cache.park();
                     return Err(error);
                 }
-                if skipped.get() != 0 && !historical {
+                if skipped.get() != 0 {
                     eprintln!(
                         "Row-set read skipped {} withheld contributors",
                         skipped.get()
@@ -1052,11 +979,9 @@ impl Read<'_> {
                     restore_editor(output, *column, control, default);
                 }
             }
-            if !historical {
-                let mut missing = requests.map_or_else(Vec::new, |host| host.take_missing());
-                window::retain_requests(plan, visited.iter().copied(), &mut missing);
-                demand.missing_requests = missing;
-            }
+            let mut missing = requests.map_or_else(Vec::new, |host| host.take_missing());
+            window::retain_requests(plan, visited.iter().copied(), &mut missing);
+            demand.missing_requests = missing;
             Ok((result, applied, mounts))
         })();
         // This viewer's requests must not enter a reusable projection.
@@ -1114,423 +1039,6 @@ pub(super) fn indexed(
             Ok(Some(_))
         ))
     })?)
-}
-
-/// The relations that the views of the page can read.
-fn retained_relations(plan: &ExecutablePlan, demand: &Demand) -> BTreeSet<RelationId> {
-    let mut relations = demand.relations.clone();
-    demand.include_responses(plan, &mut relations);
-    if demand.project_children {
-        relations.extend(&demand.captures);
-    }
-    for view in &demand.mounted {
-        relations.extend(demand::collections(
-            plan,
-            plan.views[view].inputs.iter().cloned(),
-        ));
-    }
-    demand::include_targets(plan, &mut relations);
-    relations
-}
-
-/// Rebuilds the demanded relations at a confirmed pair of partition positions.
-/// A position can span several batches, including writes by other principals.
-fn retained_image(
-    read: &CoreRead,
-    requested: crate::protocol::Positions,
-    part: u32,
-    plan: &ExecutablePlan,
-    relations: &BTreeSet<RelationId>,
-) -> HostResult<MemoryImage> {
-    use commonfabric_core_store::{log, sequencer::change_floor};
-
-    let store = read.store();
-    let keys: Vec<_> = relations.iter().map(|&r| key(plan, r)).collect();
-    let (base, state) = store.read(|snapshot| {
-        let head = snapshot.image_positions()?;
-        let invalid = binding::Error::Format("Unavailable subscription position");
-        let Some(user) = requested.user else {
-            return Err(invalid);
-        };
-        if requested.space < change_floor(snapshot, 0)? || user < change_floor(snapshot, part)? {
-            return Err(invalid);
-        }
-        let floor = log::history_floor(snapshot)?;
-        let mut batch = head.batch;
-        while batch >= floor && batch > 0 {
-            let Some(record) = log::read_batch(snapshot, head.generation, batch)? else {
-                return Err(invalid);
-            };
-            let header = record.header;
-            let position = header.partition_positions.get(&part).copied().unwrap_or(0);
-            if header.generation != head.generation
-                || header.space_position < requested.space
-                || position < user
-            {
-                return Err(invalid);
-            }
-            if (header.space_position, position) == (requested.space, user) {
-                break;
-            }
-            batch -= 1;
-        }
-        if batch < floor || (batch == 0 && (requested.space != 0 || user != 0)) {
-            return Err(invalid);
-        }
-        let base = image::Positions {
-            generation: head.generation,
-            batch,
-            space_position: requested.space,
-            partitions: [(part, user)].into_iter().collect(),
-        };
-        Ok((
-            base,
-            log::rebuild_at_batch(snapshot, head.generation, batch, &keys)?,
-        ))
-    })?;
-    let mut image = MemoryImage::new(base.clone());
-    for (key, rows) in state {
-        let mut columns = checked(client::storage_columns(plan, key.relation))?;
-        columns.indexes = store.image_indexes(key)?;
-        let loaded = image.accounting().build_relation(
-            key,
-            &columns,
-            rows.into_values().map(image::Row::from),
-        )?;
-        image.install_relation(loaded, &base, &[])?;
-    }
-    Ok(image)
-}
-
-/// The time in seconds of the first batch at the positions of `held`. A page can
-/// hold the positions since then, because a write to another user's partition
-/// does not change them. Returns nothing where the history does not reach back
-/// to that batch.
-fn held_since(
-    store: &binding::Store,
-    held: &image::Positions,
-    part: u32,
-) -> HostResult<Option<u64>> {
-    use commonfabric_core_store::log;
-
-    let user = held.partitions.get(&part).copied().unwrap_or(0);
-    Ok(store.read(|snapshot| {
-        let floor = log::history_floor(snapshot)?.max(1);
-        if held.batch < floor {
-            return Ok(None);
-        }
-        // Positions never decrease from one batch to the next.
-        let (mut first, mut last) = (floor, held.batch);
-        while first < last {
-            let middle = first + (last - first) / 2;
-            let header = log::batch_header(snapshot, middle)?;
-            // An older record omits a partition that it did not write. The page
-            // can have been open then.
-            let position = *header.partition_positions.get(&part).unwrap_or(&user);
-            if (header.space_position, position) == (held.space_position, user) {
-                last = middle;
-            } else {
-                first = middle + 1;
-            }
-        }
-        // A page at the initial positions can be older than the first batch.
-        if first == floor && (floor > 1 || (held.space_position, user) == (0, 0)) {
-            return Ok(None);
-        }
-        let time = log::batch_header(snapshot, first)?.coarse_time_ms;
-        Ok(u64::try_from(time).ok().map(|time| time / 1000))
-    })?)
-}
-
-impl ExecSpaceCore {
-    /// Computes a catch-up frame against the newly admitted, checked window.
-    /// The historical read has private demand and cannot advance the live peer.
-    pub fn resume(
-        &self,
-        read: CoreRead,
-        actor: ActingSession,
-        sub: u32,
-        requested: crate::protocol::Positions,
-    ) -> HostResult<crate::protocol::FrameMessage> {
-        self.resume_window(read, actor, sub, requested, false)
-    }
-
-    pub(crate) fn resume_window(
-        &self,
-        read: CoreRead,
-        actor: ActingSession,
-        sub: u32,
-        requested: crate::protocol::Positions,
-        same_session: bool,
-    ) -> HostResult<crate::protocol::FrameMessage> {
-        let host = &self.bindings;
-        let peer = host
-            .peers
-            .get(&actor.id)
-            .filter(|peer| peer.actor == actor && host.roots.can_read(actor))
-            .ok_or("Unknown session")?;
-        let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
-        let subscription = current.subscription.clone();
-        let verified = host.assets.entries[&subscription.plan].installed.verified();
-        let plan = verified.executable();
-        let mut policy = host.policy(
-            subscription.instance.as_slice().try_into()?,
-            plan,
-            read.labels,
-            actor,
-            policy_time(read.sequencer)?,
-        )?;
-        let mut demand = Demand::new(
-            &host.assets,
-            plan,
-            subscription.clone(),
-            &policy,
-            host.installations[&policy.instance]
-                .selection
-                .directory
-                .is_some(),
-        )?;
-        // These inputs have no historical representation in the row log.
-        if collaborative::enabled(plan)
-            || host.has_instances(policy.instance)
-            || plan.reads_membership()
-            || demand.project_children
-            || demand.join_responses
-            || !host.installations[&policy.instance].members.is_empty()
-            || plan.inputs.values().any(|i| i.wish.is_some())
-            || !plan.interface.field_scopes.is_empty()
-            || !current.controls.is_empty()
-        {
-            return Err("Subscription requires a fresh baseline".into());
-        }
-        let relations = retained_relations(plan, &demand);
-        let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
-        // The old image is evaluated at the current time, which hides the end
-        // of a period since the page received its last update.
-        let now = i64::try_from(policy.time)?;
-        let since = || {
-            let held = old.sequenced().positions();
-            held_since(read.store(), held, policy.partition)
-        };
-        let end = |time| demand.period_end(plan, time);
-        if end(policy.time).0.is_some() && since()?.is_none_or(|time| end(time).passed(now)) {
-            return Err("A period ended since the retained position".into());
-        }
-        let read_old = Read {
-            roots: &host.roots,
-            sites: &host.sites,
-            assets: &host.assets,
-            host,
-            root: old.sequenced(),
-            actor,
-            session: &peer.session,
-            labels: read.labels,
-            policy: &policy,
-            identity: host.identity.as_ref().ok_or("Missing identity")?,
-            revisions: &host.revisions,
-            store: read.store(),
-        };
-        // An evaluation at the current time also hides the rows that expired
-        // since then.
-        if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
-            return Err("A row expired since the retained position".into());
-        }
-        let (views, applied, mounts) = read_old.project_at(
-            &verified,
-            &mut demand,
-            &mut Worlds::default(),
-            ProjectionMode::Historical,
-        )?;
-        mounts::Places::deliver(mounts, &mut policy);
-        let inputs = policy.inputs.clone();
-        let mut rows = host.reader_rows(
-            old.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &demand.relations,
-        )?;
-        rows.extend(demand.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            old.sequenced(),
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            &views,
-        )?);
-        host.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
-            old.sequenced(),
-            plan,
-            host.reader(actor.principal, policy.instance),
-            &rows,
-        )?;
-        let mut classes = table(read.labels, &policy, &rows)?;
-        classes.extend(table(read.labels, &policy, &support)?);
-        // Positions carry no record of the old reads-for delegation. Only
-        // another user's identity can change exposure under redact_for_viewer.
-        let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
-        let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
-            if !same_session
-                && classes.values().any(|label| {
-                    label
-                        .confidentiality
-                        .iter()
-                        .flatten()
-                        .any(depends_on_reader)
-                        || label.integrity.iter().any(|atom| {
-                            matches!(
-                                atom,
-                                IntegrityAtom::PolicyCertified {
-                                    enforcer: Some(enforcer),
-                                    ..
-                                } if depends_on_reader(enforcer)
-                            )
-                        })
-                })
-            {
-                return Err("Label exposure requires a fresh baseline".into());
-            }
-            Ok(classes.into_iter().collect())
-        };
-        let classes = resume_classes(classes)?;
-        let reader = take_reader(&mut policy);
-        let baseline = client::First {
-            policy: policy.clone(),
-            session: peer.session.clone(),
-            subscription,
-            request_id: 1,
-            sequence: 1,
-            space_position: requested.space,
-            user_position: requested.user,
-            rows,
-            plans: vec![],
-        };
-        let release = Release {
-            plan: &verified,
-            session: &peer.session,
-            policy: &policy,
-        };
-        let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
-        }))?;
-        let mut prior = Recipient::new(peer.session.clone());
-        checked(prior.admit(&first))?;
-        let next_views = peer.recipient.views(sub).ok_or("Missing current window")?;
-        let changes = views::diff(first.views(), next_views);
-        let mut projections = views::Frames::new();
-        if !changes.is_empty() {
-            projections.insert(sub, changes);
-        }
-        policy.inputs = inputs;
-        let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
-        rows.extend(current.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            root,
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            next_views,
-        )?);
-        let mut remaining = baseline
-            .rows
-            .iter()
-            .chain(&support)
-            .map(|row| (row.row.id, row))
-            .collect::<BTreeMap<_, _>>();
-        let mut edits = Vec::new();
-        for (row, supporting) in rows
-            .iter()
-            .map(|r| (r, false))
-            .chain(peer.recipient.support(sub).map(|r| (r, true)))
-        {
-            if remaining
-                .remove(&row.row.id)
-                .is_none_or(|old| old.row != row.row)
-            {
-                let value = Box::new(row.clone());
-                edits.push(if supporting {
-                    client::RowEdit::PutSupport(value)
-                } else {
-                    client::RowEdit::Put(value)
-                });
-            }
-        }
-        for row in remaining.into_values() {
-            edits.push(client::RowEdit::Remove {
-                relation: row.relation,
-                id: row.row.id,
-            });
-        }
-        let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
-        policy.mounts = shown.mounts.clone();
-        policy.undrawn = shown.undrawn.clone();
-        host.bind_slots(&mut policy, current, &current.applied, &rows)?;
-        let release = Release {
-            plan: &verified,
-            session: &peer.session,
-            policy: &policy,
-        };
-        let head = read.sequencer.durable();
-        let frame = client::Frame {
-            sequence: 1,
-            deltas: vec![client::ConfirmedDelta {
-                session: vec![],
-                subscription: sub,
-                request_id: None,
-                window: None,
-                policy: Some(policy.clone()),
-                space_position: head.space_position,
-                user_position: Some(
-                    *head
-                        .partition_positions
-                        .get(&policy.partition)
-                        .unwrap_or(&0),
-                ),
-                edits,
-            }],
-            plans: vec![],
-            settlements: vec![],
-        };
-        let mut classes = table(read.labels, &policy, &rows)?;
-        for row in peer.recipient.support(sub) {
-            classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
-        }
-        let classes = resume_classes(classes)?;
-        let delivery = checked(with_release_reader(reader.clone(), || {
-            CheckedFrame::check_views(
-                &frame,
-                &classes,
-                &prior,
-                &[(sub, release)].into(),
-                projections,
-            )
-        }))?;
-        let bytes = commonfabric_core_abi::encode_frame_for(
-            &delivery,
-            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
-        )
-        .ok_or("Invalid resume frame")?;
-        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
-            return Err("Expected resume frame".into());
-        };
-        Ok(frame)
-    }
 }
 
 /// Restore the private baseline only for a direct copy of the checked draft.

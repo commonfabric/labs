@@ -597,9 +597,11 @@ A _position_ is a point in a space's order of commits.
 - **STORE-44.** The batch number orders all batches. It is used inside the
   store and is never sent to a client, because it counts writes in
   partitions the client may not see.
-- **STORE-45.** A read names the positions it ran at: the space partition's
-  and those of the user partitions it read. A viewer is told the position of
-  a user partition only when the partition is its own.
+- **STORE-45.** A read runs at one position of the space partition and one of
+  each user partition it reads. The server keeps these positions. It tells
+  them to no client ([CLIENT-15](09-client-and-rendering.md#the-protocol)),
+  except in the owner's views of
+  [LIFE-68](13-lifecycle-and-migration.md#administration).
 - **STORE-46.** A space has a _sequenced_ position, of the last batch run,
   and a _durable_ position, of the last batch synced. Reads, deliveries, and
   acknowledgments use the durable position. Nothing outside the sequencer's

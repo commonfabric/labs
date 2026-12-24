@@ -234,10 +234,7 @@ fn source() {
                     request: Some(2),
                     generation: 1,
                     disposition: call::Disposition::Committed {
-                        positions: call::Positions {
-                            space: 7,
-                            user: None,
-                        },
+                        positions: Default::default(),
                         result: call::Shown::Value(call::Value::Bytes(vec![0, 255])),
                         minted: vec![],
                     },

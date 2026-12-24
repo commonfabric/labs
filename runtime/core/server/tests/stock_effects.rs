@@ -449,7 +449,7 @@ async fn subscribe_in(
     view: ViewId,
     instance: &[u8],
     text: &str,
-) -> u64 {
+) {
     let digest =
         commonfabric_core_exec::outbox::derived::request_digest(SINK, &[], text.as_bytes());
     let mut parameters = 2u32.to_le_bytes().to_vec();
@@ -484,7 +484,6 @@ async fn subscribe_in(
         panic!("{reply:?}")
     };
     assert_eq!(first.request_id, 42);
-    first.positions.space
 }
 
 fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::Site, sink: &Sink) {
@@ -990,9 +989,9 @@ async fn signed_directory_compiled_demand_publishes_pending_and_settled_position
 }
 
 // The compiler's internal demand view projects the request tuple. Neither
-// recording the request nor settling it changes that tuple. Check the durable
-// positions on explicit window replies and reject unsolicited empty deltas.
-async fn assert_position(socket: &mut Socket, space: u64) {
+// recording the request nor settling it changes that tuple. Check the position
+// of the space after explicit window replies and reject unsolicited empty deltas.
+async fn assert_position(socket: &mut Socket, database: &Path, space: u64) {
     for request_id in 43.. {
         let window = ClientMessage::Window(commonfabric_core_server::protocol::WindowMessage {
             sub_id: 1,
@@ -1014,11 +1013,12 @@ async fn assert_position(socket: &mut Socket, space: u64) {
         let delta = &frame.deltas[0];
         assert_eq!(delta.sub_id, 1);
         assert_eq!(delta.request_id, Some(request_id));
-        if delta.positions.space == space {
+        let position = installed::position(database);
+        if position == space {
             return;
         }
         // The reply can race the connector's durable commit.
-        assert_eq!(delta.positions.space, space - 1);
+        assert_eq!(position, space - 1);
     }
 }
 
@@ -1053,12 +1053,9 @@ async fn directory_demand(restart: bool) {
         let (child, addr) = binary(root).await;
         let mut viewer = signed_socket(addr, 2).await;
         assert!(sink.listener.accept().now_or_never().is_none());
-        assert_eq!(
-            subscribe_in(&mut viewer, space, view, &instance, "one").await,
-            0
-        );
+        subscribe_in(&mut viewer, space, view, &instance, "one").await;
         let held = sink.accept().await;
-        assert_position(&mut viewer, 1).await;
+        assert_position(&mut viewer, &path, 1).await;
         let (child, addr, viewer) = if restart {
             drop((child, viewer, held));
             let (child, addr) = binary(root).await;
@@ -1067,21 +1064,17 @@ async fn directory_demand(restart: bool) {
             assert_eq!(sink.keys.len(), 1);
             Sink::reply(retry).await;
             let mut viewer = signed_socket(addr, 2).await;
-            assert_eq!(
-                subscribe_in(&mut viewer, space, view, &instance, "one").await,
-                2
-            );
+            subscribe_in(&mut viewer, space, view, &instance, "one").await;
+            assert_position(&mut viewer, &path, 2).await;
             (child, addr, viewer)
         } else {
             Sink::reply(held).await;
-            assert_position(&mut viewer, 2).await;
+            assert_position(&mut viewer, &path, 2).await;
             (child, addr, viewer)
         };
         let mut equal = signed_socket(addr, 1).await;
-        assert_eq!(
-            subscribe_in(&mut equal, space, view, &instance, "one").await,
-            2
-        );
+        subscribe_in(&mut equal, space, view, &instance, "one").await;
+        assert_eq!(installed::position(&path), 2);
         assert!(sink.listener.accept().now_or_never().is_none());
         // A second request on the same socket waits for activation to finish.
         use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
@@ -1096,14 +1089,11 @@ async fn directory_demand(restart: bool) {
         if !restart {
             let (child, addr) = binary(root).await;
             let mut different = signed_socket(addr, 2).await;
-            assert_eq!(
-                subscribe_in(&mut different, space, view, &instance, "two").await,
-                2
-            );
+            subscribe_in(&mut different, space, view, &instance, "two").await;
             let held = sink.accept_body(b"two").await;
-            assert_position(&mut different, 3).await;
+            assert_position(&mut different, &path, 3).await;
             Sink::reply(held).await;
-            assert_position(&mut different, 4).await;
+            assert_position(&mut different, &path, 4).await;
             assert_eq!(sink.keys.len(), 2);
             drop(child);
         }

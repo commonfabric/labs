@@ -63,7 +63,7 @@ the [RowDriver and CLI adapters](conformance.test.ts) as examples. Each adapter
 opens a signed session, reads a one-row window, calls `add` with the supplied
 integer and stable action ID, and returns the wire event ID and reference or
 handle. An independent driver checks the delta and receipt. Replaying the action
-must preserve both the result and the read position.
+must preserve both the result and the window.
 
 ```ts
 import { runMatrix, withDeployment } from "./mod.ts";

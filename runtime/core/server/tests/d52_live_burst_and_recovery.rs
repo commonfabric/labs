@@ -1427,7 +1427,7 @@ export default pattern((s: PatternState<State>)=>({
     let t = now();
     preview(&mut browser, &mut first, t, 1, "First").await;
     let survivor = preview(&mut browser, &mut second, t, 2, "Survivor").await;
-    assert!(survivor.positions.space > 0);
+    assert_eq!(survivor.positions.space, 0);
     // The earliest deadline belongs to the writer whose step is now visible.
     let args = arguments(&[(0, call::Value::text(&"Cover".into()))].into()).unwrap();
     let step = first.edit(&key(1), t + 2, [1; 16], 1, 3, args).unwrap();

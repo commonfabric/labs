@@ -250,11 +250,54 @@ describe("WebSocketRowTransport", {
       expect(client.readyState).toBe(WebSocket.OPEN);
       transport.close();
     }));
+  it("CLIENT-14 takes nothing from the earlier connection after a reconnect", () =>
+    pair((earlier, server) =>
+      pair(async (client, current) => {
+        const transport = new WebSocketRowTransport(earlier);
+        const delivered: bigint[] = [];
+        let arrived = Promise.withResolvers<void>();
+        transport.listen({
+          connected(open) {
+            if (open) transport.send(encodeMessage(subscribe()));
+          },
+          receive(bytes) {
+            const message = decodeServerMessage(bytes);
+            if (message.kind === "first") delivered.push(message.seq);
+            arrived.resolve();
+          },
+          fail: (error) => arrived.reject(error),
+        });
+        const positions = { space: 0n, generation: 1n };
+        await next(server);
+        server.send(baseline(5n, 1, positions));
+        await arrived.promise;
+        arrived = Promise.withResolvers();
+        const subscribed = next(current);
+        transport.connect(client);
+        await subscribed;
+        const late = baseline(6n, 1, positions);
+        earlier.dispatchEvent(
+          new MessageEvent("message", { data: late.buffer }),
+        );
+        current.send(baseline(1n, 1, positions));
+        await arrived.promise;
+        expect(delivered).toEqual([5n, 1n]);
+        transport.close();
+      })
+    ));
   for (
-    const [reason, generation] of [["generation", 2n], [
-      "regression",
-      1n,
-    ]] as const
+    const [reason, held, restored] of [
+      // The server sends no position, so only the generation shows a restore.
+      ["generation", { space: 0n, generation: 1n }, {
+        space: 0n,
+        generation: 2n,
+      }],
+      // The page got its rows from a server that still sent positions.
+      ["regression", { space: 7n, generation: 1n }, {
+        space: 0n,
+        generation: 1n,
+      }],
+    ] as const
   ) {
     it(
       "T-CONN-6 discards positions on " + reason,
@@ -263,8 +306,6 @@ describe("WebSocketRowTransport", {
           const transport = new WebSocketRowTransport(client);
           const first = next(server);
           const delivered = Promise.withResolvers<Bytes>();
-          const held = { space: 7n, generation: 1n };
-          const restored = { space: 3n, generation };
           expect(discontinuity(held, restored)).toBe(reason);
           let requestId = 0;
           const openings: (string | undefined)[] = [];

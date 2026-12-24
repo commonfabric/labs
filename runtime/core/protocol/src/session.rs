@@ -9,7 +9,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod routing;
-pub use routing::Routing;
+pub use routing::{Routing, clear_positions};
 
 /// The server accepts the first view address in field 15 of an engine open.
 pub const FIRST_VIEW: &str = "first-view";

@@ -547,12 +547,12 @@ read or return a short page.
   at the current durable positions together with an optional
   `provisional_snapshot` tagged with the subscription's current
   `provisional_rev` whenever the speculative live root (STORE-88) differs in
-  that window (and on a reconnect or `CONN-18` resync from a prior position,
-  for each cleared `Text` field in the window that changed since that prior
-  position, either the committed `span_token` slice coordinate map from
-  `STORE-79`'s retained `text_ops` for all versions since that position or a
-  `HistoryUnavailable` mark when `text_ops` no longer retains all versions of
-  that field since that position or `generation` changed; an unchanged field
+  that window (and on a reconnect or
+  `CONN-18` resync, for each cleared `Text` field in the window that changed
+  since the text version the client last applied (DATA-81), either the committed `span_token` slice coordinate map from
+  `STORE-79`'s retained `text_ops` for all later versions or a
+  `HistoryUnavailable` mark when `text_ops` no longer retains all of them or
+  `generation` changed; an unchanged field
   in the same generation has an empty map and is never `HistoryUnavailable`,
   CLIENT-82, CLIENT-114); a one-shot `subscribe` with
   `once` (READ-10, VIEW-10) returns the confirmed baseline alone with zero

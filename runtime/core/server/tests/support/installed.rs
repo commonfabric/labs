@@ -20,6 +20,22 @@ pub fn id(n: u8) -> [u8; 32] {
 pub fn path(dir: &Path, n: u8) -> PathBuf {
     sharded_path(&dir.join("spaces/data"), id(n)).join("space.sqlite")
 }
+/// Reads the position of a space from its file, also while a server has it
+/// open. No message tells a client a position (CLIENT-15).
+pub fn position(database: &Path) -> u64 {
+    counter(database, "space_position")
+}
+/// Reads the number of the last batch, from which a branch can start. A batch
+/// that changes no row of the space leaves the position as it was.
+pub fn batch(database: &Path) -> u64 {
+    counter(database, "batch")
+}
+fn counter(database: &Path, name: &str) -> u64 {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(database, flags).unwrap();
+    let value = db.query_row("SELECT v FROM meta WHERE k = ?", [name], |row| row.get(0));
+    u64::from_le_bytes(value.unwrap())
+}
 pub fn prefix(n: u8) -> String {
     format!("/spaces/{}", hex(&id(n)))
 }

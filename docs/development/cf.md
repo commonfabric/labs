@@ -621,11 +621,11 @@ can be sent back unchanged. The Rust client returns such text as
   interrupted or disconnected. Both accept `--count N` (default 100 or the
   server limit if smaller), `--after HEX_ROW_ID`, `--projection ID,ID`
   for numeric field IDs and `--parameters HEX` for encoded view parameters.
-  View replies, including catalog reads and invitation previews, carry the
-  position, released row and reference addresses in `rows`, and hex ABI
-  bytes in `projection`, `identifiers` and `labels`. `more` says whether the
-  view has rows after the window, which `--after` with the last row's ID
-  reads. The `edits` array gives
+  View replies, including catalog reads and invitation previews, carry
+  released row and reference addresses in `rows`, and hex ABI bytes in
+  `projection`, `identifiers` and `labels`. `more` says whether the view has
+  rows after the window, which `--after` with the last row's ID reads. The
+  `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a
@@ -804,7 +804,8 @@ and retry once within the server's retry window.
 
 ## History
 
-`history SPACE` reads space history. `branches SPACE` lists branches.
+`history SPACE` lists the positions and times of the space's history to an
+owner. `branches SPACE` lists branches.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.

@@ -1076,8 +1076,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   write, a statement, a rule's write, and a migration, and each passes the
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in
-  confidential writes, every position, row version, and order key that a
-  less-cleared viewer can read is identical.
+  confidential writes, a less-cleared viewer receives the same messages
+  with the same bytes, apart from random identifiers. This includes the kind
+  of answer after connecting again.
 - **T-LABEL-26. The gate.** A kernel function with no correspondence claim,
   a call to the kernel from a crate outside the governed set, and a citation
   of a section the snapshot lacks each fail
@@ -1466,6 +1467,12 @@ proposed.
 
 ## Open questions
 
+- **Counters of policies and grants.** The policy table that a client gets
+  with a view names how many policies and how many grants, revocations and
+  used claims the space has recorded (LABEL-5). Where a handler records one of
+  them depending on a value that the client may not read, the number tells the
+  client so, against LABEL-81. An open client refuses a smaller number, so the
+  server cannot simply send 0.
 - **The source of a plan with no instance.** LABEL-96 lets a session read
   a plan's source when it may receive the plan. A plan that was saved and
   has no instance is sent to no session.

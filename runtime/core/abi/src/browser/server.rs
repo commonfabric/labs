@@ -193,7 +193,8 @@ fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
     let ConfirmedRow { relation, row } = row;
     write.u32(relation.0)?;
     write.bytes(&row.id)?;
-    write.u64(u64::try_from(row.version).map_err(|_| Error::Arguments)?)?;
+    // A row's version is a position, which the client is not told (CLIENT-15).
+    write.u64(0)?;
     write.u32(row.labels.existence)?;
     write.byte(u8::from(row.occurrence.is_some()))?;
     if let Some(bytes) = &row.occurrence {

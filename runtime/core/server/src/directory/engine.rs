@@ -400,12 +400,6 @@ impl Engine {
             .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
     }
 
-    pub(super) fn published(&self, peer: &Peer, frame: &crate::protocol::FrameMessage) {
-        if let Some(client) = self.clients.get(&peer.id) {
-            client.session.published(frame);
-        }
-    }
-
     pub(super) fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
@@ -2041,7 +2035,6 @@ impl Engine {
                             ..Default::default()
                         }),
                         &ended,
-                        None,
                         origin,
                     );
                 }
@@ -2192,7 +2185,6 @@ impl Engine {
                         // directory receipt before advancing its visible IDs.
                         if let Some((author, pending)) = &mut self.membership_reply
                             && *author == peer.id
-                            && packet.baseline.is_none()
                             && let Ok(ServerMessage::Frame(frame)) = &mut message
                             && frame.outcomes.is_empty()
                             && frame.replies.is_empty()
@@ -2227,33 +2219,20 @@ impl Engine {
                             }
                         }
                         if let Ok(message) = &mut message {
-                            // A catch-up delta ends at the checked head. Its starting
-                            // image belongs to the previous connection.
                             let mut ids = peer.ids.lock().unwrap();
-                            let sub = if let Some(head) = packet.baseline {
-                                let sub = head.sub_id;
-                                ids.resume(self.id, *head);
-                                Some(sub)
-                            } else {
-                                if let Some(compact) = ids.batch(self.id, message, &[])
-                                    && peer.verified.mount_reuse
-                                    && let ServerMessage::Frame(frame) = message
-                                {
-                                    frame.dictionaries = compact;
-                                    bytes = message.encode()?;
-                                }
-                                if let ServerMessage::First(first) = message {
-                                    Some(first.sub_id)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(sub) = sub {
+                            if let Some(compact) = ids.batch(self.id, message, &[])
+                                && peer.verified.mount_reuse
+                                && let ServerMessage::Frame(frame) = message
+                            {
+                                frame.dictionaries = compact;
+                                bytes = message.encode()?;
+                            }
+                            if let ServerMessage::First(first) = message {
                                 let inputs = self
                                     .core
                                     .get_mut()
-                                    .session_inputs(client.session.acting.id, sub);
-                                ids.session_inputs(self.id, sub, inputs);
+                                    .session_inputs(client.session.acting.id, first.sub_id);
+                                ids.session_inputs(self.id, first.sub_id, inputs);
                             }
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))

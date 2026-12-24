@@ -62,7 +62,7 @@ async fn exercise() {
         connect(addr, 1, hash, 1, true),
         connect(addr, 2, hash, 2, true)
     );
-    assert_eq!(first.positions.space, other.positions.space);
+    assert_eq!((first.sub_id, other.sub_id), (1, 1));
     assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(open_files(&root).len(), 2);
@@ -102,7 +102,7 @@ async fn exercise() {
         "ready"
     );
     let (mut again, reopened) = connect(addr, 1, hash, 1, true).await;
-    assert!(reopened.positions.space > first.positions.space);
+    assert_ne!(reopened.rows, first.rows);
     assert_eq!(submit(&mut again, 1, hash).await, receipt);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

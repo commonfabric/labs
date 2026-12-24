@@ -625,6 +625,8 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     };
 
     let (mut reader, before) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let database = installed::path(dir.path(), 7);
+    let position = installed::position(&database);
     let denied = event(&reader, 1, HandlerId(verb));
     send(&mut reader, &denied).await;
     let outcome = receipt(&mut reader, &denied).await;
@@ -633,7 +635,8 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
         "{outcome:?}"
     );
     let (mut browser, after) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-    assert_eq!(before.positions.space, after.positions.space);
+    assert_eq!(before.rows, after.rows);
+    assert_eq!(installed::position(&database), position);
 
     let (mut importer, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
     let (status, body) = socket::get_with_bearer(
@@ -1121,10 +1124,6 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
     send(&mut browser, &root).await;
     let frame = expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
-    let engine = frame.deltas.iter().find(|d| d.sub_id == 1).unwrap();
-    assert!(engine.positions.space > ui.positions.space);
-    let row = frame.deltas.iter().find(|d| d.sub_id == 2).unwrap();
-    assert!(row.positions.space > first.positions.space, "{row:?}");
     assert!(listing(&frame).is_empty());
 
     deliver(ui, frame.clone());

@@ -59,9 +59,8 @@ dedicated worker.
   with the decoder the `abi` package supplies, which keeps every code unit
   (CORE-24).
 - **CLIENT-7.** The core in the browser holds the session's _confirmed
-  rows_, which are the rows the server sent for its subscriptions with the
-  positions they are current at; its pending events; the state of each
-  mounted view; the session-scope partitions; and the plans it has
+  rows_, which are the rows the server sent for its subscriptions; its
+  pending events; the state of each mounted view; the session-scope partitions; and the plans it has
   installed, by hash. A mounted view keeps all of this when its connection
   ends, and continues with it on the next session (CONN-15), so a draft in
   a session-scope field survives a lost connection for as long as the page
@@ -73,10 +72,7 @@ dedicated worker.
   that has a confidentiality label or refers to a row, and forgets it. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
-  ended without the client knowing which value it left. If it leaves out a
-  value, or sends one, the `subscribe` names no positions, because changes
-  alone would not correct a view that shows it. The server
-  drops all values of the message if the client does not hold the plan, or if
+  ended without the client knowing which value it left. The server drops all values of the message if the client does not hold the plan, or if
   one of them is not a value that an edit in that plan could have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not
   continue, because its branch ends with the connection. A client that keeps
@@ -257,7 +253,7 @@ that a reader can skip
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
-| `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
+| `frame` | Server to client | A session sequence number, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events whose writes those deltas include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
@@ -286,10 +282,17 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a
-  number it has already applied. On a gap it stops applying and subscribes
-  again from its confirmed positions.
-- **CLIENT-15.** A set of positions is one position per scope partition the
-  subscription reads: the space's, and the viewer's own user partition.
+  number it has already applied. On a gap it stops applying and
+  subscribes again.
+- **CLIENT-15.** No message tells a client a position. A position advances with
+  every write to its partition, so it would show writes the client may not see
+  ([LABEL-81](08-labels-and-policy.md)). Example: a member's handler reads a
+  value only that member may read, and writes only if it says "yes". Any other
+  member could read the answer from the next position. The position fields of
+  `first`, `frame`, a live change, and an outcome hold 0, and the version of a
+  support row does too. The server does not use the numbers in a position
+  field that a client sends. It keeps the positions of each delivery itself,
+  for as long as an action can name the delivery (CLIENT-80).
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
@@ -664,8 +667,8 @@ tracking still follow CLIENT-42 through CLIENT-51.
   new_child_start, len)` when a parent `span_token` commits after one or
   more anchored orphan children, together with translated `DATA-84` range
   offsets under CLIENT-83, and on a reconnect or `CONN-18` resync `first`
-  the committed `span_token` slice coordinate map since the subscription's
-  prior position or `HistoryUnavailable`, VIEW-93). The editor maps them
+  the committed `span_token` slice coordinate map since the text version the client
+  last applied (DATA-81) or `HistoryUnavailable`, VIEW-93). The editor maps them
   over its own unconfirmed edits, by the mapping of DATA-82, which the core
   in the browser supplies. Every other reader of the field is sent its
   value.
@@ -1072,13 +1075,13 @@ collaboration were compared against the real-time targets:
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
   together with the template hash, the action node and its target path, the
   session's handles for the instance and the owning row the action belongs
-  to, the durable positions `rendered_positions` and the session delivery
+  to, the position field `rendered_positions` and the session delivery
   sequence `be64(render_seq)` (the CLIENT-14 sequence number of the `first`
   or `frame` that delivered that subscription's confirmed state to this
   session) the surface was drawn at, `snapshot_digest` over the canonical
   labeled render slice of that action (each disclosed binding's value, its
-  kernel label record, and the component provenance at
-  `rendered_positions`), the canonical value digest `discloses_digest` of
+  kernel label record, and the component provenance in that delivery), the
+  canonical value digest `discloses_digest` of
   the action's declared `discloses` bindings, and the digest of the values
   the person entered. No server-issued pre-flight nonce is requested or
   waited for.
@@ -1118,8 +1121,8 @@ collaboration were compared against the real-time targets:
   even when $B_{\text{render}}$ itself committed before an idle span older
   than `history_window_ms`. Private writes by other principals therefore
   never shorten a confirmed render's lifetime. In valid gesture evidence,
-  `rendered_positions` is no later than the space's current durable positions
-  and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
+  `rendered_positions` equals the position field of the delivery that
+  `render_seq` names (CLIENT-15), and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
   separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
   rendered_at_ms > render_validity_ms` while the surface sat open, the action
   settles as `Refused` with reason class `stale-render`
@@ -1160,7 +1163,7 @@ collaboration were compared against the real-time targets:
   under §3.8.1 and §3.8.4) and `discloses_digest`, as the owner has ruled
   ([Rulings needed](08-labels-and-policy.md#rulings-needed)). If both match
   the signed digests, the check passes even when unrelated rows or
-  non-disclosed fields of the owning row changed after `rendered_positions`.
+  non-disclosed fields of the owning row changed after that delivery.
   If any disclosed value or required label changed, the action is refused
   and the current disclosed values are returned.
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
@@ -1254,7 +1257,7 @@ collaboration were compared against the real-time targets:
   editor conflict without deleting confirmed text if the predecessor enters
   `Unknowable`), while each awaited remote `span_token` not still in
   `provisional_snapshot` resolves against `first`'s committed `span_token`
-  slice map since the subscription's prior position (VIEW-93, CLIENT-82:
+  slice map since the text version the client last applied (VIEW-93, CLIENT-82:
   rebasing and deleting when `span_token` committed, collapsing to a no-op
   without deleting another writer's identical text when `span_token` is
   absent from complete span history, and on `HistoryUnavailable` skipping the
@@ -1748,7 +1751,7 @@ presence.
 | The server builds gesture evidence itself, with defaults that pass, and then verifies it | CLIENT-65, CLIENT-66, LABEL-25 | T-CLIENT-12 | B-110, C-164 |
 | Evidence is unsigned, and names which stored row backs each argument | CLIENT-65, CLIENT-67 | T-CLIENT-12 | C-165 |
 | Handler arguments of a trusted action come from the request | CLIENT-67 | T-CLIENT-12 | C-164 |
-| A draw position later than the current position is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
+| Evidence names a position that the server did not send with the delivery, and is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
 | Consumed gesture digests are kept in memory only and can be replayed under a new event identifier after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
 | A reviewed action waits on a pre-flight `review -> nonce` round trip, or ordinary discrete events carry no client signature | CLIENT-65, CLIENT-90, CLIENT-112 | T-CLIENT-24, T-CLIENT-32 | |
 | High-frequency burst edits either block collaborator views for 250 ms or stay on collaborators' screens after the writer withholds the batch signature past the seal deadline, or leak unsealed values into a trusted surface's disclosure set | CLIENT-51, CLIENT-113 to CLIENT-116 | T-CLIENT-32 | |
@@ -1857,13 +1860,13 @@ run in a native application in place of a browser.
   input mismatch is refused in both modes. Each of these is refused: evidence built
   by hand, evidence signed by a key that is not the session's signing key,
   no evidence, evidence whose arguments are bound to a row other than the
-  one disclosed, positions
-  later than the current ones, gesture evidence replayed under a second
+  one disclosed, a position field
+  other than the one sent, gesture evidence replayed under a second
   client event identifier after a server restart, gesture evidence signed
   under another session's anchor, and a required further proof with no
   verifier. A request that carries values for bound arguments does not
   change what the handler receives. A reviewed binding changed after the
-  cited positions refuses the action and returns the new value, and a
+  cited delivery refuses the action and returns the new value, and a
   change outside the disclosure set—including a change to another field of
   the same row—does not.
 - **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
@@ -1977,7 +1980,7 @@ run in a native application in place of a browser.
   end of an idle span older than `history_window_ms` versus after a recent
   private write, followed in both runs by another private write and a trim
   before acting within `render_validity_ms`—gives equal outcome bytes
-  (apart from CALL-13 visible positions) both before `render_validity_ms`
+  both before `render_validity_ms`
   (both gestures commit) and after `render_validity_ms` (both gestures
   settle as `Refused` with class `stale-render`, after which refreshing the
   subscription at a new `render_seq` and confirming with a fresh gesture

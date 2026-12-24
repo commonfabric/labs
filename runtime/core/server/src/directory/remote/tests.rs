@@ -692,6 +692,15 @@ impl Host {
         Ok(outcome)
     }
 
+    /// The position of the space, which each commit there advances by one.
+    async fn position(&self) -> HostResult<u64> {
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(self.home).await?;
+        turn.slot.wake(shared, self.home)?;
+        let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+        Ok(reader.read(|s| Ok(s.image_positions()?.space_position))?)
+    }
+
     /// Returns the view that gives an output.
     fn output(&self, name: &str) -> ViewId {
         let plan = self.plan.verified();
@@ -805,11 +814,11 @@ impl Host {
     }
 }
 
-/// The space position at which an event committed.
-fn committed(outcome: Outcome) -> u64 {
+/// Checks that an event committed.
+fn committed(outcome: Outcome) {
     match outcome {
         Outcome::Receipt(receipt) => match receipt.disposition {
-            Disposition::Committed { positions, .. } => positions.space,
+            Disposition::Committed { .. } => {}
             other => panic!("the event did not commit: {other:?}"),
         },
         other => panic!("the event did not commit: {other:?}"),
@@ -864,16 +873,18 @@ async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> Ho
     waiting.await??;
     let (id, outcome) = writer.outcome().await;
     assert_eq!(id, [1; 32]);
-    let position = committed(outcome);
+    committed(outcome);
+    let position = host.position().await?;
     assert_eq!(viewer.texts().await, ["Ada"]);
 
     // The same event ID returns the first receipt.
     let repeated = host
         .settle(&mut writer, host.remote("addProfile", 1))
         .await?;
-    assert_eq!(committed(repeated), position);
-    let next = host.settle(&mut writer, host.sign("next", 2)).await?;
-    assert_eq!(committed(next), position + 1);
+    committed(repeated);
+    assert_eq!(host.position().await?, position);
+    committed(host.settle(&mut writer, host.sign("next", 2)).await?);
+    assert_eq!(host.position().await?, position + 1);
 
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
@@ -1030,7 +1041,8 @@ async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> Host
     host.requests.recv().await.unwrap();
     let local = host.send(&first, host.sign("second", 2));
 
-    let other = committed(host.settle(&mut second, host.sign("third", 3)).await?);
+    committed(host.settle(&mut second, host.sign("third", 3)).await?);
+    let other = host.position().await?;
     assert!(!local.is_finished());
     assert!(first.is_silent());
 
@@ -1038,9 +1050,12 @@ async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> Host
     remote.await??;
     local.await??;
     let (id, outcome) = first.outcome().await;
-    assert_eq!((id, committed(outcome)), (vec![1; 32], other + 1));
+    assert_eq!(id, [1; 32]);
+    committed(outcome);
     let (id, outcome) = first.outcome().await;
-    assert_eq!((id, committed(outcome)), (vec![2; 32], other + 2));
+    assert_eq!(id, [2; 32]);
+    committed(outcome);
+    assert_eq!(host.position().await?, other + 2);
     Ok(())
 }
 
@@ -1163,7 +1178,8 @@ async fn an_unreachable_host_makes_an_event_unavailable_at_once() -> HostResult<
 async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;
     let (mut client, mut viewer) = (host.connect(), host.connect());
-    let before = committed(host.settle(&mut client, host.sign("before", 1)).await?);
+    committed(host.settle(&mut client, host.sign("before", 1)).await?);
+    let before = host.position().await?;
     for _ in 0..2 {
         // The second attempt shows that the first left the event ID unspent.
         let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
@@ -1176,7 +1192,8 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
     let stored = host
         .settle(&mut client, host.remote("addProfile", 3))
         .await?;
-    assert_eq!(committed(stored), before + 1);
+    committed(stored);
+    assert_eq!(host.position().await?, before + 1);
     Ok(())
 }
 
@@ -1383,8 +1400,10 @@ async fn home_adds_a_profile_on_another_server_when_the_event_is_sent_again() ->
     assert_eq!(rejected(outcome), ReasonClass::Unavailable);
 
     host.peers.answer(named_profile(None, 1));
-    let position = committed(host.settle(&mut owner, add.clone()).await?);
-    assert_eq!(committed(host.settle(&mut owner, add).await?), position);
+    committed(host.settle(&mut owner, add.clone()).await?);
+    let position = host.position().await?;
+    committed(host.settle(&mut owner, add).await?);
+    assert_eq!(host.position().await?, position);
     Ok(())
 }
 

@@ -73,12 +73,10 @@ impl Response {
                     w.u32(request)?;
                 }
                 match &receipt.disposition {
-                    Disposition::Committed {
-                        positions,
-                        result,
-                        minted,
-                    } => {
-                        server::positions(w, positions.space, positions.user)?;
+                    Disposition::Committed { result, minted, .. } => {
+                        // The log keeps the positions. The sender must not get
+                        // them, or whether their own partition has one (CLIENT-15).
+                        server::positions(w, 0, None)?;
                         w.byte(u8::from(matches!(result, Shown::Value(_))))?;
                         if let Shown::Value(value) = result {
                             server::values(w, value, 0)?;

@@ -43,7 +43,7 @@ const surfaces: Surface[] = [
           const rows = decodeRows(first, subId, description);
           driver.unsubscribe(subId);
           return {
-            positions: first.positions,
+            generation: first.positions.generation,
             fields: columns(rows),
             hasMore: rows.hasMore,
           };
@@ -135,7 +135,7 @@ function commandLine(dir: string, key: string): Surface {
             "0",
           );
           if (
-            result.status !== "first" || typeof result.position !== "number" ||
+            result.status !== "first" ||
             typeof result.generation !== "number" ||
             typeof result.sub_id !== "number" ||
             typeof result.identifiers !== "string" ||
@@ -144,11 +144,9 @@ function commandLine(dir: string, key: string): Surface {
           ) {
             throw new Error("Missing CLI baseline");
           }
-          expect(result.user_position).toBeNull();
-          const positions = {
-            space: BigInt(result.position),
-            generation: BigInt(result.generation),
-          };
+          expect(result).not.toHaveProperty("position");
+          expect(result).not.toHaveProperty("user_position");
+          const generation = BigInt(result.generation);
           // The CLI exposes the dictionaries and projection of its one subscription.
           const rows = decodeRows(
             {
@@ -156,7 +154,7 @@ function commandLine(dir: string, key: string): Surface {
               seq: 1n,
               requestId: result.sub_id,
               subId: result.sub_id,
-              positions,
+              positions: { space: 0n, generation },
               identifiers: Uint8Array.fromHex(result.identifiers),
               labels: Uint8Array.fromHex(result.labels),
               rows: Uint8Array.fromHex(result.projection),
@@ -167,7 +165,7 @@ function commandLine(dir: string, key: string): Surface {
             description,
           );
           expect(rows.instance).toBe(instance);
-          return { positions, fields: columns(rows), hasMore: rows.hasMore };
+          return { generation, fields: columns(rows), hasMore: rows.hasMore };
         },
         async add(id, _createdAtMs, value) {
           if (previous === id) {

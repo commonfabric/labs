@@ -3748,20 +3748,19 @@ async fn subscribed_answer(
         assert!(has_text(&mounted.rows, "pending"));
         stream.write_all(peer_response).await.unwrap();
         drop(stream);
-        let mut position = first.positions.space;
-        while position < first.positions.space + 2 {
+        loop {
             let ServerMessage::Frame(frame) = socket::receive(&mut ws).await else {
-                panic!("expected a position update")
+                panic!("expected a change of the answer")
             };
 
             let delta = &frame.deltas[0];
             assert_eq!(delta.sub_id, 1);
-            position = delta.positions.space;
-            if position == first.positions.space + 2 {
-                assert!(has_text(&delta.delta, expected));
+            if has_text(&delta.delta, expected) {
+                break;
             }
         }
-        assert_eq!(position, first.positions.space + 2);
+        let database = installed::path(root, 7);
+        let position = installed::position(&database);
         let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
             panic!("expected the browser's response")
         };
@@ -3779,11 +3778,10 @@ async fn subscribed_answer(
         let ServerMessage::First(cached) = socket::receive(&mut reopened).await else {
             panic!("expected the cached response")
         };
-        assert_eq!(cached.positions.space, position);
         assert!(has_text(&cached.rows, expected));
         let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
-        assert_eq!(remounted.positions.space, position);
         assert!(has_text(&remounted.rows, expected));
+        assert_eq!(installed::position(&database), position);
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

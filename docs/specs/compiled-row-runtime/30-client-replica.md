@@ -34,6 +34,23 @@ It leaves to other modules:
 It covers engine clients only (CONN-1). A row client keeps what its own
 program chooses under CONN-22 and uses none of this module.
 
+### What must change before this is built
+
+This module lets a client keep the positions that its rows are current at, and
+ask for the changes since then. A client is not told positions, because they
+show that somebody committed something the reader may not see (CLIENT-15,
+LABEL-81). The rules below that use positions cannot be built as they are
+written: REPLICA-6, REPLICA-12, REPLICA-16 to REPLICA-21, REPLICA-28,
+REPLICA-29, REPLICA-47, REPLICA-52, and REPLICA-55, and the tests that name them.
+Two things need another form:
+
+- _Catching up._ The client can state digests of the rows it holds, and the
+  server leaves out of a `first` the rows that match. The answer then depends
+  only on the rows that the reader may see now and on what the client stated.
+- _Which of two states is newer,_ where several instances share one replica
+  (REPLICA-55). This needs an order that the client makes itself, or one from
+  the server that advances only with what the reader is sent.
+
 ### Where the implementation stands
 
 The branch `compiled-row/v2` holds these parts, which this module builds on
@@ -44,7 +61,7 @@ or replaces.
 | The client core's state: label dictionary, plans by hash, one snapshot per subscription with confirmed rows, support rows, and positions, and pending events | `runtime/core/exec/src/client/` | In memory only. No function writes it out or reads it back, and the WebAssembly exports have no such entry |
 | Unsettled events kept across a page load | `runtime/row-client/src/host/pending-events.ts`, `records.ts` | Kept in IndexedDB, per deployment, principal, and tab |
 | Rows and positions kept across sessions | `runtime/row-client/src/boot/retention.ts` | In memory, and used by its own test only. Each page load starts with new rows and positions |
-| A subscription that states positions | `runtime/core/server/src/queue/worker.rs`, `exec_core/projection.rs` | The server rebuilds the window as it was at the stated positions from the batch log and sends the difference. It sends a whole `first` where the positions are below a floor, of another generation, or ahead of the store, and for a view of a collaborative text, the member list, a wish, or a control |
+| A subscription after a reconnect | `runtime/core/server/src/queue/worker.rs` | The server sends a whole `first` (CONN-15) |
 | The refresh after a commit | `runtime/core/server/src/directory/routing.rs` | A held view is computed again only when it reads the written instance or depends on it |
 | A journal of sent events on disk | `runtime/core/client/src/journal.rs` | A directory with mode `0700` per principal. This crate is a row client and runs no plan |
 

@@ -127,6 +127,10 @@ impl Server {
             dir,
         }
     }
+    fn position(&self) -> u64 {
+        installed::position(&installed::path(self.dir.path(), 1))
+    }
+
     async fn shutdown(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
@@ -423,12 +427,13 @@ async fn t_conn_3_retires_only_incompatible_sessions() {
     let ServerMessage::First(first) = subscribe(&mut kept, 1, None).await else {
         panic!()
     };
-    assert_eq!(first.positions.space, 0);
+    assert_eq!(first.sub_id, 1);
     send(&mut kept, request).await;
     let ServerMessage::Frame(frame) = socket::receive(&mut kept).await else {
         panic!()
     };
-    assert_eq!(frame.deltas[0].positions.space, 1);
+    assert_eq!(frame.deltas[0].sub_id, 1);
+    assert_eq!(server.position(), 1);
     server.shutdown().await;
 }
 
@@ -528,7 +533,8 @@ async fn t_conn_5_and_6_restart_replays_a_receipt_and_rejects_a_foreign_generati
         panic!()
     };
     assert_eq!(restored.seq, 1);
-    assert_eq!(restored.positions.space, 1);
+    assert!(!restored.rows.is_empty());
+    assert_eq!(server.position(), 1);
     send(&mut s, request).await;
     let ServerMessage::Frame(replay) = socket::receive(&mut s).await else {
         panic!()
@@ -557,11 +563,11 @@ async fn t_conn_6_restoring_an_older_file_exposes_the_regression_and_replays_onc
         panic!()
     };
     let held = frame.deltas[0].positions;
-    assert_eq!(held.space, 1);
+    assert_eq!(server.position(), 1);
     let dir = server.shutdown().await;
 
-    // This restore deliberately omits the generation bump. The client has to
-    // see the actual older position even though its generation still matches.
+    // This restore deliberately omits the generation bump. The client cannot
+    // notice it, and gets the older rows as a whole window in place of its own.
     for suffix in ["-wal", "-shm"] {
         let sidecar = format!("{}{suffix}", database.display());
         if std::path::Path::new(&sidecar).exists() {
@@ -575,16 +581,17 @@ async fn t_conn_6_restoring_an_older_file_exposes_the_regression_and_replays_onc
     let ServerMessage::First(older) = response else {
         panic!("{response:?}")
     };
-    assert_eq!(older.positions.space, 0);
+    assert_eq!(server.position(), 0);
     let ServerMessage::First(fresh) = subscribe(&mut s, 2, None).await else {
         panic!()
     };
-    assert_eq!(fresh.positions, older.positions);
+    assert_eq!((fresh.rows, fresh.positions), (older.rows, older.positions));
     send(&mut s, request.clone()).await;
     let ServerMessage::Frame(applied) = socket::receive(&mut s).await else {
         panic!()
     };
-    assert_eq!(applied.deltas[0].positions.space, 1);
+    assert_eq!(applied.deltas[0].sub_id, 1);
+    assert_eq!(server.position(), 1);
     send(&mut s, request).await;
     let ServerMessage::Frame(replay) = socket::receive(&mut s).await else {
         panic!()
@@ -751,8 +758,9 @@ async fn t_conn_11_overflow_keeps_outcomes_and_replaces_both_windows_in_order() 
         };
         assert_eq!(first.seq, 3 + 2 * u64::from(id));
         assert_eq!(first.sub_id, id);
-        assert_eq!(first.positions.space, 1);
+        assert!(!first.rows.is_empty());
     }
+    assert_eq!(server.position(), 1);
     assert_eq!(server.sessions.active(), 1);
     server.shutdown().await;
 }
