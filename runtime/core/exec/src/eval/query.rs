@@ -515,10 +515,22 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
-            // Each expression that uses a failed value fails by itself. A
-            // value that is not there yet stops the query, and so does a wish
-            // that is refused or that nothing answers.
-            let failed = self.goes_on_without(parameter, &value);
+            // Each expression that uses a failed or withheld value fails by itself,
+            // and so does one that uses a wish whose offer is unavailable. Another
+            // value that is not there yet stops the query, and so does a
+            // required wish that nothing answers.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(input) = self.isolated_wish(query, parameter, &value) {
+                // If the view cannot be computed after all, this is why.
+                self.counts.refused_wish = Some(input);
+                let reason = Value::Reason(UnavailableReason::Error);
+                let value = Datum::new(reason, value.label);
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
+            // Where a query asks whether a wish is refused, its guard decides.
+            let guarded = query.guards.iter().any(|g| g.parameter == parameter.id);
+            let failed = self.goes_on_without(parameter, &value) && !(guarded && value.withheld());
             if matches!(*value.value, Value::Reason(_))
                 && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
@@ -614,6 +626,28 @@ impl Read<'_, '_> {
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
+    }
+
+    /// The wish in `parameter` if the view goes on without it. A query that
+    /// guards the wish receives its reason instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn isolated_wish(
+        &self,
+        query: &QueryDef,
+        parameter: &Parameter,
+        value: &Datum,
+    ) -> Option<InputId> {
+        let ParameterSource::Input { input } = parameter.source else {
+            return None;
+        };
+        let evaluator = self.evaluator;
+        let isolated = evaluator.isolated
+            && matches!(*value.value, Value::Reason(_))
+            && evaluator.plan.inputs[&input].wish.is_some()
+            && !evaluator.world.inputs.contains_key(&input)
+            && !query.guards.iter().any(|g| g.parameter == parameter.id)
+            && (evaluator.optional_wish(input) || !evaluator.unmatched(input));
+        isolated.then_some(input)
     }
 
     /// The complete world bounds every per-space scan. Each merge has
@@ -2396,9 +2430,12 @@ impl Read<'_, '_> {
     /// Whether a view goes on without this argument. A parent passes a value that
     /// failed or that the reader may not read, and the rest of the child stays.
     fn goes_on_without(&self, parameter: &Parameter, value: &Datum) -> bool {
-        let wished = matches!(parameter.source, ParameterSource::Input { input }
-            if self.evaluator.plan().inputs.get(&input).is_none_or(|input| input.wish.is_some()));
-        self.evaluator.isolated && value.failed() && !(value.withheld() && wished)
+        let Evaluator { plan, world, .. } = self.evaluator;
+        // The host has no value for a wish that nothing answers.
+        let unanswered = matches!(parameter.source, ParameterSource::Input { input }
+            if plan.inputs.get(&input).is_none_or(|input| input.wish.is_some())
+                && !world.inputs.contains_key(&input));
+        self.evaluator.isolated && value.failed() && !(value.withheld() && unanswered)
     }
 
     fn parameter_integrity(&self, declaration: &Parameter) -> Result<Option<PolicyId>, Refusal> {
@@ -3364,6 +3401,10 @@ impl Evaluator<'_> {
         self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input } if self.goes_without(input) => {
+                Some(Datum::new(Value::Undefined, labels.public()))
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)
