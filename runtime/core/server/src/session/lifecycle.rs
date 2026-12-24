@@ -180,7 +180,11 @@ impl Sessions {
             },
             sessions: BTreeMap::from([(token, session)]),
         };
-        Ok((Self(Arc::new(Mutex::new(registry)), None), verified, token))
+        Ok((
+            Self(Arc::new(Mutex::new(registry)), None, None),
+            verified,
+            token,
+        ))
     }
 
     /// Bound only for a deployment configured with presence limits.

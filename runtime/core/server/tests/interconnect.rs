@@ -4335,6 +4335,7 @@ impl Delegated {
                 verbs: Covered::Only(vec![]),
                 reads: None,
                 further: false,
+                browse: false,
             },
             start,
             Some(start + 3_600_000),
