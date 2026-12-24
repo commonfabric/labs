@@ -1369,6 +1369,7 @@ fn storing() -> String {
         ("addKept", "s.board.add({by:s.board.kept});"),
         ("keepKept", "s.board.keep({by:s.board.kept+1});"),
         ("addSecret", "s.board.add({by:s.board.n+s.secret});"),
+        ("keepShown", "s.secret=s.board.n;"),
         (
             "addOther",
             r#"if (s.other===undefined) throw new Error("Not connected.");
@@ -1412,7 +1413,10 @@ fn storing() -> String {
     )
     .replace("s.board=board;", "s.board=board; s.other=board;")
     .replace("const reset =", &format!("{handlers}const reset ="))
-    .replace("reset:reset(s),", &format!("reset:reset(s),{exports}"))
+    .replace(
+        "reset:reset(s),",
+        &format!("reset:reset(s),secret:s.secret,{exports}"),
+    )
 }
 
 /// What a view reads in its own space keeps the label of that space, and the
@@ -1451,6 +1455,25 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
         assert_eq!(refused(&called), None, "{name}: {called:?}");
         spaces.count(n).await;
     }
+    spaces.stop().await;
+}
+
+/// Two people can read the board, and `secret` only one of them. The space of the
+/// view has not stored a value with the readers of the board before.
+#[tokio::test]
+async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    let added = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&added), None, "{added:?}");
+    for _ in 0..2 {
+        let kept = spaces.verb("keepShown", []).await;
+        assert_eq!(refused(&kept), None, "{kept:?}");
+    }
+    let secret = export(&spaces.view_shape, "secret").id;
+    let shown = read_rows(&mut spaces.tab, spaces.view, secret).await;
+    assert_value(&shown, Value::Number(1f64.to_bits()));
+    let owner = answered(&mut spaces.owner, spaces.view, secret).await;
+    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
     spaces.stop().await;
 }
 
