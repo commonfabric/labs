@@ -116,8 +116,15 @@ type Delay = "busy" | "unavailable" | "refused";
  * server puts the request off, or `undefined` to have it answered.
  */
 function personalSpace(
-  { exists = false, delay = () => undefined, refuseSession = false }: {
+  {
+    exists = false,
+    createDelayMs = 0,
+    delay = () => undefined,
+    refuseSession = false,
+  }: {
     exists?: boolean;
+    /** How long the server takes to answer the first creation. */
+    createDelayMs?: number;
     delay?: (request: string, earlier: number) => Delay | undefined;
     refuseSession?: boolean;
   },
@@ -326,6 +333,11 @@ function personalSpace(
     const request = decodeSpaceMessage(sent);
     if (request.kind !== "create") throw new Error("Expected a creation");
     const put = heard("create");
+    if (put && createDelayMs) {
+      setTimeout(() => refuse(put, request.requestId), createDelayMs);
+      createDelayMs = 0;
+      return;
+    }
     if (put) return refuse(put, request.requestId);
     created = true;
     deliver(encodeSpaceMessage({
@@ -495,6 +507,32 @@ describe("registerHome()", () => {
       expect(home.socket.readyState).toBe(WebSocket.CLOSED);
     });
   }
+
+  it("throws `DirectoryBusy` if creating Home stays `busy`", async () => {
+    using time = new FakeTime();
+    const home = personalSpace({
+      delay: (name) => name === "create" ? "busy" : undefined,
+    });
+    const failed = await elapse(time, home.register().catch((e) => e));
+    expect(failed).toBeInstanceOf(DirectoryBusy);
+    const last = home.requests.at(-1)!;
+    expect(last.name).toBe("create");
+    expect(last.at).toBeGreaterThan(20_000);
+    expect(last.at).toBeLessThanOrEqual(30_000);
+  });
+
+  it("creates Home when a slow first reply is `busy`", async () => {
+    using time = new FakeTime();
+    const home = personalSpace({
+      createDelayMs: 25_000,
+      delay: (name, earlier) =>
+        name === "create" && earlier < 40 ? "busy" : undefined,
+    });
+    await elapse(time, home.register());
+    // The retries alone take longer than what the first reply left over.
+    const creations = home.requests.filter((r) => r.name === "create");
+    expect(creations.at(-1)!.at - creations[1].at).toBeGreaterThan(5_000);
+  });
 
   const refusals: [string, string][] = [
     ["resolve ~space", "Request refused"],

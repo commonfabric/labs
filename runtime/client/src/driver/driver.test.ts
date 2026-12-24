@@ -939,9 +939,21 @@ describe("RowDriver", () => {
       }));
       expect((await first).value).toMatchObject({ message: { seq: 1n } });
       const ended = expect(views.next()).rejects.toBeInstanceOf(DirectoryBusy);
+      // The refusal of a window request does not end the view.
+      const moved = home.window(subId, { count: 2, cursor: empty });
+      const window = decodeClientMessage(sent[1]);
+      if (window.kind !== "window") throw new Error("Expected a window");
       deliver(encodeMessage({
         kind: "refusal",
         seq: 2n,
+        subId,
+        requestId: window.requestId,
+        reason: "refused",
+      }));
+      expect((await moved).kind).toBe("refusal");
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
         subId,
         requestId,
         reason: "busy",

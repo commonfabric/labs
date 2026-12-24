@@ -108,6 +108,43 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/**
+ * Stores a delegation or its revocation in Home, waiting while Home is moving
+ * or waking. Returns also if Home already holds the same delegation.
+ */
+export async function storeStatement(
+  driver: DeviceConnection["driver"],
+  instance: string,
+  verb: Parameters<RecordStatement>[0],
+  bytes: Bytes,
+) {
+  const outcome = await invokeSettled(
+    driver,
+    driver.event(
+      verb === "record-delegation"
+        ? spaceVerbs.recordDelegation
+        : spaceVerbs.revokeDelegation,
+      spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+      undefined,
+      { instance },
+    ),
+  );
+  // Navigation can lose a receipt after Home commits. The guard only
+  // confirms that the ID is taken, so check what Home actually stored.
+  if (
+    verb === "record-delegation" && outcome.kind === "refused" &&
+    outcome.reason.class === "guard"
+  ) {
+    const api = await describeSettled(driver, instance);
+    for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+      if (
+        matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
+      ) return;
+    }
+  }
+  committed(outcome);
+}
+
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(initial?: SignedDescription): Promise<Deployment> {
   const server = await browserDeployment(
@@ -444,31 +481,7 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      const outcome = await invokeSettled(
-        driver,
-        driver.event(
-          verb === "record-delegation"
-            ? spaceVerbs.recordDelegation
-            : spaceVerbs.revokeDelegation,
-          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-          undefined,
-          { instance },
-        ),
-      );
-      // Navigation can lose a receipt after Home commits. The guard only
-      // confirms that the ID is taken, so check what Home actually stored.
-      if (
-        verb === "record-delegation" && outcome.kind === "refused" &&
-        outcome.reason.class === "guard"
-      ) {
-        const api = await describeSettled(driver, instance);
-        for await (const { fields } of reviewRows(driver, api, instance, 14)) {
-          if (
-            matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
-          ) return;
-        }
-      }
-      committed(outcome);
+      await storeStatement(driver, instance, verb, bytes);
     } finally {
       if (owned) conn.socket.close();
     }

@@ -649,8 +649,12 @@ export class RowDriver {
         const message = await this.receive(index++);
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
-        } else if (message.kind === "refusal" && message.subId === subId) {
-          // A space that moves ends the subscriptions it had answered.
+        } else if (
+          message.kind === "refusal" && message.subId === subId &&
+          message.requestId === first.requestId
+        ) {
+          // A space that moves ends the subscriptions it had answered. The
+          // refusal of a later window request leaves the view open.
           throw refusedView(message);
         } else if (message.kind === "frame") {
           if (message.refusals?.some((r) => r.subId === subId)) {

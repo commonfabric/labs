@@ -182,26 +182,26 @@ function waitForRetry(socket: WebSocket, ms: number): Promise<void> {
 function receiveWithTimeout<T>(
   promise: Promise<T>,
   remainingMs: number,
+  late: Error,
 ): Promise<T> {
-  if (remainingMs <= 0) {
-    return Promise.reject(new Error("Space operation refused"));
-  }
+  if (remainingMs <= 0) return Promise.reject(late);
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise.finally(() => clearTimeout(timer)),
     new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error("Space operation refused")),
-        remainingMs,
-      );
+      timer = setTimeout(() => reject(late), remainingMs);
     }),
   ]);
 }
 
-/** Matches the creation result on a socket that can also carry view updates.
- * Retries `"busy"` refusals or busy creation replies (such as on-demand
- * placement in a distributed router) within a bounded deadline using a fresh
- * request ID per attempt. */
+/**
+ * Matches the creation result on a socket that can also carry view updates.
+ * Retries `busy` refusals or busy creation replies (such as on-demand
+ * placement in a distributed router) using a fresh request ID per attempt.
+ *
+ * The first reply has to arrive within `maxWaitMs`. The first busy one starts
+ * that time again for the retries, and `DirectoryBusy` is thrown at its end.
+ */
 export async function exchangeGenesis(
   socket: WebSocket,
   driver: RowDriver,
@@ -210,7 +210,8 @@ export async function exchangeGenesis(
   options?: { maxWaitMs?: number },
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
-  const deadline = performance.now() + maxWaitMs;
+  let deadline = Date.now() + maxWaitMs;
+  let late: Error = new Error("Space operation refused");
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -220,7 +221,8 @@ export async function exchangeGenesis(
     while (true) {
       const reply = await receiveWithTimeout(
         driver.receive(index++),
-        deadline - performance.now(),
+        deadline - Date.now(),
+        late,
       );
       if (!("requestId" in reply) || reply.requestId !== current.requestId) {
         continue;
@@ -241,10 +243,12 @@ export async function exchangeGenesis(
         throw new Error("Space operation refused");
       }
     }
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) {
-      throw new Error("Space operation refused");
+    if (!(late instanceof DirectoryBusy)) {
+      deadline = Date.now() + maxWaitMs;
+      late = new DirectoryBusy();
     }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw late;
     const delay = Math.min(
       remaining,
       Math.max(
@@ -258,9 +262,7 @@ export async function exchangeGenesis(
       ),
     );
     await waitForRetry(socket, delay);
-    if (performance.now() >= deadline) {
-      throw new Error("Space operation refused");
-    }
+    if (Date.now() >= deadline) throw late;
     const nextId = nextRequest ? nextRequest() : --fallbackId;
     current = { ...current, requestId: nextId };
   }
