@@ -80,7 +80,11 @@ struct Subscription<S> {
     streaming: bool,
     joining: bool,
     version: Option<u64>,
+    /// The event of an edit whose outcome the client did not learn.
     resume: Option<Vec<u8>>,
+    /// The event of `resume` after the first read has not found it. Another
+    /// session of the person can still commit it.
+    awaited: Option<Vec<u8>>,
     acks: BTreeMap<u64, Vec<u8>>,
     joined: bool,
     publish: Option<Selection>,
@@ -156,6 +160,7 @@ impl<S: Recipient> Relay<S> {
             field: None,
             version: None,
             resume: None,
+            awaited: None,
             acks: Default::default(),
             joined: false,
             streaming: false,
@@ -169,11 +174,13 @@ impl<S: Recipient> Relay<S> {
                 s.streaming = true;
                 s.version = None;
                 s.resume = None;
+                s.awaited = None;
             }
             Action::Resume { base, event } => {
                 s.streaming = true;
                 s.version = Some(base);
                 s.resume = event;
+                s.awaited = None;
             }
             Action::Join => {
                 s.joined = true;
@@ -231,7 +238,10 @@ impl<S: Recipient> Relay<S> {
             }
             match version {
                 Some(v) => _ = s.acks.insert(v, message.client_event_id.clone()),
-                None => s.version = None,
+                None => {
+                    s.version = None;
+                    s.awaited = None;
+                }
             }
         }
     }
@@ -323,13 +333,16 @@ impl<S: Recipient> Relay<S> {
                 return true;
             }
             s.read = true;
+            if let Some(event) = s.resume.take() {
+                s.awaited = Some(event);
+            }
             let result = read(
                 &session,
                 editor,
                 crate::exec_core::Cursor {
                     streaming: s.streaming,
                     base: s.version,
-                    pending: s.resume.take().as_deref(),
+                    pending: s.awaited.as_deref(),
                     publishing: s.publish.is_some(),
                 },
             );
@@ -355,6 +368,10 @@ impl<S: Recipient> Relay<S> {
                     && let Some(ack) = s.acks.remove(version)
                 {
                     *event = Some(ack);
+                }
+                // A client waits for one edit at a time.
+                if !matches!(update, Update::Edit { event: None, .. }) {
+                    s.awaited = None;
                 }
                 send(&*session, editor, update);
             }

@@ -332,11 +332,34 @@ async fn exercise_editors(source: &str) {
     assert!(
         matches!(next(&mut bob).await,Update::Edit{version:2,event:Some(id),..} if id==vec![66;32])
     );
+    // Another session of the same person commits the edit only now.
+    send(
+        &mut bob,
+        request(Action::Resume {
+            base: 2,
+            event: Some(vec![67; 32]),
+        }),
+    )
+    .await;
+    send(&mut bob, request(Action::Join)).await;
+    assert!(matches!(
+        next(&mut bob).await,
+        Update::Presence { admitted: true, .. }
+    ));
+    let (mut earlier, _) = connect(3).await;
+    send(&mut earlier, edit(67)).await;
+    assert!(
+        matches!(next(&mut bob).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![67; 32])
+    );
+    assert!(matches!(
+        outcome(&mut earlier).await,
+        Outcome::Committed { .. }
+    ));
     // An unavailable base gets a fresh snapshot. No edit is synthesized.
     send(
         &mut bob,
         request(Action::Resume {
-            base: 3,
+            base: 4,
             event: None,
         }),
     )
@@ -344,18 +367,18 @@ async fn exercise_editors(source: &str) {
     assert_eq!(
         next(&mut bob).await,
         Update::Snapshot {
-            version: 2,
-            value: "aABbc".encode_utf16().collect()
+            version: 3,
+            value: "aABCbc".encode_utf16().collect()
         }
     );
-    drop((alice, bob));
+    drop((alice, bob, earlier));
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(socket::LIMIT, task).await;
     ended
         .expect("waiting for the server to stop")
         .unwrap()
         .unwrap();
-    // Only the two edits advance the durable queue.
+    // Only the three edits advance the durable queue.
     installed::wait_for_park(installed::path(dir.path(), 1));
-    assert_eq!(durable_batch(), before + 2);
+    assert_eq!(durable_batch(), before + 3);
 }
