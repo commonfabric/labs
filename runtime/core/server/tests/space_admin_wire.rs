@@ -2289,15 +2289,17 @@ export const Home = pattern((s: PatternState<State>) => ({
     let source = r#"
 import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
     type Wish} from '@commonfabric/pattern-language';
-type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
-const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
+type State = {count: PerSpace<Default<number,0>>; people: PerSpace<Default<{name: string}[],[]>>;
+    profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; s.people.push({name: "Ada"}); });
 const greet = handler<void,State>((_, s) => {
     if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
 });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), greet: greet(s), count: s.count,
     offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
-    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b>
+        <ul>{s.people.filter((p) => p.name !== s.profile?.name).map((p) => <li>{p.name}</li>)}</ul></main>
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
@@ -2329,6 +2331,18 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    // The list of the person whose home does not fit says that it failed.
+    for (person, reasons) in [(1, 1), (2, 0)] {
+        let url = format!("ws://{}/ws", server.addr);
+        let browser = socket::authenticate_url(url, person).await;
+        let (space, page) = (id(10).to_vec(), instance.clone());
+        let (_, first) = socket::subscription(browser, space, page, false, view("[UI]")).await;
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let edits = decode_projection(&first.rows, false).unwrap();
+        let failed = Edit::Reason(Some(commonfabric_core_ir::plan::UnavailableReason::Error));
+        let found = edits.values().flatten().filter(|edit| **edit == failed);
+        assert_eq!(found.count(), reasons, "{person}");
+    }
     server.stop().await;
 }
 

@@ -81,6 +81,9 @@ impl EvalCounters {
     /// that a page can show the reason in the place of the list (VIEW-79).
     /// `result` is what the last query of these counters returned.
     ///
+    /// A wish whose offer is unavailable fails a list as another failed value
+    /// does. A wish that is not there yet, or that nothing answers, ends the page.
+    ///
     /// Every reader must be allowed to know what the failure depends on.
     /// Otherwise the page ends, as it does for a list that is withheld: a page
     /// with a gap in one case and no page in the other would tell the reader
@@ -93,9 +96,11 @@ impl EvalCounters {
     ) -> Result<crate::availability::Outcome<T>, Refusal> {
         if matches!(result, Err(Refusal::Refused))
             && !self.clearance_denied
-            && self.refused_wish.is_none()
+            && let refused_wish = self.refused_wish.is_some()
             && let Some(outcome) = self.unavailable.take_if(|outcome| {
-                outcome.reason != crate::availability::Reason::Refused
+                use crate::availability::Reason;
+                let failed = matches!(outcome.reason, Reason::Error { .. });
+                (failed || !refused_wish && outcome.reason != Reason::Refused)
                     && readers
                         .iter()
                         .all(|reader| labels.can_access_id(reader, &outcome.label) == Ok(true))
