@@ -14757,7 +14757,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let (lease, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(LocationGate::default());
-        for seed in [3, 8, 9] {
+        for seed in [3, 9, 10] {
             let key = SigningKey::from_seed(&[seed; 32]);
             gate.table.open(&crate::auth::did(&key.did().digest()), 1);
         }
@@ -14768,8 +14768,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
         let shared = &directory.shared;
         let watcher = RuleSpace::install_seeded(&directory, &first, 3, watcher, |_| {}).await?;
-        let other = RuleSpace::install_seeded(&directory, &first, 8, board, |_| {}).await?;
+        let other = RuleSpace::install_seeded(&directory, &first, 10, board, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &first, 9, board, |_| {}).await?;
+        // A wave takes turns in this order. While it waits for the first one, the
+        // gate has not admitted the space of the rule yet.
+        assert!(other.id < watcher.id);
         let file = |space: &RuleSpace| {
             let path = super::super::sharded_path(&dir.path().join("data"), space.id);
             path.join("space.sqlite")
