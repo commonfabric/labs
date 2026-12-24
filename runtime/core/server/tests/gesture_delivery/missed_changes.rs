@@ -200,41 +200,41 @@ async fn a_page_that_reconnects_shows_what_changed_in_an_instance_on_it() {
     app.shutdown().await;
 }
 
-/// Only the person who wrote the text last can read it.
-const NOTE: &str = r#"
+/// Each person can read only the reviews that they wrote.
+const REVIEWS: &str = r#"
 import {
-  type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, UI,
+  type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler,
+  listWithSkip, pattern, type PatternState, UI,
 } from "@commonfabric/pattern-language";
-type Private = readonly [{
+type Own = readonly [{
   type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
 }];
-interface State { note: Confidential<Default<string, "none">, Private> }
-const write = handler<void, State>((_, s) => { s.note = "hello"; });
-const clear = handler<void, State>((_, s) => { s.note = "none"; });
-export default pattern((s: PatternState<State>) => ({ [UI]: <main>
-  <p>{s.note}</p>
-  <button onClick={write(s)}>Write</button>
-  <button onClick={clear(s)}>Clear</button>
-</main> }));"#;
+interface Review { text: string }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
+const add = handler<{ text: Confidential<string, Own> }, State>(({ text }, s) => {
+  s.reviews.push({ text });
+});
+export default pattern((s: PatternState<State>) => {
+  const send = add(s);
+  return { [UI]: <main>
+    <button onClick={() => send({ text: "apple" })}>Apple</button>
+    <button onClick={() => send({ text: "berry" })}>Berry</button>
+    {listWithSkip(s.reviews).map((review) => <p>{review.text}</p>)}
+  </main> };
+});"#;
 
 #[tokio::test]
-async fn a_page_that_reconnects_follows_who_can_read_a_text() {
+async fn a_page_that_reconnects_receives_only_what_its_person_can_read() {
     // The first page and the last one belong to the same person.
-    let mut app = Harness::install(compile(NOTE), &[1, 2, 1]).await;
-    for (writer, button, text) in [
-        (2, "Write", "hello"),
-        (1, "Write", "hello"),
-        (2, "Clear", "none"),
-        (1, "Clear", "none"),
-        (2, "Write", "hello"),
-    ] {
-        app.disconnect(0).await;
-        press(&mut app, writer, button).await;
-        let answer = app.reconnect(0).await;
-        let shown = texts(app.view(0), "p");
-        assert_eq!(shown, texts(app.view(2), "p"), "{writer} {button}");
-        assert_eq!(shown == [text], writer == 2, "{writer} {button}: {shown:?}");
-        assert_eq!(carries(&answer, text), writer == 2, "{writer} {button}");
-    }
+    let mut app = Harness::install(compile(REVIEWS), &[1, 2, 1]).await;
+    press(&mut app, 0, "Apple").await;
+    app.disconnect(0).await;
+    press(&mut app, 1, "Berry").await;
+    press(&mut app, 2, "Apple").await;
+    press(&mut app, 1, "Berry").await;
+    let answer = app.reconnect(0).await;
+    assert!(!carries(&answer, "berry"), "{answer:?}");
+    assert_eq!(texts(app.view(0), "p"), ["apple", "apple"]);
+    assert_eq!(texts(app.view(1), "p"), ["berry", "berry"]);
     app.shutdown().await;
 }

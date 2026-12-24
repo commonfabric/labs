@@ -512,19 +512,19 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.server.stop().await;
 }
 
-/// What the server sends to a new session that continues a page.
+/// What the server sends to a new session that continues a page from `positions`.
 async fn resumed(
     server: &Server,
     viewer: u8,
     app: Space,
     lock: &PlanLock,
-    page: &FirstMessage,
+    positions: Positions,
 ) -> ServerMessage {
     let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
     let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
         panic!("Expected a subscribe")
     };
-    request.positions = Some(page.positions);
+    request.positions = Some(positions);
     let request = ClientMessage::Subscribe(request).encode().unwrap();
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
     open_view(&mut tab, request).await
@@ -539,6 +539,67 @@ fn delivered(reply: ServerMessage) -> Vec<u8> {
     }
 }
 
+/// SERVER-18: a page that a person creates stores no value for a field of its own
+/// before the first change to that field.
+#[tokio::test]
+async fn a_page_that_reconnects_shows_each_kind_of_field_of_its_own() {
+    const SOURCE: &str = r#"
+import {pattern,handler,type PatternState,type Default,type SCOPE,UI} from "@commonfabric/pattern-language";
+type State = {
+    text:SCOPE<Default<string,"empty">>; count:SCOPE<Default<number,0>>;
+    open:SCOPE<Default<boolean,true>>; note?:SCOPE<string>;
+};
+const set = handler<void,State>((_,s)=>{s.text="full"; s.count=5; s.open=false; s.note="written";});
+const clear = handler<void,State>((_,s)=>{s.text="empty"; s.count=0; s.open=true; s.note=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s), [UI]: <div>
+    <p>{`text ${s.text}`}</p>
+    <p>{`count ${s.count}`}</p>
+    <p>{`shop ${s.open ? "open" : "closed"}`}</p>
+    <p>{`note ${s.note ?? "missing"}`}</p>
+</div>}));
+"#;
+    let cleared = ["text empty", "count 0", "shop open", "note missing"];
+    let set = ["text full", "count 5", "shop closed", "note written"];
+    let mut wrong = Vec::new();
+    for scope in ["PerSpace", "PerUser"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
+        let app = instance(&mut owner, target, &page, 2, &[]).await;
+        let mut positions = shows(open(&server, 1, app, &page).await, cleared[0]).positions;
+        let mut nonce = 3;
+        for (missed, expected) in [
+            (&["set"][..], &set[..]),
+            (&["clear"][..], &cleared[..]),
+            (&["set"][..], &set[..]),
+            // The page shows these values already.
+            (&["clear", "set"][..], &[] as &[&str]),
+        ] {
+            for name in missed {
+                invoke_unit(&mut owner, app, name, nonce).await;
+                nonce += 1;
+            }
+            let reply = resumed(&server, 1, app, &page, positions).await;
+            positions = match &reply {
+                ServerMessage::First(first) => first.positions,
+                ServerMessage::Frame(frame) => frame.deltas[0].positions,
+                other => panic!("{other:?}"),
+            };
+            let rows = delivered(reply);
+            let absent: Vec<_> = expected
+                .iter()
+                .filter(|shown| !contains_value(&rows, text(shown)))
+                .collect();
+            if !absent.is_empty() || expected.is_empty() && !rows.is_empty() {
+                wrong.push(format!("{scope} {missed:?}: no {absent:?} in {rows:?}"));
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// SERVER-18: the history of the page's own rows does not hold the old value of
 /// a field that belongs to another instance.
 #[tokio::test]
@@ -549,7 +610,7 @@ async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
         let page = shows(link.read(1).await, "bound");
         let mut writer = link.writer().await;
         link.write(&mut writer, 8, "entry#rename").await;
-        let reply = resumed(&link.server, 1, link.consumer, &link.page, &page).await;
+        let reply = resumed(&link.server, 1, link.consumer, &link.page, page.positions).await;
         let debug = format!("{label:?}: {reply:?}");
         assert!(
             contains_value(&delivered(reply), text("updated")),
@@ -568,7 +629,7 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
     let page = shows(open(&server, 1, app, &card).await, "bound");
     bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
-    let reply = resumed(&server, 1, app, &card, &page).await;
+    let reply = resumed(&server, 1, app, &card, page.positions).await;
     let debug = format!("{reply:?}");
     assert!(
         contains_value(&delivered(reply), text("updated")),
@@ -595,13 +656,13 @@ async fn a_page_that_reconnects_follows_who_is_in_the_team() {
     bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
     bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
     assert!(matches!(
-        resumed(&server, 2, app, &card, &page).await,
+        resumed(&server, 2, app, &card, page.positions).await,
         ServerMessage::Refusal(_)
     ));
 
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
-    let rows = delivered(resumed(&server, 2, app, &card, &page).await);
+    let rows = delivered(resumed(&server, 2, app, &card, page.positions).await);
     assert_value(&rows, text("new title"));
     assert!(!contains_value(&rows, text("secret")));
     server.stop().await;
