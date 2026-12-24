@@ -793,9 +793,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   the record of the instance's creation, or the causing event's own record,
   beside which the firing is written (VIEW-65), so no party chooses it
   afterwards. The check of VIEW-67 is made for that principal when the firing
-  runs. A person whose
-  access ended between the write and the firing causes a refusal, which is
-  recorded. Where the instance's creator may no longer write to the space or
+  runs. A person whose access ended between the write and the firing causes a
+  refusal, which is recorded. Where the instance's creator may no longer write to the space or
   read the instance, an event that would run as the creator is refused at the
   next evaluation that a person who may write causes and in which the trigger
   has the event for that person. The call then reads as the error
