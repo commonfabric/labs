@@ -516,9 +516,9 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             // Each expression that uses a failed value fails by itself. A
-            // value that is refused or not there yet stops the query, and so
-            // does a wish that nothing answers.
-            let failed = self.evaluator.isolated && value.failed() && !value.withheld();
+            // value that is not there yet stops the query, and so does a wish
+            // that is refused or that nothing answers.
+            let failed = self.goes_on_without(parameter, &value);
             if matches!(*value.value, Value::Reason(_))
                 && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
@@ -2384,13 +2384,21 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.evaluator.isolated && value.failed() && !value.withheld();
+        let failed = self.goes_on_without(declaration, value);
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
             return Err(Refusal::Refused);
         }
         Ok(value.clone())
+    }
+
+    /// Whether a view goes on without this argument. A parent passes a value that
+    /// failed or that the reader may not read, and the rest of the child stays.
+    fn goes_on_without(&self, parameter: &Parameter, value: &Datum) -> bool {
+        let wished = matches!(parameter.source, ParameterSource::Input { input }
+            if self.evaluator.plan().inputs.get(&input).is_none_or(|input| input.wish.is_some()));
+        self.evaluator.isolated && value.failed() && !(value.withheld() && wished)
     }
 
     fn parameter_integrity(&self, declaration: &Parameter) -> Result<Option<PolicyId>, Refusal> {

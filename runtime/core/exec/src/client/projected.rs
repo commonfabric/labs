@@ -623,7 +623,7 @@ impl Windows {
                             // query column. Only the immediate owner's verified
                             // endpoints can provide a destination for that handle.
                             (Binding::Column { field }, owner) => {
-                                let Some(value) = shown(field) else {
+                                let Some(value) = fields.get(&field.0) else {
                                     continue 'mount;
                                 };
                                 member(value).and_then(|id| {

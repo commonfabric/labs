@@ -1934,13 +1934,18 @@ type Mine = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: 
 type State = {items: Default<{name: string; price: Confidential<string, Mine>}[], []>};
 const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "9"}); });
 const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "1200"; });
+const Card = pattern((s: PatternState<{name: string; price: string}>) => ({
+    [UI]: <p>Card of {s.name}: {s.price} {s.price === "9" ? "low" : "high"}</p>
+}));
 export const Prices = pattern((s: PatternState<State>) => ({
     add: add(s), raise: raise(s),
     [UI]: <ul>{s.items.map((item) => <li title={item.price}>
         {item.name}: {item.price} {item.price === "9" ? "cheap" : "dear"}
         {isRefused(item.price) && <b>Ask Alice</b>}
+        <Card name={`Dear ${item.name}`} price={item.price}/>
     </li>)}</ul>
 }));
+export default Prices;
 "#
     .replace("OWNER", &did(&id(1)));
     let (frame, lock, target) =
@@ -1961,20 +1966,29 @@ export const Prices = pattern((s: PatternState<State>) => ({
         rows.windows(text.len()).any(|at| at == text.as_bytes())
             || rows.windows(wide.len()).any(|at| at == wide)
     };
-    // The list is a view of its own beside the page and the export.
-    let views: Vec<u32> = lock.views.active.values().copied().collect();
+    // The list is a view of its own beside the page.
+    let views = lock.views.active.iter();
+    let views: Vec<u32> = views
+        .filter_map(|(path, view)| path.contains("Prices").then_some(*view))
+        .collect();
     let mut pages = vec![];
     for (nonce, (verb, price)) in [("add", "9"), ("raise", "1200")].into_iter().enumerate() {
         invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
         let mut shown = [vec![], vec![]];
         for &view in &views {
             for (socket, shown) in [&mut owner, &mut reader].into_iter().zip(&mut shown) {
-                shown.push(rows(socket, app, view, None).await);
+                let response = read(socket, app, view, vec![], None).await;
+                let ServerMessage::First(first) = response else {
+                    panic!("{verb}: {response:?}")
+                };
+                // The cards are in the table that the rows refer to.
+                shown.push([first.rows, first.dictionaries.identifiers].concat());
             }
         }
         let [own, others] = shown;
         assert!(own.iter().any(|rows| holds(rows, price)), "{verb}");
         assert!(others.iter().any(|rows| holds(rows, "Pear")), "{verb}");
+        assert!(others.iter().any(|rows| holds(rows, "Dear Pear")), "{verb}");
         assert!(!others.iter().any(|rows| holds(rows, "1200")), "{verb}");
         pages.push(others);
     }

@@ -882,7 +882,11 @@ fn application(
     // no projection. The choice of the instance adds its confidentiality to
     // each member, as it does for a member the child reads in a function.
     for (&id, member) in &child.interface.member_inputs {
-        let Some(instance) = values.get(&member.instance) else {
+        // The child goes on without an instance that its viewer may not know.
+        let Some(instance) = values
+            .get(&member.instance)
+            .filter(|v| v.reason().is_none())
+        else {
             continue;
         };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (

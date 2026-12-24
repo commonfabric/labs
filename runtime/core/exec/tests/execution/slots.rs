@@ -1685,6 +1685,12 @@ fn check_nested_expiry(selection: Selection, first: First) {
     let [nested, sibling] = mounted[..] else {
         panic!("{mounted:?}")
     };
+    if matches!(selection, Selection::Forwarded) {
+        // The child stays without the value that it was given (VIEW-83).
+        let after = core.submit(click(nested), 3000.).unwrap();
+        assert!(after.children.is_empty(), "{:?}", after.children);
+        return;
+    }
     assert_eq!(
         core.submit(click(nested), 3000.).err(),
         Some(Refusal::Refused)
