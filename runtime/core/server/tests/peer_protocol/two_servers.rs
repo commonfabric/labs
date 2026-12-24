@@ -3,8 +3,9 @@
 
 use super::*;
 use commonfabric_core_abi::{
+    Core,
     describe::{Describe, Described},
-    resolve::released_mounts,
+    resolve::mount_delivery,
 };
 use commonfabric_core_ir::{
     identity::Id,
@@ -34,6 +35,16 @@ use commonfabric_core_server::{
 use commonfabric_core_store::events::PrincipalId;
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use std::{io, sync::Mutex};
+
+/// Paints a page's first delivery with the browser's core.
+fn paint(first: &ServerMessage) -> Vec<u8> {
+    let mut core = Core::default();
+    let reply = core.deliver(&first.encode().unwrap());
+    assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
+    let page = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    assert!(page.starts_with(b"CRAB\x01\0"), "{}", page.escape_ascii());
+    page
+}
 
 /// The texts a view shows before the expected one if it has no glitch.
 const NOTHING: [&str; 0] = [];
@@ -446,8 +457,8 @@ impl Pair {
         self.open(session, *view).await;
     }
 
-    /// Opens the home's page as a browser does, and expects the view of each of
-    /// `instances` in its first screen.
+    /// Opens the home's page as a browser does, and expects the views of
+    /// `instances`, and no other, in its first screen.
     async fn draws(&self, instances: &[&Address]) {
         let browser = ClientKind::Engine(CoreSupport {
             formats: vec![1],
@@ -464,14 +475,17 @@ impl Pair {
         loop {
             let message = session.receive().await;
             match ServerMessage::decode_positioned(&message).unwrap().0 {
-                ServerMessage::First(first) => {
+                ServerMessage::First(mut first) => {
+                    first.seq = 1;
+                    paint(&ServerMessage::First(first.clone()));
                     let tables = first.dictionaries.identifiers;
-                    let drawn = released_mounts(&tables, false).unwrap();
+                    let drawn = mount_delivery(&tables, false).unwrap();
+                    assert_eq!(drawn.windows.len(), instances.len());
                     for instance in instances {
                         let Some(Entity::Row(row)) = instance.entity() else {
                             panic!("{instance}")
                         };
-                        assert!(drawn.contains(row), "No view of {instance}");
+                        assert!(drawn.ids.contains(row), "No view of {instance}");
                     }
                     return;
                 }
