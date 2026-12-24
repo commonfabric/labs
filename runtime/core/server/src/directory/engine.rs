@@ -16,12 +16,9 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
-use commonfabric_core_ir::{
-    identity::Id,
-    plan::{
-        EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal,
-        TypeDef, UnavailableReason, VerbId,
-    },
+use commonfabric_core_ir::plan::{
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
+    UnavailableReason, VerbId,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -300,25 +297,6 @@ impl Engine {
 
     pub(super) fn writer(&mut self) -> &mut ExecSpaceCore {
         self.core.get_mut()
-    }
-
-    /// Adds an instance that the last commit made, so that the pages which
-    /// receive that commit can read it. A refused event made none.
-    pub(super) fn instance_created(
-        &mut self,
-        store: Store,
-        id: Id,
-        settings: &CreationPolicy,
-        plans: &SpacePlans,
-    ) -> HostResult<Store> {
-        let Some(instance) = store.read(|s| s.instance(id))? else {
-            return Ok(store);
-        };
-        let space = SpaceInstance::open(store, settings.sender_role)?;
-        let landing = self.landing;
-        self.writer()
-            .instance_created(&space, instance, landing, plans)?;
-        Ok(space.into_store()?)
     }
 
     /// The directory owns the writer between engine turns.

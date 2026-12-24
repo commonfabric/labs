@@ -1613,7 +1613,6 @@ impl Live {
             && effects.external.is_empty()
             && effects.patterns.is_empty()
             && effects.child.is_none();
-        let created = effects.created().map(|(id, _)| Id::from_bytes(id));
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();
@@ -1668,7 +1667,6 @@ impl Live {
             &mut self.application,
             store,
             &report,
-            created.map(|id| (id, settings)),
             combine,
             origin,
         )?;

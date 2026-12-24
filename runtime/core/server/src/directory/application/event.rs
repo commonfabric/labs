@@ -389,20 +389,17 @@ impl Live {
             application,
             store,
             report,
-            None,
             Default::default(),
             DeliveryOrigin::Other,
         )
         .map(|(store, _)| store)
     }
 
-    /// `created` names the instance that the batch makes if it is applied.
     fn install_batch_for(
         engine: &mut Option<super::super::engine::Engine>,
         application: &mut super::Worker,
-        mut store: Store,
+        store: Store,
         report: &BatchReport,
-        created: Option<(Id, &CreationPolicy)>,
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
@@ -420,7 +417,7 @@ impl Live {
             report.durable.batch,
             report.changed.iter().map(|(_, id)| *id).collect(),
         ));
-        let Some(mut queue) = engine.take() else {
+        let Some(queue) = engine.take() else {
             application
                 .space
                 .get_mut()
@@ -429,9 +426,6 @@ impl Live {
                 .directory_committed(&store, report)?;
             return Ok((store, BTreeMap::new()));
         };
-        if let Some((id, settings)) = created {
-            store = queue.instance_created(store, id, settings, &application.plans)?;
-        }
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
@@ -1316,11 +1310,9 @@ impl Live {
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
                 };
                 let mut resume_rows = None;
-                let created = prepared
+                let creates_child = prepared
                     .as_ref()
-                    .ok()
-                    .and_then(|(_, _, effects)| effects.created())
-                    .map(|(id, _)| Id::from_bytes(id));
+                    .is_ok_and(|(_, _, effects)| effects.child.is_some());
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
                         // A space on this server can be read again once its
@@ -1576,7 +1568,6 @@ impl Live {
                             &mut self.application,
                             store,
                             &report,
-                            created.map(|id| (id, settings)),
                             combine,
                             origin,
                         )?;
@@ -1591,7 +1582,7 @@ impl Live {
                 if let Some(resume) = resume_rows {
                     self.core = resume(store)?;
                 } else {
-                    if created.is_some() {
+                    if creates_child {
                         self.application.plans.forget_roots();
                     }
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
@@ -4493,7 +4484,6 @@ impl Live {
                     &mut self.application,
                     store,
                     &report,
-                    None,
                     self.subscribers.keys().copied().collect(),
                     DeliveryOrigin::Other,
                 )?;

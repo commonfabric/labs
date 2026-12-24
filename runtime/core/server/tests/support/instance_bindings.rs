@@ -6527,30 +6527,27 @@ async fn a_page_that_draws_an_instance_does_not_open_without_it() {
 }
 
 #[tokio::test]
-async fn a_root_shows_the_instances_that_its_own_handler_makes() {
+async fn a_root_stays_open_when_it_reads_an_instance_that_it_made() {
     each_case("text editor", |rooted, editing| async move {
         let dir = tempfile::tempdir().unwrap();
         let source = front_page(editing)
             .replace("show:show(s),", "show:show(s), make:make(s),")
             .replace(
                 "export const Page",
-                r#"export const Note = pattern((s:PatternState<{title:string;items:{name:string}[]}>)=>({
-    title:s.title+s.items.map(i=>" "+i.name).join(""), [UI]:<b>{s.title}</b>
-}));
+                r#"export const Note = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]:<b>{s.title}</b>}));
 const make = handler<{title:string},State>(({title},s)=>{
-    const note:InstanceRef<Titled> = Note({title, items:[{name:"with"},{name:"rows"}]});
+    const note:InstanceRef<Titled> = Note({title});
     s.shown = note;
 });
 export const Page"#,
             );
         let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
-        let (mut reader, _) = front.read(2).await;
-        for (n, title) in (20..).zip(["made", "made again"]) {
-            let args = serde_json::json!({ "title": title });
-            front.call(front.app, "make", args, n).await;
-            let title = format!("{title} with rows");
-            follows(&mut reader, &title).await;
-            shows(front.open(2).await, &title);
+        front
+            .call(front.app, "make", serde_json::json!({ "title": "made" }), 20)
+            .await;
+        for viewer in [1, 2] {
+            let page = front.open(viewer).await;
+            assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
         }
     })
     .await;
@@ -6740,11 +6737,18 @@ async fn a_root_stays_open_when_the_instances_that_it_reads_lead_to_each_other()
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
 type Titled = {title:string};
 type State = {title:string;others:Default<{shown:InstanceRef<Titled>}[],[]>};
-const show = handler<RequiresOwner<{shown:InstanceRef<Titled>}>,State>(({shown},s)=>{s.others.push({shown});});
+type Note = InstanceRef<Titled>;
+const link = handler<RequiresOwner<{a:Note;b:Note;c:Note;d:Note;e:Note}>,State>(({a,b,c,d,e},s)=>{
+    s.others.push({shown:a});
+    s.others.push({shown:b});
+    s.others.push({shown:c});
+    s.others.push({shown:d});
+    s.others.push({shown:e});
+});
 export const Page = pattern((s:PatternState<State>)=>({
     title:s.others.length === 0 ? s.title
         : s.others.map(o=>isUnavailable(o.shown.title)?"gone":"other").join(" "),
-    show:show(s)
+    link:link(s)
 }));
 "#;
         let dir = tempfile::tempdir().unwrap();
@@ -6754,12 +6758,16 @@ export const Page = pattern((s:PatternState<State>)=>({
             notes.push(front.another("other", 40 + n).await);
         }
         front.show_note(20).await;
-        let mut n = 100;
-        for &from in &notes {
-            for &to in &notes {
-                front.show(from, to, n).await;
-                n += 1;
-            }
+        // Every note names all of them. A note that already leads back to itself
+        // cannot be called, so each one is called once.
+        let names = ["a", "b", "c", "d", "e"].into_iter().zip(&notes);
+        let args = names.map(|(name, &note)| {
+            let address = front.at(note, &[]).to_string();
+            (name.to_string(), address.into())
+        });
+        let args = serde_json::Value::Object(args.collect());
+        for (n, &note) in (100..).zip(&notes) {
+            front.call(note, "link", args.clone(), n).await;
         }
         let start = std::time::Instant::now();
         assert_value(&shows(front.open(2).await, "mine").rows, text("mine"));

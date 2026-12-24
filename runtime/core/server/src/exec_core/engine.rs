@@ -537,23 +537,6 @@ impl ExecSpaceCore {
         state.instances.insert(id, loaded);
     }
 
-    /// Adds an instance that a commit made before the image has that commit.
-    pub(crate) fn instance_created(
-        &mut self,
-        space: &commonfabric_core_exec::space_instance::SpaceInstance,
-        instance: instances::Instance,
-        root: Option<instances::Instance>,
-        plans: &SpacePlans,
-    ) -> HostResult<()> {
-        // The page that made it can have the pattern only as a part of itself.
-        if self.assets.root(instance.plan).is_none() {
-            let assets = PlanAssets::directory(space, root, plans)?;
-            self.bindings.replace_assets(assets.clone());
-            self.assets = assets;
-        }
-        self.bind_directory_instance(space, instance.id)
-    }
-
     /// Stage a directory root with its owning image before exposing it to
     /// wish readers. A dynamic instance has no configured installation.
     pub(crate) fn directory_home(

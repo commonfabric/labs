@@ -4242,21 +4242,6 @@ impl ExecSpaceCore {
         Ok(())
     }
 
-    /// Adds the input edges of an instance that a commit made.
-    pub(crate) fn bind_directory_instance(
-        &mut self,
-        space: &commonfabric_core_exec::space_instance::SpaceInstance,
-        id: Id,
-    ) -> HostResult<()> {
-        let mut views = space.rule_instances();
-        let view = views.find(|v| v.instance_id == id);
-        let view = view.ok_or("Missing created instance")?;
-        let live = self.bindings.directory_instances.get_or_insert_default();
-        live.insert(id);
-        self.bindings.instances_changed = true;
-        self.bindings.directory_instance(space, view)
-    }
-
     pub(crate) fn refresh_binding_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
         self.bindings.prepare_labels(store)
     }
