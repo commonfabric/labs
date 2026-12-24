@@ -2076,7 +2076,7 @@ fn withholds(rows: &[u8], delta: bool) -> bool {
 
 /// A page opens for a reader who may not read `value`, and says that it is
 /// withheld (VIEW-83).
-fn assert_withheld(reply: ServerMessage, value: &str) {
+pub(super) fn assert_withheld(reply: ServerMessage, value: &str) {
     let ServerMessage::First(first) = reply else {
         panic!("{value} refuses the page: {reply:?}")
     };

@@ -1609,8 +1609,9 @@ async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
     let text = export(&shape, "text").id;
     let shown = read_rows(&mut spaces.tab, letter, text).await;
     assert_value(&shown, Value::text(&"Hello".into()));
+    // The owner of the space opens the letter, and does not receive its text.
     let owner = answered(&mut spaces.owner, letter, text).await;
-    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
+    super::instance_bindings::assert_withheld(owner, "Hello");
     spaces.stop().await;
 }
 
