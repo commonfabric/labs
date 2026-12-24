@@ -11,6 +11,7 @@ use commonfabric_core_ir::{
     plan::{HandlerId, LineageId, RelationId},
 };
 use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_protocol::administration::LockEdit;
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema};
 
 const LIST: &str = r#"
@@ -5409,20 +5410,38 @@ async fn upgrade(
     n: u8,
     revision: u64,
 ) -> SaveResult {
+    let condition = Condition::ExpectedRevision(revision);
+    save_next(owner, target, source, lock, options(n, condition)).await
+}
+
+/// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
+async fn save_next(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    options: Options,
+) -> SaveResult {
     let bundle = SourceBundle {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: Some(lock.to_json().unwrap().into_bytes()),
     };
     let save = SourceMessage::SavePattern {
-        request_id: n.into(),
+        request_id: 5,
         space: target.0.to_vec(),
         expected_plan_hash: None,
         lock_mode: LockMode::Update,
         bundle,
     };
-    let condition = Condition::ExpectedRevision(revision);
-    save_message(owner, save, options(n, condition)).await.0
+    save_message(owner, save, options).await.0
+}
+
+/// The name of the only contract that a page declares, which changes with the contract.
+fn contract_name(lock: &PlanLock) -> String {
+    let mut names = lock.exports.active.keys();
+    let name = names.find(|name| name.starts_with("interface:"));
+    name.unwrap().clone()
 }
 
 async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, card: Space) {
@@ -8364,6 +8383,16 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
     let mut other = server.connect(2).await;
     let bound = [("card", Value::Ref(wrapper.1))];
     instance(&mut other, near, &lock, 7, &bound).await;
+    // Another pattern with the changed contract tells how the lock names it.
+    let mut changes = vec![];
+    for (n, contract, fits) in [
+        (8, "{title:string;later:string}", false),
+        (9, "{title:string;renamed:string}", true),
+    ] {
+        let changed = page(contract, "two");
+        let named = pattern(&mut owner, near, &changed, n).await;
+        changes.push((contract, changed, contract_name(&named), fits));
+    }
     drop((owner, other));
     server.stop().await;
 
@@ -8382,13 +8411,25 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
         matches!(&reply, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
         "{reply:?}"
     );
-    for (n, contract, fits) in [
-        (8, "{title:string;later:string}", false),
-        (9, "{title:string;renamed:string}", true),
-    ] {
-        let saved = upgrade(&mut owner, near, &page(contract, "two"), &lock, n, 1).await;
-        let accepted = matches!(saved, SaveResult::Accepted { .. });
-        assert_eq!(accepted, fits, "{contract}: {saved:?}");
+    for (n, (contract, changed, name, fits)) in (11..).zip(changes) {
+        // The stored binding knows the contract by its number, which a rename keeps.
+        let rename = LockEdit {
+            section: "exports".into(),
+            name: contract_name(&lock),
+            rename_to: Some(name),
+        };
+        let options = Options {
+            edits: vec![rename],
+            ..options(n, Condition::ExpectedRevision(1))
+        };
+        match save_next(&mut owner, near, &changed, &lock, options).await {
+            SaveResult::Accepted { .. } if fits => {}
+            SaveResult::Rejected { diagnostics } if !fits => {
+                let message = &diagnostics[0].message;
+                assert!(message.starts_with("ConsumerContractBroken"), "{message}");
+            }
+            saved => panic!("{contract}: {saved:?}"),
+        }
     }
     REFUSED.lock().unwrap().remove(&refused);
     drop(owner);
