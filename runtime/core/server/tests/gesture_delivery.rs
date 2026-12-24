@@ -1710,19 +1710,19 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
-/// The browser keeps the optional field of an instance that the page shows, one
-/// for each tab.
+/// The browser keeps an optional tab field of an instance that the page shows,
+/// one for each tab. The instance also has an optional field that all share.
 #[tokio::test]
 async fn a_page_shows_an_instance_with_an_optional_draft() {
     const NOTE: &str = r#"
-interface Drafts { draft: PerSession<string | undefined>; saved: Default<string, ""> }
+interface Drafts { draft: PerSession<string | undefined>; saved?: string }
 const type = handler<{ detail: { value: string } }, Pick<Drafts, "draft">>(
   ({ detail }, s) => { s.draft = detail.value; });
 const save = handler<void, Drafts>((_, s) => { s.saved = s.draft ?? "No draft"; s.draft = undefined; });
 export const Note = pattern((s: PatternState<Drafts>) => ({
   title: "Note", toggle: save(s), [UI]: <main>
     <cf-input value={s.draft ?? ""} oncf-input={type(s)} /><em>{s.draft ?? "Nothing typed"}</em>
-    <button onClick={save(s)}>Save</button><p>{s.saved}</p>
+    <button onClick={save(s)}>Save</button><p>{s.saved ?? "Nothing saved"}</p>
   </main>
 }));
 export const Poll"#;
@@ -1732,10 +1732,12 @@ export const Poll"#;
     // The page's own list has paragraphs as well.
     let after = after.replace("<p>{card.name}</p>", "<i>{card.name}</i>");
     let source = format!("{before}{NOTE}{after}");
-    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
-    app.fire(0, edit("Milk")).await;
+    // The third viewer is another tab of the first person.
+    let mut app = Harness::members(compile(&source), &[1, 2, 1], None).await;
+    assert_eq!(app.view(1).one("p").text, "Nothing saved");
+    let typed = app.fire(0, edit("Milk")).await;
+    assert!(typed.submission.event.is_none());
     assert_eq!(app.view(0).one("em").text, "Milk");
-    assert_eq!(app.view(1).one("em").text, "Nothing typed");
     for stored in ["Milk", "No draft"] {
         let saved = app.fire(0, click("Save")).await;
         assert!(
@@ -1743,7 +1745,11 @@ export const Poll"#;
             "{stored}: {:?}",
             saved.outcome
         );
-        assert_eq!(app.view(1).one("p").text, stored);
+        assert_eq!(app.view(0).one("em").text, "Nothing typed");
+        for other in [1, 2] {
+            assert_eq!(app.view(other).one("p").text, stored);
+            assert_eq!(app.view(other).one("em").text, "Nothing typed");
+        }
     }
     app.shutdown().await;
 }
