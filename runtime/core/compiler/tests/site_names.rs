@@ -4,6 +4,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
+use commonfabric_core_ir::plan::{Operator, decode_hashed_executable};
 use lock::Edits;
 use std::collections::BTreeMap;
 
@@ -876,6 +877,65 @@ fn a_stored_source_keeps_the_numbers_of_calls_that_share_a_name() {
         "PLAN-11",
     );
     assert!(message.contains("searchText/2"), "{message}");
+}
+
+/// A search over a filtered list reads an index that has the identifier of the
+/// search.
+#[test]
+fn searches_over_filtered_lists_keep_their_indexes() {
+    let search = |test: &str| {
+        format!(
+            "searchText(s.items.filter((row) => {test}), s.text, {{fields: (row) => [row.title]}}).map((hit) => hit.row.title)"
+        )
+    };
+    let [blank, same] = ["row.note === \"\"", "row.note === s.text"].map(search);
+    let names = [("blank", &blank), ("same", &same)];
+    let [one, two] = names.map(|(name, search)| format!("const {name} = {search};"));
+    // The number of values that each search compares, with its index.
+    let indexes = |plan: &CompiledPlan| {
+        let (plan, _) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        let sources = nodes.filter_map(|node| match &node.operator {
+            Operator::IndexedSearch { sources, .. } => Some(&sources[0]),
+            _ => None,
+        });
+        let indexes = sources.map(|source| (source.parts.len(), source.index.0));
+        indexes.collect::<BTreeMap<_, _>>()
+    };
+
+    let base = first(&calls("", &[&one, &two]));
+    let lock = &base.updated_lock;
+    let sites = ["blank", "same"].map(|name| {
+        let site = format!("entry#default/const:{name}/searchText:items");
+        (lock.derived_sites.active[&site], site)
+    });
+    let [(blank_id, blank_site), (same_id, same_site)] = &sites;
+    let expected = BTreeMap::from([(0, *blank_id), (1, *same_id)]);
+    assert_eq!(indexes(&base), expected);
+
+    let turned = calls("", &[FIRST, &two, &one]);
+    let turned = compiled(compile(&turned, Some(lock), LockMode::Update));
+    assert_eq!(indexes(&turned), expected);
+
+    // A stored source can have both without constants. It keeps the numbers,
+    // and with them the indexes.
+    let old = numbered(
+        lock,
+        &[
+            (blank_site, "entry#default/searchText/0"),
+            (same_site, "entry#default/searchText/1"),
+        ],
+    );
+    let mut alike = calls("", &[&one, &two]);
+    for ((name, search), statement) in names.into_iter().zip([&one, &two]) {
+        alike = alike
+            .replace(statement, "")
+            .replace(&format!("{{{name}.map("), &format!("{{{search}.map("));
+    }
+    refused(compile(&alike, None, LockMode::Init), "PLAN-12");
+    let stored = compiled(compile(&alike, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(indexes(&stored), expected);
 }
 
 #[test]
