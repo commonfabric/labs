@@ -1972,7 +1972,7 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
     // A client asks again for a view that shows nothing without the Home.
     let mut list = host.connect();
-    host.request(&mut list, host.output("signed")).await?;
+    host.request(&list, host.output("signed")).await?;
     deferred(&list.next().await);
 
     host.repair(home.home)?;

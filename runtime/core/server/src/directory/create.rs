@@ -1930,7 +1930,9 @@ impl SpaceSlot {
                 .ok_or("Directory stopped")?
                 .resume_cut(cut, None)?;
         }
-        let mut live = live.drain_issues(None, &directory.policy)?.0;
+        let mut live = live;
+        live.application.plans = SpacePlans::new(directory.plans.clone());
+        live = live.drain_issues(None, &directory.policy)?.0;
         directory.prepare_live(id, &mut live, self.home(id))?;
         directory.following.watch(&mut live)?;
         // The deliveries wait for the turn that opened the space.
@@ -2490,7 +2492,6 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
-        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -2634,6 +2635,7 @@ impl Shared {
             }
         };
         let mut live = live;
+        live.application.plans = SpacePlans::new(self.plans.clone());
         let mut publish = || {
             directory.sync_all()?;
             self.catalog.mark_open(id, actor.0)?;

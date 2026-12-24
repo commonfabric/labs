@@ -208,10 +208,10 @@ fn decode_extended<T>(
                 {
                     return Err(CodecError("Invalid subscription refusals").into());
                 }
-                for pair in value.chunks_exact(8) {
+                for &[sub, count] in value.as_chunks::<4>().0.as_chunks::<2>().0 {
                     ended.push((
-                        u32::from_le_bytes(pair[..4].try_into().unwrap()),
-                        positive(u32::from_le_bytes(pair[4..].try_into().unwrap()))?,
+                        u32::from_le_bytes(sub),
+                        positive(u32::from_le_bytes(count))?,
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
@@ -239,8 +239,10 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid projection size").into());
                 }
                 let fields = value[4..]
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
                     .collect::<Vec<_>>();
                 distinct(fields.iter())?;
                 options.projection = Some(fields);
@@ -408,7 +410,7 @@ impl EventMessage {
                     *mint(
                         &SpaceIdentity::new(&instance),
                         &Cause::Derived {
-                            site: cause.site,
+                            site: cause.creation.site,
                             from: Derivation::Group(IdentityKey::Bytes(bytes)),
                         },
                     )
@@ -550,6 +552,9 @@ pub enum Refusal {
         limit: call::Limit,
         value: u64,
     },
+    /// The instance exists, and the server cannot run its plan.
+    #[cfg(not(target_arch = "wasm32"))]
+    Unavailable,
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -945,6 +950,8 @@ impl ServerMessage {
                         w.u8(limit as u8)?;
                         w.u64(value)?;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Refusal::Unavailable => w.u8(5)?,
                 }
             }
             Self::Stream(m) => {
@@ -1186,6 +1193,10 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                     };
                     reason
                 }
+                #[cfg(target_arch = "wasm32")]
+                5 => Refusal::Refused,
+                #[cfg(not(target_arch = "wasm32"))]
+                5 => Refusal::Unavailable,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
@@ -1429,6 +1440,26 @@ fn event_time(ms: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_keeps_its_reason() {
+        for (sub_id, reason) in [
+            (0, Refusal::Refused),
+            (0, Refusal::NotFound),
+            (7, Refusal::NotFound),
+            (0, Refusal::Unavailable),
+            (7, Refusal::Unavailable),
+        ] {
+            let sent = ServerMessage::Refusal(RefusalMessage {
+                seq: 1,
+                sub_id,
+                request_id: 3,
+                reason,
+            });
+            let bytes = sent.encode().unwrap();
+            assert_eq!(ServerMessage::decode(&bytes).unwrap(), sent);
+        }
+    }
 
     #[test]
     fn a_subscription_carries_the_values_of_its_tab() {

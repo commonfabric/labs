@@ -2951,7 +2951,7 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
 }
 
 #[test]
-fn svg_geometry_requires_static_attributes() {
+fn svg_attributes_take_checked_literals() {
     use commonfabric_core_ir::plan::{Constant, Literal};
     let line = |attributes: &str| {
         request(&format!(
@@ -2959,14 +2959,6 @@ fn svg_geometry_requires_static_attributes() {
         export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<svg><line {attributes}/></svg>}}));"#,
         ))
     };
-    let diagnostic = refused(&line("x1={s.n}"), "PLAN-7");
-    assert!(
-        diagnostic
-            .message
-            .starts_with("`x1` on `line` takes only a literal"),
-        "{diagnostic:?}"
-    );
-    assert_eq!(diagnostic.line, 2);
     let (_, plan) = accepted(&line(
         r#"x1={6} y1={-1.5} x2={1e-7} y2={"50%"} strokeWidth={0.25}"#,
     ));
@@ -3009,10 +3001,116 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
             "aria-label={\"\\uD800\"}",
             "`aria-label` on `line` does not accept this value",
         ),
+        ("class={`a${s.n}`}", "A drawing has no attribute `class`"),
+        (
+            "transform={`rotate(${s.n})`}",
+            "A drawing has no attribute `transform`",
+        ),
+        (
+            "stroke={s.n > 1 ? \"red\" : \"url(#a)\"}",
+            "`stroke` on `line` does not accept this value",
+        ),
+        (
+            "stroke={`url(#a)`}",
+            "`stroke` on `line` does not accept this value",
+        ),
+        (
+            "stroke={\"url(#a)\" || \"red\"}",
+            "`stroke` on `line` does not accept this value",
+        ),
+        (
+            "strokeWidth={s.n > 1 ? 1e309 : 2}",
+            "`stroke-width` on `line` does not accept this value",
+        ),
     ] {
         let diagnostic = refused(&line(attributes), "PLAN-7");
         assert!(diagnostic.message.starts_with(message), "{diagnostic:?}");
         assert_eq!(diagnostic.line, 2, "{attributes}");
+    }
+}
+
+#[test]
+fn svg_follows_data() {
+    use commonfabric_core_ir::plan::{SinkClass, TemplateNode};
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type Default,type PatternState}} from '@commonfabric/pattern-language';
+        interface Line {{ path:string; color:string; width?:number }}
+        type State={{n:number;open:boolean;color?:string;none:string|null;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
+        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    let (_, plan) = accepted(&view(
+        r#"<svg viewBox={`0 0 ${s.n} 10`} aria-label={`Map of ${s.n}`} aria-hidden={s.open}>
+            <ellipse cx={s.n} cy={s.lines.length} rx="4" ry={s.open ? 2 : 3} fillOpacity={s.n}/>
+            <polyline points={`0,0 ${s.n},1`} fill={s.open ? "none" : "red"} stroke={s.color}/>
+            <polygon points="0 0 1 1" stroke-opacity="0.5" opacity={s.n}/></svg>"#,
+    ));
+    let sinks = plan
+        .templates
+        .values()
+        .flat_map(|t| t.holes.values())
+        .map(|hole| hole.sink.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(sinks, vec![SinkClass::Attribute; 11]);
+    let (_, plan) = accepted(&view(
+        r#"<svg><g>{s.lines.map((line) => <path d={line.path} stroke={line.color} strokeWidth={line.width}/>)}</g>
+            {s.dot && <circle cx={s.dot.x} cy={s.dot.y} r="9"/>}
+            {s.open ? <rect width={s.n}/> : <><line x2={s.n}/>{s.n > 1 && <path d="M0 0"/>}</>}
+            {[1, 2].map((x) => <circle r="1" cx={x}/>)}</svg>"#,
+    ));
+    let mut lists = 0;
+    let mut regions = 0;
+    for template in plan.templates.values() {
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                    nodes.extend(children)
+                }
+                TemplateNode::List { .. } => lists += 1,
+                TemplateNode::Region { .. } => regions += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(lists >= 1 && regions >= 3, "{lists} {regions}");
+    for (content, message) in [
+        ("<svg>words</svg>", "A drawing holds only the shapes"),
+        ("<svg>{s.n}</svg>", "A drawing holds only the shapes"),
+        ("<svg><p/></svg>", "A drawing holds only the shapes"),
+        ("<svg><cf-card/></svg>", "A drawing holds only the shapes"),
+        (
+            "<svg>{s.open && <p/>}</svg>",
+            "A drawing holds only the shapes",
+        ),
+        (
+            "<svg>{s.lines.map((line) => <g>{line.path}</g>)}</svg>",
+            "A drawing holds only the shapes",
+        ),
+        ("<path/>", "A shape belongs to a drawing"),
+        ("{s.open && <path/>}", "A shape belongs to a drawing"),
+    ] {
+        let diagnostic = refused(&view(content), "PLAN-7");
+        assert!(
+            diagnostic.message.starts_with(message),
+            "{content}: {diagnostic:?}"
+        );
+        assert_eq!(diagnostic.line, 4, "{content}");
+    }
+    for (content, message) in [
+        ("<svg><path d={s.n}/></svg>", "is not assignable"),
+        ("<svg fill={s.open}/>", "invalid attribute fill"),
+        ("<svg fill={s.none}/>", "invalid attribute fill"),
+        ("<svg><text/></svg>", "unregistered component"),
+        ("<svg><image/></svg>", "unregistered component"),
+        ("<svg><use/></svg>", "unregistered component"),
+    ] {
+        let diagnostic = refused(&view(content), "Type error");
+        assert!(
+            diagnostic.message.contains(message),
+            "{content}: {diagnostic:?}"
+        );
     }
 }
 
@@ -3045,6 +3143,7 @@ fn native_elements_take_language_and_accessibility_attributes() {
         r#"<svg role="img" aria-label="Full moon"><circle r="4"/></svg>"#,
         r#"<svg role={"img"} aria-label={"Full moon"}/>"#,
         r#"<svg aria-hidden={"true"}/>"#,
+        r#"<svg aria-hidden={s.open} aria-label={s.tongue}/>"#,
         r#"<button aria-hidden={false}>Add</button>"#,
         r#"<cf-cfc-render-boundary maxConfidentiality={[]}>
             <div role="heading" aria-level={2}>Part</div>
@@ -3079,12 +3178,8 @@ fn native_elements_take_language_and_accessibility_attributes() {
             "invalid attribute aria-expanded",
         ),
         (
-            "<svg aria-hidden={s.open}/>",
-            "write `aria-hidden` on `svg` as a literal",
-        ),
-        (
-            "<svg><path aria-label={s.tongue}/></svg>",
-            "write `aria-label` on `path` as a literal",
+            "<svg role={s.tongue}/>",
+            "write `role` on `svg` as a literal",
         ),
         (
             r#"<svg role="button"/>"#,

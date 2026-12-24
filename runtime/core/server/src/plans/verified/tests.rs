@@ -139,6 +139,23 @@ fn a_plan_that_fails_the_checks_still_has_declarations() {
 }
 
 #[test]
+fn only_an_intact_plan_that_does_not_decode_is_refused() {
+    let store = Store::open_in_memory().unwrap();
+    let space = SpacePlans::default();
+    // A build without the form of this plan stops at its first bytes.
+    let mut bytes = stored(1).1;
+    bytes[0] ^= 1;
+    let hash = PlanHash(commonfabric_core_ir::bundle::content_hash(&bytes));
+    let damaged = PlanHash([7; 32]);
+    for key in [hash, damaged] {
+        assert!(space.plan(&store, key, &bytes).unwrap().is_none());
+        assert!(space.declared(&store, key, &bytes).is_none());
+    }
+    assert!(space.refusal(hash).is_some());
+    assert!(space.refusal(damaged).is_none());
+}
+
+#[test]
 fn a_plan_read_inside_a_snapshot_is_kept() {
     let space = SpacePlans::default();
     let (hash, bytes) = stored(1);

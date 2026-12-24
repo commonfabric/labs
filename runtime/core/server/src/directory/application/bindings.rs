@@ -3258,7 +3258,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         check_list_delivery(&plan, &lock);
         // The same unary projection also admits the simpler Map operator.
         let mut changed = false;
-        for (_, query) in plan.queries.iter_mut() {
+        for query in plan.queries.values_mut() {
             let op = &mut query.nodes[query.output.node.0 as usize].operator;
             if let Operator::Project {
                 from,
