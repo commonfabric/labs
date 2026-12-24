@@ -47,10 +47,11 @@ fn build_server() -> PathBuf {
     build.args([
         "build",
         "--locked",
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
+        "--bin",
+        "commonfabric-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
