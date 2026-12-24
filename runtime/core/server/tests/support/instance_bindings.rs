@@ -7276,17 +7276,19 @@ export const Page = pattern((s:PatternState<State>)=>({
         commit(&mut owner, space, next(), writer).await;
     }
     let lock = pattern(&mut owner, near, note, next()).await;
+    let roster = lock.exports.active["input:entry#Page.team"];
     let mut leads = vec![];
-    for (name, team) in [
-        ("an open note", team(2)),
-        ("a closed note", Value::Array(vec![])),
-    ] {
+    for (name, closed) in [("an open note", false), ("a closed note", true)] {
         let bound = [
-            ("team", team),
+            ("team", team(2)),
             ("title", text("first")),
             ("secret", text("secret")),
         ];
         let note = instance(&mut owner, near, &lock, next(), &bound).await;
+        if closed {
+            let nobody = Value::Array(vec![]);
+            bind_input(&mut owner, near, note.1, roster, next(), nobody).await;
+        }
         leads.push((name, note));
     }
     // No page follows this many references.
