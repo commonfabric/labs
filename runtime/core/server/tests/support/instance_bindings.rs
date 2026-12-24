@@ -30,7 +30,13 @@ pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: 
 
 /// Saves a pattern, with the lineage that `space_for_root` names if it is for
 /// the root.
-async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
+pub(super) async fn save_as(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    root: bool,
+) -> PlanLock {
     let (saved, _) = if root {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
@@ -111,7 +117,7 @@ fn items(lock: &PlanLock, title: &str) -> Value {
 }
 
 /// Makes an instance the root of its space, whose genesis names its lineage.
-async fn designate(owner: &mut Socket, root: Space) {
+pub(super) async fn designate(owner: &mut Socket, root: Space) {
     let designate = ClientMessage::DesignateRoot {
         space: root.0.to_vec(),
         instance: Some(root.1.to_vec()),
@@ -257,7 +263,7 @@ fn alice() -> Label {
 }
 
 /// Creates a space whose root is an instance of `CARD`.
-async fn space_for_root(owner: &mut Socket) -> Space {
+pub(super) async fn space_for_root(owner: &mut Socket) -> Space {
     let mut space = genesis(10, 1, 7);
     space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
     space.genesis.sign(&key(10)).unwrap();
@@ -6400,7 +6406,7 @@ impl Front {
 
 /// Runs a case for an ordinary page and for a root, with the other instance in
 /// the page's space and in another one.
-async fn each_front<F: Future<Output = ()> + 'static>(case: impl Fn(bool, bool) -> F) {
+pub(super) async fn each_front<F: Future<Output = ()> + 'static>(case: impl Fn(bool, bool) -> F) {
     each_case("another space", case).await;
 }
 
