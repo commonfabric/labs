@@ -727,8 +727,6 @@ impl Page {
     }
 }
 
-/// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
-/// while others commit, and the view then shows the remote value.
 /// The evidence of who computed a text does not keep the other values of its
 /// instance from another server.
 #[tokio::test(flavor = "multi_thread")]
@@ -755,6 +753,8 @@ async fn a_value_with_evidence_of_its_function_crosses_with_the_others() {
     pair.stop().await;
 }
 
+/// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
+/// while others commit, and the view then shows the remote value.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_reads_a_profile_that_another_server_holds() {
     let pair = Pair::start().await;
