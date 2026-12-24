@@ -1703,9 +1703,8 @@ async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
     spaces.stop().await;
 }
 
-/// The counter is in the space of the board.
-#[tokio::test]
-async fn an_agent_calls_a_verb_that_calls_another_instance() {
+/// Starts a board whose verb `add` calls a counter in the space of the board.
+async fn with_counter() -> Spaces {
     let board = r#"
 import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI}
     from "@commonfabric/pattern-language";
@@ -1732,6 +1731,21 @@ export const Board = pattern((s:PatternState<State>)=>({
     let mut spaces = Spaces::with(board, VIEW).await;
     let started = spaces.direct("start", vec![]).await;
     assert_eq!(refused(&started), None, "{started:?}");
+    spaces
+}
+
+#[tokio::test]
+async fn a_called_verb_can_call_another_instance() {
+    let mut spaces = with_counter().await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_calls_a_verb_that_calls_another_instance() {
+    let mut spaces = with_counter().await;
     let query = "SELECT id FROM instances WHERE id<>?";
     let made = spaces
         .database(spaces.board)
