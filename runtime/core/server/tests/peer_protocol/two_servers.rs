@@ -3,11 +3,15 @@
 
 use super::*;
 use commonfabric_core_abi::describe::{Describe, Described};
-use commonfabric_core_ir::{identity::Id, plan::TypeDef};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{BOOTSTRAP_EXECUTION_PROFILE, TemplateNode, TypeDef, ViewId},
+};
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     interaction::{self, Action, Authority, Body, Event, Invocation, Signed},
     payload::{Edit, decode_projection},
+    session::{ClientKind, CoreSupport},
 };
 use commonfabric_core_server::{
     directory::{
@@ -45,6 +49,27 @@ const copy = handler<Entry,State>(({profile},s)=>{s.note=profile.name;});
 export const Home = pattern((s: PatternState<State>)=>({
     add: add(s), write: write(s), copy: copy(s), note: s.note,
     names: s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name)
+}));
+"#;
+
+/// A home that draws each profile's own view beside its own note.
+const DRAWING: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>{row.profile}</section>)}</main>
+}));
+"#;
+
+/// A profile with a view of its own.
+const DRAWN: &str = r#"
+import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=>({
+    name: s.name, [UI]: <b>{s.name}</b>
 }));
 "#;
 
@@ -183,6 +208,10 @@ struct Pair {
 
 impl Pair {
     async fn start() -> Self {
+        Self::start_with(HOME, PROFILE).await
+    }
+
+    async fn start_with(home: &str, profile: &str) -> Self {
         let cluster = Arc::new(Cluster::default());
         let view = Arc::new(RemoteExports::new(
             Arc::new(Peers(cluster.clone())),
@@ -192,14 +221,14 @@ impl Pair {
         let consumer = Host::start_with(Some(AUTHORITY), Some(view.clone())).await;
         cluster.join("source", &source);
         let mut owner = source.client(OWNER).await;
-        let profile = source.install(&mut owner, 10, PROFILE).await;
+        let profile = source.install(&mut owner, 10, profile).await;
         cluster.serve(profile.space(), "source", 1);
         // The consumer's gate never opens a space that lives elsewhere.
         let name = profile.name().to_owned();
         consumer.gate.seen.lock().unwrap().insert(name);
 
         let mut local = consumer.client(OWNER).await;
-        let home = consumer.install(&mut local, 10, HOME).await;
+        let home = consumer.install(&mut local, 10, home).await;
         grant(&mut local, &home, READER, 13).await;
         // The client that created the space keeps its key.
         let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
@@ -226,6 +255,10 @@ impl Pair {
 
     /// A session of `viewer` that a router brings to the home's space.
     async fn session(&self, viewer: u8) -> Session {
+        self.session_of(viewer, &ClientKind::Row).await
+    }
+
+    async fn session_of(&self, viewer: u8, kind: &ClientKind) -> Session {
         let evidence = self.consumer.evidence(viewer);
         let (address, config) = self.consumer.router.clone();
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
@@ -244,7 +277,8 @@ impl Pair {
             }),
             extensions: Default::default(),
         }
-        .with_binding_proof(evidence.binding_proof.clone());
+        .with_binding_proof(evidence.binding_proof.clone())
+        .with_client_kind(kind);
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header.encode()).await.unwrap();
         let mut session = Session {
@@ -338,6 +372,40 @@ impl Pair {
             .find(|(_, output)| output.name.current == "names".into())
             .unwrap()
             .0;
+        self.open(session, *view).await;
+    }
+
+    /// Opens the home's page, whose element is `main`, as a browser does, and
+    /// expects the home's own note there.
+    async fn draws_its_note(&self, profiles: usize) {
+        let browser = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
+        let mut session = self.session_of(OWNER, &browser).await;
+        let mut templates = self.plan.0.templates.values();
+        let page = templates
+            .find(|template| {
+                matches!(&template.root, TemplateNode::Element { tag, .. } if *tag == "main".into())
+            })
+            .unwrap();
+        self.open(&mut session, page.view).await;
+        loop {
+            let message = session.receive().await;
+            match ServerMessage::decode_positioned(&message).unwrap().0 {
+                ServerMessage::First(_) => {
+                    assert!(message.windows(4).any(|bytes| bytes == b"none"));
+                    return;
+                }
+                ServerMessage::Refusal(refusal) => {
+                    panic!("No page with {profiles} profiles: {:?}", refusal.reason)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn open(&self, session: &mut Session, view: ViewId) {
         let subscribe = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id: 9,
@@ -686,4 +754,31 @@ async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
         refused.contains("needs a directory with a gate"),
         "{refused}"
     );
+}
+
+/// LANG-84. A profile of another space on this server does not keep the page
+/// that draws it from arriving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_draws_a_profile_of_another_space_arrives() {
+    let pair = Pair::start_with(DRAWING, DRAWN).await;
+    pair.draws_its_note(0).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let near = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    let args = json!({"profile": near.instance.to_string()});
+    call(&mut owner, &format!("{}/add", pair.home.instance), args, 50).await;
+    pair.draws_its_note(1).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// LANG-84. A profile of another server does not keep the page that draws it
+/// from arriving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_draws_a_profile_of_another_server_arrives() {
+    let pair = Pair::start_with(DRAWING, DRAWN).await;
+    pair.draws_its_note(0).await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.draws_its_note(1).await;
+    pair.stop().await;
 }
