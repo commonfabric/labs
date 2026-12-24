@@ -852,8 +852,8 @@ export const Greeting = pattern((s: PatternState<State>) => ({
 }));
 ```
 
-A handler whose state holds such a wish is refused with a message that names the
-wish. Leave the wish out of the state of a handler that can do without it.
+A handler that uses such a wish is refused with a message that names the wish. A
+handler that does not use it runs, even if its state type lists the wish.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

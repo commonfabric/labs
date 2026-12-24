@@ -2234,7 +2234,7 @@ export const Home = pattern((s: PatternState<State>) => ({
 import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
     type Wish} from '@commonfabric/pattern-language';
 type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
-const add = handler<void,Pick<State,"count">>((_, s) => { s.count = s.count + 1; });
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
 const greet = handler<void,State>((_, s) => {
     if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
 });
