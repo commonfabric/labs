@@ -82,8 +82,7 @@ lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
 `store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
 `exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
 landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
-spaces, a missing answer. +350 −60.
-_Person:_ nothing, as in 2 and 3a.
+spaces, a missing answer. +350 −60. _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
 `Space(here)`. The clearance gets its membership from the role that the session
@@ -97,6 +96,17 @@ people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
 lands second removes the condition of plan 6, change 1, that an `everyone`
 service takes requests only from a space that everybody may read.
+
+_Exported policies:_ `resolve` takes the space of the instance as an argument
+that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported
+policy (`PolicyOf`) both come from it, so `reference` and `records` in
+`exec/src/cfc/exchange.rs` take a space in place of an `Option`. The rule of
+such a policy for the readers of the space (`ExchangeRule::Reader`) asks the
+membership in the clearance. Today two places set `policy_space`: `exec_core.rs`
+on the server, from where `exec_core/composition` copies it, and `bind_space` in
+`exchange.rs` for the browser. `bind_space` goes too. Nothing under
+`server/src/directory` sets it. So on a space server a list with an exported
+policy is refused to everybody, also to its owner and while it is empty.
 
 _Agents:_ a session with an empty read bound now reads only what everyone may
 read. So the default profile (`harness/cf-harness/src/init.rs`) names its
@@ -117,8 +127,13 @@ public, an undeclared field is not. A `fetch` with a stored text of a private
 space still sends nothing to an `everyone` service. An agent with the default
 profile that read only Family adds a row to Family's list, and Ben reads it.
 After it reads a note in a private space, only its person reads what it writes
-into another space. Compare CPU for 1,000 rows (`server/tests/topics_scale.rs`).
-+380 −250. Depends on 1, labs#11075, and change 1 of plan 14 on every server.
+into another space. In `server/tests/`, a list whose titles have the type
+`Confidential<string, readonly [PolicyOf<typeof directReleaseRules>]>`, with the
+rule of `patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner
+opens the page while the list is empty, adds a row and sees it. Another reader
+of the space sees it too, and a person with the role `sender` does not. Compare
+CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1,
+labs#11075, and change 1 of plan 14 on every server.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
