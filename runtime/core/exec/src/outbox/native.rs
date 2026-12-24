@@ -125,16 +125,7 @@ pub fn is_response_input(plan: &ExecutablePlan, input: InputId) -> bool {
 
 /// Includes the presence of every optional and every nested author value.
 pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
-    let mut label = data.label.clone();
-    for child in data.children() {
-        let nested = disclosure(child, labels)?;
-        label = labels.join_ids(&label, &nested).ok()?;
-    }
-    Some(label)
-}
-
-fn public_data(data: &Datum, labels: &LabelDictionary) -> bool {
-    labels.is_public(&data.label) && data.children().all(|child| public_data(child, labels))
+    data.joined_label(labels).ok()
 }
 
 fn present(data: &Datum) -> &Value {
@@ -173,7 +164,7 @@ impl Request {
 
     /// HTTP requests require a public payload, including all nested fields.
     pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        if !public_data(payload, labels) || (demand && Self::idle(payload)) {
+        if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
             return None;
         }
         let Value::Record(fields) = present(payload) else {

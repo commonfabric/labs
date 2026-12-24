@@ -95,7 +95,7 @@ impl Homes {
     pub fn prepare_labels(
         &self,
         actor: PrincipalId,
-        auth: &Verified,
+        auth: Option<&Verified>,
         plan: &ExecutablePlan,
         store: &mut Store,
     ) -> HostResult<()> {
@@ -108,10 +108,12 @@ impl Homes {
         }
         let mut labels = LabelStore::open(store)?;
         let mut missing = Vec::new();
-        for principal in [Some(actor), auth.read_home()].into_iter().flatten() {
+        let person = auth.and_then(Verified::read_home);
+        for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor || auth.admits_read_label(label))
+                    if (principal == actor
+                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
                         && class(&labels, label.clone()).is_err()
                     {
                         missing.push(label.clone());

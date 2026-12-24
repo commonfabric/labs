@@ -10,10 +10,6 @@ use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
-fn submit_draft(source: &str) -> Result<Submission, Refusal> {
-    submit_with_plan(source, |_| {})
-}
-
 fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
     let (first, _) = draft(source, prepare);
     let mut core = BrowserCore::default();
@@ -70,26 +66,18 @@ fn draft(
     (first, compiled)
 }
 
-fn submit_with_plan(
-    source: &str,
-    prepare: impl FnOnce(&mut ExecutablePlan),
-) -> Result<Submission, Refusal> {
-    let (mut core, instance) = mount_draft(source, prepare);
-    core.submit_with(
-        Gesture {
-            event_type: "cf-input".into(),
-            payload: [(
-                "detail".into(),
-                GesturePayload::Literal(Literal::String {
-                    value: "Milk".into(),
-                }),
-            )]
-            .into(),
-            ..click(instance)
-        },
-        2.,
-        Ok,
-    )
+fn submit_draft(source: &str) -> Result<Submission, Refusal> {
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+fn typed(instance: u32, text: &str) -> Gesture {
+    let value = Literal::String { value: text.into() };
+    Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    }
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -433,91 +421,196 @@ fn a_bound_verb_receives_a_present_optional_argument() {
     );
 }
 
+/// This page lacks the text that the button replaces, so only the server can
+/// run the handler, and it needs the draft for that (CLIENT-53). The person who
+/// typed the draft is its author, which does not make it private.
+#[test]
+fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type Draft = { draft: PerSession<string | undefined> };
+    type List = Draft & { saved: Default<string, ""> };
+    const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    const save = handler<void, List>((_, s) => {
+        s.saved = s.draft ?? "No draft";
+        s.draft = undefined;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div>
+            <cf-input value={s.draft ?? ""} oncf-input={edit(s)} />
+            <button onClick={save(s)}>Save</button>
+        </div>
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let sent = |core: &mut BrowserCore, time| {
+        let gesture = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let event = core.submit(gesture, time).unwrap().event.unwrap();
+        let sent = event.session_values.into_values().map(|v| v.value);
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
+    core.submit(typed(instance, "Milk"), 3.).unwrap();
+    assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
+}
+
 #[test]
 fn optional_item_does_not_block_local_typing() {
     assert_local_typing(submit_draft(SESSION_LIST).unwrap());
 }
 
-#[test]
-fn missing_required_input_still_refuses() {
-    let required = SESSION_LIST.replace("minted: Default<number, 0>", "minted: number");
-    assert!(matches!(submit_draft(&required), Err(Refusal::Refused)));
-}
-
-fn per_user_counter(ty: &str) -> String {
+/// SESSION_LIST with another type for `minted`, a stored field that this page
+/// lacks.
+fn with_counter(ty: &str) -> String {
     SESSION_LIST
-        .replace("type PerSession,", "type PerSession, type PerUser,")
         .replace(
-            "minted: Default<number, 0>",
-            &format!("minted: PerUser<{ty}>"),
+            "type PerSession,",
+            "type PerSession, type PerUser, type Confidential, type CurrentPrincipal,",
         )
+        .replace("minted: Default<number, 0>", &format!("minted: {ty}"))
 }
 
-/// A verified plan may retain a state parameter that no instruction reads.
-/// Compile the counter as required to keep its slot, then give it a default
-/// before verification. This exercises the browser even when the compiler
-/// omits unused references to initialized fields.
-fn submit_with_unused_counter(source: &str) -> Result<Submission, Refusal> {
-    submit_with_plan(source, |plan| {
-        let def = plan
-            .relations
-            .values_mut()
-            .find(|def| def.scope == Scope::PerUser)
-            .unwrap();
-        assert_eq!(def.fields.len(), 1);
-        let column = def.fields.values_mut().next().unwrap();
-        column.default = Some(ConstantId(plan.constants.len() as u32));
-        plan.constants.push(Constant::Value {
-            ty: column.ty.ty,
-            value: Literal::Number {
-                value: Number::new(0.0),
-            },
-        });
-    })
-}
-
+/// The state type of the handler has the counter, and the handler does not use
+/// it.
 #[test]
-fn omitted_unused_per_user_counter_does_not_block_local_typing() {
-    assert_local_typing(submit_with_unused_counter(&per_user_counter("number")).unwrap());
-}
-
-#[test]
-fn omitted_required_per_user_counter_still_refuses() {
-    assert!(matches!(
-        submit_draft(&per_user_counter("number")),
-        Err(Refusal::Refused)
-    ));
-}
-
-#[test]
-fn using_an_omitted_per_user_counter_requires_the_server() {
-    for edit in [
-        "if (s.minted === 0) s.draft = detail.value;",
-        "s.minted = 1; s.draft = detail.value;",
+fn an_unused_counter_that_the_page_lacks_does_not_block_local_typing() {
+    for ty in [
+        "number",
+        "PerUser<number>",
+        r#"PerUser<Confidential<number, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
     ] {
-        let source =
-            per_user_counter("Default<number, 0>").replace("s.draft = detail.value;", edit);
-        let submission = submit_draft(&source).unwrap();
-        assert!(submission.event.is_some());
-        assert!(!submission.render.changes.iter().any(
-            |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
-        ));
+        assert_local_typing(submit_draft(&with_counter(ty)).unwrap());
     }
 }
 
 #[test]
-fn an_omitted_per_user_field_with_a_floor_still_refuses() {
-    let source = per_user_counter(
-        r#"Confidential<number, readonly [{
-          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-        }]>"#,
-    )
-    .replace(
-        "type PerUser,",
-        "type PerUser, type Confidential, type CurrentPrincipal,",
+fn using_a_counter_that_the_page_lacks_requires_the_server() {
+    for ty in ["number", "PerUser<number>", "PerUser<Default<number, 0>>"] {
+        for edit in [
+            "if (s.minted === 0) s.draft = detail.value;",
+            "s.minted = 1; s.draft = detail.value;",
+        ] {
+            let source = with_counter(ty).replace("s.draft = detail.value;", edit);
+            let submission = submit_draft(&source).unwrap();
+            assert!(submission.event.is_some(), "{ty} {edit}");
+            assert!(
+                !submission.render.changes.iter().any(
+                    |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
+                ),
+                "{ty} {edit}"
+            );
+        }
+    }
+}
+
+/// A page sends its drafts with an event. The space holds the other fields of
+/// the session as the instance was created with them.
+#[test]
+fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
+    let mut app = json::App::new(
+        r#"
+    import {handler, pattern, type Default, type PatternState, type PerSession}
+        from "@commonfabric/pattern-language";
+    type State = {
+        draft: PerSession<Default<string, "">>;
+        note: PerSession<Default<string, "">>;
+    };
+    const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+    const clear = handler<void, State>((_, s) => { s.note = ""; });
+    export default pattern((s: PatternState<State>) => ({
+        draft: s.draft, note: s.note, copy: copy(s), clear: clear(s),
+    }));
+    "#,
     );
-    assert!(matches!(
-        submit_with_unused_counter(&source),
-        Err(Refusal::Refused)
-    ));
+    let sent = |name| [(name, Value::Text("Milk".into()))];
+    assert!(!app.reads_stored("copy", &sent("draft")));
+    assert!(app.reads_stored("copy", &sent("note")));
+    assert!(app.reads_stored("copy", &[]));
+    assert!(!app.reads_stored("clear", &[]));
+}
+
+/// Types into a page whose saved plan passes an unused counter to the handler,
+/// as plans of earlier compilers do. The compiler keeps the counter only for an
+/// integrity requirement, which this takes out of the plan again.
+fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
+    let source = r#"
+    import {
+      type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
+      type PerSession, type PerUser, type RequiresIntegrity, UI,
+    } from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "">>;
+        minted: TYPE;
+    };
+    const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />
+    }));
+    "#
+    .replace("TYPE", ty);
+    let (mut core, instance) = mount_draft(&source, |plan| {
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), 2);
+        for input in plan.inputs.values_mut() {
+            input.requires_integrity = None;
+        }
+        for relation in plan.relations.values_mut() {
+            for column in relation.fields.values_mut() {
+                column.ty.requires_integrity = None;
+            }
+        }
+        for ty in &mut plan.types {
+            if let TypeDef::Row { fields } = ty {
+                for field in fields.values_mut() {
+                    field.requires_integrity = None;
+                }
+            }
+        }
+        for policy in plan.policies.values_mut() {
+            policy.integrity = IntegrityExpr::None;
+        }
+        for template in plan.templates.values_mut() {
+            if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
+                &mut template.root
+            {
+                for event in events.values_mut() {
+                    event.prediction = Prediction::SessionLocal;
+                }
+            }
+        }
+        if let Err(rejection) = commonfabric_core_verify::verify_plan(plan) {
+            panic!("The edited plan is refused: {rejection:?}");
+        }
+    });
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+#[test]
+fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
+    assert_local_typing(
+        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
+            .unwrap(),
+    );
+    for ty in [
+        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
+        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
+    ] {
+        assert!(
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            "{ty}"
+        );
+    }
 }
