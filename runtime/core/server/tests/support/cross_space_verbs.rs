@@ -1927,8 +1927,15 @@ export const Board"
         spaces.restart(repaired).await;
         let waited = reply(&mut spaces.tab, event).await;
         let later = spaces.verb("addOne", []).await;
-        // This handler reads the board before it calls it.
+        // This handler reads the board before it calls it, and gets the answer
+        // for a removed one.
         let reads = spaces.verb("addSame", []).await;
+        let class = if of_board {
+            ReasonClass::NotFound
+        } else {
+            ReasonClass::Unavailable
+        };
+        assert_eq!(refused(&reads), Some(class), "{case:?} {reads:?}");
         if of_board {
             // Whoever may only send learns the reason too.
             spaces.role(Some(Role::Sender)).await;
@@ -1949,7 +1956,7 @@ export const Board"
         } else {
             spaces.count(0.0).await;
         }
-        for called in [&waited, &later, &reads] {
+        for called in [&waited, &later] {
             assert_eq!(
                 refused(called),
                 Some(ReasonClass::Unavailable),
