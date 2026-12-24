@@ -412,9 +412,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.index(*index)?;
                 match out_of_range {
                     OutOfRange::Fault => self.exact_result(Some(element))?,
-                    OutOfRange::Absent | OutOfRange::AbsentFromEnd => {
-                        self.optional_result(element)?
-                    }
+                    OutOfRange::Absent => self.optional_result(element)?,
                 }
                 self.array_origins(array, element)
             }

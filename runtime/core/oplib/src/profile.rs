@@ -176,6 +176,23 @@ impl BootstrapLibraryOp {
     pub fn server_only(id: u32) -> bool {
         id == Self::HtmlToMarkdown as u32
     }
+
+    /// For an operation that only chooses and orders the elements of an array,
+    /// the position of the first argument after the array that is an element or
+    /// holds some. The arguments before it are numbers. The operation gives the
+    /// same choice for numbers that stand for the elements. Only `ArrayToSorted`
+    /// needs their values, see [`collections::sorted_positions`].
+    pub fn elements_from(id: u32) -> Option<usize> {
+        let ops = [
+            (Self::ArrayConcat, 1),
+            (Self::ArrayToSorted, 1),
+            (Self::ArrayAt, 2),
+            (Self::ArrayWith, 2),
+            (Self::ArrayToSpliced, 3),
+        ];
+        let op = ops.into_iter().find(|(op, _)| *op as u32 == id);
+        op.map(|(_, from)| from)
+    }
 }
 
 profile! {

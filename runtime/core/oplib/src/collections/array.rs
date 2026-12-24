@@ -1,10 +1,6 @@
 //! Dense array operations whose arguments need no callback.
 
-use crate::{
-    Fault, Fuel, numeric,
-    text::{Text, element_at},
-    value::ScalarValue,
-};
+use crate::{Fault, Fuel, numeric, text::Text, value::ScalarValue};
 
 use super::{
     Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Result, UNDEFINED, VALUE_HEADER, array_with_part,
@@ -122,7 +118,7 @@ pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<
             if op == Index && (!index.is_finite() || index.fract() != 0.0 || index < 0.0) {
                 UNDEFINED
             } else {
-                element_at(index, length)
+                index_in(index, length)
                     .and_then(|index| values.get(index).cloned())
                     .unwrap_or(UNDEFINED)
             }
@@ -212,7 +208,7 @@ pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<
             }
         }
         (With, [index, _]) => {
-            let idx = element_at(number(index)?, length).ok_or(Fault::Range)?;
+            let idx = index_in(number(index)?, length).ok_or(Fault::Range)?;
             values[idx] = arguments.nth(1).unwrap();
             Data::Array(values)
         }
@@ -321,6 +317,20 @@ fn optional_number(value: Option<&Data>, default: f64) -> Result<f64> {
     }
 }
 
+fn index_in(index: f64, length: usize) -> Option<usize> {
+    let index = if index.is_nan() { 0.0 } else { index.trunc() };
+    let adjusted = if index < 0.0 {
+        length as f64 + index
+    } else {
+        index
+    };
+    if !(0.0..length as f64).contains(&adjusted) {
+        None
+    } else {
+        Some(adjusted as usize)
+    }
+}
+
 fn bound(index: f64, length: usize) -> usize {
     let index = index.trunc();
     let adjusted = if index < 0.0 {
@@ -345,12 +355,22 @@ fn flatten(input: Vec<Data>, depth: usize, output: &mut Vec<Data>) -> Result<()>
 }
 
 fn default_sort(values: Vec<Data>, only_text: bool, fuel: &mut Fuel) -> Result<Vec<Data>> {
-    let mut keyed = Vec::with_capacity(values.len());
+    let order = sort_order(&values, only_text, fuel)?;
+    let mut values: Vec<_> = values.into_iter().map(Some).collect();
+    Ok(order
+        .into_iter()
+        .map(|index| values[index].take().expect("each index occurs once"))
+        .collect())
+}
+
+/// The positions of the values in the order of their texts.
+pub(super) fn sort_order(values: &[Data], only_text: bool, fuel: &mut Fuel) -> Result<Vec<usize>> {
+    let mut keys = Vec::with_capacity(values.len());
     let mut key_bytes = 0;
     for item in values {
         let key = match item {
-            UNDEFINED if !only_text => None,
-            ref item => {
+            &UNDEFINED if !only_text => None,
+            item => {
                 let rendered;
                 let units = match item {
                     Data::Scalar(ScalarValue::String(units)) => units,
@@ -369,22 +389,19 @@ fn default_sort(values: Vec<Data>, only_text: bool, fuel: &mut Fuel) -> Result<V
                 Some(Text::from_utf16(units))
             }
         };
-        keyed.push((key, Some(item)));
+        keys.push(key);
     }
-    let mut indices: Vec<_> = (0..keyed.len()).collect();
+    let mut indices: Vec<_> = (0..keys.len()).collect();
     let mut scratch = indices.clone();
     super::callback::sort_indices(&mut indices, &mut scratch, &mut |left, right| {
         fuel.charge(1)?;
-        match (&keyed[left].0, &keyed[right].0) {
+        match (&keys[left], &keys[right]) {
             (None, Some(_)) => Ok(true),
             (Some(left), Some(right)) => Ok(left.compare(right, fuel)?.is_gt()),
             _ => Ok(false),
         }
     })?;
-    Ok(indices
-        .into_iter()
-        .map(|index| keyed[index].1.take().expect("each index occurs once"))
-        .collect())
+    Ok(indices)
 }
 
 fn join(values: Vec<Data>, separator: &[u16], fuel: &mut Fuel) -> Result<Vec<u16>> {

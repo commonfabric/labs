@@ -1971,17 +1971,12 @@ impl<'a> Lower<'a, '_> {
                 })?
                 .unwrap());
         }
-        // Each element keeps its label (LABEL-116). A library operation would give
-        // all of them one label.
-        if name == "concat" {
+        if name == "concat" && !scalar {
             let mut arrays = vec![array.id];
             let mut sources = array.allocations;
             let mut elements = function::Allocations::empty();
             for arg in args {
-                let mut item = self.expr(f, arg)?;
-                if scalar {
-                    item = self.widen_enum(f, item)?;
-                }
+                let item = self.expr(f, arg)?;
                 let part = if item.ty == element {
                     elements.merge(&item.allocations);
                     f.push(
@@ -2043,6 +2038,7 @@ impl<'a> Lower<'a, '_> {
         }
         let library = match name {
             "join" => Some((Op::ArrayJoin, TypeDef::String)),
+            "at" if scalar => Some((Op::ArrayAt, TypeDef::Optional { value: element })),
             "includes" if scalar => Some((Op::ArrayIncludes, TypeDef::Bool)),
             "indexOf" if scalar => Some((Op::ArrayIndexOf, TypeDef::Number)),
             "lastIndexOf" if scalar => Some((Op::ArrayLastIndexOf, TypeDef::Number)),
@@ -2052,6 +2048,7 @@ impl<'a> Lower<'a, '_> {
                     element: self.ty(TypeDef::Number),
                 },
             )),
+            "concat" if scalar => Some((Op::ArrayConcat, TypeDef::Array { element })),
             "with" if scalar => Some((Op::ArrayWith, TypeDef::Array { element })),
             "toSpliced" if scalar => Some((Op::ArrayToSpliced, TypeDef::Array { element })),
             "toSorted" if scalar && args.is_empty() => {
@@ -2082,10 +2079,44 @@ impl<'a> Lower<'a, '_> {
             return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
-            // The typed read keeps the element's label (LABEL-116), and row handles
-            // and other opaque values cannot cross the library boundary.
-            let index = self.expr(f, args[0])?;
+            // Row handles and other opaque values cannot cross the library
+            // boundary. Normalize the index before the typed array read.
+            let raw = self.expr(f, args[0])?;
             f.refresh(&mut array);
+            let index = self.library(f, Op::MathTrunc, TypeDef::Number, vec![raw]);
+            let zero = self.literal(
+                f,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(0.),
+                },
+            );
+            let nan = self.library(f, Op::NumberIsNaN, TypeDef::Bool, vec![index.clone()]);
+            let yes = self.branch_frame(f, 0)?;
+            let no = self.branch_frame(f, 1)?;
+            let index = f.push(
+                index.ty,
+                Operation::If {
+                    condition: nan.id,
+                    yes: Box::new(yes.arm(index.ty, Some(zero.id))),
+                    no: Box::new(no.arm(index.ty, Some(index.id))),
+                },
+                index.trace,
+            );
+            let negative = self.binary(f, index.clone(), "<", zero)?;
+            let mut yes = self.branch_frame(f, 0)?;
+            let no = self.branch_frame(f, 1)?;
+            let length = self.array_length(&mut yes, array.clone());
+            let relative = self.binary(&mut yes, length, "+", index.clone())?;
+            let index = f.push(
+                index.ty,
+                Operation::If {
+                    condition: negative.id,
+                    yes: Box::new(yes.arm(index.ty, Some(relative.id))),
+                    no: Box::new(no.arm(index.ty, Some(index.id))),
+                },
+                index.trace,
+            );
             array.trace.extend(index.trace);
             let item = f
                 .push(
@@ -2093,7 +2124,7 @@ impl<'a> Lower<'a, '_> {
                     Operation::ArrayGet {
                         array: array.id,
                         index: index.id,
-                        out_of_range: OutOfRange::AbsentFromEnd,
+                        out_of_range: OutOfRange::Absent,
                     },
                     array.trace,
                 )

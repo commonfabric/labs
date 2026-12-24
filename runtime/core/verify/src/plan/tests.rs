@@ -3600,7 +3600,6 @@ fn an_element_that_can_be_absent_has_an_optional_type() {
     for (out_of_range, result, other) in [
         (OutOfRange::Fault, INT, maybe),
         (OutOfRange::Absent, maybe, INT),
-        (OutOfRange::AbsentFromEnd, maybe, INT),
     ] {
         plan.functions[2].body.instructions = vec![
             instruction(Some(INT), Operation::Constant { constant }),

@@ -4837,6 +4837,24 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             last,
             Everyone,
         ),
+        (
+            texts,
+            "<<['none'].with(0,texts(s.tasks).at(0)??'none').at(0)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<texts(s.tasks).toSpliced(0,1,'none').at(1)??'none'>>",
+            last,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<texts(s.tasks).toSorted().at(-1)??'none'>>",
+            last,
+            Everyone,
+        ),
         ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
         (
             "",

@@ -630,7 +630,6 @@ tagged! {
     OutOfRange {
         0 => Fault,
         1 => Absent,
-        2 => AbsentFromEnd,
     }
 }
 

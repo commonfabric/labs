@@ -4824,6 +4824,17 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
+        (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
+        (
+            ArrayToSpliced,
+            LibraryOp::Collection(Family::Array, "toSpliced"),
+        ),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6514,6 +6525,9 @@ mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[path = "execution/elements.rs"]
+mod elements;
 
 #[test]
 fn dynamic_style_checks_the_whole_declaration_list() {

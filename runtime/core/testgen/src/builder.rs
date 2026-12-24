@@ -2470,9 +2470,10 @@ impl Builder<'_> {
         let index = self.index()?;
         let origins = self.slot(array).origins;
         let (out_of_range, result) = if self.choices.chance(70) {
-            let absent = [OutOfRange::Absent, OutOfRange::AbsentFromEnd];
-            let absent = self.choices.pick(&absent).clone();
-            (absent, self.ty(TypeDef::Optional { value: element }))
+            (
+                OutOfRange::Absent,
+                self.ty(TypeDef::Optional { value: element }),
+            )
         } else {
             (OutOfRange::Fault, element)
         };

@@ -15,7 +15,7 @@ use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
     collections::{self, Data, Error},
-    profile::{RegExp, operation},
+    profile::{BootstrapLibraryOp, RegExp, operation},
     value::ScalarValue,
 };
 
@@ -46,6 +46,26 @@ pub(crate) fn run(
     };
     let data = try_map(args, to_data)?;
     from_data(op.run(data, regex, fuel).map_err(library_fault)?, label)
+}
+
+/// Runs an operation that only chooses and orders elements on numbers that
+/// stand for them. Sorting takes their values and gives their positions.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn choose(
+    id: LibraryOpId,
+    mut args: Vec<Data>,
+    fuel: &mut Fuel,
+) -> Result<Data, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    match args.as_mut_slice() {
+        [array] if id.0 == BootstrapLibraryOp::ArrayToSorted as u32 => {
+            collections::sorted_positions(std::mem::replace(array, Data::Null), fuel)
+        }
+        _ => operation(id.0)
+            .ok_or(RunFault::UnknownLibraryOperation)?
+            .run(args, None, fuel),
+    }
+    .map_err(library_fault)
 }
 
 /// Runs a JSON operation whose constant operand is the shape of its type.
@@ -109,7 +129,7 @@ fn library_fault(error: Error) -> RunFault {
     }
 }
 
-fn to_data(datum: &Datum) -> Result<Data, RunFault> {
+pub(crate) fn to_data(datum: &Datum) -> Result<Data, RunFault> {
     Ok(match &*datum.value {
         Value::Undefined => collections::UNDEFINED,
         Value::Null => Data::Null,
@@ -161,7 +181,6 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
 mod tests {
     use super::*;
     use commonfabric_core_kernel::LabelDictionary;
-    use commonfabric_core_oplib::profile::BootstrapLibraryOp;
 
     #[test]
     fn entries_produce_typed_pairs_under_the_operation_label() {
