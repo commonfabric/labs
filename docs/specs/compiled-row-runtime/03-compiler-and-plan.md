@@ -158,7 +158,10 @@ with it.
   to update the lock, and the change to the lock is then part of the
   reviewed change. A save returns the lock as the compile changed it to
   whoever saved (LIFE-54). A compiler change that would renumber an
-  unchanged pattern fails the same check.
+  unchanged pattern fails the same check. A lock can list an input for the
+  response of a request that is not a dialog, `response:` and the request's
+  name, which the compiler does not make. The input keeps its number while
+  the source has a request of that name.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -843,7 +846,10 @@ know about a plan without reading its body.
   all references to stored rows. No instruction can state a payload. The
   verifier checks the type of each row, that the result has the type of the
   rule's responses, and that the function declares its read of the response
-  relation.
+  relation. An installed plan can instead read a response through an input of
+  its view, for which the server has no value and sends no request. The view
+  then shows the default of that input, a pending response, until the pattern
+  is compiled again.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

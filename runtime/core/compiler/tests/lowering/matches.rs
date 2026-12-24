@@ -48,7 +48,7 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         r#"const found = text.match(/(a)?b/); s.text = found?.[1] ? found[1] + found[0] : "none";"#,
         "if (r?.a === \"a\") s.text = r.a + String(r.b);",
         "if (r?.a !== undefined) s.size = r.b;",
-        "if (r?.a === null) { const none: null = r.a; s.size = none ?? r.b; }",
+        "if (r?.a === null) { const none: null = r.a; s.size = none === null ? r.b : 0; }",
         "s.text = String(Boolean(undefined)) + String(Boolean(r?.a));",
         "if (q?.b === 1) s.size = q.b;",
         r#"if (u?.kind === "a") s.text = u.x; else if (u?.kind === "b") s.size = u.y;"#,
