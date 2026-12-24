@@ -212,10 +212,10 @@ impl ExportImage {
             },
         );
         if let Err(error) = projected {
-            // Only a provider that does not fit has a reason of its own.
-            return error
-                .is::<crate::exec_core::composition::Unfit>()
-                .then_some(Err(error));
+            // Only a provider that does not fit has a reason of its own. A plan
+            // that delegates stands for an owner that the viewer may not see.
+            let unfit = error.is::<crate::exec_core::composition::Unfit>();
+            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
         }
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);

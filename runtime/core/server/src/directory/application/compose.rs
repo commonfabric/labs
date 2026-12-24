@@ -1854,6 +1854,7 @@ pub(crate) fn unavailable_instance(
     ) {
         let slot = (id, interface, export);
         world.member_values.remove(&slot);
+        world.plain_members.remove(&slot);
         world.member_unavailable.insert(slot, missing.clone());
     }
 }

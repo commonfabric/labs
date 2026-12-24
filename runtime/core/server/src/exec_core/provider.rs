@@ -1041,6 +1041,7 @@ impl BrowserBindings {
             } else {
                 sources.insert(edge.instance, (edge, None));
             }
+            let mut supplied = BTreeMap::new();
             for (edge, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
@@ -1167,25 +1168,27 @@ impl BrowserBindings {
                     &caller,
                 );
                 match projected {
-                    Ok(projected) => arguments.extend(projected),
+                    Ok(projected) => supplied.extend(projected),
                     Err(error) => {
                         let Some(unfit) = error.downcast_ref() else {
                             return Err(error);
                         };
                         // The other providers of a spread do not count then.
+                        supplied.clear();
                         diagnostics::unfit(unfit);
                         crate::directory::application::unavailable_instance(
                             &mut parent.world,
                             &consumer,
                             id,
                             interface,
-                            mark.clone(),
+                            audience.clone(),
                             UnavailableReason::Error,
                         );
                         break;
                     }
                 }
             }
+            arguments.extend(supplied);
             // Members withheld above still need their reasons.
             reader.declaration().input_arguments(
                 name,

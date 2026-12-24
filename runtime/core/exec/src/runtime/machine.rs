@@ -867,10 +867,11 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Reads a member that has no value. One that its provider failed to
-    /// supply makes only the expression around it unavailable (VIEW-80), and
-    /// refuses an event by the member's name (VIEW-84). In a view, one that
-    /// can still arrive does the same to its expression. Any other ends the
-    /// read. Each carries the label of the reason (VIEW-83).
+    /// supply, or that can still arrive, makes only the expression around it in
+    /// a view unavailable (VIEW-80). An event is refused by the name of a member
+    /// that its provider failed to supply (VIEW-84). In any other run, such as a
+    /// rule, and for any other reason it ends the read. Each carries the label of
+    /// the reason (VIEW-83).
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn missing_member(
         &mut self,
@@ -880,13 +881,12 @@ impl<'p> Machine<'p, '_, '_> {
         if let Some(status) = status {
             self.use_label(&status.label)?;
             let reason = status.reason();
-            if self.isolated && reason == Some(UnavailableReason::Syncing) {
-                return self.immutable_result(Value::Reason(UnavailableReason::Syncing));
+            if self.isolated
+                && let Some(gap @ (UnavailableReason::Error | UnavailableReason::Syncing)) = reason
+            {
+                return self.immutable_result(Value::Reason(gap));
             }
-            if reason == Some(UnavailableReason::Error) {
-                if self.handler.is_none() {
-                    return self.immutable_result(Value::Reason(UnavailableReason::Error));
-                }
+            if reason == Some(UnavailableReason::Error) && self.handler.is_some() {
                 let mut message: Vec<u16> = "The value \"".encode_utf16().collect();
                 message.extend(name.map(Text::to_utf16).unwrap_or_default());
                 message.extend("\" of another instance is not available.".encode_utf16());
