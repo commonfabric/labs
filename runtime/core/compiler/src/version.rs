@@ -26,6 +26,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can hold each form of loop, with `break` and `continue`.",
     "A match has the groups of its regular expression, and a condition takes operands of any type.",
     "Local arrays and records are changed in place, and are read by index and with a rest.",
+    "A parameter can have a default, and a record argument can leave out optional fields.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
