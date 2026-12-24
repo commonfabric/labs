@@ -106,6 +106,17 @@ pub struct Mount {
     pub changes: Changes,
 }
 
+/// The slot of a member that the server could not draw (CLIENT-41). `parent`
+/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
+/// tell an instance that is missing from one that is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undrawn {
+    pub parent: u32,
+    pub template: TemplateId,
+    pub row: Id,
+    pub slot: u32,
+}
+
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
 pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {

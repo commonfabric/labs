@@ -146,8 +146,8 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with one or two named arguments to an exported verb.
-async fn call(
+/// Sends an event with named arguments to an exported verb.
+pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
     verb: &str,
@@ -368,21 +368,31 @@ impl Page {
 }
 
 /// A page in the first viewer's browser.
-struct Tab {
+pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
 }
 
 impl Tab {
     /// Opens a page and returns what it paints first.
-    async fn open(server: &Server, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
+    pub(super) async fn open(
+        server: &Server,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
         let socket = socket::authenticate_url(url, 1).await;
         Self::show(socket, page, app, lock).await
     }
 
     /// Opens a page on a connection and returns what it paints first.
-    async fn show(socket: Socket, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
+    pub(super) async fn show(
+        socket: Socket,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let mut tab = Self {
             socket,
             browser: Default::default(),
@@ -428,7 +438,7 @@ fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 
-fn times(render: &[u8], text: &str) -> usize {
+pub(super) fn times(render: &[u8], text: &str) -> usize {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let parts = render.windows(text.len());
     parts.filter(|part| *part == text).count()

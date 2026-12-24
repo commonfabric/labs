@@ -677,6 +677,7 @@ impl Live {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_handle(
         &self,
         peer: &Peer,
@@ -685,6 +686,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         if let Some(address) = external {
             let (handle, interface, label) = edge;
@@ -827,13 +829,15 @@ impl Live {
                 (handle, interface, label),
                 Some((live, address)),
                 (labels, dependencies),
+                trail,
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
             self.observe(address.space)?;
             result
         } else {
-            self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
+            let context = (labels, dependencies);
+            self.project_provider(peer, host, reader, edge, None, context, trail)
         }
     }
 
@@ -1004,6 +1008,7 @@ impl Live {
         world: &mut commonfabric_core_exec::World,
         session: &commonfabric_core_exec::cfc::Session,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
         world.member_queries.remove(&(site.handle, site.interface));
@@ -1062,7 +1067,11 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
-                nested = self.projection(peer, owner, &installed, true)?;
+                let labels = &mut LabelDictionary::new();
+                let trail = trail.enter(owner)?;
+                nested = self
+                    .execution()
+                    .composed(peer, &installed, true, labels, &trail)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1147,10 +1156,11 @@ impl Live {
             *address.instance.as_bytes(),
             &target,
             true,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )?;
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, 0) else {
+        let trail = Trail::new(*address.instance.as_bytes());
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, &trail) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1173,6 +1183,7 @@ impl Live {
                 world,
                 session,
                 labels,
+                &trail,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1205,6 +1216,7 @@ impl Live {
         Some(Ok(expiry))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
         peer: &Peer,
@@ -1213,6 +1225,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let (live, id, external) = match remote {
@@ -1251,6 +1264,11 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
+        let trail = if external.is_some() {
+            trail.leave(*id.as_bytes())?
+        } else {
+            trail.enter(*id.as_bytes())?
+        };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
@@ -1279,7 +1297,7 @@ impl Live {
                 *id.as_bytes(),
                 &target,
                 true,
-                LabelDictionary::new(),
+                &mut LabelDictionary::new(),
                 None,
             )?;
             // Isolate this composition's reads from the provider's own events.
@@ -1290,12 +1308,14 @@ impl Live {
             let projection = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, 0);
+                let projection = live.compose_projection(peer, &target, true, current, &trail);
                 exports.remote = loan.touched();
                 projection
             };
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
+            // Another path can read what this one had no count left for.
+            cacheable &= !trail.full();
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
@@ -1312,7 +1332,9 @@ impl Live {
             };
             projection
         } else {
-            live.projection(peer, *id.as_bytes(), &target, true)?
+            let labels = &mut LabelDictionary::new();
+            live.execution()
+                .composed(peer, &target, true, labels, &trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1354,6 +1376,7 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
+                &trail,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
@@ -1376,6 +1399,7 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
+                    &trail,
                 );
                 exports.remote.append(&mut loan.touched());
                 inherited
@@ -1519,31 +1543,173 @@ impl Live {
     }
 }
 
+/// The most instances that one read reaches through another instance. Without
+/// it, a few instances that all refer to each other have many paths.
+const MAX_INDIRECT: usize = 16_384;
+
+/// The levels from the root of a page to the instance being read or drawn. An
+/// application is on the level below its page and belongs to the same instance.
+#[derive(Clone)]
+pub(crate) struct Trail {
+    levels: Vec<[u8; 32]>,
+    /// Whether it came here from another space.
+    crossed: bool,
+    indirect: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Trail {
+    /// Starts outside every instance. The first one entered is read as on its
+    /// own page.
+    pub fn outside() -> Self {
+        Self {
+            levels: vec![],
+            crossed: false,
+            indirect: Default::default(),
+        }
+    }
+
+    pub fn new(root: [u8; 32]) -> Self {
+        Self {
+            levels: vec![root],
+            crossed: false,
+            indirect: Default::default(),
+        }
+    }
+
+    /// Starts at `instance`, as on its own page, and counts with this trail.
+    pub fn restart(&self, instance: [u8; 32]) -> Self {
+        Self {
+            levels: vec![instance],
+            crossed: false,
+            indirect: self.indirect.clone(),
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.levels.len().saturating_sub(1)
+    }
+
+    /// Goes from an instance to one that it refers to or looks up. Returns `None`
+    /// where that closes a cycle, or goes too deep.
+    pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
+        if self.levels.contains(&instance) {
+            return None;
+        }
+        self.count()?;
+        self.below(instance)
+    }
+
+    /// Goes to an instance of another space, where the levels start again.
+    /// [`Worker::follows`] ends a cycle of spaces.
+    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+        self.count()?;
+        Some(Self {
+            crossed: true,
+            ..self.restart(instance)
+        })
+    }
+
+    fn count(&self) -> Option<()> {
+        if self.crossed || self.depth() > 0 {
+            let count = self.indirect.get();
+            if count >= MAX_INDIRECT {
+                return None;
+            }
+            self.indirect.set(count + 1);
+        }
+        Some(())
+    }
+
+    /// Whether the count can have left an instance out.
+    fn full(&self) -> bool {
+        self.indirect.get() >= MAX_INDIRECT
+    }
+
+    /// Goes to an application of the same instance.
+    pub fn application(&self) -> Option<Self> {
+        self.below(*self.levels.last()?)
+    }
+
+    fn below(&self, instance: [u8; 32]) -> Option<Self> {
+        if self.depth() + 1 >= 12 {
+            return None;
+        }
+        let mut next = self.clone();
+        next.levels.push(instance);
+        Some(next)
+    }
+}
+
 impl Execution<'_> {
+    /// Projects the last instance of `trail`. The projection takes `labels`.
+    /// They stay with the caller if it fails.
     pub(super) fn composed(
         &self,
         peer: &Peer,
-        instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        labels: LabelDictionary,
-        depth: usize,
+        labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<Projection> {
-        if depth >= 12 {
-            return None;
-        }
-        let current = self.project_with(
+        let mut current = self.project_with(
             peer.session.principal,
             Some(peer),
-            instance,
+            *trail.levels.last()?,
             installed,
             skip,
             labels,
             None,
         )?;
-        self.live?
-            .compose_projection(peer, installed, skip, current, depth)
+        let composed = self
+            .live?
+            .compose_handles(peer, installed, skip, &mut current, trail);
+        if composed.is_none() {
+            *labels = current.labels;
+            return None;
+        }
+        Some(current)
     }
+}
+
+#[test]
+fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
+    let trail = Trail::new([0; 32]);
+    assert!(trail.enter([0; 32]).is_none());
+    let next = trail.enter([1; 32]).unwrap();
+    assert!(next.enter([0; 32]).is_none());
+    assert!(next.application().unwrap().enter([1; 32]).is_none());
+
+    let mut deep = trail.clone();
+    for level in 1..12 {
+        deep = deep.enter([level; 32]).unwrap();
+    }
+    assert!(deep.enter([12; 32]).is_none());
+    assert!(deep.application().is_none());
+
+    // Instances that the page itself refers to are not counted.
+    trail.indirect.set(MAX_INDIRECT - 1);
+    assert!(next.enter([2; 32]).is_some());
+    assert!(next.enter([2; 32]).is_none());
+    assert!(next.restart([2; 32]).enter([3; 32]).is_some());
+    assert!(trail.enter([2; 32]).is_some());
+}
+
+#[test]
+fn a_trail_starts_outside_and_counts_on_in_another_space() {
+    let page = Trail::outside().enter([0; 32]).unwrap();
+    assert_eq!(page.depth(), 0);
+    assert!(page.enter([0; 32]).is_none());
+
+    // The other space starts its own levels, and can use the same identifiers.
+    let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
+    assert_eq!(away.depth(), 0);
+    assert!(away.enter([2; 32]).is_none());
+    away.indirect.set(MAX_INDIRECT - 1);
+    assert!(!away.full());
+    assert!(away.enter([1; 32]).is_some());
+    assert!(away.full());
+    assert!(away.enter([1; 32]).is_none());
+    assert!(away.leave([3; 32]).is_none());
 }
 
 pub(crate) fn unavailable_instance(
@@ -1595,6 +1761,7 @@ impl Live {
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_wished(
         &self,
         peer: &Peer,
@@ -1603,6 +1770,7 @@ impl Live {
         handles: Handles,
         labels: &mut LabelDictionary,
         dependencies: &mut std::collections::BTreeSet<Space>,
+        trail: &Trail,
     ) -> Option<ProviderExpiry> {
         let mut expires = ProviderExpiry::default();
         for (id, edges) in handles {
@@ -1630,6 +1798,7 @@ impl Live {
                     (id, interface, &mut mark),
                     external,
                     (&mut *labels, &mut *dependencies),
+                    trail,
                 );
                 if let Some(expiry) = self.available(external, projected) {
                     expires.include(expiry);
@@ -1662,13 +1831,28 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         mut current: Projection,
-        depth: usize,
+        trail: &Trail,
     ) -> Option<Projection> {
+        self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        Some(current)
+    }
+
+    /// Reads the values that `current` takes from the instances it refers to.
+    /// An instance that has no projection is unavailable to it (VIEW-80). So is
+    /// the reference that closes a cycle (XSPACE-59).
+    fn compose_handles(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        skip: bool,
+        current: &mut Projection,
+        trail: &Trail,
+    ) -> Option<()> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
         {
-            return Some(current);
+            return Some(());
         }
         let mut targets = BTreeMap::new();
         for key in &current.handles {
@@ -1704,7 +1888,7 @@ impl Live {
                 )
         });
         if targets.is_empty() && !has_wishes {
-            return Some(current);
+            return Some(());
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
@@ -1727,7 +1911,7 @@ impl Live {
         }
         if targets.is_empty() && wished.is_empty() {
             current.world = host.world;
-            return Some(current);
+            return Some(());
         }
         let expiry = self.project_wished(
             peer,
@@ -1736,6 +1920,7 @@ impl Live {
             wished,
             &mut current.labels,
             &mut current.dependencies,
+            trail,
         )?;
         current.provider_expiry.include(expiry);
         let mut counters = Default::default();
@@ -1758,6 +1943,7 @@ impl Live {
                         (id, interface, &mut mark),
                         external,
                         (&mut current.labels, &mut current.dependencies),
+                        trail,
                     );
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
@@ -1812,19 +1998,24 @@ impl Live {
             let pd = provider.declaration();
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
-            let mut nested = execution.composed(
-                peer,
-                *id.as_bytes(),
-                &target,
-                true,
-                current.labels,
-                depth + 1,
-            )?;
+            let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
+                execution.composed(peer, &target, true, &mut current.labels, &trail)
+            });
+            let Some(mut nested) = nested else {
+                for (_, _, interface, mark) in edges {
+                    let reason = UnavailableReason::Error;
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                    program
+                        .external_arguments(id, interface, &mut host.world)
+                        .ok()?;
+                }
+                continue;
+            };
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
-            for (row, field, interface, mark) in edges {
+            'edges: for (row, field, interface, mark) in edges {
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     (*k == row && *f == field)
@@ -1894,14 +2085,17 @@ impl Live {
                         let owner_frame = if owner == *id.as_bytes() {
                             &frame
                         } else {
-                            let mut projection = execution.composed(
-                                peer,
-                                owner,
-                                &installed,
-                                true,
-                                current.labels,
-                                depth + 1,
-                            )?;
+                            let projection = trail.enter(owner).and_then(|trail| {
+                                let labels = &mut current.labels;
+                                execution.composed(peer, &installed, true, labels, &trail)
+                            });
+                            let Some(mut projection) = projection else {
+                                let reason = UnavailableReason::Error;
+                                let world = &mut host.world;
+                                unavailable_instance(world, &d.plan, id, interface, mark, reason);
+                                program.external_arguments(id, interface, world).ok()?;
+                                continue 'edges;
+                            };
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;
                             current.provider_expiry.include(projection.provider_expiry);
@@ -2152,7 +2346,7 @@ impl Live {
         }
         current.home_inputs.extend(host.bound_arguments().clone());
         current.world = host.world;
-        Some(current)
+        Some(())
     }
 }
 
@@ -2301,6 +2495,8 @@ impl Effects {
 
 /// Accepts only the linked declaration at this verified creation site.
 /// A collection argument must be one of the source's actual bound inputs.
+/// `class` returns the number of a label's class, or `None` where the event
+/// cannot store that label.
 pub(super) fn child(
     live: &Live,
     installed: &InstancePlan,
@@ -2308,7 +2504,7 @@ pub(super) fn child(
     entry: &Staged,
     world: &World,
     labels: &LabelDictionary,
-    classes: &LabelStore,
+    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let source = Program::load(live, installed).ok_or("Missing source")?;
     let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
@@ -2335,7 +2531,7 @@ pub(super) fn child(
     };
     let identity = live.core.store().space_identity()?;
     Child::linked(
-        &d, &provider, parent, entry, world, &identity, labels, classes,
+        &d, &provider, parent, entry, world, &identity, labels, class,
     )
     .map(|(child, _)| child)
 }
@@ -2360,7 +2556,7 @@ impl Child {
         world: &World,
         identity: &commonfabric_core_ir::identity::SpaceIdentity,
         labels: &LabelDictionary,
-        classes: &LabelStore,
+        class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
     ) -> HostResult<(Self, crate::exec_core::composition::State)> {
         if !entry.bound_verbs.is_empty() {
             return Err("Creation requires captured endpoints".into());
@@ -2430,9 +2626,7 @@ impl Child {
                 continue;
             }
             let ty = provider.plan.inputs[&input].ty;
-            let label = classes
-                .find_class(labels.resolve(&v.label)?)
-                .ok_or("Unknown child label")?;
+            let label = class(&v.label).ok_or("Unknown child label")?;
             let source = match provider.plan.types[ty.0 as usize] {
                 TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -2563,12 +2757,14 @@ impl Child {
     /// creation uses them. A label class that stays behind has no row, and the
     /// next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
-    /// so that the event's limits, history and indexes cover them.
+    /// so that the event's limits, history and indexes cover them, or why the
+    /// instance cannot have these inputs.
     pub fn prepare(
         &self,
         store: &mut Store,
         actor: PrincipalId,
-    ) -> binding::Result<Vec<(RelationKey, binding::Row)>> {
+    ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
+    {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
         if self
@@ -2578,11 +2774,14 @@ impl Child {
         {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
+        use commonfabric_core_exec::space_instance::AdminError;
         let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        let state = inputs
-            .prepare(store, self.instance, &self.plan, actor)
-            .map_err(|_| binding::Error::Format("Child labels"))?;
-        Ok(state.rows)
+        match inputs.prepare(store, self.instance, &self.plan, actor) {
+            Ok(state) => Ok(Ok(state.rows)),
+            Err(AdminError::Refused(class)) => Ok(Err(class)),
+            Err(AdminError::Store(error)) => Err(error),
+            Err(_) => Err(binding::Error::Format("Child labels")),
+        }
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -2617,8 +2816,7 @@ pub(super) fn capture(
     entry: &Staged,
     frame: &Frame,
     origins: &BTreeMap<SubPlanUseId, pattern::Origin>,
-    labels: &LabelDictionary,
-    classes: &LabelStore,
+    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
         return Err("Missing application".into());
@@ -2664,9 +2862,7 @@ pub(super) fn capture(
         }
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-        classes
-            .find_class(labels.resolve(l)?)
-            .ok_or_else(|| "Missing capture label".into())
+        class(l).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
