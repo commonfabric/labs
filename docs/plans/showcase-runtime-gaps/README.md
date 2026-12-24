@@ -28,7 +28,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; found while running SHOW-34 again |
-| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
+| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after #11018, which is held; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
@@ -45,7 +45,8 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
-| SHOW-15 to 18 | Tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16, #10999 for SHOW-18 | SHOW-16: held, a browser test fails and the cause is not known. SHOW-18: waits for CI. The others: in work |
+| SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); to be run again by the confirmer |
+| SHOW-15 to 17 | Tab values are lost | fix session "pages" | #11018 for SHOW-16 | SHOW-16: held, a browser test fails and the cause is not known. The others: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
@@ -53,10 +54,10 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | #10891 is merged |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
-| SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | #10909 open, #10911 merged |
+| SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
-| SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Draft in review |
+| SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Merged (98e310d9d2); to be run again by the confirmer |
 | SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | | After its work on SIDE-31 |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
