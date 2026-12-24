@@ -35,11 +35,12 @@ field, a lock number that is no longer used, a pattern that one of the
 compilers refuses, and an earlier plan that the verifier now refuses. `code`
 stands for a difference that the comparison did not look into. The task fails
 where it cannot compare. It also fails where a plan differs, the changed
-compiler refuses a pattern, or its verifier an earlier plan, and the change adds
-no line to the list in `runtime/core/compiler/src/version.rs`. It fails as well
-where a line that the base has is missing, changed or moved. It covers pull
-requests and local branches. On `main` it compares nothing, because the base is
-then the commit itself.
+compiler refuses a pattern or the lock of its earlier plan, or its verifier
+refuses an earlier plan, and the change adds no line to the list in
+`runtime/core/compiler/src/version.rs`. It fails as well where a line that the
+base has is missing, changed or moved. It covers pull requests and local
+branches. On `main` it compares nothing, because the base is then the commit
+itself.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
