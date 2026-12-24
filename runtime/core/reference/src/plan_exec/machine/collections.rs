@@ -94,7 +94,7 @@ impl Machine<'_, '_, '_> {
     /// Reserves the input-dependent work of a collection instruction.
     fn collection(&mut self, frame: &Frame<'_>, id: ValueId, scan: bool) -> Step<(Slot, Datum)> {
         let slot = frame.slot(id)?;
-        let datum = self.datum(&slot)?;
+        let datum = self.used(&slot)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),

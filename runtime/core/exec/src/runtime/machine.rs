@@ -139,6 +139,8 @@ struct Slot {
     datum: Datum,
     mutable: Option<Rc<RefCell<LocalCollection>>>,
     scan_item: bool,
+    /// The integrity that an instruction needs to use this state input.
+    requires: Option<PolicyId>,
 }
 
 impl Slot {
@@ -147,6 +149,7 @@ impl Slot {
             datum,
             mutable: None,
             scan_item: false,
+            requires: None,
         }
     }
 
@@ -178,6 +181,7 @@ impl Slot {
             datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
             scan_item: false,
+            requires: None,
         }
     }
 }
@@ -476,9 +480,11 @@ pub(crate) fn execute(
                 vm.handler_inputs = Some(vm.witness_inputs(args.iter().cloned())?);
             }
             vm.check_event(id, args.first())?;
-            vm.check_state(id, args.get(1..).unwrap_or_default())?;
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
+        if let Some(id) = handler {
+            vm.mark_state(id, inputs.get_mut(1..).unwrap_or_default())?;
+        }
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
@@ -638,7 +644,16 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(value)
     }
 
+    /// Reads the value of a slot for an instruction that uses it.
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
+        let value = self.peek(slot)?;
+        if slot.requires.is_some() {
+            self.check_use(slot.requires, &value)?;
+        }
+        Ok(value)
+    }
+
+    fn peek(&mut self, slot: &Slot) -> Step<Datum> {
         let mut datum = slot.datum.clone();
         if let Some(cell) = &slot.mutable {
             let local = cell.borrow();

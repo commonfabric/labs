@@ -59,12 +59,17 @@ across viewers is in
   their existence (LABEL-36). Nothing gains integrity by being read. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-93.** A handler that requires integrity of an input that its code
-  uses is not run when the input does not carry it, and its event is
-  refused as an event of the wrong type is (VIEW-84). A member of an
-  instance is tested when the handler reads it. A requirement on an input
-  that the handler does not read decides nothing, as CFC §8.10.3 says for
-  inputs that are not consumed. A derived computation that requires it
+- **LABEL-93.** An input of a handler that requires integrity is tested by
+  the instruction that uses its value, and a member of an instance by the
+  instruction that reads it. If the value does not carry the integrity, the
+  run stops there without effects, and its event is refused as an event of
+  the wrong type is (VIEW-84). An instruction that only hands the value on,
+  to a nested block, to the next turn of a loop, to a local variable or to a
+  function, does not use it. What a function returns is used. A requirement
+  on an input that no instruction of the run uses decides nothing, as CFC
+  §8.10.3 says for inputs that are not consumed. This includes an input that
+  only an arm uses that the run does not take. A derived computation that
+  requires integrity
   is not run either, and its result is unavailable and refused, which its
   consumers propagate (VIEW-80). Where declared labels already show that
   the requirement holds, the static check accepts the site and nothing is
@@ -1329,13 +1334,12 @@ a setting this table does not list.
 | `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
 | `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
-Neither of the first two settings changes a handler that requires an
-integrity (LABEL-93), which is not run in either case, and none of the
-first three changes a rule on confidentiality. The last two admit a
-principal to a space, or admit its events, where the member relation
-without them would not. A test
-that depends on a setting runs with it off and with it on, and states
-what holds in each case.
+Neither of the first two settings changes a handler that uses an input
+without the integrity that it requires (LABEL-93): its event is refused in
+either case. None of the first three changes a rule on confidentiality. The
+last two admit a principal to a space, or admit its events, where the member
+relation without them would not. A test that depends on a setting runs with
+it off and with it on, and states what holds in each case.
 
 ### Ruled by the owner
 
