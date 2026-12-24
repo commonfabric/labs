@@ -1656,6 +1656,84 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
+/// `MEMBERS` with a note that saves a draft of one tab or of one person.
+fn draft_note(scope: &str, save: &str) -> CompiledPlan {
+    const NOTE: &str = r#"
+interface Drafts { draft: SCOPE<string | undefined>; saved: Default<string, ""> }
+const type = handler<{ detail: { value: string } }, Pick<Drafts, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; });
+const save = handler<void, Drafts>((_, s, { issuer }) => { SAVE s.draft = undefined; });
+export const Note = pattern((s: PatternState<Drafts>) => ({
+  title: "Note", toggle: save(s), [UI]: <main>
+    <cf-input value={s.draft ?? ""} oncf-input={type(s)} />
+    <button onClick={save(s)}>Save</button><p>{s.saved}</p>
+  </main>
+}));
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace(
+        "type PerUser,",
+        "type PerUser, type PerSession, principalOf,",
+    );
+    let note = NOTE.replace("SCOPE", scope).replace("SAVE", save);
+    compile(&format!("{before}{note}{after}"))
+}
+
+/// The page of an instance does not run a handler that also writes shared state.
+/// It sends the tab's draft with the event, whether there is one or not. A draft
+/// of the person is stored already.
+#[tokio::test]
+async fn a_present_or_absent_draft_is_read_where_the_handler_runs() {
+    for scope in ["PerSession", "PerUser"] {
+        for save in [
+            r#"s.saved = s.draft ?? "No draft";"#,
+            r#"s.saved = s.draft !== undefined ? s.draft : "No draft";"#,
+            r#"if (s.draft === undefined) s.saved = "No draft"; else s.saved = s.draft;"#,
+            r#"s.saved = s.draft !== undefined && s.draft !== "" ? s.draft : "No draft";"#,
+        ] {
+            let mut app = Harness::members(draft_note(scope, save), &[1, 2], None).await;
+            let page = app.watch_provider("Note", 1).await;
+            let other = app.watch_provider("Note", 2).await;
+            app.fire(page, edit("Milk")).await;
+            assert_eq!(app.view(page).one("cf-input").value, "Milk");
+            for saved in ["Milk", "No draft"] {
+                let result = app.fire(page, click("Save")).await;
+                assert!(
+                    matches!(result.outcome, Some(Outcome::Committed { .. })),
+                    "{scope} {save} {saved}: {:?}",
+                    result.outcome
+                );
+                assert_eq!(app.view(page).one("cf-input").value, "");
+                assert_eq!(app.view(other).one("p").text, saved);
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The event states no author for the draft. The server takes the one of the
+/// session that sent it (CLIENT-53).
+#[tokio::test]
+async fn a_draft_has_the_author_of_the_session_that_sends_it() {
+    let save = r#"
+if (s.draft === undefined) throw new Error("No draft");
+s.saved = principalOf(s.draft, "authored-by") === issuer ? s.draft : "Another author";"#;
+    let mut app = Harness::members(draft_note("PerSession", save), &[1, 2], None).await;
+    for (signer, text) in [(1, "Milk"), (2, "Rye")] {
+        let page = app.watch_provider("Note", signer).await;
+        app.fire(page, edit(text)).await;
+        let result = app.fire(page, click("Save")).await;
+        assert!(
+            matches!(result.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            result.outcome
+        );
+        assert_eq!(app.view(page).one("p").text, text);
+    }
+    app.shutdown().await;
+}
+
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");

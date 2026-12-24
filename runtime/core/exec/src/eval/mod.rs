@@ -794,7 +794,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Captures a declared session input independently of a failed prediction.
-    /// The wire carries no labels, so only public values qualify on this path.
+    /// The wire carries no labels, so only a value that everybody may read
+    /// qualifies on this path. Its integrity stays behind, because the server
+    /// takes that from the session.
     pub(crate) fn public_session_input(
         &self,
         key: &RowKey,
@@ -819,10 +821,11 @@ impl<'a> Evaluator<'a> {
         )
         .ok()?;
         require_available(&value, labels).ok()?;
-        fn public_value(value: &Datum, public: &TimedLabel) -> bool {
-            value.label == *public && value.children().all(|child| public_value(child, public))
+        fn public_value(value: &Datum, labels: &LabelDictionary) -> bool {
+            labels.is_public(&value.label)
+                && value.children().all(|child| public_value(child, labels))
         }
-        (public_value(&value, &public)
+        (public_value(&value, labels)
             && cfc::readable(&value, self.session.clearance(), labels).ok()?)
         .then_some(value)
     }
