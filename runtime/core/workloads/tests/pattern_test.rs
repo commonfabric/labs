@@ -2674,6 +2674,55 @@ fn a_user_scope_event_is_sent_on_that_users_first_read() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A refusal would be recorded, and the reader could write later.
+#[test]
+fn a_reader_sends_no_user_scope_event() {
+    let report = rule_test_with(
+        r#"const lin = t.reader("Lin");"#,
+        COPY,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: once<PerUser<boolean>>(copyItem, s.items.length > 0 ? { name: "seen" } : undefined) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    lin.sees(app.sent, sent => sent.pending && sent.error === undefined),
+    lin.sees(app.sent, sent => sent.pending && sent.error === undefined),
+    lin.sees(app.copies, [{ name: "seen" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The page itself does not read the calls. Only its list does.
+#[test]
+fn a_page_sends_the_user_scope_events_of_its_lists() {
+    let source = r#"import {handler, once, pattern, UI, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string }[], []>; seen: Default<{ name: string }[], []> };
+const add = handler<{ name: string }, State>(({ name }, s) => { s.items.push({ name }); });
+const see = handler<{ name: string }, State>(({ name }, s) => { s.seen.push({ name }); });
+export default pattern((s: PatternState<State>) => {
+  const seeItem = see(s);
+  return { add: add(s), seeItem, seen: s.seen, [UI]: <div role="group" aria-label="Items">
+    {s.items.map(item => <p>{once<PerUser<boolean>>(seeItem, { name: item.name }).pending ? "new" : item.name}</p>)}
+  </div> };
+});"#;
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import Items from "./main.tsx";
+export const items = test("items", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const lin = t.reader("Lin");
+  const app = Items({});
+  return [
+    ada.sends(app.add, { name: "fig" }),
+    ada.sees(app.seen, [{ name: "fig" }]),
+    lin.sees(control("group", "Items").textContent, "new"),
+    ada.sees(app.seen, [{ name: "fig" }]),
+    ben.sees(control("group", "Items").textContent, "fig"),
+    ada.sees(app.seen, [{ name: "fig" }, { name: "fig" }]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =

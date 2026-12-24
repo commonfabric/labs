@@ -52,6 +52,11 @@ Choose one flag for a durable lock. Its path may be the output directory's
   overwrite an existing lock.
 - `--lock FILE` reconciles an existing lock and saves changes.
 - `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
+- `--stored-lock FILE` compiles the source that the lock was made from. It also
+  leaves the lock untouched, and it accepts a lock that numbers requests and
+  child patterns by their order. The compiler cannot check that the lock belongs
+  to the source. With the lock of another source, a request can take the stored
+  state of a different one, so use the two only as they were stored together.
 
 For independent saves, pass `LockMode::InitWithLineage([u8; 32])` with a fresh
 identity from the caller. Reusing that input reproduces the same plan. Use
@@ -156,16 +161,17 @@ of them use is calculated once for each.
 
 ## Handler state bindings
 
-An edit to a `PerSession` draft can run locally even when its state type also
-lists a private `PerUser` field. The compiler omits unused implicit references
-to defaulted or optional value columns from handlers and their helpers. Passing
-a reference unchanged into a conditional arm or back to the start of a loop does
-not count as a use. Reading the field counts even when the handler discards the
-result.
+A handler's state type can list fields that the handler never uses. The compiler
+omits these fields from the handler and its helpers, as if the author had left
+them out of the type. So an edit to a `PerSession` draft runs in the browser
+even when the browser does not hold every other field of the state type, such as
+a list of people given as an input. Passing a reference unchanged into a
+conditional arm or back to the start of a loop does not count as a use. Reading
+the field counts even when the handler discards the result.
 
-Required inputs, explicit references, parent bindings, wishes, policy inputs and
-integrity requirements keep their bindings. The compiler derives the handler's
-effects and binds its verbs after assigning the remaining slots.
+An input that requires integrity (LABEL-93) keeps its binding, and so does a row
+that the handler captures. The compiler derives the handler's effects and binds
+its verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 
