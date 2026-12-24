@@ -15301,6 +15301,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         check_refused_run(Held::Replaced).await
     }
 
+    /// A later change adds a row while runs of an earlier one wait to be refused.
+    /// Its run uses the allowance first, so the change after it does not refuse it.
+    /// It also counts from its own change: the earlier one came from a chain that
+    /// has reached the limit (VIEW-70).
+    #[tokio::test]
+    async fn a_run_of_a_later_change_starts_before_the_earlier_ones_are_refused() -> HostResult<()>
+    {
+        check_refused_run(Held::Followed).await
+    }
+
     /// A server that did not store the calls of the runs that wait has stopped.
     /// Nothing says how these read as errors. They still work only for the person
     /// who asked for them, and the next change of another person starts no run but
@@ -15326,6 +15336,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[derive(Clone, Copy, PartialEq)]
     enum Held {
         Ended,
+        Followed,
         Older,
         Overtaken,
         Replaced,
@@ -15401,7 +15412,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server has no agent, so a run that starts ends at once.
         let [started, refused] =
             ["policy", "unavailable"].map(|reason| Value::text(&reason.into()));
-        if matches!(held, Held::Overtaken | Held::Replaced) {
+        if matches!(held, Held::Followed | Held::Overtaken | Held::Replaced) {
             space.submit(shared, &mut turn, 1, &limited, "one")?;
             space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
             let cause = |id| PendingRule {
@@ -15413,7 +15424,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     position: 1,
                 },
                 writer: RuleWriter::new(limited.session.principal, Some(&limited)),
-                depth: 0,
+                depth: match (held, id) {
+                    (Held::Followed, 7) => commonfabric_core_exec::firing::HOP_LIMIT - 1,
+                    _ => 0,
+                },
+            };
+            let replace = |turn: &mut Turn, id: i64| {
+                let replace = |live: Live| live.replace_causes(&[cause(id)], &cause(id + 1));
+                turn.slot.update(replace)
             };
             let turns = [[9; 32]].into();
             // Returns whether something is left for a later interval.
@@ -15430,6 +15448,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 Ok(left.is_some())
             };
             assert!(fire(&mut turn, 7, true, 1)?);
+            if held == Held::Followed {
+                replace(&mut turn, 7)?;
+                space.copies(shared, &mut turn, space.relation("text"), 3..4, true)?;
+                assert!(fire(&mut turn, 8, true, 2)?);
+                replace(&mut turn, 8)?;
+                assert!(fire(&mut turn, 9, true, 3)?);
+                assert!(!fire(&mut turn, 9, true, 4)?);
+                let errors = [vec![started; 3], vec![refused; 2]].concat();
+                assert_eq!(read(&turn)?.0, errors);
+                return Ok(());
+            }
             let mut errors = vec![started; 2];
             assert_eq!(read(&turn)?, (errors.clone(), 2));
             let (id, current) = match held {
@@ -15437,8 +15466,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 _ => (7, false),
             };
             if held == Held::Replaced {
-                let replace = |live: Live| live.replace_causes(&[cause(7)], &cause(8));
-                turn.slot.update(replace)?;
+                replace(&mut turn, 7)?;
             }
             assert!(fire(&mut turn, id, current, 1)?);
             assert_eq!(read(&turn)?, (errors.clone(), 2));
