@@ -167,7 +167,7 @@ impl ExportImage {
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, label): (Id, InterfaceId, &mut TimedLabel),
+        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -182,7 +182,7 @@ impl ExportImage {
             return None;
         }
         let audience = labels.intern(self.audience.clone()).ok()?;
-        *label = labels.observe(label, &audience).ok()?;
+        *known = audience.clone();
         let plan = self.plan.verified();
         Frame::project_exports(
             reader,
@@ -190,7 +190,6 @@ impl ExportImage {
                 selected: None,
                 handle,
                 interface,
-                label: label.clone(),
                 audience: audience.clone(),
                 role: Role::Reader,
             },
