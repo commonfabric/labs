@@ -171,8 +171,8 @@ the field counts even when the handler discards the result.
 
 An input that requires integrity (LABEL-93) keeps its binding. So do a row that
 the handler captures and a member of an instance that it asks `isUnavailable` or
-`isSyncing` about. The compiler derives the handler's effects and binds its verbs
-after assigning the remaining slots.
+`isSyncing` about. The compiler derives the handler's effects and binds its
+verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 
