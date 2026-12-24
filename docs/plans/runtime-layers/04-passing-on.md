@@ -110,11 +110,12 @@ pub enum LedBy<'a> { Data(&'a Observed), Declared(&'a TimedLabel) }
 **Two claims.** `AuthoredBy` in a field that declares `AuthoredByCurrentUser`
 says that this person's own event wrote the value, also if the handler computed
 it, as with `text + "!"` or a composed message. The mark `cf:direct-event` says
-that the person entered this text, apart from white space at its ends, and only
-the mark opens a link or can support a command. A page that says that a person
-wrote exact words goes by the mark. `may_follow` (`kernel/src/links.rs`) asks
-for the mark. The harness worker uses authors only to call a text a quotation
-(`role` in `harness/cf-harness/src/worker.rs`), and a command needs a captured
+that the person entered this text, apart from white space at its ends. Among web
+addresses that are not constants of the plan, only one with the mark opens
+(`may_follow` in `kernel/src/links.rs`), and only the mark can support a
+command. A page that says that a person wrote exact words goes by the mark. The
+harness worker uses authors only to call a text a quotation (`role` in
+`harness/cf-harness/src/worker.rs`), and a command needs a captured
 `PromptSlotBound`. One place mixes the two: for a request to an agent,
 `direct_event_input` (`exec/src/outbox/native.rs`) finds typed text by the shape
 of the code, and `server/src/connectors/harness.rs` records it as `AuthoredBy`.

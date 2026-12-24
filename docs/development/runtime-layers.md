@@ -289,7 +289,9 @@ identifier or JSON is not evidence of anything.
 The runtime believes what an agent's session states about the words, because the
 person chose the program when they signed its delegation. This is weaker than a
 press: a text that the agent read can mislead it. For now an agent may also
-release a value that it read if it states the reason. An agent that `agent()`
+release a value that it read if it states the reason. If it read something
+private, it needs such a reason too before it creates, renames or removes
+something that people see who may not read what it read. An agent that `agent()`
 starts states only a command that its harness verified.
 
 How strong the evidence has to be belongs to the kind of act. It stands in one
@@ -362,8 +364,8 @@ These thoughts usually come before a restriction that has to be removed later.
 - **"That it happened reveals something."** The engine already refuses a write
   if its readers may not read what decided about it. A private value elsewhere
   in the same event does not matter.
-- **"The field is `PerUser`, so what it holds is private."** The scope says whose
-  copy it is. The value has the readers that it had before.
+- **"The field is `PerUser`, so what it holds is private."** The scope says
+  whose copy it is. The value has the readers that it had before.
 - **"An agent is asking, not the person."** The agent has the access that the
   person gave it, and what it writes says so. For most acts nothing is missing.
   For the rest, the person's words are enough.

@@ -47,10 +47,13 @@ describe("the Markdown renderer", () => {
   });
 
   for (
-    const [address, target] of [["https://example.test/", "_blank"], [
-      "#part",
-      null,
-    ]] as const
+    const [address, target] of [
+      ["https://example.test/", "_blank"],
+      ["//example.test/", "_blank"],
+      ["mailto:a@example.test", "_blank"],
+      ["#part", null],
+      ["/part", null],
+    ] as const
   ) {
     it(`opens ${address} ${target ? "in a new tab" : "in the page"}`, () => {
       const link = rendered(`[Text](${address} "another.test")`)

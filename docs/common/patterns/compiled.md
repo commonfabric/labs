@@ -1858,18 +1858,20 @@ confirmed result separate.
   or `tel`. A string containing a Fabric address cannot stand in for a
   reference. An absent or withheld destination leaves the children visible. A
   `mailto` or `tel` address opens for everyone who sees the link. So does a
-  literal in the pattern, unless private data decides that it is drawn, as in a
-  row of a private list. A URL that a person typed opens for each person whom
-  its limits name. It counts as typed if a handler takes it from the event of a
-  text control, as with `e.value`, and it reaches the link unchanged. A check, a
-  loop, a helper or a choice between two typed URLs does not change it, and
-  neither do `trim`, `trimStart` and `trimEnd`. A draft that waits in
-  `PerSession` state until a button stores it does not count: let the control's
-  own event, such as `oncf-submit`, store the address. If the pattern also
-  exports the handler, an address that a caller passes to it does not count
-  either. Any other URL is composed by code, and its link does not open. That
-  includes a slice, a template, a literal that code chooses, and one that comes
-  from another server.
+  literal in the pattern, unless data that not everyone may read decides that it
+  is drawn, as in a row of a list whose type names its readers. A URL that a
+  person typed opens for each person whom its limits name, except in the
+  arguments and first rows of a [new
+  instance](#create-an-instance-in-a-handler). It counts as typed if a handler
+  takes it from the event of a text control, as with `e.value`, and it reaches
+  the link unchanged. A check, a loop, a helper or a choice between two typed
+  URLs does not change it, and neither do `trim`, `trimStart` and `trimEnd`. A
+  draft that waits in `PerSession` state until a button stores it does not
+  count: let the control's own event, such as `oncf-submit`, store the address.
+  If the pattern also exports the handler, an address that a caller passes to it
+  does not count either. Any other URL is composed by code, and its link does
+  not open. That includes a slice, a template, a literal that code chooses, and
+  one that comes from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

@@ -37,7 +37,7 @@ use commonfabric_core_ir::plan::{
     decode_plan, encode_executable, executable_hash,
 };
 use commonfabric_core_store::binding::Store;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -60,7 +60,7 @@ use crate::{
     directory::files::Location,
     exec_core::lookups,
     page_policy,
-    plans::verified::{PlanAsset, SpacePlans, configured},
+    plans::verified::{PlanAsset, SpacePlans, configured, intact},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -80,6 +80,8 @@ pub struct PlanAssets {
     pub(crate) order: Vec<PlanHash>,
     pub(crate) libraries: BTreeSet<PlanHash>,
     pub(crate) registered: BTreeSet<PlanHash>,
+    /// The plans that a directory runs instances of and this build refuses.
+    pub(crate) refused: BTreeMap<PlanHash, LineageId>,
 }
 
 /// A plan on its way into a [`PlanAssets`].
@@ -94,6 +96,14 @@ impl Pending {
             Self::Verified(plan) => plan,
             Self::Decoded(_, plan) => plan,
         }
+    }
+
+    fn imports(&self) -> impl Iterator<Item = PlanHash> {
+        let plans = &self.executable().sub_plans;
+        plans.values().filter_map(|sub| match sub.target {
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { .. } => None,
+        })
     }
 }
 
@@ -136,6 +146,7 @@ impl Manifest {
 
 /// Finds a plan that the store keeps only with a release or in the installation
 /// descriptor of a visited lineage, or that only a branch has.
+#[derive(Default)]
 struct Links {
     lineages: Vec<LineageId>,
     imports: Vec<Vec<u8>>,
@@ -165,7 +176,7 @@ impl Links {
             return Ok(Some(bytes));
         }
         for data in &self.imports {
-            if executable_hash(&decode_executable(data)?)? == hash {
+            if intact(hash, data) {
                 return Ok(Some(data.clone()));
             }
         }
@@ -268,47 +279,47 @@ impl PlanAssets {
             }
             pending.insert(hash, Pending::Decoded(bytes, executable.into()));
         }
-        Self::verify(assets, pending, |_, asset| Arc::new(asset))
+        Self::verify(assets, pending, None)
     }
 
-    /// Verifies the decoded plans after their imports, and hands each to `keep`.
+    /// Verifies the decoded plans after their imports. A plan of a space that
+    /// this build refuses stays out, with every plan that links it. A refused
+    /// plan of a catalog is an error.
     fn verify(
         mut assets: Self,
         mut pending: BTreeMap<PlanHash, Pending>,
-        keep: impl Fn(PlanHash, PlanAsset) -> Arc<PlanAsset>,
+        space: Option<&SpacePlans>,
     ) -> HostResult<Self> {
+        let refusal = |hash| space.and_then(|plans| plans.refusal(hash));
         while !pending.is_empty() {
             let ready = pending
                 .iter()
                 .find(|(_, plan)| {
-                    plan.executable()
-                        .sub_plans
-                        .values()
-                        .all(|sub| match sub.target {
-                            SubPlanTarget::Plan { hash } => assets.entries.contains_key(&hash),
-                            SubPlanTarget::Reference { .. } => true,
-                        })
+                    plan.imports()
+                        .all(|hash| assets.entries.contains_key(&hash) || refusal(hash).is_some())
                 })
                 .map(|(&hash, _)| hash)
                 .ok_or("An installed plan has an unresolved import")?;
-            assets.order.push(ready);
-            let (bytes, executable) = match pending.remove(&ready).expect("ready plan exists") {
+            let plan = pending.remove(&ready).expect("ready plan exists");
+            let mut imports: Vec<_> = plan.imports().collect();
+            imports.sort_unstable();
+            imports.dedup();
+            let (bytes, executable) = match plan {
                 Pending::Verified(asset) => {
+                    assets.order.push(ready);
                     assets.entries.insert(ready, asset);
                     continue;
                 }
                 Pending::Decoded(bytes, executable) => (bytes, executable),
             };
-            let mut imports: Vec<_> = executable
-                .sub_plans
-                .values()
-                .filter_map(|sub| match sub.target {
-                    SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { .. } => None,
-                })
-                .collect();
-            imports.sort_unstable();
-            imports.dedup();
+            if let Some(plans) = space
+                && let Some((import, reason)) = imports
+                    .iter()
+                    .find_map(|&hash| Some((hash, refusal(hash)?)))
+            {
+                plans.refuse_importer(ready, import, reason);
+                continue;
+            }
             let imports: Vec<_> = imports
                 .iter()
                 .map(|hash| &*assets.entries[hash].installed)
@@ -317,13 +328,27 @@ impl PlanAssets {
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = InstalledPlan::install_with_imports(
+            let installed = match InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
-            )?;
+            ) {
+                Ok(installed) => installed,
+                Err(reason) => match space {
+                    Some(plans) if reason != PlanRejection::HashMismatch => {
+                        plans.refuse(ready, reason);
+                        continue;
+                    }
+                    _ => return Err(reason.into()),
+                },
+            };
             let parts = assets.parts(installed.verified().executable());
-            let asset = keep(ready, PlanAsset::new(bytes.into(), installed, parts));
+            let asset = PlanAsset::new(bytes.into(), installed, parts);
+            let asset = match space {
+                Some(plans) => plans.keep(ready, asset),
+                None => Arc::new(asset),
+            };
+            assets.order.push(ready);
             assets.entries.insert(ready, asset);
         }
         for (&hash, asset) in &assets.entries {
@@ -367,7 +392,10 @@ impl PlanAssets {
         if replacements.is_empty() {
             return Ok(self.clone());
         }
-        let mut next = Self::default();
+        let mut next = Self {
+            refused: self.refused.clone(),
+            ..Default::default()
+        };
         let mut stack = Vec::new();
         for (&hash, _) in self.installed_plans() {
             let version = *replacements.get(&hash).unwrap_or(&hash);
@@ -378,17 +406,22 @@ impl PlanAssets {
             stack.push(version);
         }
         let plans = SpacePlans::default();
-        Ok(Arc::new(self.hydrate(
+        let next = self.hydrate(
             store,
             next,
-            stack,
+            stack.clone(),
+            Links::default(),
             &plans,
             &mut BTreeSet::new(),
-            vec![],
-        )?))
+        )?;
+        match stack.into_iter().find_map(|hash| plans.refusal(hash)) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(Arc::new(next)),
+        }
     }
 
     /// Resolves the live top-level plans and their imports at the writer cut.
+    /// The plans that this build refuses are named in `refused`.
     pub(crate) fn directory(
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
         root: Option<commonfabric_core_store::instances::Instance>,
@@ -398,8 +431,10 @@ impl PlanAssets {
         let root =
             root.filter(|row| crate::exec_core::install::primary(space, row.lineage, row.plan));
         let mut plans = BTreeMap::<PlanHash, BTreeSet<Id>>::new();
+        let mut lineages = BTreeMap::new();
         if let Some(row) = root {
             plans.entry(row.plan).or_default().insert(row.id);
+            lineages.insert(row.plan, row.lineage);
         }
         store.read(|snapshot| {
             for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
@@ -407,6 +442,7 @@ impl PlanAssets {
                     && crate::exec_core::install::primary(space, row.lineage, row.plan)
                 {
                     plans.entry(row.plan).or_default().insert(row.id);
+                    lineages.insert(row.plan, row.lineage);
                 }
             }
             Ok(())
@@ -422,6 +458,7 @@ impl PlanAssets {
                 continue;
             }
             stack.push(row.plan);
+            lineages.insert(row.plan, row.lineage);
             next.registered.insert(row.plan);
             // A configured library receives its arguments from its parent.
             // Only an independent instance of that plan also needs a root.
@@ -429,8 +466,17 @@ impl PlanAssets {
                 ids.remove(&row.id);
             }
         }
-        let current = &mut BTreeSet::new();
-        let mut assets = Self::default().hydrate(store, next, stack, retained, current, vec![])?;
+        // The descriptor of a refused root can hold an import that another
+        // plan needs.
+        let links = Links {
+            lineages: lineages.values().copied().collect(),
+            ..Default::default()
+        };
+        let mut current = BTreeSet::new();
+        let mut assets =
+            Self::default().hydrate(store, next, stack, links, retained, &mut current)?;
+        lineages.retain(|hash, _| !assets.entries.contains_key(hash));
+        assets.refused = lineages;
         // A live instance can also supply an import to another root.
         assets
             .libraries
@@ -444,7 +490,8 @@ impl PlanAssets {
 
     /// Resolves a root and the configured providers with all of their imports.
     /// `current` names the plans whose stored bytes need no new comparison, and
-    /// `private` holds the bytes of plans that the store may lack.
+    /// `private` holds the bytes of plans that the store may lack. A refused
+    /// root is an error. A refused provider only stays out.
     pub(crate) fn linked(
         store: &Store,
         root: PlanHash,
@@ -462,25 +509,31 @@ impl PlanAssets {
             entries: plans.on_branch(root),
             ..Default::default()
         };
-        known.hydrate(store, next, stack, plans, current, private)
+        let links = Links {
+            lineages: vec![],
+            imports: private,
+        };
+        let assets = known.hydrate(store, next, stack, links, plans, current)?;
+        match plans.refusal(root) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(assets),
+        }
     }
 
+    /// Reads and verifies the plans in `stack` with their imports. `plans`
+    /// records the ones that this build refuses.
     fn hydrate(
         &self,
         store: &Store,
         mut next: Self,
         mut stack: Vec<PlanHash>,
+        mut links: Links,
         plans: &SpacePlans,
         current: &mut BTreeSet<PlanHash>,
-        private: Vec<Vec<u8>>,
     ) -> HostResult<Self> {
         let mut pending = BTreeMap::new();
-        let mut links = Links {
-            lineages: vec![],
-            imports: private,
-        };
         while let Some(hash) = stack.pop() {
-            if pending.contains_key(&hash) {
+            if pending.contains_key(&hash) || plans.refusal(hash).is_some() {
                 continue;
             }
             let known = self.entries.get(&hash).cloned();
@@ -498,7 +551,14 @@ impl PlanAssets {
                         None => {
                             let plan = match decode_plan(&bytes) {
                                 Ok(plan) => plan.executable,
-                                Err(_) => decode_executable(&bytes)?,
+                                Err(_) => match decode_executable(&bytes) {
+                                    Ok(plan) => plan,
+                                    Err(reason) if intact(hash, &bytes) => {
+                                        plans.refuse(hash, reason.into());
+                                        continue;
+                                    }
+                                    Err(damage) => return Err(damage.into()),
+                                },
                             };
                             if executable_hash(&plan)? != hash {
                                 return Err("Installed plan hash mismatch".into());
@@ -519,7 +579,7 @@ impl PlanAssets {
             }
             pending.insert(hash, plan);
         }
-        Self::verify(next, pending, |hash, asset| plans.keep(hash, asset))
+        Self::verify(next, pending, Some(plans))
     }
 
     pub(crate) fn provider(
