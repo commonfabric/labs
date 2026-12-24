@@ -186,6 +186,14 @@ from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved.
 
+The first instance of a pattern gives the space the tables for all its later
+instances. If you then add, change or remove a field in the created pattern, an
+event that creates an instance is refused with `unavailable`. The same happens
+when its view starts to need another index, for example for the first five rows
+of a list in another order. The server's log names the pattern or the list whose
+fields or indexes changed. Creation works again when you save the earlier
+version. A new list is no problem, because it gets a table of its own.
+
 ```tsx
 // Shown as a compiled pattern.
 import {

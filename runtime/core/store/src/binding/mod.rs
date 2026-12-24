@@ -29,7 +29,7 @@ pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
-pub use release::ReleaseMigration;
+pub use release::{LayoutChange, ReleaseMigration};
 pub mod groups;
 mod retention;
 mod rows;
