@@ -510,6 +510,7 @@ impl Live {
                     .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, branch))
             }),
         )
+        .with_plans(&self.application.plans)
     }
 
     /// Checks current authority and existence labels on a retained instance.
