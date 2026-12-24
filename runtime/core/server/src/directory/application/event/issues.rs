@@ -169,7 +169,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan = (&*installed.plan, installed.hash);
+        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
@@ -292,13 +292,8 @@ impl Live {
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, key, hash)?,
-                    reads_instance(reader, key, actor)?,
-                )
-            };
+            let installed = self.installed_plan(key, hash)?;
+            let readable = self.reads_instance(key, actor)?;
             let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -436,13 +431,8 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, id, row.plan)?,
-                    reads_instance(reader, id, actor)?,
-                )
-            };
+            let installed = self.installed_plan(id, row.plan)?;
+            let readable = self.reads_instance(id, actor)?;
             let Some(installed) = installed else {
                 continue;
             };
@@ -687,7 +677,7 @@ impl Live {
             self.application.creators.remove(&creator);
             return Ok(None);
         }
-        if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
+        if !self.reads_instance(id, creator)? {
             return Ok(None);
         }
         let peer = match self.application.creators.entry(creator) {
@@ -713,23 +703,7 @@ impl Live {
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
         let mut retry = None;
         let plan = &installed.plan;
-        // A plan that links others is checked together with them.
-        let assets;
-        let checked;
-        let verified = if plan.sub_plans.is_empty() {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or("Invalid issue plan")?;
-            checked.verified()
-        } else {
-            assets = self.application.assets(self.core.store(), installed.hash)?;
-            assets
-                .root(installed.hash)
-                .ok_or("Invalid issue plan")?
-                .installed
-                .verified()
-        };
+        let verified = plan.verified();
 
         // A read evaluates only calls in the user scope.
         let creator = match view.is_none() && runs(plan, false, |_| true) {
@@ -1411,9 +1385,7 @@ impl Live {
         if root.plan != HOME_ROOT.hash() {
             return Ok(self);
         }
-        let Some(installed) =
-            installation(&mut self.reader.borrow_mut(), root.id, actor, root.plan)?
-        else {
+        let Some(installed) = self.installation(root.id, actor, root.plan)? else {
             return Ok(self);
         };
         self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
@@ -1576,13 +1548,7 @@ impl Live {
         let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
             return Ok(None);
         };
-        let Some(installed) = installation(
-            &mut self.reader.borrow_mut(),
-            key,
-            request.principal,
-            source.plan,
-        )?
-        else {
+        let Some(installed) = self.installation(key, request.principal, source.plan)? else {
             return Ok(None);
         };
         let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {
