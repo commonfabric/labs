@@ -5470,8 +5470,13 @@ impl super::Worker {
             application: self,
             generation,
         };
-        let prepared = execution
-            .run(
+        // The deployment can have listed the verb since the branch ran it. An
+        // event on a branch has no evidence of a press.
+        let exported = installed.plan.handlers[&handler].exported_verb;
+        let prepared = if exported.is_some_and(|verb| self.reviewed.contains(&(hash, verb))) {
+            Err(ReasonClass::Evidence)
+        } else {
+            execution.run(
                 Input::Verb(
                     peer,
                     &message,
@@ -5487,20 +5492,21 @@ impl super::Worker {
                 &queued,
                 &self.effects,
             )
-            .unwrap_or_else(|class| {
-                (
-                    EventOverlay::new(invocation(
-                        generation,
-                        &message,
-                        Disposition::Refused {
-                            reason: call::Reason::new(class),
-                        },
-                        false,
-                    )),
-                    vec![],
-                    Effects::default(),
-                )
-            });
+        };
+        let prepared = prepared.unwrap_or_else(|class| {
+            (
+                EventOverlay::new(invocation(
+                    generation,
+                    &message,
+                    Disposition::Refused {
+                        reason: call::Reason::new(class),
+                    },
+                    false,
+                )),
+                vec![],
+                Effects::default(),
+            )
+        });
         let report = commit(
             store,
             &mut self.sequencing,
