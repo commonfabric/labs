@@ -1290,20 +1290,36 @@ impl Machine<'_, '_, '_> {
                     &key.value,
                 )
                 .map_err(|_| Failure::invalid_value())?;
-                let row = crate::RowKey {
+                let mut row = crate::RowKey {
                     relation: RelationId(rule.0),
-                    id: marker,
+                    id: crate::issues::held(*rule, owner.unwrap_or(instance)),
                 };
+                if !world.rows.contains_key(&row) {
+                    row.id = marker;
+                }
                 if let Some(prior) = world
                     .rows
                     .get(&row)
                     .filter(|_| self.environment.in_scope(&row))
                 {
                     self.use_read_label(&prior.existence)?;
-                    if let Some(out) = prior.fields.get(&FieldId(11)) {
-                        self.use_read_label(&out.label)?;
-                        return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
+                    let mut out = prior.fields.get(&FieldId(11)).cloned();
+                    // What the viewer may not read withholds only the expression
+                    // that shows it (VIEW-79), and not the whole view.
+                    if cfg!(not(target_arch = "wasm32"))
+                        && self.isolated
+                        && let Some(output) = &out
+                        && !crate::cfc::readable(
+                            output,
+                            self.environment.session.clearance(),
+                            self.labels,
+                        )?
+                    {
+                        out = None;
                     }
+                    let out = out.ok_or_else(Failure::unavailable)?;
+                    self.use_read_label(&out.label)?;
+                    return Ok(Some(Slot::immutable(self.with_branch(out)?)));
                 } else if let Some(pending) = &world.issues
                     && pending.rule == *rule
                     && !matches!(&*event.value, Value::Undefined)

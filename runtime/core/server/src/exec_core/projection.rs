@@ -325,6 +325,10 @@ impl Read<'_> {
             batch: pos.batch,
             inputs,
         };
+        for &relation in demand.calls.get(&view).into_iter().flatten() {
+            let input = ViewInput::Relation { relation };
+            result.inputs.insert(input, revision(relation));
+        }
         result.tick(self.policy.time);
         result
     }
@@ -1345,9 +1349,12 @@ impl ExecSpaceCore {
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -1430,9 +1437,12 @@ impl ExecSpaceCore {
         let root = host.root.as_ref().ok_or("Missing current image")?;
         let mut rows = host.reader_rows(
             root,
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            actor,
             read.labels,
             &current.relations,
         )?;

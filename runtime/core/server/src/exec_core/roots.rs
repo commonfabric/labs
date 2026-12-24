@@ -1263,6 +1263,7 @@ impl BrowserBindings {
     fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
         let inputs = &plan.views[&id].inputs;
         let mut reads = demand::collections(plan, inputs.iter().cloned());
+        reads.extend(calls::read_by(plan, id));
         for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
             if let ViewInput::Binding { input } = dependency {
                 reads.extend(

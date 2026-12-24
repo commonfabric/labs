@@ -1,5 +1,6 @@
 //! Installs verified instances and sequences their authenticated events.
 
+mod calls;
 mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
@@ -874,6 +875,7 @@ fn encode_first(
 #[derive(Clone)]
 struct Reader {
     principal: PrincipalId,
+    instance: Option<[u8; 32]>,
     selection: Arc<install::Selection>,
 }
 
@@ -881,6 +883,7 @@ impl From<PrincipalId> for Reader {
     fn from(principal: PrincipalId) -> Self {
         Self {
             principal,
+            instance: None,
             selection: Default::default(),
         }
     }
@@ -888,6 +891,16 @@ impl From<PrincipalId> for Reader {
 
 impl Reader {
     fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        if let Some((_, scope)) = calls::caller(plan, r) {
+            // The state of a call in a row is owned by that row. Its fields name
+            // the instance and the person.
+            let names = |field, id: &[u8; 32]| matches!(row.fields.get(&field), Some(Stored::Bytes(bytes)) if bytes == id);
+            let person = match scope {
+                Scope::PerSpace => row.partition == 0,
+                _ => row.partition == partition(self.principal) && names(7, &self.principal.0),
+            };
+            return person && self.instance.is_some_and(|instance| names(0, &instance));
+        }
         self.selection.visible(
             r,
             plan.relations[&r].scope,
@@ -902,6 +915,7 @@ impl BrowserBindings {
     fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
         Reader {
             principal,
+            instance: Some(instance),
             selection: self.installations[&instance].selection.clone(),
         }
     }
@@ -1942,9 +1956,12 @@ impl BrowserBindings {
         };
         let mut rows = self.reader_rows(
             image.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -2207,6 +2224,18 @@ impl BrowserBindings {
                 let mut edits = Vec::new();
                 if !demand.projected_only {
                     let viewer = self.reader(peer.actor.principal, instance);
+                    let release = Release {
+                        plan: &verified,
+                        policy: &policy,
+                        session: &peer.session,
+                    };
+                    let states =
+                        self.call_states(release, peer.actor, labels, &demand.relations)?;
+                    let held = |row| match &states {
+                        Some(states) => states.held(row),
+                        None => Some(row),
+                    };
+                    let mut lost = false;
                     for &(k, id) in changed {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
@@ -2218,8 +2247,8 @@ impl BrowserBindings {
                             .slot(&id)
                             .and_then(|slot| source.row(slot))
                             .filter(|row| viewer.visible(plan, k.relation, row))
-                            .map(|row| {
-                                let mut row = confirmed_row(k.relation, row);
+                            .and_then(|row| held(confirmed_row(k.relation, row)))
+                            .map(|mut row| {
                                 demand.mask_editor(
                                     plan,
                                     &self.installations[&instance].inputs,
@@ -2227,6 +2256,9 @@ impl BrowserBindings {
                                 );
                                 row
                             });
+                        // The page holds a state under another identifier.
+                        lost |= current.is_none() && calls::caller(plan, k.relation).is_some();
+                        let id = current.as_ref().map_or(id, |row| row.row.id);
                         match (current, peer.recipient.confirmed(sub, &id)) {
                             (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
                                 edits.push(client::RowEdit::Put(Box::new(row)));
@@ -2237,6 +2269,22 @@ impl BrowserBindings {
                             }),
                             _ => {}
                         }
+                    }
+                    if lost {
+                        let calls = (demand.relations.iter().copied())
+                            .filter(|&r| calls::caller(plan, r).is_some());
+                        let rows = world::rows(root, plan, viewer.clone(), calls)?;
+                        let ids: BTreeSet<_> = (rows.into_iter().filter_map(held))
+                            .map(|row| row.row.id)
+                            .collect();
+                        let prior = peer.recipient.confirmed_rows(sub).filter(|old| {
+                            calls::caller(plan, old.relation).is_some()
+                                && !ids.contains(&old.row.id)
+                        });
+                        edits.extend(prior.map(|old| client::RowEdit::Remove {
+                            relation: old.relation,
+                            id: old.row.id,
+                        }));
                     }
                     if !demand.targets.is_empty()
                         && changed.iter().any(|(k, _)| {
@@ -2251,6 +2299,7 @@ impl BrowserBindings {
                             viewer.clone(),
                             demand.relations.iter().copied(),
                         )?;
+                        let rows: Vec<_> = rows.into_iter().filter_map(held).collect();
                         let support = demand.support(root, plan, viewer, &rows)?;
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer

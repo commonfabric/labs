@@ -4516,8 +4516,10 @@ export const Note = pattern((s: PatternState<Marks>) => {
 export const Poll"#;
     let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
     let (_, after) = rest.split_once("export const Poll").unwrap();
-    let source =
-        format!("{before}{NOTE}{after}").replace("import { handler,", "import { handler, once,");
+    let source = format!("{before}{NOTE}{after}")
+        .replace("import { handler,", "import { handler, once,")
+        .replace("  const note = Note({});\n", "")
+        .replace("<Adapter item={note}/>", "");
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
     assert_eq!(app.view(1).one("b").text, "closed");
     app.fire(0, click("Note")).await;
@@ -4525,6 +4527,173 @@ export const Poll"#;
         app.shows(viewer, "marked 1").await;
         app.reload(viewer).await;
         assert_eq!(app.view(viewer).one("b").text, "marked 1");
+    }
+    app.shutdown().await;
+}
+
+/// A page with `body`, whose button counts and makes the call due. `KEY` is
+/// empty, or the third argument of the call.
+fn page_with_call(state: &str, body: &str, key: &str) -> String {
+    r#"
+import { handler, once, pattern, UI, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { count: Default<number, 0>; marks: Default<number, 0>; STATE }
+const mark = handler<{ by: number }, State>(({ by }, s) => { s.marks += by; });
+const add = handler<void, State>((_, s) => { s.count += 1; });
+export const Page = pattern((s: PatternState<State>) => {
+  const marking = mark(s);
+  const marked = once(marking, s.count > 0 ? { by: 1 } : undefined KEY);
+  return { marking, add: add(s), [UI]: <div>
+    <h1>{s.count}</h1><p>{marked.pending ? "waits" : `marked ${s.marks}`}</p>BODY
+    <button type="button" onClick={add(s)}>Add</button>
+  </div> };
+});
+"#
+    .replace("STATE", state)
+    .replace("BODY", body)
+    .replace("KEY", key)
+}
+
+/// A press on a page that shows a call has its result before the server answers.
+#[tokio::test]
+async fn a_press_beside_a_call_has_its_result_at_once() {
+    for (state, body) in [
+        ("", ""),
+        (
+            "rooms: Default<{ name: string }[], []>;",
+            "{s.rooms.map((r) => <i>{r.name}</i>)}",
+        ),
+        (r#"mine: PerUser<Default<string, "x">>;"#, "<i>{s.mine}</i>"),
+    ] {
+        let source = page_with_call(state, body, "");
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        for count in ["1", "2"] {
+            let pressed = app.submit(0, click("Add"));
+            assert_eq!(pressed.predicted.one("h1").text, count, "{state}");
+            app.settle(pressed).await;
+            for viewer in 0..2 {
+                app.wait(viewer, |view| {
+                    view.one("h1").text == count && view.one("p").text == "marked 1"
+                })
+                .await;
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The label of a call says who wrote the text that it sends.
+#[tokio::test]
+async fn a_page_shows_the_result_of_a_call_with_an_authors_text() {
+    let source = page_with_call(
+        "rooms: Default<{ name: string }[], []>;",
+        r#"{s.rooms.map((r) => <i>{once<string>(naming, { name: r.name }).result ?? "none"}</i>)}
+    <cf-input value="" oncf-submit={open(s)} />"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        r#"const name = handler<{ name: string }, State>(({ name }) => `room ${name}`);
+const open = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.rooms.push({ name: detail.value });
+});
+const add ="#,
+    )
+    .replace(
+        "  return { marking,",
+        "  const naming = name(s);\n  return { naming, marking,",
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let mut shown = Vec::new();
+    for (actor, title) in [(0, "hall"), (1, "attic")] {
+        let submitted = app.submit(actor, publish(title));
+        assert_eq!(submitted.predicted.all("i").count(), shown.len() + 1);
+        app.settle(submitted).await;
+        shown.push(format!("room {title}"));
+        for viewer in 0..2 {
+            app.wait(viewer, |view| texts(view, "i") == shown).await;
+            app.reload(viewer).await;
+            assert_eq!(texts(app.view(viewer), "i"), shown);
+        }
+    }
+    app.shutdown().await;
+}
+
+/// A call with a key has a state for each key. The page shows the one for the
+/// key of now, which the server chooses.
+#[tokio::test]
+async fn a_page_shows_the_state_for_the_current_key() {
+    let source = page_with_call("", "", ", s.count");
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    for marks in ["marked 1", "marked 2"] {
+        app.fire(0, click("Add")).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| view.one("p").text == marks).await;
+        }
+    }
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("p").text, "marked 2");
+    app.shutdown().await;
+}
+
+/// The states of a removed row leave the page with it.
+#[tokio::test]
+async fn a_page_shows_the_calls_of_the_rows_that_remain() {
+    let source = CALLS
+        .replace(
+            "export const Calls",
+            "const clear = handler<void, State>((_, s) => { s.rooms.splice(0, 1); });\nexport const Calls",
+        )
+        .replace(
+            "onClick={add(s)}>Add</button>",
+            r#"onClick={add(s)}>Add</button><button type="button" onClick={clear(s)}>Clear</button>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let rooms = |view: &View| texts(view, "p").split_off(3);
+    for (press, shown) in [
+        ("Add", &["hall"][..]),
+        ("Add", &["hall"; 2]),
+        ("Clear", &["hall"]),
+        ("Clear", &[]),
+        ("Add", &["hall"]),
+    ] {
+        app.fire(0, click(press)).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| rooms(view) == shown).await;
+        }
+    }
+    app.shutdown().await;
+}
+
+/// The call returns what only the creator may read. Everybody else keeps the
+/// page, without the part that shows the result.
+#[tokio::test]
+async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
+    let source = page_with_call(
+        r#"note: PerUser<Confidential<Default<string, "plan">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>>;"#,
+        r#"<i>{told.result ?? "none"}</i>"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        "const tell = handler<{ by: number }, State>((_, s) => s.note);\nconst add =",
+    )
+    .replace(
+        "  return { marking,",
+        r#"  const telling = tell(s);
+  const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
+  return { telling, marking,"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.wait(0, |view| view.one("i").text == "plan").await;
+    for reload in [false, true] {
+        if reload {
+            app.reload(1).await;
+        }
+        app.wait(1, |view| view.one("p").text == "marked 1").await;
+        assert_eq!(app.view(1).one("h1").text, "1");
+        assert_ne!(app.view(1).one("i").text, "plan");
     }
     app.shutdown().await;
 }

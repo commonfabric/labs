@@ -262,6 +262,8 @@ pub(super) fn promote_with(
                 .reader(query.actor.principal, query.policy.instance);
             if !columns::private(plan)
                 && !reader.selection.scoped()
+                // The scan does not know whose state a stored one is.
+                && h.demand.calls.is_empty()
                 && h.worlds.touched.is_empty()
                 && (width == 1 || pending.len() <= width)
             {

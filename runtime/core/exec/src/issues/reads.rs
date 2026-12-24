@@ -85,6 +85,41 @@ pub fn markers(
     Some(found.into_inner())
 }
 
+/// Whether no call that `functions` can reach has a key. An owner then has one
+/// state of each.
+pub fn keyless(
+    plan: &ExecutablePlan,
+    functions: impl IntoIterator<Item = FunctionId>,
+) -> Option<bool> {
+    let empty = |op: &Operation| {
+        matches!(op, Operation::Constant { constant }
+            if matches!(plan.constants.get(constant.0 as usize),
+                Some(Constant::Value { value: Literal::String { value }, .. }) if value.is_empty()))
+    };
+    for id in reachable(plan, functions)? {
+        let mut blocks = vec![&plan.functions.get(id.0 as usize)?.body];
+        while let Some(block) = blocks.pop() {
+            let mut next = block.parameters.len() as u32;
+            let mut absent = BTreeSet::new();
+            for step in &block.instructions {
+                if let Operation::Issue { key, .. } = &step.operation
+                    && !absent.contains(key)
+                {
+                    return Some(false);
+                }
+                step.operation.push_blocks(&mut blocks);
+                if step.result.is_some() {
+                    if empty(&step.operation) {
+                        absent.insert(ValueId(next));
+                    }
+                    next += 1;
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// `functions` with every function that they call, also through a query.
 pub(super) fn reachable(
     plan: &ExecutablePlan,

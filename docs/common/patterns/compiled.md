@@ -1513,6 +1513,14 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
+A page can show the `pending`, `result` and `error` of a call, and it changes
+when the call finishes. A third argument is a key, as in
+`once(send, event, order.cake)`: the call sends its event once more for each new
+key. A page that shows a call with a key, also one of `agent`, gives a press no
+immediate result. The press takes effect on the page when the server has
+answered, because only the server can find the state for the current key. The
+same holds for a page that embeds an instance whose own page shows a call.
+
 The call runs as the creator of the instance, whoever changed the row. Where the
 person who changed it may only send events to the space, the call waits, at the
 latest until the next change of somebody who may write. It reads what the

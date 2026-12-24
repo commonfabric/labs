@@ -31,6 +31,8 @@ pub(super) struct Demand {
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
+    /// The relations with the states of the calls that each view reads.
+    pub calls: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -171,6 +173,7 @@ pub(crate) fn passes_collection<'a>(
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
     child.reads_membership()
+        || (child.views.keys()).any(|&view| !calls::read_by(child, view).is_empty())
         || checked_destinations(child)
         || child.inputs.values().any(|input| {
             matches!(
@@ -184,8 +187,9 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 
 impl Demand {
     /// Hydrate response rows for the server-side join, keeping them out of
-    /// the relations released to the browser.
+    /// the relations released to the browser, and the states of calls.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+        relations.extend(self.calls.values().flatten());
         if self.join_responses {
             for (&id, rule) in &plan.rules {
                 if plan.reply(id).is_some() {
@@ -341,7 +345,7 @@ impl Demand {
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
-        let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
+        let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_interfaces = BTreeSet::new();
@@ -554,6 +558,11 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
+        let calls: BTreeMap<_, _> = (mounted.iter())
+            .map(|&id| (id, calls::read_by(plan, id)))
+            .filter(|(_, states)| !states.is_empty())
+            .collect();
+        remote.extend(calls.keys().filter(|&&id| calls::keyed(plan, id)));
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
         let providers = if member_interfaces.is_empty() {
@@ -631,6 +640,17 @@ impl Demand {
             // columns as version steps. Every mounted reader uses that image.
             remote.extend(&mounted);
         }
+        // The browser gets the states for the views that it computes.
+        let held: BTreeSet<_> = (calls.iter())
+            .filter(|(id, _)| !remote.contains(id))
+            .flat_map(|(_, states)| states)
+            .collect();
+        if !held.is_empty() {
+            targets.extend(held.iter().copied());
+            include_targets(plan, &mut targets);
+            relations.extend(held);
+            targets.retain(|r| !relations.contains(r));
+        }
         let wishes = dependencies(
             plan,
             mounted
@@ -678,6 +698,7 @@ impl Demand {
             session_editors,
             text_properties,
             remote,
+            calls,
             projected_only,
             prediction: if projected_only
                 && !directory
