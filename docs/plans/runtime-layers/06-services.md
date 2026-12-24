@@ -83,9 +83,11 @@ person who asks must be allowed to read the value.
 
 ```rust
 pub enum Recipient { Service, Everyone }
-pub fn may_send(asking: &Clearance, label: &Label, to: Recipient)
-    -> Result<Access, KernelFault>;
-// Plans 1 and 2: Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
+impl LabelDictionary {
+    // `Checked` and `Access` are in kernel/src/denied.rs. Plan 2 adds `Unknown`.
+    pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient)
+        -> Checked;
+}
 ```
 
 With `Unknown`, nothing is sent until that space has answered.
@@ -167,8 +169,7 @@ summarizes their private note, and only they read the answer; one person reaches
 the limit with several private labels, and another is served; ten visitors with
 new keys share a limit; pages of a reader work after the creator has left. _A
 person notices:_ a private note can be translated, and the search by meaning in
-Topics works. +700 −650. Depends on 1 and on the first commit of plan 1, change
-3 (`Denied` and the three checks in the kernel, without a caller).
+Topics works. +700 −650. Depends on 1.
 
 **2b. The role follows from where the answer is written.** The role test in
 `authorized` goes for presses too. A press needs what `needed_role` (plan 5,
