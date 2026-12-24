@@ -1743,6 +1743,7 @@ export const Board = pattern((s:PatternState<State>)=>({
         (spaces.board_shape.lineage.0, "add".into()),
     ];
     for (n, expected) in [(0.0, Some(ReasonClass::Policy)), (1.0, None)] {
+        verbs.sort();
         let covered = Covered::Only(verbs.clone());
         let mut agent = agent(&spaces, scope(&[10, 11], covered, Ceiling::Writer)).await;
         let event = spaces.exported("addOne", []);
