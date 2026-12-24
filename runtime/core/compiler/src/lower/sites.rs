@@ -4,7 +4,9 @@
 //! the requests.
 
 use super::*;
-use crate::{LockMode, ast_lib::AstKind, types::SymbolId};
+use crate::{
+    LockMode, ast_lib::AstKind, syntax_lib::identifier::is_identifier_part, types::SymbolId,
+};
 
 /// The pattern or the handler that contains sites.
 pub(super) struct Owner<'a> {
@@ -649,7 +651,7 @@ impl<'a> Reader<'_, 'a, '_> {
         } else if let Some(value) = constant {
             let value = self.read(&key.0, value)?;
             whole += &value.whole();
-            address = Some(value).filter(|_| fixed);
+            address = fixed.then_some(value);
         } else if let Some(declared) = declared {
             whole += &self.written(&key.0, declared.span)?;
         }
@@ -719,7 +721,7 @@ impl<'a> Reader<'_, 'a, '_> {
             parts.insert(start, (end, Some(literal)));
         }
         for &start in source.refs.range(span.start..span.end).map(|(at, _)| at) {
-            let length = text[start as usize..].find(|c: char| !is_word(c));
+            let length = text[start as usize..].find(|c: char| !is_identifier_part(c));
             let end = length.map_or(span.end, |length| start + length as u32);
             let address = self.identifier(file, Span::new(start, end))?;
             // `{ to }` is short for `{ to: to }`.
@@ -770,11 +772,6 @@ enum Gap {
     Line,
 }
 
-/// Whether a name can have this character.
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$')
-}
-
 /// Prepares `written` for `next`. A gap stays only where the source means
 /// something else without it, as in `typeof id`, in `a - -b` and before a line
 /// that starts with `++`. A comma before a closing bracket goes, because
@@ -788,7 +785,7 @@ fn separate(written: &mut String, gap: Gap, next: &str) {
         return;
     }
     let twice = next.starts_with("++") || next.starts_with("--");
-    let words = is_word(last) && next.starts_with(is_word);
+    let words = is_identifier_part(last) && next.starts_with(is_identifier_part);
     let signs = matches!(last, '+' | '-') && next.starts_with(last);
     match gap {
         Gap::Line if words || twice => written.push('\n'),
