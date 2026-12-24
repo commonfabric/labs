@@ -17109,14 +17109,13 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             gate.table.open(&name, 1);
             let note = RuleSpace::install_seeded(&directory, peer, seed, NOTE, |_| {}).await?;
             page.act(shared, &mut turn, (n, peer), "connect", Some(&note))?;
+            gate.table.seal(&name);
             while output.try_recv().is_ok() {}
             peer.ids.lock().unwrap().sent(page.id, page.instance);
             let shown = open_view(shared, &mut turn, peer, &mut output, page.instance, view, 1)?;
-            assert!(bytes_have_text(&shown, "Hello"));
-            waits.push((note.id, peer.id, name, output));
-        }
-        for (_, _, name, _) in &waits {
-            gate.table.seal(name);
+            assert!(bytes_have_text(&shown, "Nothing here"));
+            shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+            waits.push((note.id, peer.id, output));
         }
         let notes = waits.iter().map(|(note, ..)| *note).collect();
         turn.slot.update(|live| {
