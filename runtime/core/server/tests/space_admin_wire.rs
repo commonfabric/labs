@@ -373,7 +373,7 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
     let mut owner = server.connect(1).await;
     subscribe(&mut owner, target, 4).await;
     let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
-    assert_eq!(installed::position(&path), 3);
+    assert_eq!(installed::position(&path), 2);
     server.stop().await;
     let space = core::SpaceInstance::open(Store::open(path).unwrap(), true).unwrap();
     let changes = space.changes(PrincipalId(id(1))).unwrap();
@@ -6491,7 +6491,14 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
 
 /// Everything that a member is sent while the owner of a space sends an event
 /// whose write, or whose refusal, depends on a value the member may not read.
-async fn sent_beside_a_hidden_event(secret: &str, act: &str) -> Vec<(&'static str, Vec<u8>)> {
+/// A first save gets a random lineage. The lock files of the first run, which
+/// `locks` collects, give the next runs the same ones.
+async fn sent_beside_a_hidden_event(
+    secret: &str,
+    act: &str,
+    locks: &mut Vec<Vec<u8>>,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let start = std::time::SystemTime::now();
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let private = r#"
@@ -6535,17 +6542,16 @@ export const Page = pattern((s: PatternState<State>) => ({
     .await;
     let mut installed = vec![];
     for (n, source) in [(31, private.as_str()), (32, public)] {
-        let (saved, _) = save(
-            &mut owner,
-            target,
-            source,
-            None,
-            options(n, Condition::First),
-        )
-        .await;
+        let held = locks.get(installed.len()).cloned();
+        let first = held.is_none();
+        let options = options(n, Condition::First);
+        let (saved, _) = save(&mut owner, target, source, held, options).await;
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?}")
         };
+        if first {
+            locks.push(lock.clone());
+        }
         let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
             .unwrap();
         let mut create = instantiate(target, &lock, Default::default());
@@ -6651,7 +6657,20 @@ export const Page = pattern((s: PatternState<State>) => ({
     seen.push(("the outcome of an own event", bytes));
     server.stop().await;
 
+    // The answers have the time at which each run gave them.
+    let end = std::time::SystemTime::now();
+    let ms = |t: std::time::SystemTime| {
+        let since = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_millis() as u64
+    };
+    let run = ms(start)..=ms(end);
     for (_, bytes) in &mut seen {
+        for at in 0..bytes.len().saturating_sub(7) {
+            let time = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            if run.contains(&time) || (run.start() / 1000..=run.end() / 1000).contains(&time) {
+                bytes[at..at + 8].fill(0xee);
+            }
+        }
         for (n, id) in random.iter().enumerate() {
             while let Some(at) = bytes.windows(32).position(|w| w == id) {
                 bytes[at..at + 32].fill(0xf0 + n as u8);
@@ -6667,9 +6686,10 @@ export const Page = pattern((s: PatternState<State>) => ({
 /// depended on that position.
 #[tokio::test]
 async fn hidden_writes_change_nothing_that_a_member_is_sent() {
+    let mut locks = vec![];
     for act in ["mark", "refuse"] {
-        let yes = sent_beside_a_hidden_event("yes", act).await;
-        let no = sent_beside_a_hidden_event("no", act).await;
+        let yes = sent_beside_a_hidden_event("yes", act, &mut locks).await;
+        let no = sent_beside_a_hidden_event("no", act, &mut locks).await;
         assert_eq!(yes.len(), no.len());
         for ((what, yes), (_, no)) in yes.iter().zip(&no) {
             assert_eq!(yes, no, "{act}: {what}");

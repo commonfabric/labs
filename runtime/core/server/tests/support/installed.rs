@@ -34,7 +34,9 @@ fn counter(database: &Path, name: &str) -> u64 {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let db = rusqlite::Connection::open_with_flags(database, flags).unwrap();
     let value = db.query_row("SELECT v FROM meta WHERE k = ?", [name], |row| row.get(0));
-    u64::from_le_bytes(value.unwrap())
+    // A space without a write has no counter yet.
+    let value: Option<[u8; 8]> = rusqlite::OptionalExtension::optional(value).unwrap();
+    value.map_or(0, u64::from_le_bytes)
 }
 pub fn prefix(n: u8) -> String {
     format!("/spaces/{}", hex(&id(n)))

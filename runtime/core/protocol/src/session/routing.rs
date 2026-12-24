@@ -74,61 +74,39 @@ pub fn clear_positions(bytes: &mut [u8]) -> Result<()> {
     const LIVE_CHANGES: u8 = 8;
 
     let (kind, mut r) = Reader::message(bytes)?;
-    let mut fields = Vec::new();
-    match kind {
-        4 => {
-            r.take(16)?;
-            fields.push(position_fields(bytes, &mut r)?);
-        }
-        5 => {
-            r.u64()?;
-            for _ in 0..3 {
-                blob(&mut r)?;
-            }
-            for _ in 0..r.count(65536, 21)? {
-                r.take(8)?;
-                fields.push(position_fields(bytes, &mut r)?);
-                blob(&mut r)?;
-            }
-            for _ in 0..r.count(65536, 8)? {
-                blob(&mut r)?;
-                blob(&mut r)?;
-            }
-            for _ in 0..r.count(65536, 5)? {
-                if r.byte()? != LIVE_CHANGES {
-                    blob(&mut r)?;
-                    continue;
-                }
-                r.u32()?;
-                for _ in 0..r.count(65536, 26)? {
-                    r.take(13)?;
-                    fields.push(position_fields(bytes, &mut r)?);
-                    blob(&mut r)?;
-                }
-            }
-        }
-        _ => return Ok(()),
+    if !matches!(kind, 4 | 5) {
+        return Ok(());
     }
-    for (space, user) in fields {
-        bytes[space..space + 8].fill(0);
-        if let Some(user) = user {
-            bytes[user..user + 8].fill(0);
+    let mut starts = Vec::new();
+    let mut found = |r: &Reader| starts.push(bytes.len() - r.remaining().len());
+    skip_payload(kind, &mut r, &mut found)?;
+    if kind == 5 {
+        for _ in 0..r.count(65536, 5)? {
+            if r.byte()? != LIVE_CHANGES {
+                blob(&mut r)?;
+                continue;
+            }
+            r.u32()?;
+            for _ in 0..r.count(65536, 26)? {
+                r.take(13)?;
+                found(&r);
+                positions(&mut r)?;
+                blob(&mut r)?;
+            }
+        }
+    }
+    for start in starts {
+        bytes[start..start + 8].fill(0);
+        if bytes[start + 8] == 1 {
+            bytes[start + 9..start + 17].fill(0);
         }
     }
     Ok(())
 }
 
-/// Reads one set of positions, and returns where each of them starts.
-fn position_fields(bytes: &[u8], r: &mut Reader) -> Result<(usize, Option<usize>)> {
-    let space = bytes.len() - r.remaining().len();
-    positions(r)?;
-    let end = bytes.len() - r.remaining().len();
-    Ok((space, (end - space > 9).then_some(end - 8)))
-}
-
 fn inspect(bytes: &[u8]) -> Result<(usize, u32, Routing<'_>)> {
     let (kind, mut r) = Reader::message(bytes)?;
-    skip_payload(kind, &mut r)?;
+    skip_payload(kind, &mut r, &mut |_| {})?;
     let offset = bytes.len() - r.remaining().len();
     let count = r.count(65536, 5)?;
     let mut route = Routing::default();
@@ -176,7 +154,8 @@ fn positions(r: &mut Reader) -> Result<()> {
 
 // Walk the positional prefixes without allocating row data. Looking for a
 // tag from the end would mistake arbitrary bytes inside a blob for a route.
-fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
+// `found` gets the reader before each set of positions that the server sends.
+fn skip_payload(kind: u8, r: &mut Reader, found: &mut impl FnMut(&Reader)) -> Result<()> {
     match kind {
         0 => {
             r.take(8)?;
@@ -214,6 +193,7 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         }
         4 => {
             r.take(16)?;
+            found(r);
             positions(r)?;
             for _ in 0..5 {
                 blob(r)?;
@@ -227,6 +207,7 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
             }
             for _ in 0..r.count(65536, 21)? {
                 r.take(8)?;
+                found(r);
                 positions(r)?;
                 blob(r)?;
             }

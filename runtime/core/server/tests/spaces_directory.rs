@@ -1212,7 +1212,7 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         ));
     }
     let changes = subscribe(&mut owner, target, 4).await;
-    assert_eq!(position(dir.path(), target), 2);
+    assert_eq!(position(dir.path(), target), 1);
     assert!(changes.rows.windows(5).any(|w| w == [7, 2, 0, 0, 0]));
     server.stop().await;
     let server = Server::start(dir.path(), 99).await;
@@ -1371,7 +1371,7 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
             Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence
         ));
     }
-    assert_eq!(position(dir.path(), target), 2);
+    assert_eq!(position(dir.path(), target), 1);
     server.stop().await;
 }
 
@@ -1634,7 +1634,7 @@ async fn t_space_12_restart_recovers_a_reviewed_grant_before_receipt_publication
     };
     assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
     subscribe(&mut owner, target, 4).await;
-    assert_eq!(position(dir.path(), target), 2);
+    assert_eq!(position(dir.path(), target), 1);
     let retry = invoke(&mut owner, m).await;
     assert!(retry.deltas.is_empty());
     assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));

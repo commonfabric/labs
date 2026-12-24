@@ -792,6 +792,9 @@ impl super::application::Subscription {
 
 impl Demand {
     fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
+        if self.application.is_none() {
+            return self.unchanged;
+        }
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };

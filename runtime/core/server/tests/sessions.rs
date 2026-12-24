@@ -748,15 +748,11 @@ async fn t_conn_11_overflow_keeps_outcomes_and_replaces_both_windows_in_order() 
     assert!(frame.deltas.is_empty());
     assert_eq!(frame.outcomes[0].client_event_id, [42]);
     for id in 1..=2 {
-        let ServerMessage::Frame(delta) = socket::receive(&mut s).await else {
-            panic!()
-        };
-        assert_eq!(delta.deltas[0].sub_id, id);
         let ServerMessage::First(first) = ServerMessage::decode(&packet(&mut s).await).unwrap()
         else {
             panic!()
         };
-        assert_eq!(first.seq, 3 + 2 * u64::from(id));
+        assert_eq!(first.seq, 3 + u64::from(id));
         assert_eq!(first.sub_id, id);
         assert!(!first.rows.is_empty());
     }

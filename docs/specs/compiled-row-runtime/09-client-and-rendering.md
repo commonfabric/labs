@@ -60,7 +60,8 @@ dedicated worker.
   (CORE-24).
 - **CLIENT-7.** The core in the browser holds the session's _confirmed
   rows_, which are the rows the server sent for its subscriptions; its
-  pending events; the state of each mounted view; the session-scope partitions; and the plans it has
+  pending events; the state of each mounted view; the session-scope partitions;
+  and the plans it has
   installed, by hash. A mounted view keeps all of this when its connection
   ends, and continues with it on the next session (CONN-15), so a draft in
   a session-scope field survives a lost connection for as long as the page
@@ -72,7 +73,8 @@ dedicated worker.
   that has a confidentiality label or refers to a row, and forgets it. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
-  ended without the client knowing which value it left. The server drops all values of the message if the client does not hold the plan, or if
+  ended without the client knowing which value it left. The server drops all
+  values of the message if the client does not hold the plan, or if
   one of them is not a value that an edit in that plan could have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not
   continue, because its branch ends with the connection. A client that keeps
@@ -667,7 +669,8 @@ tracking still follow CLIENT-42 through CLIENT-51.
   new_child_start, len)` when a parent `span_token` commits after one or
   more anchored orphan children, together with translated `DATA-84` range
   offsets under CLIENT-83, and on a reconnect or `CONN-18` resync `first`
-  the committed `span_token` slice coordinate map since the text version the client
+  the committed `span_token` slice coordinate map since the text version the
+  client
   last applied (DATA-81) or `HistoryUnavailable`, VIEW-93). The editor maps them
   over its own unconfirmed edits, by the mapping of DATA-82, which the core
   in the browser supplies. Every other reader of the field is sent its
@@ -1122,7 +1125,8 @@ collaboration were compared against the real-time targets:
   than `history_window_ms`. Private writes by other principals therefore
   never shorten a confirmed render's lifetime. In valid gesture evidence,
   `rendered_positions` equals the position field of the delivery that
-  `render_seq` names (CLIENT-15), and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
+  `render_seq` names (CLIENT-15), and
+  `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
   separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
   rendered_at_ms > render_validity_ms` while the surface sat open, the action
   settles as `Refused` with reason class `stale-render`

@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -837,7 +840,7 @@ async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32]
     id.as_slice().try_into().unwrap()
 }
 
-async fn fork_at(owner: &mut Socket, target: Space, position: u64) -> u64 {
+async fn fork_at(owner: &mut Socket, target: Space, batch: u64) -> u64 {
     use commonfabric_core_abi::space::arguments;
     let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
     let fork = invoke(
@@ -846,7 +849,7 @@ async fn fork_at(owner: &mut Socket, target: Space, position: u64) -> u64 {
             target,
             51,
             SpaceVerbId::Branch,
-            one(position.to_le_bytes().to_vec()),
+            one(batch.to_le_bytes().to_vec()),
             None,
         ),
     )
@@ -1579,11 +1582,10 @@ async fn missing_branch_and_application_outcomes_leave_the_preview_deadline_live
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
-    let position = subscribe(&mut server.connect(1).await, target, 9)
-        .await
-        .positions
-        .space;
-    let branch = fork_at(&mut owner, target, position).await;
+    let data = dir.path().join("directory/data");
+    let path = commonfabric_core_server::directory::sharded_path(&data, target.0);
+    let batch = installed::batch(&path.join("space.sqlite"));
+    let branch = fork_at(&mut owner, target, batch).await;
     let draft = ClientMessage::Event(EventMessage {
         space: target.0.to_vec(),
         instance: instance.to_vec(),

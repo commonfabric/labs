@@ -2420,22 +2420,7 @@ impl BrowserBindings {
                     };
                     session.retain(|result| matches!(release.may_hold(result), Ok(true)));
                 }
-                // A local wish observes the root position even when an
-                // optional export remains absent at the new cut.
-                let root_advanced = demand.wishes.iter().any(|i| {
-                    plan.inputs[i]
-                        .wish
-                        .as_ref()
-                        .is_some_and(|w| w.source == WishSource::Space)
-                }) && self
-                    .roots
-                    .local
-                    .get(&peer.actor.principal.0)
-                    .is_some_and(|snapshot| {
-                        changed.iter().any(|(k, _)| k.lineage == snapshot.lineage())
-                    });
                 if request.is_none()
-                    && !root_advanced
                     && !matches!(reset, Some(Reset::Retire))
                     && reset.is_some() == demand.withdrawn.is_some()
                     && !policy_changed

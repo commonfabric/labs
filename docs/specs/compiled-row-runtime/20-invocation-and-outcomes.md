@@ -426,7 +426,8 @@ sends.
 
 1. The command sends `event`. The server admits it, runs it, syncs, and
    sends a `frame` with a committed outcome whose result is the new order.
-2. The command prints the order's address, removes the journal entry, and exits with status 0. For `Refused` it prints the
+2. The command prints the order's address, removes the journal entry, and exits
+   with status 0. For `Refused` it prints the
    class and the detail it was given and exits with a status for that
    class. For `Undisclosed` it prints that the action was received and
    that its result is not available, and exits with a status of its own.
@@ -511,7 +512,8 @@ identifier and the step, and it keeps no journal.
   outcomes. Each disposition, each reason class of CALL-14 (including
   `expired-burst` and `stale-render`), and each budget bound of CALL-29
   (including `unsealed-chain` and `batch-pair`) is encoded and decoded.
-  No byte of any outcome differs between two runs in which another principal sent a
+  No byte of any outcome differs between two runs in which another principal
+  sent a
   different number of events to the space.
   A handler calls a verb of an instance that it finds in a field, a row of a
   list, its event, or session-scope state. The event of a button that is

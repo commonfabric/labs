@@ -170,7 +170,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               await counter(1).waitFor();
 
               expect(firsts).toHaveLength(1);
-              expect(firsts[0]).toMatchObject({ principal, space, instance });
+              expect(firsts[0]).toEqual({
+                principal,
+                space,
+                instance,
+                position: 0n,
+              });
               const tab = await page.evaluate(() => history.state.cfTab);
               expect(tab).toBeTruthy();
               for (const count of [1, 2, 3]) {
@@ -179,15 +184,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               }
               await page.reload();
               await counter(4).waitFor();
-              expect(firsts).toEqual([
-                firsts[0],
-                {
-                  principal,
-                  space,
-                  instance,
-                  position: firsts[0].position + 3n,
-                },
-              ]);
+              expect(firsts).toEqual([firsts[0], firsts[0]]);
               expect(await page.evaluate(() => history.state.cfTab)).toBe(tab);
               expect(await storage()).toEqual(saved);
               expect(prompts).toBe(1);

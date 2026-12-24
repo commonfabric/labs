@@ -41,7 +41,8 @@ ask for the changes since then. A client is not told positions, because they
 show that somebody committed something the reader may not see (CLIENT-15,
 LABEL-81). The rules below that use positions cannot be built as they are
 written: REPLICA-6, REPLICA-12, REPLICA-16 to REPLICA-21, REPLICA-28,
-REPLICA-29, REPLICA-47, REPLICA-52, and REPLICA-55, and the tests that name them.
+REPLICA-29, REPLICA-47, REPLICA-52, and REPLICA-55, and the tests that name
+them.
 Two things need another form:
 
 - _Catching up._ The client can state digests of the rows it holds, and the

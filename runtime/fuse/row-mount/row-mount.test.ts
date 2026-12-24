@@ -156,8 +156,11 @@ function setup(
   reopen?: () => Promise<RowPeer>,
   options: {
     journalDirectory?: string;
-    /** "changed" sends a change in the first page before the third one. */
-    pages?: true | "changed";
+    /**
+     * "changed" sends a change in the first page before the third one, and
+     * "restored" gives the second page another generation.
+     */
+    pages?: true | "changed" | "restored";
     links?: boolean;
     source?: boolean;
   } = {},
@@ -351,7 +354,9 @@ function setup(
           subId: m.subId,
           requestId: m.requestId,
           identifiers: ids(m, more),
-          positions,
+          positions: options.pages === "restored" && pages.length === 2
+            ? { ...positions, generation: 2n }
+            : positions,
           plans: empty,
           labels: empty,
           supportRows: empty,
@@ -479,6 +484,12 @@ describe("RowMountVfs", () => {
     const { mount, pages } = setup("owner", undefined, { pages: "changed" });
     await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
     expect(pages.length).toBe(3);
+  });
+
+  it("discards all pages when the space is restored between two of them", async () => {
+    const { mount, pages } = setup("owner", undefined, { pages: "restored" });
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    expect(pages.length).toBe(2);
   });
 
   it("resolves a reference link and queries the referenced row outside its view", async () => {

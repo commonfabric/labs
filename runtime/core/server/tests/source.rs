@@ -3328,6 +3328,11 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 assert_eq!(observation.id, 0x8000_0000);
                 observation.id = 0;
                 let head = s.image_positions()?;
+                // The log keeps the position that the client is not told.
+                let Disposition::Committed { positions, .. } = &mut receipt.disposition else {
+                    unreachable!()
+                };
+                positions.space = head.space_position;
                 let batch =
                     commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
                         .unwrap();

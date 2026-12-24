@@ -211,7 +211,7 @@ async fn disconnect_parks_all_stores_and_wake_preserves_history_and_receipts() {
     }
     let mut reader = server.connect(2).await;
     subscribe(&mut reader, targets[0], 1).await;
-    assert_eq!(position(&root, targets[0]), 2);
+    assert_eq!(position(&root, targets[0]), 1);
     drop((s, reader));
     parked(&root, &targets).await;
     server.stop().await;
@@ -499,8 +499,8 @@ async fn neighbor_commits_and_reads_during_sustained_writes() {
             async { loaded.push(write_and_read(&mut neighbor, m).await) }
         );
     }
-    let root = dir.path().join("spaces");
-    assert_eq!((position(&root, a), position(&root, b)), (61, 41));
+    let root = dir.path().join("directory");
+    assert_eq!((position(&root, a), position(&root, b)), (60, 40));
     let idle = p95(&idle);
     let loaded = p95(&loaded);
     println!("Neighbor p95 (commit, receipt read), idle {idle:?}, hot {loaded:?}");

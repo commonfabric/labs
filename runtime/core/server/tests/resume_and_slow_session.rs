@@ -289,8 +289,12 @@ async fn t_server_18_stated_positions_do_not_change_the_answer() {
             let mut reader = server.socket(1).await;
             let positions = Some(Positions { space, user });
             let reply = server.subscribe(&mut reader, 1, positions).await;
-            assert!(matches!(&reply, ServerMessage::First(_)));
-            answers.push(reply);
+            let ServerMessage::First(mut first) = reply else {
+                panic!("Expected the whole window")
+            };
+            // The identifiers name the session, which is new each time.
+            first.dictionaries.identifiers.clear();
+            answers.push(first);
         }
     }
     assert!(answers.iter().all(|answer| *answer == answers[0]));
@@ -317,7 +321,11 @@ async fn slow_session() {
         let frame = server.commit(&mut writer, id, 192 * 1024).await;
         worst = worst.max(start.elapsed());
         assert_eq!(frame.seq, u64::from(id) + 1);
-        assert_eq!(frame.deltas[0].positions, Positions::default());
+        let told = Positions {
+            space: 0,
+            user: Some(0),
+        };
+        assert_eq!(frame.deltas[0].positions, told);
     }
     eprintln!("{BATCHES} peer commits, longest round trip {worst:?}");
     let mut seq = 1;

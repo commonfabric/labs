@@ -16,6 +16,7 @@ import {
   check,
   columns,
   committed,
+  integers,
   requireLiveRoster,
   runMatrix,
   type Surface,
@@ -34,10 +35,10 @@ const surfaces: Surface[] = [
       let subId = 0;
       return {
         close: () => driver.close(),
-        async read() {
+        async read(count) {
           expect(driver.root.instanceId).toBe(instance);
           const first = await driver.subscribe(++subId, undefined, {
-            window: { count: 1, cursor: new Uint8Array() },
+            window: { count, cursor: new Uint8Array() },
           });
           if (first.kind !== "first") throw new Error("Expected baseline");
           const rows = decodeRows(first, subId, description);
@@ -45,6 +46,7 @@ const surfaces: Surface[] = [
           return {
             generation: first.positions.generation,
             fields: columns(rows),
+            values: integers(rows),
             hasMore: rows.hasMore,
           };
         },
@@ -125,12 +127,12 @@ function commandLine(dir: string, key: string): Surface {
       let previous: string | undefined;
       return {
         close: () => replay.close(),
-        async read() {
+        async read(count) {
           const result = await cli(
             "read",
             address,
             "--count",
-            "1",
+            String(count),
             "--projection",
             "0",
           );
@@ -165,7 +167,12 @@ function commandLine(dir: string, key: string): Surface {
             description,
           );
           expect(rows.instance).toBe(instance);
-          return { generation, fields: columns(rows), hasMore: rows.hasMore };
+          return {
+            generation,
+            fields: columns(rows),
+            values: integers(rows),
+            hasMore: rows.hasMore,
+          };
         },
         async add(id, _createdAtMs, value) {
           if (previous === id) {

@@ -2384,6 +2384,7 @@ fn space_reader_browser_applies_first_window_and_reconnect() -> HostResult<()> {
     assert!(delivery.disconnect.is_empty());
     // A connection that starts again gets the whole window, which the page
     // applies over the one that it holds.
+    req.request_id = 3;
     let ViewReply::Delivery(mut first) = engine.subscribe(
         CoreRead {
             sequencer: &seq,

@@ -177,7 +177,8 @@ struct Export {
 ### Reading
 
 - **READ-10.** A `subscribe` with the flag `once` is a _read_. The server
-  returns one `first`, computed at one durable position, and holds no subscription afterwards. The demand a read
+  returns one `first`, computed at one durable position, and holds no
+  subscription afterwards. The demand a read
   creates ends when its response is sent. Apart from a `skip` read that
   drops a withheld contributor and records the durable audit event of
   [VIEW-10](07-queries-views-and-rules.md) and
@@ -223,7 +224,8 @@ struct Export {
   declares that unreadable rows are skipped. No listing returns a count,
   a cursor, or an order that depends on rows the reader may not read.
 - **READ-16.** A response tells no position
-  ([CLIENT-15](09-client-and-rendering.md#the-protocol)). A window's response says
+  ([CLIENT-15](09-client-and-rendering.md#the-protocol)). A window's response
+  says
   whether more rows follow and not how many.
 - **READ-17.** What each message of this module and of
   [Addresses](18-addresses.md) can reveal is bounded by the principal's

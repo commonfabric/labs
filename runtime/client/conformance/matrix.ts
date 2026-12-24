@@ -114,10 +114,13 @@ export interface Surface {
 
   /** Opens the fixture for the first writer and binds the selected interface. */
   open(d: Deployment, instance: string, description: Described): Promise<{
-    /** Reads one durable window and returns its field IDs and generation. */
-    read(): Promise<
-      { generation?: bigint; fields: number[][]; hasMore: boolean }
-    >;
+    /** Reads `count` rows and returns their field IDs and added integers. */
+    read(count: number): Promise<{
+      generation?: bigint;
+      fields: number[][];
+      values: bigint[];
+      hasMore: boolean;
+    }>;
 
     /** Returns the wire event ID and the surface's reference or handle. */
     add(
@@ -431,7 +434,15 @@ export function columns(rows: RowDelivery) {
   );
 }
 
-/** Requires an unsolicited row change at the committed position. */
+/** Returns the integer of each row that the fixture's `add` wrote. */
+export function integers(rows: RowDelivery) {
+  return rows.edits.flatMap((e) => {
+    const field = e.kind === "update" ? e.fields.get(0)?.value : undefined;
+    return field?.kind === "int" ? [field.value] : [];
+  });
+}
+
+/** Requires an unsolicited change with the committed row. */
 async function change(
   driver: Driver,
   index: number,
@@ -444,10 +455,7 @@ async function change(
   const delta = frame.deltas.find((item) => item.subId === 1);
   assert(delta && delta.requestId === undefined && delta.delta.length > 0);
   const rows = decodeRows(frame, 1, description);
-  assert(rows.edits.some((e) => {
-    const field = e.kind === "update" ? e.fields.get(0)?.value : undefined;
-    return field?.kind === "int" && field.value === BigInt(value);
-  }));
+  assert(integers(rows).includes(BigInt(value)));
   return delta.positions;
 }
 
@@ -562,7 +570,7 @@ async function surface(
   assert(first.kind === "first", "Missing surface observation baseline");
   const session = await adapter.open(d, observer.root.instanceId, description);
   try {
-    const before = await session.read();
+    const before = await session.read(1);
     assertEquals(before.generation, first.positions.generation);
     assertEquals(before.fields, [adapter.projection]);
     if (adapter.mode === "once") {
@@ -577,11 +585,12 @@ async function surface(
     const settled = await observer.queryOutcome(event);
     assert(settled.kind === "found", "Missing surface receipt");
     const result = committed(event, settled.outcome);
-    const after = await session.read();
+    const after = await session.read(100);
     assertEquals(after.generation, result.generation);
+    assert(after.values.includes(BigInt(value)), "The window lacks the write");
     await change(observer, index, description, value);
     assertEquals(await session.add(id, created, value), action);
-    assertEquals(await session.read(), after);
+    assertEquals(await session.read(100), after);
     assertEquals(await observer.queryOutcome(event), settled);
   } finally {
     await session.close();

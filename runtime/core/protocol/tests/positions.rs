@@ -1,5 +1,5 @@
 //! Checks that a delivery leaves without the positions of its space (CLIENT-15).
-#![cfg(feature = "tooling")]
+#![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 
 use commonfabric_core_protocol::{protocol::*, session::clear_positions};
 

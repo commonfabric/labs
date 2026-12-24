@@ -818,7 +818,7 @@ impl Host {
 fn committed(outcome: Outcome) {
     match outcome {
         Outcome::Receipt(receipt) => match receipt.disposition {
-            Disposition::Committed { .. } => {}
+            Disposition::Committed { positions, .. } => assert_eq!(positions.space, 0),
             other => panic!("the event did not commit: {other:?}"),
         },
         other => panic!("the event did not commit: {other:?}"),
