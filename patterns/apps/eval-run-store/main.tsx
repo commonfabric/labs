@@ -119,12 +119,39 @@ function daysInMonth(year: number, month: number): number {
   return 31;
 }
 
+function isValidIsoTimeSuffix(timePart: string): boolean {
+  if (
+    !/^\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/.test(timePart)
+  ) {
+    return false;
+  }
+  const hour = Number(timePart.slice(0, 2));
+  const minute = Number(timePart.slice(3, 5));
+  if (hour > 23 || minute > 59) return false;
+  if (timePart.slice(5, 6) === ":") {
+    const second = Number(timePart.slice(6, 8));
+    if (second > 59) return false;
+  }
+  if (!timePart.endsWith("Z")) {
+    const offset = timePart.slice(timePart.length - 5);
+    const tzHour = Number(offset.slice(0, 2));
+    const tzMinute = Number(offset.slice(3, 5));
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  return true;
+}
+
 function normalizeIsoDate(raw: string, fallbackTime: number): string {
   const trimmed = raw.trim();
   if (trimmed === "") {
     return new Date(fallbackTime).toISOString().slice(0, 10);
   }
   const tIdx = trimmed.indexOf("T");
+  if (tIdx >= 0 && !isValidIsoTimeSuffix(trimmed.slice(tIdx + 1))) {
+    throw new Error(
+      "date must be a valid YYYY-MM-DD calendar date or ISO-8601 timestamp.",
+    );
+  }
   const datePart = tIdx >= 0 ? trimmed.slice(0, tIdx) : trimmed;
   const parts = datePart.split("-");
   if (parts.length !== 3) {
