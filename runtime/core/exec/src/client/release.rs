@@ -23,6 +23,7 @@ pub struct Admission<'a> {
     declared: World,
     labels: LabelDictionary,
     clearances: [Clearance; 2],
+    time: u64,
     class: Box<dyn Fn(u32) -> Option<Label> + 'a>,
     answers: BTreeMap<(RelationId, Option<FieldId>, Option<u32>), bool>,
 }
@@ -486,6 +487,7 @@ impl Admission<'_> {
             row.field_labels.get(&id).copied().or(present)
         };
         portable_header(row)
+            && !entry.expired(self.time)
             && self.answer(*relation, None, Some(row.labels.existence))
             && definition
                 .fields
@@ -565,6 +567,7 @@ impl Release<'_> {
             declared,
             labels,
             clearances: clearances.map(Clone::clone),
+            time: self.policy.time,
             class: Box::new(class),
             answers: BTreeMap::new(),
         })

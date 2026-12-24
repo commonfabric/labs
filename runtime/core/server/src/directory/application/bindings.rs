@@ -212,18 +212,41 @@ pub(super) fn local_rows(
         }
         available.insert(row.row.id, row);
     }
-    let mut local = vec![];
+    let mut local: Vec<ConfirmedRow> = vec![];
+    let mut withheld = BTreeSet::new();
     while let Some(id) = pending.pop_first() {
-        if let Some(row) = available.remove(&id).filter(|row| admits(row)) {
-            for value in row.row.fields.values() {
-                references(value, &mut pending);
+        let Some(row) = available.remove(&id) else {
+            continue;
+        };
+        if !admits(row) {
+            withheld.insert(id);
+            continue;
+        }
+        for value in row.row.fields.values() {
+            references(value, &mut pending);
+        }
+        let mut row = row.clone();
+        row.row.visibility.clear();
+        local.push(row);
+    }
+    // The browser refuses a page with a reference to a row that it does not get.
+    loop {
+        let count = local.len();
+        local.retain(|entry| {
+            let mut ids = BTreeSet::new();
+            for value in entry.row.fields.values() {
+                references(value, &mut ids);
             }
-            let mut row = row.clone();
-            row.row.visibility.clear();
-            local.push(row);
+            let complete = ids.is_disjoint(&withheld);
+            if !complete {
+                withheld.insert(entry.row.id);
+            }
+            complete
+        });
+        if local.len() == count {
+            return local;
         }
     }
-    local
 }
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
@@ -2072,6 +2095,37 @@ mod tests {
             Some(&Value::Opaque(vec![])),
             Some(&target)
         ));
+    }
+
+    #[test]
+    fn a_row_is_left_out_with_every_row_that_leads_to_it() {
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {items: Default<{title: string}[], []>};
+export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}));
+"#,
+        );
+        let relation = RelationId(lock.relations.active["entry#Page.items"]);
+        let field = FieldId(lock.fields[&relation.0].active["title"]);
+        let mut policy = BrowserPolicy::default();
+        policy
+            .inputs
+            .insert(InputId(1), FieldUse { relation, field });
+        // The last row refers to something that is no row, such as an instance.
+        let rows = [(1, 2), (2, 3), (3, 4), (4, 9)].map(|(id, target)| ConfirmedRow {
+            relation,
+            row: commonfabric_core_store::image::Row {
+                id: [id; 32],
+                fields: [(field.0, Value::Ref([target; 32]))].into(),
+                ..Default::default()
+            },
+        });
+        for (withheld, expected) in [(0, vec![1, 2, 3, 4]), (3, vec![4])] {
+            let local = local_rows(&plan, &policy, &rows, |entry| entry.row.id[0] != withheld);
+            let ids: Vec<_> = local.iter().map(|entry| entry.row.id[0]).collect();
+            assert_eq!(ids, expected);
+        }
     }
 
     #[test]

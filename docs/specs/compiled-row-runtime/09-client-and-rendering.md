@@ -646,7 +646,9 @@ the only source of confirmed state.
     includes a field which the row lacks. The person can tell a row that arrives
     from one that does not, so the choice cannot depend on a field that they may
     not read. The page opens without the row, and an event that needs it waits
-    for the server (CLIENT-50).
+    for the server (CLIENT-50). This does not cover support rows and the rows
+    that the page's inputs are bound to. The client cannot decode the page
+    without them, so the page is refused if the person may not read one.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client

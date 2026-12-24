@@ -4149,6 +4149,8 @@ fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
     unknown.row.labels.existence = 2;
     let mut evidence = plain.clone();
     evidence.row.labels.integrity = 1;
+    let mut expired = plain.clone();
+    expired.row.expiry = Some(-1);
     let class = |id| {
         (id == 1).then(|| Label {
             confidentiality: vec![vec![Atom::User("ada".into())]],
@@ -4162,6 +4164,7 @@ fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
         (&public, &labeled, [true, false]),
         (&public, &unknown, [false, false]),
         (&public, &evidence, [false, false]),
+        (&public, &expired, [false, false]),
         (&private, &plain, [true, false]),
         (&private, &empty, [true, false]),
         (&private, &labeled, [true, false]),

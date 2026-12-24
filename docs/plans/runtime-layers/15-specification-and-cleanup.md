@@ -36,12 +36,12 @@ in it withholds the whole page without a reason (`bindings.rs:1589`, `:1661`).
 the display may read its existence and each of its fields, with the label that
 the plan declares, and also if the row lacks the field.
 
-Two places send rows for another reason. Where the engine does not evaluate the
-whole page (`projected_only` in `exec_core/demand.rs` is false), the browser
-evaluates it from the rows of `reader_rows` and `Demand::support`. These are
-chosen by partition and owner, so `Release::rows` is the only check of their
-labels, and it refuses the page. Leaving out a row there would give a wrong
-count. 5.7 removes both.
+Three places send rows that the page itself needs. `reader_rows` sends the
+single rows that the inputs of the page are bound to, and `Demand::support` the
+rows that a sent row refers to. Both choose by partition and owner. The browser
+cannot decode the page without these rows, so leaving one out closes the page
+too, and `Release::rows` stays the only check of their labels until the server
+sends no rows for them. `editor_rows` sends only the fields that a control shows.
 
 ## Target
 
@@ -123,9 +123,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    without a section goes into a table "No section yet" at the end, with the
    pull request that will say it, or "none". No specs pull request is opened for
    a requirement alone, and no code waits for this.
-
-Change 5 has landed: one function chooses the rows for prediction.
-
+5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
    `Release::rows`: the processor time of the server for each delivered page and

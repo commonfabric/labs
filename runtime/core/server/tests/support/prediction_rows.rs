@@ -11,11 +11,11 @@ import {
 } from '@commonfabric/pattern-language';
 type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
 type Private<T> = Confidential<T, Owner>;
-type State = { items: Default<{ title: string; NOTE }[], []> };
+type State = { items: Default<{ rank: number; title: string; NOTE }[], []> };
 const add = handler<{ note: string }, State>(({ note }, s) => { s.items.push(ITEM); });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s),
-    [UI]: <ul>{s.items.map((item) => <li>{item.title}!</li>)}{s.items.map((item) => <li>{item.title}</li>)}</ul>,
+    [UI]: <ul>{s.items.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map((item) => <li>{item.rank}: {item.title}</li>)}</ul>,
 }));
 "#;
 
@@ -37,50 +37,56 @@ fn source(field: &str, item: &str) -> String {
 }
 
 impl List {
-    async fn start(field: &str, item: &str, note: &str) -> Self {
+    async fn start(source: &str, note: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let source = source(field, item);
-        let modules = [("main.tsx", &*source)];
+        let modules = [("main.tsx", source)];
+        // Outside a branch, only the page of the space's root gets such rows.
         let (frame, lock, space) = install_instance(
             &server,
             11,
             "main.tsx",
             &modules,
             |_| Default::default(),
-            false,
+            true,
         )
         .await;
         let Value::Bytes(instance) = result(&frame) else {
             panic!("{frame:?}")
         };
         let page = (space.0, instance.as_slice().try_into().unwrap());
-        let mut owner = server.connect(1).await;
-        let promote = SpaceVerb::Grant(person(2), Role::Owner);
-        commit(&mut owner, space, 19, promote).await;
-        let describe = Describe {
-            space: page.0,
-            instance: page.1,
-            request_id: 1,
-        };
-        let shape = exchange(&mut owner, describe.encode().unwrap()).await;
-        let shape = Described::decode(&shape).unwrap();
-        let verb = shape.exports.iter().find(|e| e.name == "add").unwrap();
-        let Some(Type::Record(fields)) = &verb.event else {
-            panic!("{verb:?}")
-        };
-        let note = [(fields[0].id, Value::text(&note.into()))];
-        let mut add = unit_event(&mut owner, page, "add", 5).await;
-        add.arguments = arguments(&note.into()).unwrap();
-        assert_eq!(result(&invoke(&mut owner, add).await), &Value::Unit);
-        Self {
+        let owner = server.connect(1).await;
+        let mut list = Self {
             server,
             owner,
             page,
             space,
             lock,
             _dir: dir,
-        }
+        };
+        list.add(note).await;
+        // The space's own position, from which `fork` starts, then includes the item.
+        let promote = SpaceVerb::Grant(person(2), Role::Owner);
+        commit(&mut list.owner, space, 19, promote).await;
+        list
+    }
+
+    async fn add(&mut self, note: &str) {
+        let describe = Describe {
+            space: self.page.0,
+            instance: self.page.1,
+            request_id: 1,
+        };
+        let shape = exchange(&mut self.owner, describe.encode().unwrap()).await;
+        let shape = Described::decode(&shape).unwrap();
+        let verb = shape.exports.iter().find(|e| e.name == "add").unwrap();
+        let Some(Type::Record(fields)) = &verb.event else {
+            panic!("{verb:?}")
+        };
+        let note = [(fields[0].id, Value::text(&note.into()))];
+        let mut add = unit_event(&mut self.owner, self.page, "add", 5).await;
+        add.arguments = arguments(&note.into()).unwrap();
+        assert_eq!(result(&invoke(&mut self.owner, add).await), &Value::Unit);
     }
 
     async fn fork(&mut self) -> u64 {
@@ -95,8 +101,8 @@ impl List {
         u64::from_le_bytes(id.as_slice().try_into().unwrap())
     }
 
-    /// The rows and the values that the browser of a person gets with the page.
-    async fn opens(&self, reader: u8, branch: Option<u64>) -> (Vec<u8>, Vec<u8>) {
+    /// The page as the browser of a person gets it, or nothing if it is refused.
+    async fn opens(&self, reader: u8, branch: Option<u64>) -> Option<Delivered> {
         let view = self.lock.views.active["entry#Page.[UI]"];
         let request = subscription(self.page.0, self.page.1, view);
         let request = ClientMessage::decode(&request).unwrap();
@@ -104,71 +110,59 @@ impl List {
         let mut browser = socket::authenticate_url(url, reader).await;
         let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
         let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
-            panic!(
-                "person {reader}, branch {branch:?}: {:?}",
-                ServerMessage::decode(&bytes)
-            )
+            return None;
         };
         assert!(first.support_rows.iter().all(|byte| *byte == 0));
-        (first.rows, first.dictionaries.labels)
+        let shows = contains_value(&first.rows, Value::text(&"same".into()));
+        assert!(shows, "person {reader}, branch {branch:?}");
+        Some(Delivered {
+            stored: u32::from_le_bytes(first.rows[..4].try_into().unwrap()),
+            rows: first.rows,
+            labels: first.dictionaries.labels,
+        })
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Delivered {
+    /// The number of stored rows, which come before the values of the page.
+    stored: u32,
+    rows: Vec<u8>,
+    labels: Vec<u8>,
 }
 
 #[tokio::test]
 async fn a_private_field_does_not_decide_which_rows_another_person_gets() {
     let mut answers = Vec::new();
-    // The first note equals the title that the page shows.
-    for note in ["same", "else"] {
-        let field = "note: Private<string>";
-        let mut list = List::start(field, r#"{ title: "same", note }"#, note).await;
+    // The browser gets a row only if the page shows each value in it. The first
+    // note equals the title, so the owner gets the row.
+    for (note, stored) in [("same", 1), ("else", 0)] {
+        let item = r#"{ rank: 1, title: "same", note }"#;
+        let mut list = List::start(&source("note: Private<string>", item), note).await;
+        assert_eq!(list.opens(1, None).await.unwrap().stored, stored, "{note}");
+        let other = list.opens(2, None).await.unwrap();
+        assert_eq!(other.stored, 0, "{note}");
+        // A branch sends a row without this comparison.
         let branch = list.fork().await;
-        let mut pages = Vec::new();
-        for branch in [None, Some(branch)] {
-            let (own, _) = list.opens(1, branch).await;
-            assert!(contains_value(&own, Value::text(&"same".into())));
-            let other = list.opens(2, branch).await;
-            assert!(contains_value(&other.0, Value::text(&"same".into())));
-            assert!(!contains_value(&other.0, Value::text(&"else".into())));
-            pages.push(other);
-        }
-        answers.push(pages);
+        let own = list.opens(1, Some(branch)).await.unwrap();
+        assert!(contains_value(&own.rows, Value::text(&note.into())));
+        answers.push((other, list.opens(2, Some(branch)).await));
         list.server.stop().await;
     }
     assert_eq!(answers[0], answers[1]);
 }
 
-/// The default of the new field is the empty text that the page shows for the
-/// title.
+/// The other person could tell from a row in their browser that it has no note.
 #[tokio::test]
-async fn a_save_that_adds_a_private_field_leaves_the_page_open() {
-    let mut list = List::start("", r#"{ title: "" }"#, "").await;
-    let source = source(
-        r#"note: Private<Default<string, "">>"#,
-        r#"{ title: "", note }"#,
-    );
-    let message = SourceMessage::SavePattern {
-        request_id: 4,
-        space: list.space.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(list.lock.to_json().unwrap().into_bytes()),
-        },
-    };
-    let options = options(30, Condition::ExpectedRevision(1));
-    let (saved, _) = save_message(&mut list.owner, message, options).await;
-    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+async fn another_person_does_not_get_a_row_that_lacks_its_private_field() {
+    let item = "{ rank: 1, title: note }";
+    let mut list = List::start(&source("note?: Private<string>", item), "same").await;
     let branch = list.fork().await;
-    for reader in [1, 2] {
-        for branch in [None, Some(branch)] {
-            let (rows, _) = list.opens(reader, branch).await;
-            assert!(
-                contains_value(&rows, Value::text(&"!".into())),
-                "person {reader}"
-            );
-        }
+    for branch in [None, Some(branch)] {
+        let own = list.opens(1, branch).await.unwrap();
+        let other = list.opens(2, branch).await.unwrap();
+        assert!(own.stored > other.stored, "{branch:?}: {own:?}, {other:?}");
+        assert_eq!(other.stored, 0, "{branch:?}: {other:?}");
     }
     list.server.stop().await;
 }
