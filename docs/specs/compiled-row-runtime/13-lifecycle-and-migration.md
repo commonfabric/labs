@@ -595,27 +595,29 @@ and a case that shows it:
   LANG-137](02-pattern-language.md)) with the server host's code for the
   evaluation of a trigger query, the key and the marker of an event, the count
   against an allowance, the place of an event in its chain, and the label of a
-  result or a refusal. When it runs the rules, and how it keeps the events
-  that wait, are its own. The rules run at the commit of the step that causes
-  them, or at a read that causes them (EFFECT-61), until none has an event
-  that it may send. The next step observes the effects of those events. Each
-  rule runs as the principal of the step, or, where a response at a wait
-  causes it, as the principal whose request is answered. It runs under the
-  allowance and the hop limit of [VIEW-69 and
-  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
-  is held until a wait reaches the time at which it may be sent, and is then
-  sent as the principal who caused it. Each principal of the test may send to
-  the harness's sink. The runner grants a sink a public ceiling, so a test
-  does not show that a deployment's sink refuses a request's label. A request
-  of `agent` is pending until a wait, which gives it the next reply queued for
-  the harness's sink, and it stays pending where none is queued. Requests that
-  one step causes are given replies in the order of their rows. The runner
-  reads nothing for an agent, so a result has the label of its request and not
-  that of what a run would have read (EFFECT-62). A refused event reads as an
-  error of its call, as in a deployment, and the report of a later failure in
-  the same test names it. The step fails where a trigger query reaches a
-  limit, where the handler of a rule's event faults, or where rules send more
-  than a stated number of events within the step.
+  result or a refusal. When it runs the rules, and how it keeps the events that
+  wait, are its own. The rules run at the commit of the step that causes them,
+  or at a read that causes them (EFFECT-61), until none has an event that it
+  may send. The next step observes the effects of those events. Each rule runs
+  as the principal that VIEW-90 gives it: the creator of the instance, or the
+  principal of the step, or, where a response at a wait causes it, the first
+  person who may write of those whose chains wait for it, and the principal of
+  the request where only a view reads the response. It runs under the allowance
+  and the hop limit of [VIEW-69 and
+  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
+  held until a wait reaches the time at which it may be sent, and is then sent
+  as the same principal. Each principal of the test may send to the harness's
+  sink. The runner grants a sink a public ceiling, so a test does not show that
+  a deployment's sink refuses a request's label. A request of `agent` is
+  pending until a wait, which gives it the next reply queued for the harness's
+  sink, and it stays pending where none is queued. Requests that one step
+  causes are given replies in the order of their rows. The runner reads nothing
+  for an agent, so a result has the label of its request and not that of what a
+  run would have read (EFFECT-62). A refused event reads as an error of its
+  call, as in a deployment, and the report of a later failure in the same test
+  names it. The step fails where a trigger query reaches a limit, where the
+  handler of a rule's event faults, or where rules send more than a stated
+  number of events within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -781,10 +783,15 @@ an outcome, a retry key, and a place in the batch log
   where both are in one space, and no instance moves from one lineage to
   the other.
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
-  was saved and not yet used. An owner reads its bundle with `source`,
-  whether or not any subscription carries the plan. This adds the owner
-  to those [LABEL-96](08-labels-and-policy.md) admits, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  was saved and not yet used, or one whose instances were removed. An
+  owner reads its bundle with `source`, whether or not any subscription
+  carries the plan. This adds the owner to those
+  [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
+  the space holds for a lineage with no instance do not keep the space or
+  its other instances from opening, also after the lineage is forgotten.
+  A statement about a removed entity can be such a row
+  ([DATA-54](05-data-model.md#removal)).
 - **LIFE-73.** No message writes a field by its address. A tool changes a
   row only through a verb that a pattern or the space instance exports.
   A tool that presents writes through another interface, such as files,
@@ -1013,7 +1020,10 @@ an outcome, a retry key, and a place in the batch log
   `recover`. `recover` without evidence is refused.
 - **T-LIFE-20. A lineage with no instance.** After a save and before any
   instance, `lineages` lists the lineage, an owner's `source` returns
-  the bundle, and a `writer`'s `source` gets the uniform refusal.
+  the bundle, and a `writer`'s `source` gets the uniform refusal. After
+  an instance with rows is removed, and after its lineage is forgotten,
+  another instance in the space is read and written as before, also
+  after a restart.
 - **T-LIFE-21. No other write.** Every message kind is sent with an
   address of a field and a value: none changes the field. The mount
   returns from a write only after the outcome, and returns an error for
