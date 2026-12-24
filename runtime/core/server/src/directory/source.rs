@@ -919,13 +919,19 @@ impl Live {
         let mut installed = std::mem::take(&mut prepared.installed);
         let plans = prepared.plans()?;
         let lineage = plans.last().ok_or("No compiled root")?.plan.header.lineage;
-        let image = o
-            .branch
-            .map(|id| {
+        let image = match o.branch {
+            None => None,
+            Some(id) => {
                 let view = self.branch(peer, id).ok_or("Missing branch")?;
-                super::branch::Image::load(self, view).map_err(|_| "Missing branch projection")
-            })
-            .transpose()?;
+                match super::branch::Image::load(self, view) {
+                    Ok(image) => Some(image),
+                    Err(AdminError::Refused(class)) => {
+                        return Ok((reply.failure(class, SaveResult::Refused), false));
+                    }
+                    Err(_) => return Err("Missing branch projection".into()),
+                }
+            }
+        };
         if !o.check
             && let Some(f) = self.core.store().list_follows()?.iter().find(|f| {
                 f.status == core::following::Status::Active && f.target.lineage == lineage.0

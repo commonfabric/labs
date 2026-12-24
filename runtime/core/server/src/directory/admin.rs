@@ -14,6 +14,7 @@ use commonfabric_core_ir::{
     plan::{InputId, LineageId},
 };
 use commonfabric_core_store::{
+    binding::Error,
     instances::{Binding, Labeled, Source},
     log::{EventOutcome, LoggedArgument},
     schema::Value,
@@ -24,6 +25,14 @@ use std::collections::BTreeMap;
 type Result<T> = std::result::Result<T, AdminError>;
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
+}
+
+/// Keeps a failed read of the store apart from a refusal.
+fn unread(error: Box<dyn std::error::Error + Send + Sync>) -> AdminError {
+    AdminError::Store(match error.downcast() {
+        Ok(error) => *error,
+        Err(_) => Error::Format("Cannot read a plan"),
+    })
 }
 
 fn bytes(v: &Value) -> Result<&[u8]> {
@@ -307,6 +316,22 @@ impl Live {
                 }
                 let lineage = LineageId(fixed(first)?);
                 let (hash, plan) = self.core.creation_plan(actor, lineage)?;
+                let executable = self.core.executable_bytes(hash)?;
+                let executable = executable.ok_or(ReasonClass::NotFound)?;
+                let store = self.core.store();
+                let plans = &self.application.plans;
+                if plans
+                    .plan(store, hash, &executable)
+                    .map_err(unread)?
+                    .is_none()
+                    && plans.refusal(hash).is_some()
+                    && self
+                        .core
+                        .creation_receipt(actor, &m.client_event_id)
+                        .is_none()
+                {
+                    return Err(ReasonClass::Unavailable.into());
+                }
                 let lock = self.core.lineage_lock(lineage)?;
                 let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
                 for (&id, value) in inputs {
@@ -514,10 +539,15 @@ impl Live {
                     return Err(peer.missing_role(self, Role::Owner).into());
                 }
                 let mut text = crate::exec_core::PublishedText::default();
-                let report =
-                    self.core
-                        .undo(session, sender, bytes(first)?, time, Some(&mut text))?;
-                return Ok(commonfabric_core_exec::space_instance::undo_result(&report));
+                let report = self
+                    .core
+                    .undo(session, sender, bytes(first)?, time, Some(&mut text));
+                if text.refused {
+                    return Err(ReasonClass::Unavailable.into());
+                }
+                return Ok(commonfabric_core_exec::space_instance::undo_result(
+                    &report?,
+                ));
             }
             _ => return Err(invalid()),
         }
