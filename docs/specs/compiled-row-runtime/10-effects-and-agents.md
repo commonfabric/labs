@@ -156,13 +156,15 @@ firings with no session-event ancestor).
 - **EFFECT-14.** A response's event has an ingress identifier derived from
   the request's identifier, so a response delivered twice is one input.
 - **EFFECT-83.** A space sends its requests, records the responses that have
-  arrived and runs their events in turns of about 50 ms, with at least one of
-  each in a turn. An event that waits for the space runs before the next of
-  these turns, so it does not wait for all of them. While more requests wait to
-  be sent than a turn has time for, only every tenth turn runs the event of a
-  response, because a request can expire and a recorded response cannot. A
-  response counts until the space has recorded its timeout, so none is lost
-  because the space was busy at its deadline.
+  arrived and runs their events in short turns. A turn sends for at most 50 ms
+  and records within the first 25 ms of that time, at least one of each. It then
+  runs the events of recorded responses for at most 25 ms, at least one. While
+  requests are left that the turn had no time to send, only every tenth turn runs
+  events of responses, because a request can expire and a recorded response
+  cannot. The last request, response or event of a turn can take longer. An event
+  that waits for the space runs before the next of these turns, so it does not
+  wait for all of them. A response counts until the space has recorded its
+  timeout, so none is lost because the space was busy at its deadline.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -791,7 +793,8 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   requests to send and three responses, such turns run the events of the
   responses in turn 10, 20 and 23. A response that arrived, with or without
   chunks in front of its end, is stored also when its deadline passed before its
-  turn.
+  turn. The timeout of one request does not take the place of a request that waits
+  to be sent.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery

@@ -294,8 +294,7 @@ impl Effects {
         let dispatcher = self.dispatcher()?;
         // Expiry uses wall time even between coarse sequencer ticks.
         let wall = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())?;
-        let deadline = dispatcher.drive(registry, now.max(wall), wake, RESPONSE_SHARE)?;
-        let unsent = dispatcher.has_unsent();
+        let (deadline, unsent) = dispatcher.drive(registry, now.max(wall), wake, RESPONSE_SHARE)?;
         if self.turns.only_sends(unsent) {
             return Ok((None, deadline));
         }

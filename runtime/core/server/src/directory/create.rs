@@ -51,7 +51,8 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
-    /// Stores one response in each turn, however little time it takes.
+    /// Gives a turn no time, so that it sends one request, records one response
+    /// and runs the event of at most one.
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) single_response: bool,
@@ -167,8 +168,8 @@ impl CreationPolicy {
         }
     }
 
-    /// How long a turn records arrived responses, and then how long it stores
-    /// them, before a waiting event of the space can run (EFFECT-83).
+    /// The time that a turn has for the responses of its requests before a
+    /// waiting event of the space can run (EFFECT-83).
     pub(super) fn response_share(&self) -> std::time::Duration {
         #[cfg(test)]
         if self.single_response {

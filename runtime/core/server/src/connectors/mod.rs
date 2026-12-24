@@ -30,8 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{HostResult, auth::did, queue::journal};
 
-/// How long a turn of a space records responses, and then how long it runs their
-/// events. It sends requests for twice as long (EFFECT-83).
+/// How long a turn of a space runs the events of responses. The turn before it
+/// sends requests for twice as long and records responses within the first half
+/// of that time, at least one of each (EFFECT-83).
 pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
 
 /// Decides which turns of a space run the events of responses (EFFECT-83).
@@ -250,7 +251,6 @@ pub struct OutboxDispatcher {
     sinks: BTreeMap<SinkId, SinkSpec>,
     active: BTreeMap<RequestId, InFlight>,
     publications: std::collections::BTreeSet<[u8; 32]>,
-    unsent: bool,
 }
 
 impl OutboxDispatcher {
@@ -280,7 +280,6 @@ impl OutboxDispatcher {
             sinks,
             active: BTreeMap::new(),
             publications: Default::default(),
-            unsent: false,
         })
     }
 
@@ -293,14 +292,12 @@ impl OutboxDispatcher {
             sinks,
             active,
             publications,
-            unsent,
         } = self;
         let mut store = outbox.into_store();
         let block = crate::runtime::browser::ingress(&mut store)?;
         let mut dispatcher = Self::reopen(store, sinks)?;
         dispatcher.active = active;
         dispatcher.publications = publications;
-        dispatcher.unsent = unsent;
         Ok((dispatcher, block))
     }
 
@@ -351,8 +348,9 @@ impl OutboxDispatcher {
         self.send_ready(connector, now, observe, None).map(|_| ())
     }
 
-    /// Advances the ready requests for this connector, at least one, until the
-    /// time `until`. Returns whether any is left. It stays ready.
+    /// Sends the ready requests for this connector, at least one, until the time
+    /// `until`. Returns whether any is left. It stays ready. Without that time it
+    /// also records what the requests in flight have reached by their deadline.
     fn send_ready(
         &mut self,
         connector: &mut dyn Connector,
@@ -365,15 +363,13 @@ impl OutboxDispatcher {
             if sink != connector.sink_id() {
                 continue;
             }
-            let is_over = advanced && until.is_some_and(|until| Instant::now() >= until);
             if let Some(active) = self.active.get(&id) {
-                if now >= active.request.expires_at_ms && !is_over {
+                if until.is_none() && now >= active.request.expires_at_ms {
                     self.poll_frame(id, connector, now, None)?;
-                    advanced = true;
                 }
                 continue;
             }
-            if is_over {
+            if advanced && until.is_some_and(|until| Instant::now() >= until) {
                 return Ok(true);
             }
             advanced = true;
@@ -542,26 +538,23 @@ impl OutboxDispatcher {
         Ok(unsent)
     }
 
-    /// Whether the last call of `drive` left requests that a connector can send.
-    pub(crate) fn has_unsent(&self) -> bool {
-        self.unsent
-    }
-
     /// Advances connector work on the writer. Channels wake the lane when
-    /// data arrives. The caller also arms the earliest outstanding deadline.
-    /// Each request that is sent or refused and each response that ends is
-    /// several durable writes. The responses stop once `limit` is over and the
-    /// requests after twice that time, each after at least one, and wake the
-    /// lane for the rest (EFFECT-83).
+    /// data arrives. Returns the earliest outstanding deadline, which the caller
+    /// also arms, and whether requests that can be sent are left. Each request
+    /// that is sent or refused and each response that ends is several durable
+    /// writes. The responses stop once `limit` is over and the requests after
+    /// twice that time, each after at least one, and wake the lane for the rest
+    /// (EFFECT-83).
     pub fn drive(
         &mut self,
         registry: &Registry,
         now: i64,
         wake: &Waker,
         limit: Duration,
-    ) -> HostResult<Option<i64>> {
+    ) -> HostResult<(Option<i64>, bool)> {
         let start = Instant::now();
-        self.unsent = self.start_ready(registry, now, start + 2 * limit)?;
+        let sends_until = start + 2 * limit;
+        let mut unsent = self.start_ready(registry, now, sends_until)?;
         let until = start + limit;
         let requests = self.active.values().map(|active| &active.request);
         let mut waiting: Vec<_> = requests
@@ -594,8 +587,9 @@ impl OutboxDispatcher {
                 wake.wake_by_ref();
                 continue;
             }
-            if advanced && Instant::now() >= until {
+            if advanced && Instant::now() >= sends_until {
                 wake.wake_by_ref();
+                unsent = true;
                 break;
             }
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
@@ -610,7 +604,8 @@ impl OutboxDispatcher {
                 None => true,
             };
         }
-        Ok(self.active.values().map(|v| v.request.expires_at_ms).min())
+        let deadlines = self.active.values().map(|v| v.request.expires_at_ms);
+        Ok((deadlines.min(), unsent))
     }
 
     fn finish(

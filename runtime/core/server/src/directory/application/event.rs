@@ -4406,10 +4406,11 @@ impl Live {
         } else {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
-        *deadline = dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
+        let unsent;
+        (*deadline, unsent) =
+            dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let unsent = dispatcher.has_unsent();
         let (mut replies, mut more) = match self.application.response_turns.only_sends(unsent) {
             true => (vec![], true),
             false => Response::pending(&dispatcher)?,

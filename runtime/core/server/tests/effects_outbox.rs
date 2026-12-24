@@ -845,6 +845,31 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
     }
 }
 
+/// A turn records the timeout of one request and still sends another one.
+#[tokio::test]
+async fn a_timeout_does_not_take_the_turn_of_a_waiting_request() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(true));
+    let mut sink = TestSink::new(dir.path(), true);
+    sink.mode = Mode::Deferred;
+    let mut registry = Registry::default();
+    registry.register(spec(true), sink, vec![]).unwrap();
+    for (ingress, now) in [(1, 1010), (2, DEADLINE)] {
+        let request = OutboxRequest {
+            expires_at_ms: DEADLINE + 1000 * (ingress as i64 - 1),
+            ..request()
+        };
+        submit(&mut d, spec(true), ingress, vec![request]);
+        let (_, unsent) = d
+            .drive(&registry, now, Waker::noop(), Duration::ZERO)
+            .unwrap();
+        assert!(!unsent);
+        let sent = TestSink::new(dir.path(), true).record().received.len();
+        assert_eq!(sent, ingress as usize);
+    }
+}
+
 #[test]
 fn closing_the_channel_before_end_records_a_failure() {
     let (_dir, mut d, id, mut sink) = fixture();

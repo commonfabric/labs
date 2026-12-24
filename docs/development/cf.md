@@ -116,10 +116,11 @@ membership command cannot provision an outbox grant.
 
 `timeout_ms` limits how long the destination may take to answer, counted from
 the moment the server sends the request. `lifetime_ms` is counted from the event
-that made the request and includes the time it waits in the server. A pattern
-that makes one request for each row of a long list needs a `lifetime_ms` that is
-long enough to send them all. A request that passes it unsent fails as `Expired`,
-and one whose answer is too late as `Timeout`.
+that made the request and includes the time it waits in the server. A request
+waits behind those that were made before it, so `lifetime_ms` must be longer than
+the longest such wait. Hundreds of requests can wait where a pattern makes one for
+each row of a long list. A request that passes its `lifetime_ms` unsent fails as
+`Expired`, and one whose answer is too late as `Timeout`.
 
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
