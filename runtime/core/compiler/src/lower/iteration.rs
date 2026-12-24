@@ -463,7 +463,7 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
-            // The creation of an instance takes its application.
+            // The use of a library pattern takes its application.
             self.applications = applications.clone();
             let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
             self.operations.retain(|&id, _| kept(id));

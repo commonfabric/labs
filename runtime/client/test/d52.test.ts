@@ -242,11 +242,96 @@ describe("D52 session-bound interactions", () => {
     });
   });
 
+  it("gives a journal the events that never left when the view closes", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    subscribe();
+    host.submit(click);
+    listener.connected(false);
+    const { clientEventId } = event;
+    event.clientEventId = bytes(32, 7).toHex();
+    host.submit(click);
+    const events = () =>
+      sent.map((b) => decodeClientMessage(b)).flatMap((m) =>
+        m.kind === "event" ? [m.clientEventId] : []
+      );
+    expect(events()).toEqual([clientEventId]);
+    await host.close();
+    expect(events()).toEqual([clientEventId, event.clientEventId]);
+  });
+
+  it("gives a journal the events of a view that the server refuses", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    try {
+      subscribe();
+      // A sequence gap holds events behind a replacement baseline.
+      listener.receive(encodeMessage({
+        kind: "frame",
+        seq: 2n,
+        deltas: [],
+        outcomes: [],
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+      }));
+      host.submit(click);
+      const request = decodeClientMessage(sent.at(-1)!);
+      if (request.kind !== "subscribe") throw new Error("Expected a read");
+      listener.receive(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+      }));
+      expect(decodeClientMessage(sent.at(-1)!)).toMatchObject({
+        kind: "event",
+        clientEventId: event.clientEventId,
+      });
+    } finally {
+      await host.close();
+    }
+  });
+
   const receipt = {
     kind: "undisclosed",
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  it("sends the next action after an outcome that only the journal received", async () => {
+    const outcomes: EventOutcome[] = [];
+    // The journal has nothing left to ask for.
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      {
+        recoverEvents: () => Promise.resolve(),
+        onOutcome: (outcome) => outcomes.push(outcome),
+      },
+    );
+    try {
+      subscribe();
+      host.submit(click);
+      const { clientEventId } = event;
+      listener.connected(false);
+      host.settle({ ...receipt, clientEventId });
+      listener.connected(true);
+      expect(outcomes).toEqual([{ ...receipt, clientEventId }]);
+      expect(host.accessForTestingOnly.pendingEventSpace(clientEventId))
+        .toBeUndefined();
+      event.clientEventId = bytes(32, 7).toHex();
+      host.submit(click);
+      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 3]);
+    } finally {
+      await host.close();
+    }
+  });
+
   const missing = { kind: "rejected", reason: { class: "not-found" } } as const;
   for (
     const [result, reply, expected] of [

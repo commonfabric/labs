@@ -25,7 +25,13 @@ fn text(s: &str) -> Value {
 }
 
 pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
-    let (saved, _) = if source == CARD {
+    save_as(owner, target, source, n, source == CARD).await
+}
+
+/// Saves a pattern, with the lineage that `space_for_root` names if it is for
+/// the root.
+async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
+    let (saved, _) = if root {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -909,6 +915,183 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// Answers whether an optional wish for the root's `title` shows as absent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wished {
+    Absent,
+    Shared,
+    /// The page does not open, because a branch does not read the root.
+    Refused,
+}
+
+/// Opens the page of `SPACE_WISH` on the main line or on a branch.
+async fn wished(server: &Server, app: Space, page: &PlanLock, branch: Option<u64>) -> Wished {
+    let view = page.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let request = request.encode_scoped(branch).unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    match open_view(&mut tab, request).await {
+        ServerMessage::First(first) if contains_value(&first.rows, text("shared")) => {
+            Wished::Shared
+        }
+        reply @ ServerMessage::First(_) => {
+            shows(reply, "missing");
+            Wished::Absent
+        }
+        ServerMessage::Refusal(_) => Wished::Refused,
+        reply => panic!("{reply:?}"),
+    }
+}
+
+/// A space with a root, an instance that wishes for the root's `title`, and a
+/// branch that was made after both.
+struct Wishing {
+    space: Space,
+    root: [u8; 32],
+    root_lock: PlanLock,
+    app: Space,
+    page: PlanLock,
+    branch: u64,
+}
+
+async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
+    let bind = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("shared"))].into()
+    };
+    let (frame, root_lock, space) =
+        instantiate_bound_root(server, "main.tsx", &[("main.tsx", source)], bind).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = root.as_slice().try_into().unwrap();
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, space, &page, 13, &[]).await;
+    let branch = fork_now(&mut owner, space, 14).await;
+    // The branch has the instance, so only its wish can refuse the page.
+    let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
+    assert!(instances.contains(&app.1));
+    let wishing = Wishing {
+        space,
+        root,
+        root_lock,
+        app,
+        page,
+        branch,
+    };
+    (owner, wishing)
+}
+
+impl Wishing {
+    async fn on_main(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, None).await
+    }
+
+    async fn on_branch(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, Some(self.branch)).await
+    }
+}
+
+/// Makes a branch at the last batch, which the history of the space lists. A
+/// reported position can be lower, because not every batch advances it.
+async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+    let history = ids(&rows(owner, space, 10, None).await);
+    let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
+    let batch = (1..).take_while(listed).last().unwrap();
+    fork(owner, space, batch, n).await
+}
+
+#[tokio::test]
+async fn an_optional_wish_in_a_space_without_a_root_is_absent_on_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    let branch = fork_now(&mut owner, target, 5).await;
+    for scope in [None, Some(branch)] {
+        assert_eq!(wished(&server, app, &page, scope).await, Wished::Absent);
+    }
+    server.stop().await;
+}
+
+/// A branch decides by its own version of the root's pattern.
+#[tokio::test]
+async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
+    use Wished::*;
+    for upgrade_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        // The root has no export under the wished name.
+        let plain = CARD.replace("    title:s.title, ", "    ");
+        let (mut owner, w) = wishing(&server, &plain).await;
+        assert_eq!(w.on_main(&server).await, Absent);
+        assert_eq!(w.on_branch(&server).await, Absent);
+
+        // The new version exports the title, either on the branch or outside it.
+        let update = SourceMessage::SavePattern {
+            request_id: 4,
+            space: w.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), CARD.into())].into(),
+                lock: Some(w.root_lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let mut edit = options(15, Condition::ExpectedRevision(1));
+        edit.branch = upgrade_branch.then_some(w.branch);
+        let (_, saved) = save_message(&mut owner, update, edit).await;
+        assert_eq!(saved.revision, Some(2));
+        let (main, forked) = if upgrade_branch {
+            (Absent, Refused)
+        } else {
+            (Shared, Absent)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        server.stop().await;
+    }
+}
+
+/// A removal on one side leaves the root on the other, which still exports.
+#[tokio::test]
+async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
+    use Wished::*;
+    for remove_on_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, mut w) = wishing(&server, CARD).await;
+        assert_eq!(w.on_main(&server).await, Shared);
+        assert_eq!(w.on_branch(&server).await, Refused);
+
+        let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
+        let scope = remove_on_branch.then_some(w.branch);
+        let remove = ClientMessage::Event(remove).encode_scoped(scope).unwrap();
+        let reply = exchange(&mut owner, remove).await;
+        let removed = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(result(&removed), &Value::Unit);
+        let (main, forked) = if remove_on_branch {
+            (Shared, Absent)
+        } else {
+            (Absent, Refused)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        // A new branch has what the main line has, also after a restart.
+        w.branch = fork_now(&mut owner, w.space, 16).await;
+        let latest = if remove_on_branch { Refused } else { Absent };
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+        let server = Server::start(dir.path(), 99).await;
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+    }
+}
+
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
     let page = pattern(owner, target, DIRECT, 30).await;
     let app = instance(
@@ -966,32 +1149,39 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
-    track_home(false).await;
+    track_home(false, false).await;
 }
 
 #[tokio::test]
 async fn required_home_wish_recovers_on_the_same_socket() {
-    track_home(true).await;
+    track_home(true, false).await;
 }
 
-async fn track_home(required: bool) {
+#[tokio::test]
+async fn direct_provider_tracks_a_set_up_home_on_the_same_socket() {
+    track_home(false, true).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_in_a_set_up_home_on_the_same_socket() {
+    track_home(true, true).await;
+}
+
+/// Saves a revision of a home that hides its title from the reader, and then
+/// one that shows it again. `set_up` makes the home as `cf home setup` does.
+async fn track_home(required: bool, set_up: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (home, lock, home_space) = install_instance(
-        &server,
-        1,
-        "main.tsx",
-        &[("main.tsx", CARD)],
-        |lock| {
-            [(
-                lock.exports.active["input:entry#Page.title"],
-                text("initial"),
-            )]
-            .into()
-        },
-        true,
-    )
-    .await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let input = lock.exports.active["input:entry#Page.title"];
+        [(input, text("initial"))].into()
+    };
+    let (home, lock, home_space) = if set_up {
+        set_up_home(&server, &modules, title).await
+    } else {
+        install_instance(&server, 1, "main.tsx", &modules, title, true).await
+    };
     let Value::Bytes(instance_id) = result(&home) else {
         panic!("{home:?}")
     };
@@ -5917,7 +6107,9 @@ export const Page = pattern((s:PatternState<State>)=>({
         let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
         event(target, n, SpaceVerbId::Recover, args, Some(proof))
     };
+    // The proof of the recovery is valid for a minute, so that call comes first.
     let calls = [
+        recover(&mut owner, 36).await,
         create(20),
         remove(30),
         undo(31),
@@ -5925,7 +6117,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         number(33, SpaceVerbId::Branch, 2),
         number(34, SpaceVerbId::Discard, branches[0]),
         number(35, SpaceVerbId::Merge, branches[1]),
-        recover(&mut owner, 36).await,
     ];
     // The same calls again answer from their receipts.
     for _ in 0..2 {
@@ -6102,4 +6293,171 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     let (_, saved) = save_message(&mut owner, update, edit).await;
     assert_eq!(saved.revision, Some(2));
     server.stop().await;
+}
+
+/// A page whose verb writes what a wish for an export of the root gives.
+fn noting(field: &str, export: &str, value: &str, scope: &str) -> String {
+    r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type PerSpace,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {FIELD:Wish<string,"space","EXPORT">, seen:SCOPE<Default<string,"nothing">>};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#
+    .replace("FIELD", field)
+    .replace("EXPORT", export)
+    .replace("VALUE", value)
+    .replace("SCOPE", scope)
+}
+
+const MAYBE: &str = r#"s.name ?? "missing""#;
+
+/// A program calls the handler, so no page holds a copy of the root.
+#[tokio::test]
+async fn a_called_handler_reads_a_wish_that_the_root_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:Default<string,"first">};
+const rename = handler<{},State>((_,s)=>{ s.title = "second"; });
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, loud:s.title + "!", rename:rename(s), [UI]: <p>{s.title}</p>
+}));
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 3, grant).await;
+    let mut sender = server.connect(2).await;
+
+    let mut apps = Vec::new();
+    for (n, source, first, second) in [
+        (
+            10,
+            noting("name", "title", "s.name", "PerUser"),
+            "first",
+            "second",
+        ),
+        (
+            20,
+            noting("name?", "title", MAYBE, "PerSpace"),
+            "first",
+            "second",
+        ),
+        (
+            30,
+            noting("name", "loud", "s.name", "PerUser"),
+            "first!",
+            "second!",
+        ),
+    ] {
+        let page = pattern(&mut owner, target, &source, n).await;
+        let app = instance(&mut owner, target, &page, n + 1, &[]).await;
+        invoke_unit(&mut owner, app, "note", n + 2).await;
+        shows(open(&server, 1, app, &page).await, first);
+
+        // Someone who may only send to the space cannot read its root this way.
+        let call = unit_event(&mut owner, app, "note", n + 3).await;
+        let reply = invoke(&mut sender, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{n} {reply:?}"
+        );
+        apps.push((n, app, page, second));
+    }
+
+    // A later call reads what the root says then.
+    invoke_unit(&mut owner, root, "rename", 40).await;
+    for (n, app, page, second) in apps {
+        invoke_unit(&mut owner, app, "note", n + 4).await;
+        shows(open(&server, 1, app, &page).await, second);
+    }
+    server.stop().await;
+}
+
+/// The page of someone who may not read the root's title shows it as missing.
+#[tokio::test]
+async fn a_called_handler_reads_a_private_root_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, target, class) = private_space(dir.path()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 11, grant).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
+    let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
+    designate(&mut owner, root).await;
+    let source = noting("name?", "title", MAYBE, "PerSpace");
+    let page = pattern(&mut owner, target, &source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+
+    // Everybody may read `seen`, so the title cannot go there.
+    let call = unit_event(&mut owner, app, "note", 6).await;
+    let reply = invoke(&mut owner, call).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{reply:?}"
+    );
+    shows(open(&server, 1, app, &page).await, "nothing");
+
+    let mut writer = server.connect(2).await;
+    invoke_unit(&mut writer, app, "note", 7).await;
+    shows(open(&server, 2, app, &page).await, "missing");
+    server.stop().await;
+}
+
+/// The export of a root can contain a call, whose marker the read needs, and a
+/// field that only a tab of the root has.
+#[tokio::test]
+async fn a_called_handler_reads_exports_with_a_call_and_a_session_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,once,pattern,type Default,type PatternState,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {visits:Default<number,0>, draft:PerSession<Default<string,"empty">>};
+const visit = handler<{by:number},Pick<State,"visits">>(({by},s)=>{ s.visits = s.visits + by; });
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = visit(s);
+    const state = once<PerUser<boolean>>(send, {by:1}).pending ? "waits" : "sent";
+    return { send, state, draft:s.draft, [UI]: <p>{state}{s.visits}</p> };
+});
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    let mut apps = Vec::new();
+    for (n, export) in [(10, "state"), (20, "draft")] {
+        let source = noting("name", export, "s.name", "PerUser");
+        let page = pattern(&mut owner, target, &source, n).await;
+        let app = instance(&mut owner, target, &page, n + 1, &[]).await;
+        apps.push((app, page));
+    }
+    let [(state, state_page), (draft, draft_page)] = &apps[..] else {
+        unreachable!()
+    };
+    invoke_unit(&mut owner, *state, "note", 30).await;
+    shows(open(&server, 1, *state, state_page).await, "waits");
+    invoke_unit(&mut owner, *draft, "note", 31).await;
+    shows(open(&server, 1, *draft, draft_page).await, "empty");
+
+    // Opening the root's page sends the event, which writes the marker.
+    open(&server, 1, root, &card).await;
+    for n in 40..60 {
+        invoke_unit(&mut owner, *state, "note", n).await;
+        let ServerMessage::First(first) = open(&server, 1, *state, state_page).await else {
+            panic!()
+        };
+        if contains_value(&first.rows, text("sent")) {
+            server.stop().await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("the marker was never read");
 }

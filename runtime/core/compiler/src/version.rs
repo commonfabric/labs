@@ -40,6 +40,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Each call of a generic function has the types of its own type arguments.",
     "The lock names searches, required integrity and the instances of a handler.",
     "A row can use more shared values than a function has parameters.",
+    "A function in a handler can create an instance.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
