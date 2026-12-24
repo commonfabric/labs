@@ -375,7 +375,7 @@ pub(crate) fn collect<'a>(
                     let own = match parts.policies.entry(hash) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let space = request.space.as_slice().try_into().ok()?;
+                            let space = request.space.as_slice().try_into().ok();
                             entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                         }
                     };

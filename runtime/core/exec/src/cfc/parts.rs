@@ -1,14 +1,10 @@
 //! Decides the policies of a part of a page for the viewer of the page.
 
-use super::{AtomParameter, Clearance, LabelDictionary, Refusal, Session, atom_kind, ir};
-use crate::{Datum, Value};
-use commonfabric_core_kernel::IntegrityPattern;
-#[cfg(not(target_arch = "wasm32"))]
-use {
-    super::TimedLabel,
-    crate::{World, runtime::Versioned},
-    commonfabric_core_kernel::Label,
+use super::{
+    AtomParameter, Clearance, LabelDictionary, Refusal, Session, TimedLabel, World, atom_kind, ir,
 };
+use crate::{Datum, Value, runtime::Versioned};
+use commonfabric_core_kernel::{IntegrityPattern, Label};
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -84,21 +80,27 @@ pub fn integrity_floor(
 }
 
 /// Returns true if each value that a page gives to an input of `part` has the
-/// integrity that the input requires (§8.10.3), by the floors of the part.
+/// integrity that the input requires, by the floors of the part (§8.10.3,
+/// `08-10-validation-at-boundaries.md`).
 pub fn meets_requirements(
     part: &ir::ExecutablePlan,
     floors: &ir::PlanTable<ir::PolicyId, Clearance>,
     inputs: &ir::PlanTable<ir::InputId, Datum>,
     labels: &LabelDictionary,
 ) -> bool {
-    inputs.iter().all(|(id, value)| {
+    let met = inputs.iter().all(|(id, value)| {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
         required.is_none_or(|policy| {
             floors
                 .get(&policy)
                 .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) == Ok(true))
         })
-    })
+    });
+    if !met {
+        // Only the diagnosis needs it. The part shows nothing.
+        super::Cause::Integrity.refused();
+    }
+    met
 }
 
 impl Session {
@@ -125,20 +127,19 @@ impl Session {
 
 /// The policies of one part, resolved for the viewer of its page. Each program
 /// numbers its own policies, so a number says nothing about another program's.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct PartPolicies {
     ceilings: Versioned<ir::PlanTable<ir::PolicyId, TimedLabel>>,
     floors: Versioned<ir::PlanTable<ir::PolicyId, Clearance>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl PartPolicies {
     /// Leaves out what does not resolve. A read, a function or a sink that
-    /// needs it is then refused.
+    /// needs it is then refused. A module policy names the space of its part,
+    /// so it resolves only with `space`.
     pub fn new(
         part: &ir::ExecutablePlan,
         session: &Session,
-        space: [u8; 32],
+        space: Option<[u8; 32]>,
         labels: &mut LabelDictionary,
     ) -> Self {
         let name = session.name();
@@ -153,7 +154,9 @@ impl PartPolicies {
             if !floor.is_empty() {
                 floors.insert(id, session.clearance.requiring(&floor));
             }
-            let readers = super::space_readers(part, &def.confidentiality, &name, space);
+            let source = space.map(|space| (part, space));
+            let readers =
+                super::readers(&def.confidentiality, &name, &ir::PlanTable::new(), source);
             let ceiling = readers.ok().and_then(|confidentiality| {
                 let label = Label {
                     confidentiality,
@@ -169,6 +172,8 @@ impl PartPolicies {
         }
     }
 
+    /// The integrity that each policy requires. A policy that requires none, or
+    /// whose requirement does not resolve, has no entry.
     pub fn floors(&self) -> &ir::PlanTable<ir::PolicyId, Clearance> {
         &self.floors
     }
@@ -177,5 +182,157 @@ impl PartPolicies {
     pub fn enter(&self, world: &mut World) {
         world.policies = self.ceilings.clone();
         world.integrity = self.floors.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{Atom, MemoPosition, make_principal};
+    use ir::{ContextValue, IntegrityExpr, PolicyAtom, PolicyId};
+
+    #[test]
+    fn integrity_floors_preserve_each_required_atom() {
+        let term = |kind| IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        };
+        let terms = vec![
+            term(atom_kind::AUTHORED_BY),
+            term(atom_kind::AUTHORED_FOR),
+            term(atom_kind::REPRESENTS_PRINCIPAL),
+        ];
+        assert_eq!(
+            integrity_floor(
+                &IntegrityExpr::All {
+                    terms: terms.clone()
+                },
+                "viewer"
+            )
+            .unwrap(),
+            vec![
+                IntegrityPattern::AuthoredBy {
+                    sender: Some("viewer".into()),
+                    message_id: None
+                },
+                IntegrityPattern::AuthoredFor {
+                    principal: "viewer".into()
+                },
+                IntegrityPattern::RepresentsPrincipal {
+                    subject: "viewer".into()
+                }
+            ]
+        );
+        let wrapped = |term| IntegrityExpr::Any {
+            terms: vec![IntegrityExpr::All { terms: vec![term] }],
+        };
+        for term in &terms {
+            assert_eq!(
+                integrity_floor(&wrapped(term.clone()), "viewer").unwrap(),
+                integrity_floor(term, "viewer").unwrap()
+            );
+        }
+        let conjunction = IntegrityExpr::All {
+            terms: terms.iter().cloned().map(wrapped).collect(),
+        };
+        assert_eq!(
+            integrity_floor(&wrapped(conjunction), "viewer").unwrap(),
+            integrity_floor(
+                &IntegrityExpr::All {
+                    terms: terms.clone()
+                },
+                "viewer"
+            )
+            .unwrap()
+        );
+        assert!(integrity_floor(&wrapped(IntegrityExpr::None), "viewer").is_err());
+        assert!(integrity_floor(&wrapped(IntegrityExpr::Any { terms }), "viewer").is_err());
+        assert!(integrity_floor(&IntegrityExpr::All { terms: vec![] }, "viewer").is_err());
+        assert!(integrity_floor(&IntegrityExpr::Any { terms: vec![] }, "viewer").is_err());
+    }
+
+    #[test]
+    fn certification_floors_require_one_named_policy() {
+        let certified = |parameters| IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::POLICY_CERTIFIED,
+                parameters,
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        };
+        let policy = AtomParameter::Text {
+            value: "review".into(),
+        };
+        assert_eq!(
+            integrity_floor(&certified(vec![policy.clone()]), "viewer").unwrap(),
+            vec![IntegrityPattern::PolicyCertified {
+                policy_id: Some("review".into()),
+                enforcer: None,
+            }]
+        );
+        for invalid in [
+            vec![],
+            vec![AtomParameter::Text { value: "".into() }],
+            vec![AtomParameter::Principal {
+                value: "review".into(),
+            }],
+            vec![policy.clone(), policy],
+        ] {
+            assert!(integrity_floor(&certified(invalid), "viewer").is_err());
+        }
+    }
+
+    #[test]
+    fn a_part_has_no_ceiling_for_a_policy_whose_floor_does_not_resolve() {
+        let required = |kind| IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        };
+        let integrity = [
+            IntegrityExpr::None,
+            required(atom_kind::AUTHORED_BY),
+            required(atom_kind::USER),
+        ];
+        let mut part = crate::browser_fixture::fixture();
+        part.policies = (0..)
+            .map(PolicyId)
+            .zip(integrity.map(|integrity| ir::PolicyDef {
+                confidentiality: ir::Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            }))
+            .collect();
+        let mut labels = LabelDictionary::new();
+        let user = [Atom::User("viewer".into())];
+        let session = Session::authenticated(
+            "viewer".into(),
+            labels.public(),
+            Clearance::new(&make_principal(0, &user), &[], MemoPosition::default()),
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        let own = PartPolicies::new(&part, &session, Some([7; 32]), &mut labels);
+        let mut world = World::default();
+        own.enter(&mut world);
+        assert!(world.policies.keys().eq([&PolicyId(0), &PolicyId(1)]));
+        assert!(world.integrity.keys().eq([&PolicyId(1)]));
     }
 }

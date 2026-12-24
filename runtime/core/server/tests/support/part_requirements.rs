@@ -118,22 +118,21 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
     let view = lock.views.active["entry#Page.[UI]"];
     let sent = open_view(&mut socket, subscription(app.0, app.1, view)).await;
     let sent = sent.encode().unwrap();
-    let texts = [
-        "page written",
-        "author written",
-        "subject written",
-        "open written",
-        "closed secret",
-    ];
-    assert_eq!(
-        texts.map(|text| paints(&sent, text)),
-        [true, true, false, true, false]
-    );
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
-    assert_eq!(
-        ["page written", "author written", "subject written"].map(|text| paints(&shown, text)),
-        [true, true, false]
-    );
+    for (route, bytes) in [("sent", sent), ("shown", shown)] {
+        let texts = [
+            "page written",
+            "author written",
+            "subject written",
+            "open written",
+            "closed secret",
+        ];
+        assert_eq!(
+            texts.map(|text| paints(&bytes, text)),
+            [true, true, false, true, false],
+            "{route}"
+        );
+    }
 }
 
 /// The browser composes the parts of the first page, and the server those of the
