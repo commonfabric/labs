@@ -920,12 +920,13 @@ async fn a_handler_writes_state_beside_a_required_wish() {
 import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 type State = {name:Wish<string,"space","title">, seen:Default<string,"nothing">};
 const note = handler<{},Pick<State,"seen">>((_,s)=>{ s.seen = "noted"; });
-export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{`${s.name} ${s.seen}`}</p> }));
 "#;
     let page = pattern(&mut owner, target, source, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     invoke_unit(&mut owner, app, "note", 6).await;
-    shows(open(&server, 1, app, &page).await, "noted");
+    // The new row leaves the wish to the root.
+    shows(open(&server, 1, app, &page).await, "Root noted");
     server.stop().await;
 }
 

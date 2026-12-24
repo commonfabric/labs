@@ -4023,6 +4023,35 @@ export const App=pattern((s:PatternState<Input>)=>({ note:note(s),
 }
 
 #[test]
+fn the_default_of_a_wish_fills_its_place_in_the_row() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {handler,pattern,UI,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Input { x:Wish<Default<number,7>,"space","total">; seen:Default<string,""> }
+const note = handler<{},Pick<Input,"seen">>((_,s)=>{ s.seen = "noted"; });
+export const App=pattern((s:PatternState<Input>)=>({ note:note(s),
+[UI]:<p>{s.x}{s.seen}</p>}));"#,
+    ));
+    let mut fields = plan.relations.values().flat_map(|r| r.fields.values());
+    assert!(fields.all(|f| !f.ty.optional && f.default.is_some()));
+}
+
+/// The handler's state names `label`, so the child also gets the wish's place
+/// in the parent's row, where the value can be absent.
+#[test]
+fn a_child_whose_handler_names_its_input_takes_a_required_wish() {
+    linked(&request(
+        r#"
+import {handler,pattern,UI,isReady,type Default,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Card { label:string; open:PerSession<Default<boolean,false>> }
+const toggle = handler<void,Card>((_,s)=>{ s.open = !s.open; });
+const Child=pattern((s:PatternState<Card>)=>({[UI]:<button onClick={toggle(s)}>{s.label}{s.open?"open":"shut"}</button>}));
+interface Input { name:Wish<string,"space","title"> }
+export const App=pattern((s:PatternState<Input>)=>({[UI]:<div>{isReady(s.name)?<Child label={s.name}/>:<p>none</p>}</div>}));"#,
+    ));
+}
+
+#[test]
 fn t_lang_23_guarded_collection_count() {
     let (_, plan) = accepted(&request(
         r#"

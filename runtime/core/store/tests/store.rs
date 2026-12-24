@@ -1603,6 +1603,8 @@ fn adding_a_required_field_needs_an_empty_relation() {
 
 #[test]
 fn a_stored_field_can_become_optional_and_not_required_again() {
+    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number};
+
     let dir = tempfile::tempdir().unwrap();
     let with = |optional| {
         let mut plan = plan();
@@ -1618,14 +1620,36 @@ fn a_stored_field_can_become_optional_and_not_required_again() {
     kept.fields.insert(80, Value::number(7.0));
     kept.field_labels.insert(80, GRANTED);
     store.write(|tx| tx.upsert(RELATION, &kept)).unwrap();
-    let without = row(2, GRANTED);
+    let mut without = row(2, GRANTED);
     assert!(matches!(
         store.write(|tx| tx.upsert(RELATION, &without)),
         Err(Error::Format("Row is missing a required top-level field"))
     ));
 
-    store.install_plan(&with(true)).unwrap();
-    store.check_layout(&with(true)).unwrap();
+    // The same save can add a field that the stored rows get a default for.
+    let mut relaxed = with(true);
+    relaxed.constants.push(Constant::Value {
+        ty: TypeId(0),
+        value: Literal::Number {
+            value: Number::new(3.0),
+        },
+    });
+    let mut added = field(0, StorageClass::Column);
+    added.ty.optional = false;
+    added.default = Some(ConstantId(0));
+    let fields = &mut relaxed
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields;
+    fields.insert(FieldId(81), added);
+    assert!(!store.read(|r| r.needs_column_migration(&relaxed)).unwrap());
+    store.install_plan(&relaxed).unwrap();
+    store.check_layout(&relaxed).unwrap();
+    for (row, label) in [(&mut kept, 0), (&mut without, GRANTED)] {
+        row.fields.insert(81, Value::number(3.0));
+        row.field_labels.insert(81, label);
+    }
     store.write(|tx| tx.upsert(RELATION, &without)).unwrap();
     let rows = |store: &Store| {
         let mut rows = store

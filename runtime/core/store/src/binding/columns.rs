@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 // leaves old rows in place and supplies that value on every read until a
 // write replaces it. The declaration survives later plan default changes.
 fn additive(previous: &Schema, schema: &Schema) -> bool {
-    previous
-        .fields
-        .iter()
-        .all(|(field, def)| schema.fields.get(field) == Some(def))
-        && previous.indexes == schema.indexes
+    previous.fields.iter().all(|(id, field)| {
+        schema
+            .fields
+            .get(id)
+            .is_some_and(|next| next.keeps_columns_of(field))
+    }) && previous.indexes == schema.indexes
         && schema
             .fields
             .iter()
@@ -221,7 +222,7 @@ impl Snapshot<'_> {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
             {
-                if !field.accepts(&value) || !field.requires_top_level_value() {
+                if !field.accepts(&value) {
                     return Err(Error::Format("Invalid column introduction"));
                 }
                 later.insert(id, value);

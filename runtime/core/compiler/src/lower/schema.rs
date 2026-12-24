@@ -1344,6 +1344,19 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
+    /// Whether an enclosing pattern declares the field as a wish that has to
+    /// be there.
+    fn required_wish(&self, provider: RelationId, field: FieldId) -> bool {
+        self.providers.rows.get(&provider).is_some_and(|row| {
+            let active = &self.lock.fields[&provider.0].active;
+            row.fields.iter().any(|(name, f)| {
+                active.get(name) == Some(&field.0)
+                    && wish(f).is_some()
+                    && !matches!(f.ty, Ty::Optional(_))
+            })
+        })
+    }
+
     pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
@@ -1429,11 +1442,15 @@ impl Lower<'_, '_> {
                 // DATA-43 and VIEW-77 keep Members in the interface relation.
                 // A singleton that also holds ordinary fields has no stored
                 // scalar in the member collection's slot.
+                let text = matches!(&f.ty, Ty::Text)
+                    || matches!(&f.ty, Ty::Writable(t) if **t == Ty::Text);
                 // DATA-93 stores nothing for a wish, so its slot in the row
-                // of the ordinary fields stays empty too.
+                // of the ordinary fields stays empty too. A default fills the
+                // slot, and the row starts with an empty collaborative text.
+                let empty_wish = wish(f).is_some() && attribute(f, "Default").is_none() && !text;
                 let optional = matches!(f.ty, Ty::Optional(_))
                     || (row.collection.is_none()
-                        && (wish(f).is_some()
+                        && (empty_wish
                             || matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_)))));
                 let storage = if attribute_present(f) {
                     if matches!(&f.ty,Ty::Optional(t) if matches!(**t,Ty::Text)) {
@@ -1444,9 +1461,7 @@ impl Lower<'_, '_> {
                         ));
                     }
                     StorageClass::Presence
-                } else if matches!(&f.ty, Ty::Text)
-                    || matches!(&f.ty,Ty::Writable(t) if **t==Ty::Text)
-                {
+                } else if text {
                     StorageClass::CollaborativeText
                 } else {
                     StorageClass::Column
@@ -1642,7 +1657,13 @@ impl Lower<'_, '_> {
                             let source = &self.plan.relations[&provider];
                             let def = &source.fields[&id];
                             let local = &fields[&field];
-                            if def.ty != local.ty
+                            // The slot of a required wish is optional, and its
+                            // reader still gets a value or is refused.
+                            let mut ty = def.ty.clone();
+                            if self.required_wish(provider, id) {
+                                ty.optional = false;
+                            }
+                            if ty != local.ty
                                 || def.storage != local.storage
                                 || source.scope != row.scope
                                 || [local.floor, local.write_ceiling]
@@ -1658,7 +1679,8 @@ impl Lower<'_, '_> {
                                     "incompatible writable field type, scope or policy",
                                 ));
                             }
-                            (provider, id, source.row_type, def.clone())
+                            let def = FieldDef { ty, ..def.clone() };
+                            (provider, id, source.row_type, def)
                         } else {
                             (relation, field, row_type, fields[&field].clone())
                         };

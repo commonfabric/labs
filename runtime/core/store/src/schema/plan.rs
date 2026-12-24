@@ -194,6 +194,15 @@ impl Field {
             && self.collaborative == previous.collaborative
     }
 
+    /// Whether the columns of `previous` hold this field as they are.
+    pub(crate) fn keeps_columns_of(&self, previous: &Self) -> bool {
+        self.keeps_values_of(previous)
+            && self.kind == previous.kind
+            && self.column == previous.column
+            && self.reference == previous.reference
+            && self.path == previous.path
+    }
+
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         self.shape.ty.accepts(value)
     }

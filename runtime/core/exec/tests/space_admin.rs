@@ -872,6 +872,35 @@ fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
 }
 
 #[test]
+fn undo_reaches_a_row_from_before_a_column_that_is_optional_now() {
+    let f = Fixture::new("undo-optional-column");
+    let mut s = populated(&f);
+    install(&mut s, 2, &with_note("first"), "note");
+    let mut p = with_note("first");
+    p.constants.clear();
+    let note = p.relations.get_mut(&R).unwrap().fields.get_mut(&FieldId(3));
+    let note = note.unwrap();
+    note.default = None;
+    note.ty.optional = true;
+    let ty = note.ty.clone();
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(3), ty);
+    install(&mut s, 3, &p, "optional");
+    let read = |s: &SpaceInstance| s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    let noted = Value::text(&Text::from("first"));
+    assert_eq!(read(&s).fields[&3], noted);
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    assert_eq!(report.restored.len(), 1);
+    let row = read(&s);
+    assert_eq!(row.fields[&F.0], Value::Int(10));
+    assert_eq!(row.fields[&3], noted);
+}
+
+#[test]
 fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() {
     let f = Fixture::new("undo-added-column");
     let mut s = populated(&f);
