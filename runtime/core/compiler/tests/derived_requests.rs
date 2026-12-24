@@ -490,10 +490,10 @@ fn issue_checks_field_overrides_and_nested_bindings() {
 fn a_call_reads_an_instance_in_a_field() {
     let source = |field: &str, call: &str| {
         format!(
-            r#"import {{pattern,handler,once,type InstanceRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
+            r#"import {{pattern,handler,once,type Default,type InstanceRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
 interface Shelf {{items:{{text:string}}[]}}
-interface State {{shelf:{field};saved:string[]}}
-const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push(text);return true;}});
+interface State {{shelf:{field};saved:Default<{{text:string}}[],[]>}}
+const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push({{text}});return true;}});
 export const Reader=pattern((s:PatternState<State>)=>{{
  const send=save(s);
  return {{send,rows:s.shelf.items.map(item=>({{pending:{call}(send,{{text:item.text}}).pending}}))}};
