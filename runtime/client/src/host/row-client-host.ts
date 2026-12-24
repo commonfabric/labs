@@ -204,6 +204,8 @@ interface Subscription {
   request?: Request;
   /** The request ID of the last answered `subscribe`. */
   answeredSubscribe?: number;
+  /** The server ended the subscription, and no baseline has replaced it. */
+  ended?: boolean;
   cancelRetry?: () => void;
   retryAt?: number;
   loading: boolean;
@@ -2065,17 +2067,14 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
-  #request(
-    sub: Subscription,
-    kind: Request["kind"],
-    retryAt?: number,
-  ): void {
+  #request(sub: Subscription, kind: Request["kind"]): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
-    if (
-      kind === "subscribe" &&
-      (this.#restoringConnection || this.#recoveringSubs.has(subId))
-    ) retryAt ??= sub.retryAt;
+    const retryAt = kind === "subscribe" &&
+        (sub.ended || this.#restoringConnection ||
+          this.#recoveringSubs.has(subId))
+      ? sub.retryAt
+      : undefined;
     this.#cancelRequest(sub);
     if (!this.#connected) {
       this.#setLoading(sub, true);
@@ -2083,7 +2082,9 @@ export class RowClientHost {
     }
 
     const requestId = this.#requestId();
-    const { window, positions } = sub;
+    const { window } = sub;
+    // Only a full baseline starts a subscription in place of an ended one.
+    const positions = sub.ended ? undefined : sub.positions;
     const request: Request = kind === "subscribe"
       ? {
         ...sub.view,
@@ -2109,8 +2110,9 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(message.subId);
     if (!sub) return;
     if (message.reason === "busy" && this.#endsSubscription(message)) {
-      const retryAt = this.#clock.now() + message.retryAfterMs;
-      this.#request(sub, "subscribe", retryAt);
+      sub.ended = true;
+      sub.retryAt = this.#clock.now() + message.retryAfterMs;
+      this.#request(sub, "subscribe");
       return;
     }
     const request = sub.request;
@@ -2145,10 +2147,6 @@ export class RowClientHost {
       sub.cancelRetry = undefined;
       if (sub.request !== request || !this.#connected || this.#closing) return;
       sub.retryAt = undefined;
-      // A delta can advance the view during the wait.
-      if (request.kind === "subscribe" && request.positions) {
-        sub.request = request = { ...request, positions: sub.positions };
-      }
       this.#send(request);
     });
   }
@@ -2172,6 +2170,7 @@ export class RowClientHost {
     sub.confirmedWindow = request?.window;
     if (request?.kind === "subscribe") {
       sub.answeredSubscribe = request.requestId;
+      sub.ended = false;
     }
     this.#cancelRequest(sub);
     this.#syncWindow(sub);

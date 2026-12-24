@@ -361,8 +361,9 @@ states what a committed outcome and a refusal carry:
   marks the view as loading, and asks again after the stated time.
   A `busy` can also name a `subscribe` that was already answered. It ends
   that subscription, for example because the space moved to another host.
-  The client treats the view in the same way: after the stated time it
-  subscribes again from the last position it applied.
+  The client treats the view in the same way, and after the stated time it
+  subscribes again. That `subscribe` names no positions, so the server
+  answers with a `first`.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

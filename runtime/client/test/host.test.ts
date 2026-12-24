@@ -2277,7 +2277,7 @@ describe("host", () => {
         expect(f.transport.subscriptions()).toHaveLength(2);
         const again = f.transport.subscriptions()[1]!;
         expect(again.requestId).not.toBe(request.requestId);
-        expect(again.positions).toEqual({ space: 10n, user: 1n });
+        expect(again.positions).toBeUndefined();
         f.stage([setHole(1, 0, "moved")]);
         f.transport.receive(first(again, 3n));
         f.scheduler.paint();
@@ -2291,19 +2291,12 @@ describe("host", () => {
         f.transport.receive(busy(2n, request.requestId));
         f.scheduler.advance(10);
         const second = f.transport.subscriptions()[1]!;
-        f.transport.receive(frame(3n, [], [{
-          subId: 1,
-          requestId: second.requestId,
-          positions: { space: 11n },
-          delta: empty,
-        }]));
+        f.transport.receive(first(second, 3n));
         expect(f.loading.at(-1)).toEqual([1, false]);
         f.transport.receive(busy(4n, second.requestId));
         f.scheduler.advance(10);
         expect(f.transport.subscriptions()).toHaveLength(3);
-        expect(f.transport.subscriptions()[2]!.positions).toEqual({
-          space: 11n,
-        });
+        expect(f.transport.subscriptions()[2]!.positions).toBeUndefined();
       });
 
       it("keeps one deadline when the same refusal arrives twice", () => {
@@ -2341,7 +2334,7 @@ describe("host", () => {
         expect(f.transport.subscriptions()).toEqual([request, again, again]);
       });
 
-      it("continues from a delta that arrives during the wait", () => {
+      it("asks for a baseline even after a delta during the wait", () => {
         const { f, request } = shown();
         f.transport.receive(busy(2n, request.requestId));
         f.stage([setHole(1, 0, "delta")]);
@@ -2354,9 +2347,8 @@ describe("host", () => {
         expect(f.text()).toBe("delta");
         expect(f.loading.at(-1)).toEqual([1, true]);
         f.scheduler.advance(10);
-        expect(f.transport.subscriptions()[1]!.positions).toEqual({
-          space: 12n,
-        });
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        expect(f.transport.subscriptions()[1]!.positions).toBeUndefined();
       });
 
       it("replaces an open window request with a subscribe for that window", () => {
@@ -2444,6 +2436,33 @@ describe("host", () => {
         expect(f.transport.subscriptions()).toHaveLength(2);
         f.scheduler.advance(100);
         expect(f.transport.subscriptions()).toHaveLength(2);
+        const again = f.transport.subscriptions()[1]!;
+        expect(again.positions).toBeUndefined();
+        f.transport.receive(first(again, 1n));
+        // The new baseline is a position to continue from.
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        expect(f.transport.subscriptions()[2]!.positions).toEqual({
+          space: 10n,
+          user: 1n,
+        });
+      });
+
+      it("keeps the deadline when a plan changes during the wait", () => {
+        const { f, request } = shown();
+        const pending = event("pending");
+        f.submit({ event: pending, changes: [] });
+        f.transport.receive(busy(2n, request.requestId));
+        f.transport.receive(frame(3n, [{
+          kind: "plan-changed",
+          clientEventId: pending.clientEventId,
+          generation: 1n,
+        }]));
+        f.scheduler.advance(9);
+        expect(f.transport.subscriptions()).toEqual([request]);
+        f.scheduler.advance(1);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        expect(f.transport.subscriptions()[1]!.positions).toBeUndefined();
       });
 
       it("subscribes again when the refusal follows a queued baseline", async () => {
