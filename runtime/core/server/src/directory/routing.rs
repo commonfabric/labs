@@ -6948,7 +6948,7 @@ pub(super) mod tests {
 
     /// An event waits for a source that this host serves, even while its gate
     /// is sealed, and for one that the host may open. Waiting does not help
-    /// once the source has left the host.
+    /// once the source has left the host, or if no source is in use.
     #[tokio::test]
     async fn an_event_is_busy_only_while_the_host_can_serve_its_source() -> HostResult<()> {
         use crate::{
@@ -6972,6 +6972,14 @@ pub(super) mod tests {
         let (consumer, _) = create_seeded(&directory, &peer, 5)?;
         let mut turn = directory.shared.turn(consumer).await?;
         let live = turn.slot.live.as_mut().unwrap();
+        let unread = live.before_admission(&peer, ReasonClass::Unavailable);
+        assert!(
+            matches!(
+                &unread,
+                Outcome::Rejected { reason } if reason.class() == ReasonClass::Unavailable
+            ),
+            "{unread:?}"
+        );
         live.application.busy_sources.get_mut().insert(source);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 

@@ -1927,6 +1927,8 @@ export const Board"
         spaces.restart(repaired).await;
         let waited = reply(&mut spaces.tab, event).await;
         let later = spaces.verb("addOne", []).await;
+        // This handler reads the board before it calls it.
+        let reads = spaces.verb("addSame", []).await;
         if of_board {
             // Whoever may only send learns the reason too.
             spaces.role(Some(Role::Sender)).await;
@@ -1947,7 +1949,7 @@ export const Board"
         } else {
             spaces.count(0.0).await;
         }
-        for called in [&waited, &later] {
+        for called in [&waited, &later, &reads] {
             assert_eq!(
                 refused(called),
                 Some(ReasonClass::Unavailable),

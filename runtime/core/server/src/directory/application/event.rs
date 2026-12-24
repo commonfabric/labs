@@ -1766,8 +1766,10 @@ impl Live {
     /// record an unavailable refusal.
     ///
     /// Sending it again soon helps while a source is in use. It does not help
-    /// where this host cannot serve the source. The host has already waited
-    /// for an image that is missing (XSPACE-66).
+    /// where this host cannot serve the source, or where no source is in use,
+    /// as for an argument that names an instance whose plan does not decode
+    /// (LIFE-98). The host has already waited for an image that is missing
+    /// (XSPACE-66).
     pub(in crate::directory) fn before_admission(
         &self,
         peer: &Peer,
@@ -1777,7 +1779,7 @@ impl Live {
         let return_soon = || {
             worker.directory.upgrade().is_none_or(|directory| {
                 let sources = worker.busy_sources.borrow();
-                sources.iter().all(|&space| directory.returns(space))
+                !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
         if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
