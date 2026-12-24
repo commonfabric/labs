@@ -2414,6 +2414,8 @@ impl Effects {
 
 /// Accepts only the linked declaration at this verified creation site.
 /// A collection argument must be one of the source's actual bound inputs.
+/// `class` returns the number of a label's class, or `None` where the event
+/// cannot store that label.
 pub(super) fn child(
     live: &Live,
     installed: &InstancePlan,
@@ -2421,7 +2423,7 @@ pub(super) fn child(
     entry: &Staged,
     world: &World,
     labels: &LabelDictionary,
-    classes: &LabelStore,
+    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let source = Program::load(live, installed).ok_or("Missing source")?;
     let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
@@ -2448,7 +2450,7 @@ pub(super) fn child(
     };
     let identity = live.core.store().space_identity()?;
     Child::linked(
-        &d, &provider, parent, entry, world, &identity, labels, classes,
+        &d, &provider, parent, entry, world, &identity, labels, class,
     )
     .map(|(child, _)| child)
 }
@@ -2473,7 +2475,7 @@ impl Child {
         world: &World,
         identity: &commonfabric_core_ir::identity::SpaceIdentity,
         labels: &LabelDictionary,
-        classes: &LabelStore,
+        class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
     ) -> HostResult<(Self, crate::exec_core::composition::State)> {
         if !entry.bound_verbs.is_empty() {
             return Err("Creation requires captured endpoints".into());
@@ -2543,9 +2545,7 @@ impl Child {
                 continue;
             }
             let ty = provider.plan.inputs[&input].ty;
-            let label = classes
-                .find_class(labels.resolve(&v.label)?)
-                .ok_or("Unknown child label")?;
+            let label = class(&v.label).ok_or("Unknown child label")?;
             let source = match provider.plan.types[ty.0 as usize] {
                 TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -2676,12 +2676,14 @@ impl Child {
     /// creation uses them. A label class that stays behind has no row, and the
     /// next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
-    /// so that the event's limits, history and indexes cover them.
+    /// so that the event's limits, history and indexes cover them, or why the
+    /// instance cannot have these inputs.
     pub fn prepare(
         &self,
         store: &mut Store,
         actor: PrincipalId,
-    ) -> binding::Result<Vec<(RelationKey, binding::Row)>> {
+    ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
+    {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
         if self
@@ -2691,11 +2693,14 @@ impl Child {
         {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
+        use commonfabric_core_exec::space_instance::AdminError;
         let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        let state = inputs
-            .prepare(store, self.instance, &self.plan, actor)
-            .map_err(|_| binding::Error::Format("Child labels"))?;
-        Ok(state.rows)
+        match inputs.prepare(store, self.instance, &self.plan, actor) {
+            Ok(state) => Ok(Ok(state.rows)),
+            Err(AdminError::Refused(class)) => Ok(Err(class)),
+            Err(AdminError::Store(error)) => Err(error),
+            Err(_) => Err(binding::Error::Format("Child labels")),
+        }
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -2730,8 +2735,7 @@ pub(super) fn capture(
     entry: &Staged,
     frame: &Frame,
     origins: &BTreeMap<SubPlanUseId, pattern::Origin>,
-    labels: &LabelDictionary,
-    classes: &LabelStore,
+    class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
         return Err("Missing application".into());
@@ -2777,9 +2781,7 @@ pub(super) fn capture(
         }
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-        classes
-            .find_class(labels.resolve(l)?)
-            .ok_or_else(|| "Missing capture label".into())
+        class(l).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
