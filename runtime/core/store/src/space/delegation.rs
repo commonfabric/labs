@@ -119,14 +119,12 @@ impl Store {
 
     /// Whether the issuer's home records a delegation with this identifier.
     pub fn delegation_recorded(&self, issuer: PrincipalId, id: DelegationId) -> Result<bool> {
-        Ok(!self
-            .db()
-            .query(
-                "SELECT 1 FROM delegations WHERE issuer=? AND id=?",
-                params![issuer.0, id],
-                |_| Ok(()),
-            )?
-            .is_empty())
+        let found = self.db().query(
+            "SELECT 1 FROM delegations WHERE issuer=? AND id=?",
+            params![issuer.0, id],
+            |_| Ok(()),
+        );
+        found.map(|rows| !rows.is_empty())
     }
 
     /// Returns permanent revocations including those for unlisted keys.
