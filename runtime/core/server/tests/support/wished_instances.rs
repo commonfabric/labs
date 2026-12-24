@@ -14,7 +14,7 @@ const MOST: usize = 17;
 /// What the place of an instance or a part shows that is not drawn.
 const NOT_DRAWN: &str = "This item is not available.";
 
-/// A root that offers the instances added to it as `c0`, `c1`, and so on.
+/// A root that offers a text, and the instances added to it as `c0`, `c1`, and so on.
 fn home() -> String {
     let offers = (0..MOST + 4).map(|n| format!("c{n}:s.cards.at({n})?.card,"));
     r#"
@@ -22,7 +22,7 @@ import {pattern,handler,type PatternState,type InstanceRef,type Default} from "@
 type Card = {title:string;finds:string};
 type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
-export const Home = pattern((s:PatternState<State>)=>({OFFERS add:add(s)}));
+export const Home = pattern((s:PatternState<State>)=>({OFFERS mark:"marked",add:add(s)}));
 "#
     .replace("OFFERS", &offers.collect::<String>())
 }
@@ -60,13 +60,14 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-const TEXTS: [&str; 6] = [
+const TEXTS: [&str; 7] = [
     "Ada",
     "Grace",
     "unavailable",
     "nothing",
     "no note",
     "note: ",
+    "marked",
 ];
 
 /// Each text of the page, as often as it is painted.
@@ -724,15 +725,13 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     let other = cards.shared(12, "Grace", &card("c9"), None).await.0;
     cards.find(other).await;
     // Because of the lookup, a session that reads the home for its owner may show the
-    // owner's values on this page. The handler takes only the card, because a call that
-    // takes the lookup too ends without an address for it (SIDE-224).
+    // owner's values on this page.
     let beside = SINGLE
-        .replace("InstanceRef<Card>},State>", "InstanceRef<Card>},Pick<State,\"card\">>")
-        .replace("card?:", "first?:Wish<InstanceRef<Card>,\"home\",\"c0\">;card?:")
+        .replace("card?:", "mark?:Wish<string,\"home\",\"mark\">;card?:")
         .replace("type InstanceRef}", "type InstanceRef,type Wish}")
         .replace(
             "</ol>",
-            "<li>{s.first===undefined ? \"nothing\" : isUnavailable(s.first.title) ? \"unavailable\" : s.first.title}</li></ol>",
+            "<li>{isUnavailable(s.mark) ? \"unavailable\" : s.mark ?? \"nothing\"}</li></ol>",
         );
     let pages = [
         ("no card", 13, SHELF.into(), None),
@@ -770,9 +769,9 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
          | Ada, unavailable | Ada, Grace | Ada, unavailable",
         "one card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
          | Ada, unavailable | Ada, Grace | Ada, unavailable",
-        "the same beside a lookup: Ada, Grace, unavailable | Ada, unavailable, nothing \
-         | Ada, Grace, unavailable | Ada, unavailable, unavailable \
-         | Ada, Grace, unavailable | Ada, unavailable, unavailable",
+        "the same beside a lookup: Ada, Grace, marked | Ada, unavailable, nothing \
+         | Ada, Grace, marked | Ada, unavailable, marked \
+         | Ada, Grace, marked | Ada, unavailable, marked",
         "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
          | Ada, Grace | Ada, Grace",
         "one card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
