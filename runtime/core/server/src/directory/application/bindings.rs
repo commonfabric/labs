@@ -1194,8 +1194,8 @@ impl Subscription {
             );
             for (field, value) in resumed {
                 // A sibling subscription can hold a newer value.
-                let mut controls = mount.controls.lock().ok()?;
-                controls.entry(field).or_insert(value);
+                let mut mounted = mount.controls.lock().ok()?;
+                mounted.controls.entry(field).or_insert(value);
             }
             apply_controls(
                 &mount.controls,
