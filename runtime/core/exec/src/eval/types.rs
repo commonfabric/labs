@@ -120,7 +120,7 @@ fn matches(
         return false;
     }
     *nodes -= 1;
-    if isolated && value.failed() {
+    if isolated && value.gap().is_some() {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]

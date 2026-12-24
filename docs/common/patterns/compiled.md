@@ -362,15 +362,19 @@ Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
-who has no access. If the provider failed, only what shows the title is empty.
-The same test works for the result of a query, as in
+who has no access. If the provider failed, or its value is still loading, only
+what shows the title is empty. A page that lists the rows of a value that is
+still loading, or that filters or sorts by one, is unavailable as a whole until
+the value arrives. The same test works for the result of a query, as in
 `isUnavailable(state.board.detail(page))`.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
-while its server cannot be reached. `isUnavailable` is true then too, so test
-`isSyncing` first, and show "Loading…" for a value that is on its way. Every
-other reason, such as a reader without access, leaves `isSyncing` false.
+while its server cannot be reached. It is also true while the server has closed
+the provider's space for a moment, as it does after a failure. `isUnavailable`
+is true then too, so test `isSyncing` first, and show "Loading…" for a value
+that is on its way. Every other reason, such as a reader without access, leaves
+`isSyncing` false.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space

@@ -247,7 +247,7 @@ pub(super) fn evaluate(
         // A failure outside the fields of a row belongs to all of them, and
         // not to another row (CORE-58).
         if evaluator.isolated
-            && row.record.failed()
+            && row.record.gap().is_some()
             && let TypeDef::Row { fields } = &evaluator.plan.types[row_type.0 as usize]
         {
             let failed = &row.record;
@@ -515,12 +515,12 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
-            // Each expression that uses a failed value fails by itself. A
-            // value that is refused or not there yet stops the query, and so
-            // does a wish that nothing answers.
-            let failed = self.evaluator.isolated && value.failed();
+            // Each expression that uses a value that failed or can still
+            // arrive leaves a gap by itself. A value that is refused stops the
+            // query, and so does a wish that nothing answers.
+            let gap = self.evaluator.isolated && value.gap().is_some();
             if matches!(*value.value, Value::Reason(_))
-                && !failed
+                && !gap
                 && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
@@ -533,7 +533,7 @@ impl Read<'_, '_> {
                 continue;
             }
             let plan = self.evaluator.plan();
-            if failed
+            if gap
                 && !matches!(
                     plan.types[parameter.ty.0 as usize],
                     TypeDef::Available { .. }
@@ -1481,17 +1481,19 @@ impl Read<'_, '_> {
                     let named;
                     let (handle, array, member) = match source {
                         ArraySource::Member(handle, interface, field, mark) => {
-                            let array = self
-                                .evaluator
-                                .world
-                                .member_values
-                                .get(&(*handle, *interface, Some(*field)))
-                                .ok_or(Refusal::Refused)?;
-                            let mut value = array.clone();
+                            let slot = (*handle, *interface, Some(*field));
+                            let world = self.evaluator.world;
+                            let array = world.member_values.get(&slot);
+                            let shown = array.or_else(|| world.member_unavailable.get(&slot));
+                            let mut value = shown.ok_or(Refusal::Refused)?.clone();
                             value.label = self
                                 .labels
-                                .observe(&array.label, mark)
+                                .observe(&value.label, mark)
                                 .map_err(|_| Refusal::Refused)?;
+                            if array.is_none() {
+                                self.known(&value)?;
+                                return Err(Refusal::Refused);
+                            }
                             named = value;
                             (*handle, &named, true)
                         }
@@ -2368,9 +2370,9 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.evaluator.isolated && value.failed();
+        let gap = self.evaluator.isolated && value.gap().is_some();
         if self.evaluator.world.reasons.contains_key(&id)
-            || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
+            || !gap && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
             return Err(Refusal::Refused);
         }
@@ -2553,9 +2555,9 @@ impl Read<'_, '_> {
     }
 
     /// Refuses the query where it cannot go on without this value. A record
-    /// can hold a failed field that the query does not need.
+    /// can hold a field without a value that the query does not need.
     fn known(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if value.failed() {
+        if value.gap().is_some() {
             return self.complete(value);
         }
         Ok(())
@@ -2563,10 +2565,12 @@ impl Read<'_, '_> {
 
     /// Refuses a query that needs every part of this value, as a key.
     fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if self.evaluator.isolated && value.has_failure() {
+        if self.evaluator.isolated
+            && let Some(reason) = value.first_gap()
+        {
             let label = value.joined_label(self.labels);
             self.counts.unavailable = Some(crate::availability::Unavailable {
-                reason: UnavailableReason::Error.into(),
+                reason: reason.into(),
                 label: label.map_err(|_| Refusal::Refused)?,
             });
             return Err(Refusal::Refused);
