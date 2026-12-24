@@ -8,8 +8,6 @@ import {
   componentBindings,
   decodeClientMessage,
   type EndSession,
-  type FileSession,
-  fileSession,
   FrameReader,
   openWorkerCore,
   type Reason,
@@ -37,6 +35,7 @@ import type { UnconfirmedAction } from "../../../client/src/host/pending-events.
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { currentFileSession } from "./files.ts";
 import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
@@ -153,20 +152,13 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string): FileSession => {
-      const files = () =>
-        fileSession(
-          server.base,
-          current.welcome.token.toHex(),
-          sub.space,
-          instance,
-        );
-      return {
-        upload: (file, signal) => files().upload(file, signal),
-        add: (address, signal) => files().add(address, signal),
-        read: (location, signal) => files().read(location, signal),
-      };
-    };
+    const currentFiles = (instance: string) =>
+      currentFileSession(
+        server.base,
+        () => current.welcome.token.toHex(),
+        sub.space,
+        instance,
+      );
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
     const refused = (reason: Reason) => {
