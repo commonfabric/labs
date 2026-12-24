@@ -5,6 +5,10 @@
 //! holds another keyword that constrains a value cannot be checked, and
 //! [`unsupported`] finds it, so that a session is not offered a tool whose
 //! inputs the loop could not hold to their schema.
+//!
+//! What a check costs depends on the value too. A check of a supported schema
+//! that reaches the bound on its steps ([`STEPS`]) or on the text it searches
+//! ([`SEARCHED_BYTES`]) refuses the value, and says which bound it reached.
 
 use std::{cell::Cell, cmp::Ordering, collections::HashSet};
 
@@ -63,10 +67,13 @@ const ANNOTATIONS: &[&str] = &[
 const DEFINITIONS: &[&str] = &["$defs", "definitions"];
 
 /// How many steps one check takes at most. A step is a value held to a
-/// schema, a member of an object looked up, a pair of values compared, or
-/// `STEP_BYTES` of a text counted. References that branch lead to one place
-/// on many paths, so a short schema can ask for more steps than a check could
-/// ever take.
+/// schema, with the keywords that take the same time for each value. It is
+/// also a member of an object, a name in a `required` or a `type`, a pair of
+/// values that `enum` or `const` compares, or `STEP_BYTES` of a text that one
+/// of these reads.
+///
+/// References that branch lead to one place on many paths, so a short schema
+/// can ask for more steps than a check could ever take.
 const STEPS: usize = 1 << 20;
 const STEP_BYTES: usize = 1024;
 
@@ -74,7 +81,7 @@ const STEP_BYTES: usize = 1024;
 fn size(value: &Value) -> usize {
     match value {
         Value::String(text) => text.len() / STEP_BYTES,
-        Value::Object(members) => members.len(),
+        Value::Object(members) => members.keys().map(|name| 1 + name.len() / STEP_BYTES).sum(),
         _ => 0,
     }
 }
@@ -314,9 +321,11 @@ fn against_float(integer: i128, float: f64) -> Option<Ordering> {
     }
 }
 
-/// Checks `value` against `schema`, and returns what does not match, each
-/// with the JSON Pointer of the place. The texts hold names of the schema
-/// and none of the value's content.
+/// Checks `value` against `schema`, and returns what does not match, each with
+/// the JSON Pointer of the place. A check that could not decide returns one
+/// text, which says why: it reached a bound, or it met a part of the schema
+/// that [`unsupported`] finds. The texts hold names of the schema and none of
+/// the value's content.
 pub(crate) fn check(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
     check_within(STEPS, schema, value)
 }
@@ -384,6 +393,10 @@ impl Check<'_> {
     fn equal(&self, a: &Value, b: &Value, place: &str) -> Result<bool, Unchecked> {
         self.step(1, place)?;
         match (a, b) {
+            (Value::String(a), Value::String(b)) if a.len() == b.len() => {
+                self.step(a.len() / STEP_BYTES, place)?;
+                Ok(a == b)
+            }
             (Value::Number(a), Value::Number(b)) => Ok(compare(a, b) == Some(Ordering::Equal)),
             (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
                 for (a, b) in a.iter().zip(b) {
@@ -395,6 +408,7 @@ impl Check<'_> {
             }
             (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
                 for (name, a) in a {
+                    self.step(name.len() / STEP_BYTES, place)?;
                     match b.get(name) {
                         Some(b) if self.equal(a, b, place)? => {}
                         _ => return Ok(false),
@@ -431,7 +445,7 @@ impl Check<'_> {
     ) -> Result<(), Unchecked> {
         let place = if at.is_empty() { "the value" } else { at };
         let unchecked = |why: &str| Err(Unchecked(format!("{place}: {why}")));
-        self.step(1 + size(value), place)?;
+        self.step(1 + size(value) + at.len() / STEP_BYTES, place)?;
         let object = match schema {
             Value::Bool(true) => return Ok(()),
             Value::Bool(false) => {
@@ -442,6 +456,7 @@ impl Check<'_> {
             _ => return unchecked("the schema holds something else than a schema here"),
         };
         if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+            self.step(reference.len() / STEP_BYTES, place)?;
             match referenced(self.root, reference) {
                 Some(schema) if depth < REFERENCE_DEPTH => {
                     self.walk(schema, value, at, depth + 1, found)?;
@@ -449,6 +464,8 @@ impl Check<'_> {
                 _ => return unchecked("the schema's reference cannot be followed"),
             }
         }
+        let type_names = object.get("type").and_then(Value::as_array);
+        self.step(type_names.map_or(0, Vec::len), place)?;
         match object.get("type") {
             Some(Value::String(name)) if !type_matches(name, value) => {
                 found.push(format!("{place}: is not of the type `{name}`"));
@@ -468,7 +485,10 @@ impl Check<'_> {
         if let Some(allowed) = object.get("enum").and_then(Value::as_array) {
             let mut listed = false;
             for allowed in allowed {
-                listed = listed || self.equal(allowed, value, place)?;
+                if self.equal(allowed, value, place)? {
+                    listed = true;
+                    break;
+                }
             }
             if !listed {
                 found.push(format!("{place}: is not one of the values allowed"));
@@ -552,16 +572,18 @@ impl Check<'_> {
             }
             let properties = object.get("properties").and_then(Value::as_object);
             let required = object.get("required").and_then(Value::as_array);
-            self.step(required.map_or(0, Vec::len), place)?;
             for name in required.into_iter().flatten().filter_map(Value::as_str) {
+                self.step(1 + name.len() / STEP_BYTES, place)?;
                 if !members.contains_key(name) {
                     found.push(format!("{place}: lacks the member `{name}`"));
                 }
             }
             for (name, member) in members {
-                let below = format!("{at}/{}", name.replace('~', "~0").replace('/', "~1"));
                 match properties.and_then(|properties| properties.get(name)) {
-                    Some(schema) => self.walk(schema, member, &below, 0, found)?,
+                    Some(schema) => {
+                        let name = name.replace('~', "~0").replace('/', "~1");
+                        self.walk(schema, member, &format!("{at}/{name}"), 0, found)?;
+                    }
                     // The member's name is the model's text, so the place
                     // is stated and the name is not.
                     None => match object.get("additionalProperties") {
@@ -585,7 +607,10 @@ impl Check<'_> {
             for schema in any {
                 // What follows the first alternative that matches decides
                 // nothing, so it is not read.
-                matched = matched || self.matches(schema, value, at, depth)?;
+                if self.matches(schema, value, at, depth)? {
+                    matched = true;
+                    break;
+                }
             }
             if !matched {
                 found.push(format!("{place}: matches none of the alternatives"));
@@ -959,6 +984,8 @@ mod tests {
     #[test]
     fn a_step_counts_what_the_check_looks_at() {
         let text = |bytes: usize| json!("a".repeat(bytes));
+        let long = "a".repeat(STEP_BYTES * 3);
+        let named = json!({ &long: 1 });
         let members: serde_json::Map<_, _> = (0..5).map(|n| (n.to_string(), json!(n))).collect();
         let required: Vec<_> = members.keys().cloned().collect();
         let list = json!([1, 2, 3, 4]);
@@ -969,22 +996,39 @@ mod tests {
                 json!(1),
                 2,
             ),
+            (
+                json!({ "$ref": format!("#/$defs/{long}"), "$defs": { &long: true } }),
+                json!(1),
+                5,
+            ),
             (json!({ "items": true }), list.clone(), 5),
             (json!({ "allOf": [true, true] }), json!(1), 3),
+            (json!({ "type": ["null", "number"] }), json!(1), 3),
             (json!({ "maxLength": 9999 }), text(STEP_BYTES - 1), 1),
             (json!({ "maxLength": 9999 }), text(STEP_BYTES * 3), 4),
             (json!({}), json!(members), 6),
+            (json!({}), named.clone(), 5),
             (json!({ "required": required }), json!(members), 11),
+            (json!({ "required": [&long] }), named.clone(), 9),
+            // The place of the member is as long as its name.
+            (json!({ "properties": { &long: true } }), named.clone(), 9),
             (json!({ "const": 1 }), json!(1), 2),
+            (json!({ "const": &long }), json!(long), 8),
+            // Texts of different lengths differ at once.
+            (json!({ "not": { "const": &long } }), json!("b"), 3),
             (json!({ "const": list }), list.clone(), 6),
-            (json!({ "enum": ["x", "y", list, "z"] }), list.clone(), 8),
             (json!({ "const": members }), json!(members), 12),
+            (json!({ "const": named }), named.clone(), 10),
+            (json!({ "enum": ["x", "y", list] }), list.clone(), 8),
+            // What follows the first match is not read.
+            (json!({ "enum": ["x", "y", list, "z"] }), list.clone(), 8),
+            (json!({ "anyOf": [false, true, true] }), json!(1), 3),
         ] {
-            assert_eq!(check_within(steps, &schema, &value), Ok(()), "{schema}");
+            assert_eq!(check_within(steps, &schema, &value), Ok(()), "{steps}");
             assert_eq!(
                 check_within(steps - 1, &schema, &value).unwrap_err().len(),
                 1,
-                "{schema}"
+                "{steps}"
             );
         }
     }
