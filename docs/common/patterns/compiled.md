@@ -506,7 +506,8 @@ comparison without an answer makes the whole view unavailable.
 A field that a viewer may not read withholds only itself. The row and its other
 fields stay. In text the page says "Not shown to you". An attribute or a
 property of a component keeps its default, and a value computed from the field
-is withheld too. To show other words, ask for the field first:
+is withheld too. A child that receives the field as a prop is shown without it,
+in the same way. To show other words, ask for the field first:
 `isRefused(item.price) ? "Ask Ana for the price" : item.price`. If the `filter`
 of a list needs the field, the whole view is unavailable. A list that the
 pattern passes to `listWithSkip` leaves out that row instead.

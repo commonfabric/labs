@@ -686,7 +686,8 @@ computation never receives an unavailable value as if it were data.
   not the label or the state of the field. Only that viewer can read the
   reason, which is the same for every value of the field and where the field
   is absent or failed. The row stays, unless a filter needs the field
-  (VIEW-82).
+  (VIEW-82). A mounted child that receives the field as an input stays too,
+  and the input is refused in the child's own expressions.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
