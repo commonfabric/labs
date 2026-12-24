@@ -487,6 +487,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     let minted = Minted {
         site: [8; 32],
         ordinal: 2,
+        place: None,
         id: *id.as_bytes(),
     };
     let step = EventOutcome::Accepted(vec![1, 2, 3]);

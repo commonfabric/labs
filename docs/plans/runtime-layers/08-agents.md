@@ -17,6 +17,9 @@ new. This carries out statements 6 to 9 and checks 1, 2 and 4 of the guide.
 - A press on a declared control that shows a text makes that text a command. A
   command counts only for the run that its press started.
 - An agent without a command may change what its person may change.
+- An agent that read something private states a reason also before it creates,
+  renames or removes something that people see who may not read what it read.
+  Leaving a space is always possible.
 - The result of a tool has a label for each of its parts, also within one tool.
 - A harness that a person runs for themselves may use the mode `observe`, which
   records what an enforcing mode would refuse.
@@ -55,7 +58,8 @@ kind of session:
 | --- | --- | --- |
 | `directory/routing.rs`: `prepare_view`, the tests beside `Editor`, `FetchSource` and `DesignateRoot`; `directory/create.rs`: `bootstrap`; `server/src/files/access.rs`: `plan_file` | Pages, shared text editing, pattern source, choosing a root, files of a plan | Goes: role and verbs |
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
-| `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template, a rule's event to a verb; an optional wish is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
+| `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
+| `application/event.rs`: `verb_access` in the branch for `Change::SendMember` | An event that a verb or a `once` call sends to another instance of the space | Goes: role and verbs |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
 | `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
 | `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
@@ -153,6 +157,12 @@ struct Stated {
   stays `AuthoredFor(person, agent)`. The pattern declares nothing for this,
   because the person could type the text into the same field. The source of a
   pattern that an agent saves counts as an argument (plan 11, change 9).
+- _That the agent acted_ can also tell others what it read. The statement
+  releases this too, for its one act, and also if `releases` is empty. Creating,
+  renaming and removing an instance carry it as an event does. Without it, the
+  server refuses the act if somebody who sees the result may not read what the
+  agent read. It never refuses for this reason that somebody leaves a space (CFC
+  §18.3.6 as specs#166 states it).
 - _A field that asks for a named action_ accepts the event if its handler is the
   one that the field names, and the statement takes the place of the press.
   `verify_gesture` still refuses a press from an agent.
@@ -336,13 +346,15 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    work, a click on a site and a mail do not. After a stranger's mail and a
    private note, a fetch of and a navigation to `https://example.test/?q=<note>`
    are refused with `label`; with public text both work, and with a release for
-   a command both work. The agent then adds a row to a shared list: the row
-   exists, and a member who may not read the note sees no text of it. Under
+   a command both work. The agent then adds a row to a shared list whose
+   declaration hides rows: a member who may not read the note does not see the
+   row. In any other shared list the row is refused with `label`. Under
    `observe` each of these calls goes on, and the report lists it with its
    reason. _A person notices:_ an agent that a rule started can sort a list.
    +350 −750. Depends on labs#11075 and change 5 of plan 6. Until change 5 of
-   plan 2, the write is refused with the reason `label`, and this change tests
-   that. From then on only the agent's person reads the row. Change 6 of plan 6
+   plan 2, both writes are refused with the reason `label`, and this change
+   tests that. From then on only the agent's person sees the first row, and
+   change 9 lets the second one through with a statement. Change 6 of plan 6
    gives the row the limits of the note in place of `User(person)`.
 8. **Standing instructions.** `StandingByAction`, in the places of change 5.
    `agent_bytes` sends a standing instruction only if the row that the atom
@@ -363,7 +375,9 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `prepare` in `application/event.rs` applies `release` to the stated
    arguments. Until change 5 of plan 3 an event has one label for all its
    arguments, so the server leaves out the read limit of the session only if
-   `releases` names every argument. The admission of a named action (`admit` in
+   `releases` names every argument. The refusal of an act that is not an event
+   (creating, renaming, removing) lands here and not before, because the
+   statement answers it. The admission of a named action (`admit` in
    `exec/src/runtime/machine/state.rs`, and `ReviewTarget::resolve` in
    `exec/src/cfc/review.rs`) asks `enough`. `Press` becomes an entry of the
    required evidence in the fifth argument of `TrustedActionWriteWithIntegrity`.
@@ -373,17 +387,20 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `agent()` started fills them only from a command that it accepts (change 6),
    and `because` is that text. Without one, the tool returns `evidence`.
    _Tests,_ `server/tests/delegations.rs` and `gesture_delivery.rs`: an agent
-   that read Ada's diary adds a line to a shared list, and Ben reads it if the
-   agent released it; if not, the write is refused with `label`, and from change
-   5 of plan 2 on Ben reads "Not shown to you"; a limit of somebody else stays;
-   a statement from a person's session, a changed statement and one for another
-   act are refused; a field that asks for `Press` refuses it; an agent invites
-   Ben with a reason, and is refused with `evidence` without one; an agent with
-   the role `writer` invites nobody; Ben cannot read the reason;
-   `cf-harness/tests/worker/`: a run that a rule started states nothing. _A
-   person notices:_ "Invite Ben to Family", said to an agent in a terminal, is
-   done. +700 −150. Depends on 2, 6, changes 1 and 2 of plan 3 and change 2 of
-   plan 10.
+   that read Ada's diary adds a line to a shared list. Without a statement the
+   write is refused with `label`. If the statement releases the line, Ben reads
+   it. If it does not, the write is refused before change 5 of plan 2. From that
+   change on, the line is stored, and Ben reads "Not shown to you" in its place.
+   Such an agent creates, renames and removes a list in Family with a reason,
+   and is refused with `label` without one. It leaves Family without one. A
+   limit of somebody else stays; a statement from a person's session, a changed
+   statement and one for another act are refused; a field that asks for `Press`
+   refuses it; an agent invites Ben with a reason, and is refused with
+   `evidence` without one; an agent with the role `writer` invites nobody; Ben
+   cannot read the reason; `cf-harness/tests/worker/`: a run that a rule started
+   states nothing. _A person notices:_ "Invite Ben to Family", said to an agent
+   in a terminal, is done. +700 −150. Depends on 2, 6, changes 1 and 2 of plan 3
+   and change 2 of plan 10.
 10. **`agent()` compares the command with the act.** From change 9 on, a run
     needs a command for a statement, but any command of the run covers every act
     of the run. Now one call of the smallest configured model decides whether

@@ -621,7 +621,8 @@ fn normalize_authority(authority: &str) -> Option<(String, Option<u16>)> {
         let rest = &authority[close + 1..];
         if rest.is_empty() {
             (host, None)
-        } else if let Some(digits) = rest.strip_prefix(':') {
+        } else {
+            let digits = rest.strip_prefix(':')?;
             if digits.is_empty()
                 || digits.starts_with('0')
                 || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -630,8 +631,6 @@ fn normalize_authority(authority: &str) -> Option<(String, Option<u16>)> {
             }
             let port = digits.parse::<u16>().ok()?;
             (host, Some(port))
-        } else {
-            return None;
         }
     } else if let Some((host, digits)) = authority.rsplit_once(':') {
         if host.is_empty()

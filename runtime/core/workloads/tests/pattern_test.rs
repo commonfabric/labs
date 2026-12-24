@@ -1310,6 +1310,43 @@ export const names = test("names", t => {
 }
 
 #[test]
+fn a_drawing_follows_data_and_gives_its_computed_name() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Dot { name: string; x: number; color: string }
+type State = { dots: Default<Dot[], []>; chosen: Default<string, ""> };
+const choose = handler<{ name: string }, State>((e, s) => {
+  s.chosen = e.name;
+  s.dots.push({ name: e.name, x: s.dots.length, color: "red" });
+});
+export default pattern((s: PatternState<State>) => {
+  const pick = choose(s);
+  return { chosen: s.chosen, [UI]: <main>
+    <button onClick={() => pick({ name: "b" })}>
+      <svg role="img" aria-label={`Add to ${s.dots.length}`} viewBox={`0 0 ${s.dots.length + 1} 1`}>
+        {s.dots.map((dot) => <circle cx={dot.x} r={dot.name === s.chosen ? 2 : 1} fill={dot.color} aria-label={dot.name}/>)}
+        {s.chosen !== "" && <g>{s.dots.length > 1 ? <ellipse rx="1"/> : <path d={`M${s.dots.length} 0`}/>}</g>}
+      </svg>
+    </button>
+  </main> };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Dots from "./main.tsx";
+export const drawing = test("drawing", t => {
+  const ada = t.owner("Ada");
+  const dots = Dots({ dots: [{ name: "a", x: 0, color: "blue" }] });
+  return [
+    ada.presses(button("Add to 1")),
+    ada.sees(dots.chosen, "b"),
+    ada.sees(button("Add to 1").count, 0),
+    ada.presses(button("Add to 2")),
+    ada.sees(button("Add to 3").count, 1),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn arrays_keep_their_membership_label_on_the_selected_branch_even_when_empty() {
     let main = r#"import {type Confidential, type Default, myRole, pattern, type PatternState,
   type Principal, type UserRole, UI} from "@commonfabric/pattern-language";

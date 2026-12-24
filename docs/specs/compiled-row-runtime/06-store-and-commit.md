@@ -307,7 +307,11 @@ runs.
 - **STORE-17.** An event carries the time its client created it. The server
   refuses an event created longer ago than the retry window, so an outcome
   that retention has removed is never the reason an old action runs twice.
-  The client's time is used for this refusal and for nothing else.
+  The client's time is used for this refusal, for the end of the window in
+  which the event's record is kept, for the bound of
+  [CALL-6](20-invocation-and-outcomes.md) on a time ahead of the server's
+  clock, and for the age of an act on a space
+  ([SPACE-25](21-spaces-and-membership.md)), and for nothing else.
 - **STORE-18.** Admission makes at most one read of the store per event: a
   seek in the retry index for an event that carries a retry key not seen
   since the space woke. It is counted.
@@ -964,7 +968,10 @@ after the database is closed and reopened.
   takes (STORE-53) open on other connections throughout.
 - **T-STORE-9. Window reads.** A window of 50 through an index reads a
   number of rows and pages proportional to 50 at 100, 1,000, and 10,000
-  rows, and decodes no row it does not return.
+  rows, and decodes no row it does not return. The page after any row reads
+  in proportion to its size too and sorts nothing: ascending and
+  descending, with one key and two, where rows share a value across the end
+  of a page, and where no row, some rows, or every row lacks the key.
 - **T-STORE-10. Snapshots.** Readers on other threads read while the
   sequencer commits. Each reader's result equals the state at the position
   it names. No reader observes a position that is not durable. The
