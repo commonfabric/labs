@@ -129,8 +129,8 @@ These hold in `observe` too, because other parts decide them:
 - A verb that asks for a person's decision gets a question, and not an act.
 - CFS decides which of its commands a run may call.
 
-**What does not hold.** Two things are left to the instructions, and both are
-open problems of the first version:
+**What does not hold.** Three things are left to the instructions, and all three
+are open problems of the first version:
 
 - A message can talk the agent into an act that its tools allow. A stranger
   writes that dinner was moved to Friday, and the agent changes the calendar.
@@ -138,18 +138,26 @@ open problems of the first version:
   she is looking for a new job, and the agent mentions it in a message to Ben.
   The harness sees that the labels do not fit, records a gap, and lets the
   message go.
+- A search on the web can tell a stranger something private. Ana's agent looks
+  for a restaurant and writes into the search why Dana needs cheering up. A
+  child that searches carries the label of its goal, and in `observe` a label
+  that does not fit stops nothing.
 
 The changes under [From instructions to checks](#from-instructions-to-checks)
-close both. Until then:
+close them. Until then:
 
 - The first runs use invented people, and services that send nothing.
 - With real data, only a harness that one person runs for themselves uses this
   mode, and its profile has no tool that sends a message or publishes. The run
   prepares both, and the person presses. That person can decide otherwise after
   they have seen the recorded runs.
-- A run that has read private data gives a search on the web to a child, with a
-  goal that contains no private words. The words of a search leave the system as
-  well.
+- With real data, a profile has a search or a page fetch only if the tool itself
+  checks each query and address in code, and refuses one that names Ana's people
+  or copies a line that the run or its parent has read. The plain `web_fetch` of
+  the harness does not do that, so it is not in such a profile. The check does
+  not find the same thing in other words, so it makes the problem smaller and
+  does not close it. A child does the search, with a goal that contains nothing
+  private. That is an instruction, and no boundary.
 - Payments, orders, subscriptions and changes to an account are no tools of a
   run. The run prepares them, and a person presses.
 - `observe` never becomes the default of a profile that others get.
