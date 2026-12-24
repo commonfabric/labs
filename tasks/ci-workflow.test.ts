@@ -667,6 +667,7 @@ test("the run report checks out the commit it reports on", async () => {
 
 interface Step {
   name?: string;
+  "continue-on-error"?: string | boolean;
   id?: string;
   if?: string;
   uses?: string;
@@ -1851,7 +1852,7 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   assertEquals(build["runs-on"], "ubuntu-24.04");
   assertEquals(release.jobs.test.needs, "build");
   assertEquals(release.jobs.test["continue-on-error"], undefined);
-  assertEquals(publish.needs, ["build", "test"]);
+  assertEquals(publish.needs, ["build", "test", "open-previous-deployment"]);
   assertEquals(mac.needs, undefined);
   assertEquals(mac["continue-on-error"], undefined);
   assertEquals(mac["runs-on"], "macos-latest");
@@ -1895,6 +1896,21 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
     assertStringIncludes(summary.run!, "binary_sha256");
   }
+});
+
+test("a cf that cannot go on with a published deployment is not published", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  const job = release.jobs["open-previous-deployment"];
+  assertEquals(job.needs, "build");
+  assertEquals(job["continue-on-error"], undefined);
+  const check = job.steps!.find((step) =>
+    step.run?.includes("deno task open-previous-deployment")
+  )!;
+  assertEquals(check["continue-on-error"], undefined);
+  assertStringIncludes(check.run!, "--next publication/cf");
+  // Only a person who starts the workflow can leave the check out.
+  assertEquals(check.if, "${{ !inputs.without_previous_deployment }}");
+  assertEquals(Object.keys(release.on.push!).sort(), ["branches", "paths"]);
 });
 
 test("a merge lets the publication in progress finish", async () => {

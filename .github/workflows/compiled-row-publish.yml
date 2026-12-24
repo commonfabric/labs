@@ -20,6 +20,14 @@ on:
       - ".github/row-binaryen/**"
       - ".github/workflows/compiled-row-publish.yml"
   workflow_dispatch:
+    inputs:
+      without_previous_deployment:
+        description: >-
+          Publish without starting this cf on a deployment of the last
+          published one. Use it only for a change that such a deployment is
+          known not to survive, or when no earlier artifact exists.
+        type: boolean
+        default: false
 
 # A started publication finishes, so frequent merges cannot keep Watershed
 # from receiving a build. The newest waiting push replaces older ones.
@@ -212,11 +220,45 @@ jobs:
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
 
+  # Watershed starts the new cf on data that the published one wrote, so a cf
+  # that cannot go on with such data is not published. The token reads the
+  # artifact of the last successful publication.
+  open-previous-deployment:
+    needs: build
+    if: *release
+    runs-on: ubuntu-24.04
+    timeout-minutes: *job-timeout
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - *checkout
+      - *deno
+      - *download
+
+      - name: 🧪 Go on with a deployment of the last published cf
+        if: ${{ !inputs.without_previous_deployment }}
+        timeout-minutes: *work-timeout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(cat publication/SOURCE_COMMIT)" = "$GITHUB_SHA"
+          chmod +x publication/cf
+          deno task open-previous-deployment --next publication/cf
+
+      - name: 📝 Record that no earlier deployment was tried
+        if: ${{ inputs.without_previous_deployment }}
+        timeout-minutes: *work-timeout
+        run: |
+          message="This cf was not started on a deployment of the last published one."
+          echo "::warning::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+
   # Only this job can mint a token: the jobs that compile and run the source
   # have none.
   publish:
     if: *release
-    needs: [build, test]
+    needs: [build, test, open-previous-deployment]
     runs-on: ubuntu-24.04
     timeout-minutes: *job-timeout
     permissions:
