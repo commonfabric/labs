@@ -11,6 +11,7 @@ use commonfabric_core_exec::{
         requests::{Command, PersonRequest, VERBS},
     },
 };
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write, join_confidentiality};
 use commonfabric_core_store::{
     LabelClassId,
@@ -91,7 +92,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         Call {
             instance: live.instance,
             key: key.clone(),
-            digest: crate::content_hash(&message.arguments),
+            digest: content_hash(&message.arguments),
             created: message.created_at_ms as i64,
             provenance: peer.provenance(),
         },
@@ -104,7 +105,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         permitted,
     };
     let step = command.step(PrincipalId(peer.session.session_signing_key), class);
-    let digest = crate::content_hash(&message.arguments);
+    let digest = content_hash(&message.arguments);
     let receipt = live.core.step_request(event, verb, digest, id, step)?;
     Ok(Outcome::Receipt(Box::new(receipt)))
 }
@@ -158,7 +159,8 @@ pub(super) fn shown(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
             confidentiality: entry.request.binding.response_label.confidentiality.clone(),
             ..Default::default()
         };
-        let course = readable(&FactoredLabel::new(course, vec![]));
+        let course = FactoredLabel::new(course, vec![]).ok();
+        let course = course.and_then(|shape| readable(&shape));
         let fields = fields(entry, now_ms, &existence, course.as_ref(), &stored)?;
         let fields = fields.into_iter();
         let fields = fields.map(|(value, label)| (value, peer.verified.redact(label)));

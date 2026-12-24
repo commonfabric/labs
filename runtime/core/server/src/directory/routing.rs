@@ -4958,7 +4958,7 @@ impl Shared {
                         crate::protocol::Disposition::Committed { .. }
                     );
                 }
-                live.publish(
+                return live.publish(
                     peer,
                     Some(EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -4967,7 +4967,7 @@ impl Shared {
                     committed,
                     branch,
                     Publication::Requests,
-                )
+                );
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
