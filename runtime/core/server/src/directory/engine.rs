@@ -2797,6 +2797,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         queue.request(session.clone(), request, 1)?;
         let (next, next_store, _, _) = engine.pump(store, 1, None)?;
@@ -2914,6 +2915,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
     };
 
@@ -3670,6 +3672,7 @@ mod recovery {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             })
         };
         let event = |n: u8| {

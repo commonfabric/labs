@@ -7056,6 +7056,7 @@ export const Work = pattern((s: PatternState<State>) => {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             )
@@ -7289,6 +7290,7 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let designate = ClientMessage::DesignateRoot {
             client_event_id: vec![7; 32],
@@ -7385,6 +7387,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
+                        session_values: vec![],
                     }),
                     crate::protocol::ReadOptions {
                         once,
@@ -10253,6 +10256,7 @@ export const Work = pattern((s: PatternState<State>) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         shared.dispatch(
             Some(shared.turn(id).await?),
@@ -10356,6 +10360,7 @@ export const Work = pattern((s: PatternState<State>) => {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 crate::protocol::ReadOptions {
                     once: true,
@@ -10692,6 +10697,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             ),
@@ -10963,6 +10969,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         shared.serve(
             &mut turn.slot,
@@ -11302,6 +11309,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
+                        session_values: vec![],
                     }),
                     Default::default(),
                 ),
@@ -11598,6 +11606,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: true,
+            session_values: vec![],
         };
         for request_id in [1, 2] {
             shared.serve(
@@ -11758,6 +11767,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 },
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             });
             shared.serve(
                 &mut turn.slot,
@@ -12474,6 +12484,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         check(&host, &mut live, &peer, &request, setter, expiry)
     }
@@ -12893,6 +12904,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             ),
@@ -14135,6 +14147,7 @@ export const Form = pattern((s: PatternState<State>, { viewer }) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }))?;
         let first = ServerMessage::decode(&output.try_recv()?.0)?;
         assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
@@ -14257,6 +14270,7 @@ export const Form=pattern((s:PatternState<State>)=>({
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             }),
             &mut false,
         )?;
@@ -14745,6 +14759,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             }),
             Default::default(),
         );
@@ -18163,6 +18178,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }))?;
                 assert!(matches!(
                     ServerMessage::decode(&output.try_recv()?.0)?,
@@ -18838,6 +18854,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let mut demand = Demand::new(
             &live,

@@ -667,6 +667,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&commonfabric_core_server::protocol::ReadOptions {
             once: true,
@@ -985,6 +986,7 @@ fn subscription(other: [u8; 32], view: u32, sub_id: u32, count: u32) -> Message 
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     Message::Binary(request.encode().unwrap().into())
 }

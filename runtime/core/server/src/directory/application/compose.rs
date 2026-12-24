@@ -3524,6 +3524,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
@@ -3938,6 +3939,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&ReadOptions {
             once,
@@ -4058,6 +4060,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let mut branches = Vec::new();
         for shelf in &providers {
@@ -4294,6 +4297,7 @@ export default Page;
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
@@ -4577,6 +4581,7 @@ export default Page;
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     };
     assert!(matches!(
         exchange(

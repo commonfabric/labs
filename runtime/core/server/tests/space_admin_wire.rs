@@ -2351,6 +2351,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         held_plan_hashes: vec![],
         positions: Some(first.positions),
         include_changes: false,
+        session_values: vec![],
     });
     reader
         .send(Message::Binary(resume.encode().unwrap().into()))

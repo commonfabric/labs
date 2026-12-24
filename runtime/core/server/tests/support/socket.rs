@@ -386,6 +386,7 @@ pub(super) async fn subscription(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: paint,
+        session_values: vec![],
     });
     let mut attempts = 0..100;
     let first = loop {
