@@ -11,7 +11,7 @@ use crate::{
     http::PlanAssets,
 };
 use axum::body::Bytes;
-use commonfabric_core_exec::eval::indexed::SortedWindow;
+use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
 };
@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -45,6 +45,9 @@ pub(crate) struct PlanAsset {
     pub(crate) parts: Parts,
     windows: BTreeMap<QueryId, SortedWindow>,
     used: AtomicU64,
+    /// The imports of a plan that a branch installed. The store may lack the
+    /// plan and them.
+    private: OnceLock<BTreeMap<PlanHash, Arc<Self>>>,
 }
 
 impl PlanAsset {
@@ -55,6 +58,7 @@ impl PlanAsset {
             windows: cursor::projected_windows(installed.verified().executable()),
             installed: Arc::new(installed),
             used: Default::default(),
+            private: Default::default(),
         }
     }
 
@@ -79,7 +83,9 @@ impl PlanAsset {
     }
 
     fn cost(&self) -> usize {
-        estimate(self.bytes.len())
+        let private = self.private.get().into_iter().flatten();
+        let private: usize = private.map(|(_, plan)| estimate(plan.bytes.len())).sum();
+        estimate(self.bytes.len()) + private
     }
 }
 
@@ -335,20 +341,61 @@ impl SpacePlans {
         hash: PlanHash,
         bytes: &[u8],
     ) -> HostResult<Option<Arc<PlanAsset>>> {
+        self.checked(store, hash, bytes, None)
+    }
+
+    /// Does the same for a plan that a branch installed. The store may lack it
+    /// and its imports.
+    pub(crate) fn private(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        plan: PrivatePlan<'_>,
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
+        self.checked(store, hash, plan.root, Some(plan))
+    }
+
+    fn checked(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        bytes: &[u8],
+        private: Option<PrivatePlan<'_>>,
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
         match self.single(hash, bytes) {
             Some(Declared::Verified(plan)) => return Ok(Some(plan)),
             Some(Declared::Decoded(_)) => {}
             None => return Ok(None),
         }
+        let retained = private.map_or_else(Vec::new, |plan| {
+            let imports = plan.imports.iter().map(|import| import.value.clone());
+            imports.chain([plan.root.to_vec()]).collect()
+        });
         let providers = BTreeSet::new();
-        match PlanAssets::linked(store, hash, providers, self, &mut BTreeSet::new()) {
-            Ok(assets) => {
-                let plan = assets.entries.get(&hash);
-                Ok(plan.filter(|plan| plan.bytes == bytes).cloned())
+        match PlanAssets::linked(store, hash, providers, self, &mut BTreeSet::new(), retained) {
+            Ok(mut assets) => {
+                let plan = assets.entries.remove(&hash);
+                let plan = plan.filter(|plan| plan.bytes == bytes);
+                if let (Some(plan), Some(_)) = (&plan, private) {
+                    let _ = plan.private.set(assets.entries);
+                }
+                Ok(plan)
             }
             Err(_) if self.refusal(hash).is_some() => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Returns a plan that a branch installed, with its imports.
+    pub(crate) fn on_branch(&self, hash: PlanHash) -> BTreeMap<PlanHash, Arc<PlanAsset>> {
+        let mut plans = BTreeMap::new();
+        if let Some(plan) = self.held(hash)
+            && let Some(imports) = plan.private.get()
+        {
+            plans.clone_from(imports);
+            plans.insert(hash, plan);
+        }
+        plans
     }
 
     /// Reads a plan for its declarations. A plan that does not pass the checks
@@ -397,7 +444,8 @@ impl SpacePlans {
         }
         let mut registered = roots.providers.clone().unwrap_or_default();
         registered.remove(&root);
-        let assets = PlanAssets::linked(store, root, registered, self, &mut roots.current)?;
+        let current = &mut roots.current;
+        let assets = PlanAssets::linked(store, root, registered, self, current, vec![])?;
         roots.imports.insert(
             root,
             Imports {

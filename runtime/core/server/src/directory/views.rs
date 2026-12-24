@@ -411,6 +411,20 @@ struct Located {
     )>,
 }
 
+impl Located {
+    /// Verifies the plan with its imports. A branch brings the ones that the
+    /// store may lack.
+    fn plan(&self, live: &Live) -> crate::HostResult<Option<std::sync::Arc<PlanAsset>>> {
+        let version = self.branch.as_ref();
+        let version = version.and_then(|(_, image)| image.version(self.row.lineage));
+        let (plans, store) = (&live.application.plans, live.core.store());
+        match version.and_then(|version| version.binding_plan().1) {
+            Some(private) => plans.private(store, self.hash, private),
+            None => plans.plan(store, self.hash, &self.bytes),
+        }
+    }
+}
+
 /// The instance that a subscription, an event or a description names.
 pub(super) fn target_of(request: &Request) -> Option<[u8; 32]> {
     use crate::protocol::ClientMessage;
@@ -424,8 +438,7 @@ pub(super) fn target_of(request: &Request) -> Option<[u8; 32]> {
 
 impl InstancePlan {
     /// Returns the plan if it can run by itself. A plan that links another one
-    /// runs with the imports of its installation, and a private branch has
-    /// none.
+    /// runs with the imports of its installation.
     pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
         let linked = self
             .plan
@@ -608,9 +621,7 @@ impl Live {
         };
         let plans = &self.application.plans;
         if plans.refusal(found.hash).is_none() {
-            plans
-                .plan(self.core.store(), found.hash, &found.bytes)
-                .ok()?;
+            found.plan(self).ok()?;
         }
         plans.refusal(found.hash)?;
         Some(commonfabric_core_store::instances::Instance {
@@ -638,25 +649,23 @@ impl Live {
         branch: Option<u64>,
         asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
-        let Located {
-            row,
-            existence,
-            hash,
-            bytes,
-            mut lock,
-            branch: snapshot,
-        } = self.located(peer, id, branch)?.ok()?;
-        let plan = if let Some(asset) = asset(hash) {
-            if hash != asset.verified().hash() || asset.bytes != bytes {
+        let found = self.located(peer, id, branch)?.ok()?;
+        let plan = if let Some(asset) = asset(found.hash) {
+            if found.hash != asset.verified().hash() || asset.bytes != found.bytes {
                 return None;
             }
             asset.clone()
         } else {
-            self.application
-                .plans
-                .plan(self.core.store(), hash, &bytes)
-                .ok()??
+            found.plan(self).ok()??
         };
+        let Located {
+            row,
+            existence,
+            hash,
+            mut lock,
+            branch: snapshot,
+            ..
+        } = found;
         if plan.header.lineage != row.lineage {
             return None;
         }

@@ -53,9 +53,11 @@ import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme };
 
-/** Only local review refusals and public handler text carry displayable detail. */
+/** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason === changedReview) return changedReview.detail;
+  if (reason === changedReview) {
+    return "The action changed. Review it and try again.";
+  }
   if (reason.class === "handler" && reason.detail) return reason.detail;
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";

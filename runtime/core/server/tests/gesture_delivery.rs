@@ -771,6 +771,64 @@ async fn a_button_saves_the_optional_draft_that_a_person_typed() {
     app.shutdown().await;
 }
 
+/// The fixture of an optional draft, for a field of one tab or of one person.
+/// `save` stores the draft.
+fn optional_draft(scope: &str, save: &str) -> CompiledPlan {
+    let source = include_str!("../../../shell/test/optional-draft.fixture.tsx")
+        .replace("type PerSession,", &format!("principalOf, type {scope},"))
+        .replace("PerSession<", &format!("{scope}<"))
+        .replace("((_, s) =>", "((_, s, { issuer }) =>")
+        .replace(r#"s.saved = s.draft ?? "No draft";"#, save);
+    assert!(source.contains(save) && source.contains(&format!("{scope}<")));
+    compile(&source)
+}
+
+/// The server reads the draft of a tab from the event, and that of a person from
+/// its own store.
+#[tokio::test]
+async fn a_condition_reads_a_present_or_absent_draft() {
+    for scope in ["PerSession", "PerUser"] {
+        for save in [
+            r#"s.saved = s.draft !== undefined ? s.draft : "No draft";"#,
+            r#"if (s.draft === undefined) s.saved = "No draft"; else s.saved = s.draft;"#,
+            r#"s.saved = s.draft !== undefined && s.draft !== "" ? s.draft : "No draft";"#,
+        ] {
+            let mut app = Harness::install(optional_draft(scope, save), &[1, 2]).await;
+            app.fire(0, edit("Milk")).await;
+            for stored in ["Milk", "No draft"] {
+                let saved = app.fire(0, click("Save draft")).await;
+                assert!(
+                    matches!(saved.outcome, Some(Outcome::Committed { .. })),
+                    "{scope} {save} {stored}: {:?}",
+                    saved.outcome
+                );
+                assert_eq!(app.view(1).one("p").text, stored, "{scope} {save}");
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The event states no author for the draft. The server takes the person whose
+/// session sent it (CLIENT-53).
+#[tokio::test]
+async fn a_draft_has_the_author_of_the_session_that_sends_it() {
+    let save = r#"s.saved = s.draft === undefined ? "No draft"
+      : principalOf(s.draft, "authored-by") === issuer ? s.draft : "Another author";"#;
+    let mut app = Harness::install(optional_draft("PerSession", save), &[1, 2]).await;
+    for (page, text) in ["Milk", "Rye"].into_iter().enumerate() {
+        app.fire(page, edit(text)).await;
+        let saved = app.fire(page, click("Save draft")).await;
+        assert!(
+            matches!(saved.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            saved.outcome
+        );
+        assert_eq!(app.view(page).one("p").text, text);
+    }
+    app.shutdown().await;
+}
+
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }

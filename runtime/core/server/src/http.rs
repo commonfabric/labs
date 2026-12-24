@@ -145,7 +145,7 @@ impl Manifest {
 }
 
 /// Finds a plan that the store keeps only with a release or in the installation
-/// descriptor of a visited lineage.
+/// descriptor of a visited lineage, or that only a branch has.
 #[derive(Default)]
 struct Links {
     lineages: Vec<LineageId>,
@@ -489,22 +489,31 @@ impl PlanAssets {
     }
 
     /// Resolves a root and the configured providers with all of their imports.
-    /// `current` names the plans whose stored bytes need no new comparison.
-    /// A refused root is an error. A refused provider only stays out.
+    /// `current` names the plans whose stored bytes need no new comparison, and
+    /// `private` holds the bytes of plans that the store may lack. A refused
+    /// root is an error. A refused provider only stays out.
     pub(crate) fn linked(
         store: &Store,
         root: PlanHash,
         registered: BTreeSet<PlanHash>,
         plans: &SpacePlans,
         current: &mut BTreeSet<PlanHash>,
+        private: Vec<Vec<u8>>,
     ) -> HostResult<Self> {
         let stack = [root].into_iter().chain(registered.clone()).collect();
         let next = Self {
             registered,
             ..Default::default()
         };
-        let assets =
-            Self::default().hydrate(store, next, stack, Links::default(), plans, current)?;
+        let known = Self {
+            entries: plans.on_branch(root),
+            ..Default::default()
+        };
+        let links = Links {
+            lineages: vec![],
+            imports: private,
+        };
+        let assets = known.hydrate(store, next, stack, links, plans, current)?;
         match plans.refusal(root) {
             Some(reason) => Err(reason.into()),
             None => Ok(assets),
