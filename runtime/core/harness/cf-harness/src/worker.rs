@@ -223,21 +223,20 @@ impl Request {
     }
 }
 
-/// Waits up to `wait` for another harness of the person to claim a request
-/// that this one cannot serve. Returns whether none did.
-async fn unclaimed(updates: &mut Updates, wait: Duration) -> bool {
-    let over = tokio::time::sleep(wait);
-    tokio::pin!(over);
+/// Waits up to `wait` milliseconds for another harness of the person to claim
+/// a request that this one cannot serve. Returns whether none did.
+async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
+    let over = client::now().saturating_add(wait);
     loop {
-        let row = updates.borrow_and_update().clone();
-        match row {
-            Some(row) if row.status == "pending" => {}
-            // This harness claimed it to end it, and was restarted.
-            Some(row) if row.status == "claimed" && row.ours => return true,
+        let until = match updates.borrow_and_update().as_ref() {
+            Some(row) if row.status == "pending" => over,
+            // This harness claimed it to end it and was restarted, or another
+            // one that has the same key serves it. That one renews its lease.
+            Some(row) if row.status == "claimed" && row.ours => row.until,
             _ => return false,
-        }
+        };
         tokio::select! {
-            () = &mut over => return true,
+            () = SystemClock.at(Timestamp(until)) => return true,
             changed = updates.changed() => if changed.is_err() { return false; },
         }
     }
@@ -663,8 +662,7 @@ impl Worker {
                 None => return Ok(()),
             },
             None => {
-                let wait = Duration::from_millis(self.queue.unlisted_ms);
-                if !unclaimed(&mut updates, wait).await {
+                if !unclaimed(&mut updates, self.queue.unlisted_ms).await {
                     return Ok(());
                 }
                 eprintln!(
@@ -1587,6 +1585,8 @@ pub(crate) fn serve(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
     #[test]
@@ -1660,7 +1660,7 @@ mod tests {
         let mut row = claimed();
         row.status = "pending".into();
         let (tx, mut rx) = watch::channel(Some(row.clone()));
-        let waiting = tokio::spawn(async move { unclaimed(&mut rx, Duration::MAX).await });
+        let waiting = tokio::spawn(async move { unclaimed(&mut rx, u64::MAX).await });
         row.status = "claimed".into();
         row.ours = false;
         tx.send(Some(row)).unwrap();
@@ -1668,15 +1668,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unlisted_profile_leaves_the_request_to_a_harness_with_the_same_key() {
+        let mut row = claimed();
+        let (tx, mut rx) = watch::channel(Some(row.clone()));
+        let waiting = unclaimed(&mut rx, 0);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        row.status = "completed".into();
+        tx.send(Some(row)).unwrap();
+        assert!(!waiting.await);
+    }
+
+    #[tokio::test]
     async fn a_request_with_an_unlisted_profile_that_nobody_claims_is_ended() {
         let mut row = claimed();
         // This harness claimed the request and was restarted before it wrote
-        // the result.
+        // the result. The lease of that claim has ended.
+        row.until = client::now();
         let (_tx, mut rx) = watch::channel(Some(row.clone()));
-        assert!(unclaimed(&mut rx, Duration::MAX).await);
+        assert!(unclaimed(&mut rx, u64::MAX).await);
         row.status = "pending".into();
         let (_tx, mut rx) = watch::channel(Some(row));
-        assert!(unclaimed(&mut rx, Duration::ZERO).await);
+        assert!(unclaimed(&mut rx, 0).await);
     }
 
     #[test]

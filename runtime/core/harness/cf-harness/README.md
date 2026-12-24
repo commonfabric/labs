@@ -154,13 +154,14 @@ these fields.
 
 One person needs one queue. A pattern names a profile with `profile` in the
 options of `agent()`, so one harness can do the work of patterns that need
-different tools or limits. A request for a profile that the queue does not list
-sends no model request. If no other harness claims it within `unlisted_ms`, the
-worker claims it and the pattern gets an error. The worker's standard error
-names the request and the profile. A harness that has its limit of runs in
-flight claims nothing until one ends. So where two harnesses of one person list
-different profiles, set `unlisted_ms` in both to more than the longest wait for
-a free place.
+different tools or limits. The worker follows the queue under the ceilings of
+all listed profiles together, so the delegation has to cover them together. The
+worker sends no model request for a profile that its queue does not list. If no
+other harness claims such a request within `unlisted_ms`, the worker claims it
+and the pattern gets an error. The worker's standard error names the request and
+the profile. A harness that has its limit of runs in flight claims nothing until
+one ends. So where two harnesses of one person list different profiles, set
+`unlisted_ms` in both to more than the longest wait for a free place.
 
 A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
