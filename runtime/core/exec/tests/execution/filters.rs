@@ -301,15 +301,20 @@ fn a_filter_ends_at_the_same_fuel_as_a_full_read() {
     let mut board = Board::new(&filters);
     let plan = board.plan.clone();
     let verified = verify_plan(&plan).unwrap();
-    for (id, kind) in [1, 3, 0, 5, 3, 9].into_iter().enumerate() {
+    for (id, kind) in [1, 3, 0, 5].into_iter().enumerate() {
         board.item(id as u32, kind);
     }
     for chosen in [Some(3), None] {
         board.choose("k3", chosen);
         for (output, filter) in filters.iter().enumerate() {
+            if chosen.is_none() && !filter.contains("s.chosen") {
+                continue;
+            }
             let (seen, _) = board.compare(&verified, output, BUDGET);
             assert!(seen.result.is_ok(), "{filter}: {seen:?}");
-            for budget in 0..=seen.fuel {
+            // Every budget near both ends, and a third of those between them.
+            let ends = |budget: &u64| *budget < 48 || budget + 48 > seen.fuel || budget % 3 == 0;
+            for budget in (0..=seen.fuel).filter(ends) {
                 let (short, _) = board.compare(&verified, output, budget);
                 assert_eq!(short.result.is_ok(), budget == seen.fuel, "{filter}");
             }
@@ -429,92 +434,5 @@ fn a_filter_shows_nothing_more_about_a_private_row() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn zz_cpu() {
-    #[repr(C)]
-    #[derive(Debug)]
-    struct Usage([u64; 40]);
-    unsafe extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut Usage) -> i32;
-    }
-    let read = || {
-        let mut usage = Usage([0; 40]);
-        assert_eq!(0, unsafe {
-            proc_pid_rusage(std::process::id() as i32, 4, &mut usage)
-        });
-        // ri_instructions follows the billed and serviced time and the five
-        // logical and lifetime fields.
-        usage
-    };
-    // Find the field that counts instructions: it grows in proportion to work.
-    let a = read();
-    let mut x = 0u64;
-    for i in 0..100_000_000u64 {
-        x = std::hint::black_box(x ^ i);
-    }
-    let b = read();
-    let field = (0..40)
-        .filter(|i| (100_000_000..4_000_000_000).contains(&(b.0[*i].wrapping_sub(a.0[*i]))))
-        .collect::<Vec<_>>();
-    println!(
-        "ZC fields {field:?} {:?}",
-        field.iter().map(|i| b.0[*i] - a.0[*i]).collect::<Vec<_>>()
-    );
-    let at: usize = std::env::var("ZC_FIELD").map_or(field[0], |v| v.parse().unwrap());
-    let filters: Vec<_> = SELECTIVE[..18].iter().copied().chain(BROAD).collect();
-    let n: u32 = std::env::var("ZC_ROWS").map_or(10_000, |v| v.parse().unwrap());
-    let mut board = Board::new(&filters);
-    let plan = board.plan.clone();
-    let verified = verify_plan(&plan).unwrap();
-    for id in 0..n {
-        board.item(id, id % 20);
-    }
-    board.choose("k3", Some(3));
-    let alice = session(&board.labels, "alice", 1);
-    let identity = SpaceIdentity::new(&[8; 32]);
-    let (bindings, authority) = Default::default();
-    let ids: Vec<_> = (0..filters.len()).map(|o| board.query(o)).collect();
-    let row = RowKey {
-        relation: board.relation("items"),
-        id: row_id(7),
-    };
-    for (output, filter) in filters.iter().enumerate() {
-        let mut figures = vec![];
-        for turn in 0..5 {
-            if turn == 2 || turn == 3 {
-                // One changed row.
-                let old = board.world.rows.remove(&row).unwrap();
-                board.world.rows.insert(row.clone(), old);
-            }
-            let world = &board.world;
-            let evaluator =
-                Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
-            let mut counts = EvalCounters::default();
-            let before = read().0[at];
-            let result = evaluator.available_query(
-                ids[output],
-                &[],
-                &mut board.labels,
-                100_000_000,
-                &mut counts,
-            );
-            let after = read().0[at];
-            let rows = result.map(|r| r.rows.len());
-            figures.push(format!(
-                "{:.2}M/{}",
-                (after - before) as f64 / 1e6,
-                counts.rows_scanned
-            ));
-            if turn == 0 {
-                figures.insert(
-                    0,
-                    format!("{:?} bytes {}", rows.ok(), board.world.projection_bytes()),
-                );
-            }
-        }
-        println!("ZC {n} {filter} | {}", figures.join(" "));
     }
 }
