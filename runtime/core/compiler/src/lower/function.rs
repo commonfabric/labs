@@ -988,12 +988,22 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
-        if self.graph.facts.opened_handlers.contains(key) {
+        let opens = self.graph.facts.opened_handlers.contains(key);
+        if opens {
             self.plan.interface.opened_handlers.insert(id);
         }
         let several = self.graph.facts.handler_results.get(key).cloned();
         if let Some(result) = &several {
-            f.returns = Some(self.scalar(result)?);
+            f.returns = Some(if opens {
+                // The first `open` gives the type of its row or instance, and
+                // a `return` without a value can come before it.
+                let ty = TypeId(self.plan.types.len() as u32);
+                self.plan.types.push(TypeDef::Optional { value: ty });
+                self.opened = Some(ty);
+                ty
+            } else {
+                self.scalar(result)?
+            });
         }
         let result = match self.body(&mut f, body)? {
             Some(value) => value.ty,
@@ -3083,7 +3093,7 @@ impl<'a> Lower<'a, '_> {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
-                        self.expected(f, e, ty)?
+                        self.returned(f, e, ty)?
                     } else {
                         self.expr(f, e)?
                     };
@@ -3117,6 +3127,23 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Lowers the value of a `return` in a function that returns a `ty`.
+    fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
+        if self.opened != Some(ty) || self.undefined(f, e) {
+            return self.expected(f, e, ty);
+        }
+        let value = self.expr(f, e)?;
+        let result = TypeDef::Optional { value: value.ty };
+        let found = &mut self.plan.types[ty.0 as usize];
+        if *found == (TypeDef::Optional { value: ty }) {
+            *found = result;
+        } else if *found != result {
+            let message = crate::types::OPENS_ONE_TYPE;
+            return Err(self.graph.error(&f.file, e.span(), "Type error", message));
+        }
+        self.cast_value(f, value, ty, e.span())
     }
 
     /// Ends a function where it returns no value. The type checker has found
@@ -3202,7 +3229,7 @@ impl<'a> Lower<'a, '_> {
             Statement::ReturnStatement(r) if f.returns.is_some() => {
                 let ty = f.returns.unwrap();
                 let v = if let Some(value) = &r.argument {
-                    self.expected(f, value, ty)?
+                    self.returned(f, value, ty)?
                 } else {
                     f.push(ty, Operation::OptionalNone, Trace::new())
                 };

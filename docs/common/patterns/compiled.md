@@ -1908,7 +1908,8 @@ confirmed result separate.
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
   the reference. A handler can also return `open` from a branch or a loop. If
-  it ends without `open`, nothing is opened.
+  it ends without `open`, nothing is opened. All rows that it opens are in one
+  list.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`

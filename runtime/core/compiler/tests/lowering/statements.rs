@@ -425,7 +425,7 @@ fn the_type_of_a_result_covers_each_end_of_a_handler() {
     }
     for body in [
         "if (s.gate) return 1; return s.out;",
-        "if (s.gate) return { kind: 'a' as const, n: 1 }; return { kind: 'b' as const, text: s.out };",
+        "if (s.gate) return { kind: 'a', n: 1 } as const; return { kind: 'b', text: s.out } as const;",
     ] {
         let (ty, missing) = result(&handler(body));
         assert!(
@@ -478,4 +478,16 @@ fn a_handler_can_open_a_row_from_several_places() {
         );
         assert_eq!(found.line, place, "{found:?}");
     }
+    // A result refers to the rows of one list.
+    let lists = LINKS.replace(
+        "title:string;bookmark",
+        "old:Default<Room[],[]>;title:string;bookmark",
+    );
+    let body = "const first = s.old.at(0); if (first !== undefined) return open(first);\n";
+    let found = refused(
+        &request(&lists.replace(LAST, &format!("{body}{LAST}"))),
+        "Type error",
+    );
+    assert!(found.message.contains("rows of one list"), "{found:?}");
+    assert_eq!(found.line, line + 1, "{found:?}");
 }

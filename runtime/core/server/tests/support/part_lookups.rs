@@ -638,12 +638,14 @@ interface Shown {title:string}
 type State = {cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const Plain = pattern((s:PatternState<{name:string}>)=>({title:s.name}));
 const Drawn = pattern((s:PatternState<{name:string}>)=>({title:s.name,[UI]:<b>{s.name}</b>}));
-const add = handler<{name:string},State>(({name},s)=>{
-    if (name==="plain") { const card:InstanceRef<Shown> = Plain({name}); s.cards.push({card}); }
-    else { const card:InstanceRef<Shown> = Drawn({name}); s.cards.push({card}); }
+const plain = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Plain({name}); s.cards.push({card});
+});
+const drawn = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Drawn({name}); s.cards.push({card});
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s),[UI]:<ul>{s.cards.map(c=><li>{c.card.title}{c.card}</li>)}</ul>
+    plain:plain(s),drawn:drawn(s),[UI]:<ul>{s.cards.map(c=><li>{c.card.title}{c.card}</li>)}</ul>
 }));
 "#;
 
@@ -655,8 +657,8 @@ async fn a_page_names_a_created_instance_that_has_no_view() {
     let lock = pattern(&mut owner, space, VIEWLESS, 20).await;
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
     for (n, name) in [(30, "plain"), (31, "drawn")] {
-        let name = Argument::Text(name.into());
-        call(&mut owner, app, "add", n, vec![("name", name)]).await;
+        let title = Argument::Text(name.into());
+        call(&mut owner, app, name, n, vec![("name", title)]).await;
     }
     let (_, render) = Tab::open(&server, "the page", app, &lock).await;
     let texts = ["plain", "drawn", "This item is not available."];

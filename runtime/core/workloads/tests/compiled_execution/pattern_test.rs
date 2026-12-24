@@ -682,8 +682,8 @@ export const chat=test("review required",t=>{
 fn a_dialog_tool_can_return_a_value_that_is_missing() {
     let one = r#"return input==="known" ? "Known" : undefined;"#;
     let several = r#"if(input==="known")return "Known";"#;
-    let records =
-        r#"if(input==="known")return {kind:"known",text:"Known"};return {kind:"other",count:1};"#;
+    let records = r#"if(input==="known")return {kind:"known",text:"Known"} as const;
+return {kind:"other",count:1} as const;"#;
     let bodies = [one, several, records];
     for (body, input) in bodies
         .iter()

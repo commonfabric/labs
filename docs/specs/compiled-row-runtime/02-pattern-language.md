@@ -866,8 +866,8 @@ ends.
   value, a rule, and a handler that does not return it open nothing. A handler
   can return `open` in several places and end without a value in others. The
   result type is then `Opened<T | undefined>`. If one of its `return`
-  statements has `open`, every other one with a value has it too, with a
-  target of the same type.
+  statements has `open`, every other one with a value has it too, with a row
+  of the same list or an instance of the same type.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.

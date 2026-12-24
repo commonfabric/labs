@@ -1988,9 +1988,10 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// Refuses a handler that opens a row and returns something else elsewhere.
+pub(crate) const OPENS_ONE_TYPE: &str = "This handler returns `open(...)`. Every value that it \
+     returns has to be a call of `open`, with rows of one list or instances of one type.";
 /// The end of a message about a type that JSON text cannot hold.
-pub(super) const OPENS_ONE_TYPE: &str = "This handler returns `open(...)`. Every value that it returns \
-     has to be a call of `open`, with rows or instances of one type.";
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
 
 /// The result of `decode` for a value of a type.

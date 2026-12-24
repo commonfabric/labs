@@ -186,7 +186,7 @@ export default pattern((s: PatternState<State>) => ({{ add: add(s), [UI]: <ul>{{
         ("title: string; [UI]?: JSX.Element", "title: s.name"),
         ("title?: string", "[UI]: <b>{s.name}</b>"),
     ] {
-        accepted(&source(shown, output));
+        linked(&source(shown, output));
     }
     for (shown, output, reason) in [
         (
