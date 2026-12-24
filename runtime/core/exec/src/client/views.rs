@@ -477,8 +477,10 @@ pub fn release_links(
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
+                        // A browser also ignores spaces around an address.
                         std::str::from_utf8(bytes)
                             .ok()
+                            .map(str::trim_ascii)
                             .filter(|url| {
                                 valid(url) && may_follow(url, &field.labels, follower, constant)
                             })
