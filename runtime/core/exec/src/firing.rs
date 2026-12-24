@@ -268,8 +268,9 @@ pub enum Outcome {
     /// The instance's creator, as whom the event would run, may no longer
     /// write to the space (VIEW-67). Holds the label class of that error.
     Stopped(u32),
-    /// The handler's result, and the label class of the call's value.
-    Returned(Stored, u32),
+    /// The handler's result, if it has one, and the label class of the call's
+    /// value.
+    Returned(Option<Stored>, u32),
 }
 
 /// Whether a rule's events run as the person whose act caused them (VIEW-90).
@@ -320,7 +321,7 @@ impl Marker {
                 result_class = label;
             }
             Outcome::Returned(value, label) => {
-                output.insert(2, value);
+                output.extend(value.map(|value| (2, value)));
                 result_class = label;
             }
         }
@@ -365,14 +366,15 @@ impl Marker {
     }
 }
 
-/// The value and label that a `once` call reads after its handler ran. An
-/// agent run has none until its response arrives.
+/// The value and label that a `once` call reads after its handler ran. The value
+/// is absent if the handler returned `undefined` for a type that includes it. An
+/// agent run has neither until its response arrives.
 pub fn returned(
     plan: &ExecutablePlan,
     rule: RuleId,
     run: &Run,
     labels: &mut LabelDictionary,
-) -> Result<Option<(Stored, TimedLabel)>, Refusal> {
+) -> Result<Option<(Option<Stored>, TimedLabel)>, Refusal> {
     let definition = &plan.rules[&rule];
     let RulePrincipal::Writer {
         agent: false,
@@ -392,10 +394,16 @@ pub fn returned(
         ref ty => matches!(ty, TypeDef::Bool),
     };
     let (result, label) = if is_bool(ty) && !is_bool(handler.result) {
-        (Stored::Bool(true), labels.public())
+        (Some(Stored::Bool(true)), labels.public())
     } else {
         let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
-        (crate::client::encode_field(plan, ty, value)?, label)
+        let optional = matches!(
+            plan.types[handler.result.0 as usize],
+            TypeDef::Optional { .. }
+        );
+        let absent = optional && matches!(*value.value, Value::Undefined);
+        let stored = (!absent).then(|| crate::client::encode_field(plan, ty, value));
+        (stored.transpose()?, label)
     };
     let label = labels
         .join_ids(&label, &run.branch_label)

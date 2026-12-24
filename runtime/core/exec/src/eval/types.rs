@@ -159,6 +159,8 @@ fn matches(
         | (TypeDef::Null, Value::Null) => true,
         (TypeDef::Optional { value }, Value::Some(payload))
         | (TypeDef::Available { value }, Value::Some(payload)) => child(*value, payload),
+        // An optional field of a record holds a present value without `Some`.
+        (TypeDef::Optional { value: ty }, _) => child(*ty, value),
         (TypeDef::Decimal { scale: l }, Value::Decimal { scale: r, .. }) => l == r,
         (TypeDef::Enum { cases }, Value::Enum(tag)) => cases.contains_key(tag),
         (TypeDef::Union { cases }, Value::Union { tag, payload }) => {

@@ -2446,6 +2446,75 @@ fn a_call_can_leave_out_the_type_of_a_result() {
     }
 }
 
+/// Each way in which a handler can return a value that may be missing.
+const OPTIONAL_RESULTS: [&str; 8] = [
+    "note",
+    "[note]",
+    "({ name, note })",
+    "note === undefined ? undefined : maybe",
+    "note === undefined ? undefined : false",
+    "s.last",
+    "s.copies.find(copy => copy.name === note)",
+    "s.copies.find(copy => copy.name === note)?.name",
+];
+
+fn optional_result(returned: &str) -> String {
+    format!(
+        r#"type Sent = {{ name: string; note?: string; maybe: string | null }};
+type State = {{ copies: Default<{{ name: string }}[], []>; last?: string }};
+const copy = handler<Sent, State>(({{ name, note, maybe }}, s) => {{
+  s.copies.push({{ name }});
+  if (note !== undefined) s.last = note;
+  return {returned};
+}});"#
+    )
+}
+
+#[test]
+fn a_handler_can_return_a_value_that_is_missing() {
+    for returned in OPTIONAL_RESULTS {
+        let handler = optional_result(returned);
+        let source = format!(
+            r#"import {{handler, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
+{handler}
+export default pattern((s: PatternState<State>) => ({{ copyItem: copy(s), copies: s.copies }}));"#
+        );
+        let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const optional = test("optional", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.copyItem, { name: "fig", maybe: null }),
+    ada.sends(app.copyItem, { name: "plum", note: "plum", maybe: null }),
+    ada.sends(app.copyItem, { name: "pear", note: "none", maybe: "x" }),
+    ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }, { name: "pear" }]),
+  ];
+});"#;
+        let report = list_test(&source, test);
+        assert_eq!(report.kind, ResultKind::Passed, "{returned}: {report}");
+    }
+}
+
+#[test]
+fn a_call_reads_no_result_where_the_handler_returned_none() {
+    let report = rule_test(
+        r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  s.copies.push({ name });
+  return s.done.find(row => row.name === name)?.name;
+});
+const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({ name }); });"#,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, finishItem: finish(s), copies: s.copies, sent: s.items.map(item => once<string>(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.finishItem, { name: "plum" }),
+    ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }]),
+    ada.sees(app.sent, [{ pending: false }, { pending: false, result: "plum" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn a_refused_event_reads_as_an_error_and_is_not_sent_again() {
     let handlers = r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
