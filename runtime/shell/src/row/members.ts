@@ -4,6 +4,7 @@ import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  lookupSettled,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -132,11 +133,13 @@ export async function* reviewRows(
   let cursor: Bytes = new Uint8Array();
   const seen = new Set<string>();
   for (;;) {
-    const rows = await driver.read(view, {
-      parameters,
-      instance,
-      window: { count: 1024, cursor },
-    }, description);
+    const rows = await lookupSettled(() =>
+      driver.read(view, {
+        parameters,
+        instance,
+        window: { count: 1024, cursor },
+      }, description)
+    );
     let last: string | undefined;
     for (const edit of rows.edits) {
       if (edit.kind === "place") last = edit.id;
