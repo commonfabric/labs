@@ -434,6 +434,32 @@ fn listed(source: &str) -> String {
         )
 }
 
+/// `ROOT` with a public title, so that no class of a policy is stored.
+fn public() -> String {
+    let (start, rest) = ROOT.split_once("Confidential<Default").unwrap();
+    let (_, end) = rest.split_once("}]>").unwrap();
+    format!("{start}Default<string,\"empty\">{end}")
+}
+
+/// Shows the title of `source` to the person who reads it, and a copy of it to
+/// person 2 alone.
+fn guarded(source: &str) -> String {
+    let user = |subject: &str| {
+        format!(
+            "readonly [{{type: \"https://commonfabric.org/cfc/atom/User\"; subject: {subject};}}]"
+        )
+    };
+    let (mine, other) = (user("CurrentPrincipal"), user(&format!("{:?}", did(2))));
+    source
+        .replace("import {", "import {type JSX, type Verb, ")
+        .replace(
+            "(s: PatternState<State>) => ({",
+            &format!(
+                "(s: PatternState<State>): {{update: Verb<{{}}>; title: Confidential<string, {mine}>; copy: Confidential<string, {other}>; [UI]: JSX.Element}} => ({{\n    copy: s.title,"
+            ),
+        )
+}
+
 /// Compiles `source` against `lock`, or starts a lineage without one.
 fn request(source: &str, lock: Option<PlanLock>) -> CompileRequest {
     CompileRequest {
@@ -679,30 +705,25 @@ fn an_owner_adds_and_removes_a_list_in_a_space_with_a_bound_root() {
     an_owner_adds_and_removes_a_list(ROOT, Some(r#"{"title":"Given"}"#));
 }
 
-/// A home can hold a committed save whose plan no server has opened.
-#[test]
-fn a_home_opens_with_a_list_from_a_save_that_no_server_opened() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let cli = setup(root);
-    let home = RootSpace::home(root, &cli, ROOT);
-    home.server.call(1, &["call", &home.export("update"), "{}"]);
+/// Commits a save of `source` to a home while no server runs, and starts one.
+fn restart_with<'a>(home: RootSpace<'a>, cli: &'a Path, source: &str) -> RootSpace<'a> {
     let RootSpace {
         server,
+        root,
         path,
         lineage,
-        ..
+        revision,
     } = home;
     drop(server);
 
     let lock = fs::read_to_string(root.join("profile.lock")).unwrap();
-    let request = request(&listed(ROOT), Some(PlanLock::parse(&lock).unwrap()));
+    let request = request(source, Some(PlanLock::parse(&lock).unwrap()));
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
     } = compile_in_process(&request)
     else {
-        panic!("Cannot compile the added list")
+        panic!("Cannot compile the revision")
     };
     let lock = compiled.updated_lock.to_json().unwrap();
     let files = SourceFiles {
@@ -720,18 +741,86 @@ fn a_home_opens_with_a_list_from_a_save_that_no_server_opened() {
     db.park().unwrap();
     fs::write(root.join("profile.lock"), lock).unwrap();
 
-    let mut home = RootSpace {
-        server: Server::start(root, &cli),
+    RootSpace {
+        server: Server::start(root, cli),
         root,
         path,
         lineage,
-        revision: 2,
-    };
+        revision: revision + 1,
+    }
+}
+
+/// A home can hold a committed save whose plan no server has opened.
+#[test]
+fn a_home_opens_with_a_list_from_a_save_that_no_server_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let home = RootSpace::home(root, &cli, ROOT);
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let mut home = restart_with(home, &cli, &listed(ROOT));
     home.assert_reads("title", "Ada");
     home.assert_reads("notes", 0.0);
     home.append("first");
     home.save(&listed(ROOT).replace("Update</button>", "Save</button>"));
     home.assert_reads("notes", 1.0);
+}
+
+/// How a revision reaches the store of a home.
+enum Arrival {
+    Save,
+    Release,
+    /// The server that took the save stopped before it could open the plan.
+    Unopened,
+}
+
+/// The first plan has no policy, so its home stores no class for one. A person
+/// whom the new policy admits reads the title in the home and through a wish.
+fn a_revision_adds_a_policy_to_a_home(arrival: Arrival) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &public());
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let page = home.page();
+    let source = guarded(&public());
+    let mut home = match arrival {
+        Arrival::Save => {
+            home.save(&source);
+            home
+        }
+        Arrival::Release => {
+            home.follow_release(&source);
+            home
+        }
+        Arrival::Unopened => restart_with(home, &cli, &source),
+    };
+    for _ in 0..2 {
+        // The wish comes first, because the home's own page adds the classes.
+        let page = home.server.address(&page);
+        assert_title(home.server.call(1, &["read", &page]), "Ada");
+        home.assert_reads("title", "Ada");
+        home = home.restart(&cli);
+    }
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.save(&public());
+    let page = home.server.address(&page);
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_policy_in_a_home() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Save);
+}
+
+#[test]
+fn a_followed_release_adds_a_policy_to_a_home() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Release);
+}
+
+#[test]
+fn a_home_opens_with_a_policy_from_a_save_that_no_server_opened() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Unopened);
 }
 
 #[test]

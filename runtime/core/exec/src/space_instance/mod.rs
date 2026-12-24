@@ -174,6 +174,20 @@ impl SpaceInstance {
         self.metadata.deleted
     }
 
+    /// Adds label classes that the host needs to read an installed plan. It
+    /// writes nothing if the store holds them all.
+    pub fn reserve_classes(
+        &mut self,
+        labels: &[commonfabric_core_kernel::Label],
+    ) -> commonfabric_core_store::labels::Result<()> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate.into());
+        }
+        commonfabric_core_store::labels::LabelStore::open(&self.store)?
+            .intern_labels(&mut self.store, labels)
+            .map(|_| ())
+    }
+
     /// Lends the writer for row work that leaves membership, administration
     /// and installations unchanged. Only the same open store can resume it.
     pub fn pause_rows(self) -> Result<(Store, impl FnOnce(Store) -> Result<Self>)> {

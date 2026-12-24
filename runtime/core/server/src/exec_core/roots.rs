@@ -1382,7 +1382,10 @@ impl BrowserBindings {
             {
                 refused.insert(name.clone());
             }
-            revisions.insert(name.clone(), revision);
+            // A load can follow a change that no row write reports, such as a
+            // new value for an input that no row holds yet. Each reader then
+            // evaluates the export again.
+            revisions.insert(name.clone(), revision.max(self.loaded));
             relations.extend(reads);
         }
         relations.extend(

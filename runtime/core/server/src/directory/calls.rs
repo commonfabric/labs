@@ -293,7 +293,7 @@ impl Shared {
         });
         // A Home that failed must not stay published.
         if home {
-            self.publish_home(id, &turn.slot)?;
+            self.publish_home(id, &mut turn.slot)?;
         }
         updated?;
         delivered.ok_or_else(|| "Missing call answer".into())
