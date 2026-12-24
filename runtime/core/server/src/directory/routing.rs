@@ -6256,7 +6256,7 @@ pub(super) mod tests {
     use commonfabric_core_abi::session::{ClientKind, Open};
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
-    use commonfabric_core_store::binding::Store;
+    use commonfabric_core_store::{binding::Store, members::Subject};
 
     pub(in crate::directory) fn connect(
         host: &Deployment,
@@ -16496,10 +16496,16 @@ export const Relay=pattern((s:PatternState<State>)=>{
         /// Lets everybody read the space, so that rules can store what they read
         /// here. The space has to be parked.
         fn open_to_all(&self, dir: &std::path::Path) -> HostResult<()> {
-            use commonfabric_core_store::members::Subject;
+            self.admit(dir, &[(Subject::Everyone, Role::Reader)])
+        }
+
+        /// Gives these roles in the space, which has to be parked.
+        fn admit(&self, dir: &std::path::Path, members: &[(Subject, Role)]) -> HostResult<()> {
             let file = super::super::sharded_path(&dir.join("data"), self.id);
             let mut store = Store::open(file.join("space.sqlite"))?;
-            store.set_member(Subject::Everyone, Some(Role::Reader))?;
+            for &(subject, role) in members {
+                store.set_member(subject, Some(role))?;
+            }
             store.park()?;
             Ok(())
         }
@@ -16781,6 +16787,46 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let directory = open_watched(dir.path())?;
         assert!(directory.shared.catalog.pending_rules(None)?.is_empty());
         Ok(())
+    }
+
+    /// The server stops while one evaluation of the rule waits for three changes.
+    #[test]
+    fn a_stop_leaves_one_event_for_the_changes_that_one_run_was_for() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        // The tasks of a server end with its runtime, wherever they are.
+        let server = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let runtime = server()?;
+        let watcher = runtime.block_on(async {
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            for n in 2..5 {
+                let mut turn = free_turn(shared, &board).await?;
+                board.act(shared, &mut turn, (n, &peer), "add", None)?;
+            }
+            assert_eq!(shared.catalog.pending_rules(None)?.len(), 3);
+            HostResult::Ok(watcher)
+        })?;
+        drop(runtime);
+        assert_eq!(watcher.sent(dir.path())?, 0);
+        server()?.block_on(async {
+            for _restart in 0..2 {
+                let directory = open_watched(dir.path())?;
+                rules_have_run(&directory.shared).await?;
+                assert_eq!(watcher.sent(dir.path())?, 1);
+                directory.shutdown().await;
+            }
+            Ok(())
+        })
     }
 
     /// The rule of one space changes what the rule of another one reads. The
@@ -17114,6 +17160,90 @@ export const Reader=pattern((s:PatternState<State>)=>{
         rules_have_run(shared).await?;
         for watcher in &watchers {
             assert_eq!(watcher.sent(dir.path())?, 1);
+        }
+        Ok(())
+    }
+
+    /// Two people change a board in turn, so that the next writer always waits
+    /// for the turn of the last one. One of the calls becomes due with the
+    /// changes of the first person, and the other one with those of the second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_starts_while_the_board_is_always_in_use() -> HostResult<()> {
+        use commonfabric_core_store::{binding::ParkedRead, schema::Value};
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+export const Watcher=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const n=board===undefined?0:board.n;
+ return {connect:connect(s),
+ odd:agent<string>(n%2===1?{prompt:"Look",key:`${n}`}:undefined).pending,
+ even:agent<string>(n>0&&n%2===0?{prompt:"Look",key:`${n}`}:undefined).pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let people = [&second, &first];
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let watcher = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &first, 9, BOARD, |_| {}).await?;
+        let writer = (Subject::Principal(second.session.principal), Role::Writer);
+        board.admit(dir.path(), &[writer, (Subject::Everyone, Role::Reader)])?;
+        watcher.admit(dir.path(), &[writer])?;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &first), "connect", Some(&board))?;
+        drop(turn);
+
+        // For whom the events of each call ran.
+        let asked = || -> HostResult<Vec<Vec<Vec<u8>>>> {
+            let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+            let read = ParkedRead::open(file.join("space.sqlite"))?;
+            let rules = watcher.plan.rules.keys();
+            rules
+                .map(|rule| {
+                    let rows = read.snapshot().scan_relation(watcher.key(rule.0))?;
+                    let people = rows.iter().filter_map(|row| match &row.fields[&7] {
+                        Value::Bytes(person) => Some(person.clone()),
+                        _ => None,
+                    });
+                    Ok(people.collect())
+                })
+                .collect()
+        };
+        let count = |asked: &[Vec<Vec<u8>>]| asked.iter().map(Vec::len).sum::<usize>();
+        let mut n = 1u8;
+        let mut turn = shared.turn(board.id).await.unwrap();
+        while count(&asked()?) < 3 {
+            assert!(n < 250, "No agent has started while the board was in use");
+            let person = people[usize::from(n % 2)];
+            board.act(shared, &mut turn, (n, person), "add", None)?;
+            n += 1;
+            let next = shared.turn(board.id);
+            tokio::pin!(next);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            drop(turn);
+            turn = next.await.unwrap();
+        }
+        drop(turn);
+        shared.rules_rest(watcher.id).await;
+        for _ in people {
+            let before = asked()?;
+            let mut turn = shared.turn(board.id).await.unwrap();
+            let person = people[usize::from(n % 2)];
+            board.act(shared, &mut turn, (n, person), "add", None)?;
+            n += 1;
+            drop(turn);
+            shared.rules_rest(watcher.id).await;
+            let after = asked()?;
+            assert_eq!(count(&after), count(&before) + 1);
+            // The call that this change made due has only ever run for its person.
+            let mut calls = before.iter().zip(&after);
+            let (_, ran) = calls.find(|(old, new)| old.len() < new.len()).unwrap();
+            assert!(ran.iter().all(|id| *id == person.session.principal.0));
         }
         Ok(())
     }

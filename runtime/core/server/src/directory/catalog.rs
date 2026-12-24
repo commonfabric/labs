@@ -863,7 +863,8 @@ pub(super) type RuleSources = BTreeMap<RuleKey, BTreeSet<SpaceId>>;
 pub enum EdgeKind {
     DerivedExport = 0,
     /// A rule of the consumer reads an export that the consumer keeps a copy of.
-    /// The delivery that updates the copy also evaluates the rule.
+    /// The delivery that updates the copy also evaluates the rule. Only tests
+    /// record this kind.
     RuleTrigger = 1,
     /// The trigger query of a rule of the consumer reads the source itself. The
     /// rule runs after the source has published its change (VIEW-95).
