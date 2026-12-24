@@ -3,6 +3,7 @@
 import {
   type Anchor,
   anchorsOf,
+  type BlobRef,
   type Default,
   type FieldAnchors,
   handler,

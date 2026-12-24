@@ -6132,6 +6132,31 @@ fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
         finder("cf-principal-input", "cf-change", pick("value")),
     );
     verify_plan(&input).unwrap();
+    // A value of the row can go with it, and a second value of the event cannot.
+    let mut wider = input.clone();
+    let TypeDef::Row { fields } = &mut wider.types[argument.0 as usize] else {
+        unreachable!()
+    };
+    let (second, third) = (FieldId(FIELD.0 + 1), FieldId(FIELD.0 + 2));
+    fields.insert(second, field(STRING));
+    let mut both = pick("value");
+    both.arguments
+        .insert(second, EventArgument::Column { field: FIELD });
+    root(
+        &mut wider,
+        finder("cf-principal-input", "cf-change", both.clone()),
+    );
+    verify_plan(&wider).unwrap();
+    mutation(&wider, InvalidEventBinding, |p| {
+        let TypeDef::Row { fields } = &mut p.types[argument.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(third, field(principal));
+        let name = "value".into();
+        both.arguments
+            .insert(third, EventArgument::Payload { name });
+        root(p, finder("cf-principal-input", "cf-change", both.clone()));
+    });
     // It is read from the pick and from nothing else the event could hold,
     // and no other event of either control carries one.
     for (tag, event, name) in [

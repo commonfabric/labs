@@ -6296,20 +6296,190 @@ fn fixed_precision_is_a_binary_library_call_even_when_omitted() {
     }
 }
 
+const EVENT_ARROW: &str = r#"
+import {handler,pattern,UI,type BlobRef,type Default,type PatternState,type Principal,type Text} from "@commonfabric/pattern-language";
+interface State {round:Default<number,47>;text:Default<string,"">;body:Text;file?:BlobRef;who?:Principal}
+const note=handler<{round:number;text:string},State>((e,s)=>{s.round=e.round;s.text=e.text;});
+const tick=handler<{round:number;on:boolean},State>((e,s)=>{s.round=e.round;s.text=e.on?"on":"off";});
+const at=handler<{round:number;x:number},State>((e,s)=>{s.round=e.round+e.x;});
+const attach=handler<{round:number;files:{file:BlobRef;name:string}[]},State>((e,s)=>{
+  s.round=e.round;s.file=e.files[0]?.file;});
+const pick=handler<{round:number;who:Principal},State>((e,s)=>{s.round=e.round;s.who=e.who;});
+export default pattern((s:PatternState<State>)=>{
+  const send=note(s);const ticks=tick(s);const place=at(s);const add=attach(s);const choose=pick(s);
+  return {[UI]:<div>VIEW</div>};
+});"#;
+
+/// The names of the values that the view's one event takes from the host, and the
+/// number of values that it takes from the row.
+fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
+    let mut pending: Vec<_> = plan.templates.values().map(|t| &t.root).collect();
+    let mut names = vec![];
+    let mut computed = 0;
+    while let Some(node) = pending.pop() {
+        let (events, children) = match node {
+            TemplateNode::Element {
+                events, children, ..
+            }
+            | TemplateNode::Component {
+                events, children, ..
+            } => (Some(events), children),
+            TemplateNode::Fragment { children } => (None, children),
+            _ => continue,
+        };
+        pending.extend(children);
+        for argument in events
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, e)| e.arguments.values())
+        {
+            match argument {
+                EventArgument::Payload { name } => {
+                    names.push(String::from_utf16(&name.to_utf16()).unwrap());
+                }
+                EventArgument::Column { .. } => computed += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    (names, computed)
+}
+
 #[test]
-fn message_forwarding_requires_the_bound_event_detail() {
-    let src = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
-        type S={text:string};
-        const append=handler<{message:string},S>((e,s)=>{s.text=e.message;});
-        export const App=pattern((s:PatternState<S>)=>{
-          const send=append(s);
-          const other={detail:{message:s.text}};
-          return {[UI]:<cf-message-input oncf-send={(event:{detail:{message:string}})=>send(event.detail)}/>};
-        });"#;
-    accepted(&request(src));
-    refused(
-        &request(&src.replace("send(event.detail)", "send(other.detail)")),
-        "PLAN-61",
+fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
+    for (view, sent) in [
+        (
+            "<input onChange={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<textarea onInput={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<input type=\"checkbox\" onChange={(e)=>ticks({round:s.round,on:e.checked})}/>",
+            "checked",
+        ),
+        (
+            "<cf-input oncf-submit={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-input oncf-submit={(e)=>send({round:s.round,text:e.detail.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{message:string})=>send({round:s.round,text:e.message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={({message})=>send({round:s.round,text:message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={s.round>0?(e)=>send({round:s.round,text:e.message}):undefined}/>",
+            "message",
+        ),
+        (
+            "<cf-file oncf-files={(e)=>add({round:s.round,files:e.files})}/>",
+            "files",
+        ),
+        (
+            "<cf-principal-input oncf-change={(e)=>choose({round:s.round,who:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-person-input oncf-pick-principal={(e)=>choose({round:s.round,who:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-change={(e)=>place({round:s.round,x:e.from})}/>",
+            "from",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-selection-change={(e)=>place({round:s.round,x:e.detail.to})}/>",
+            "to",
+        ),
+        (
+            "<div onPointerMove={(e)=>place({round:s.round,x:e.x})}/>",
+            "x",
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
+        assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
+    }
+}
+
+#[test]
+fn an_event_arrow_says_what_it_cannot_do() {
+    const UNCHANGED: &str = "passes a value of the event unchanged";
+    for (view, message) in [
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.detail.message})}/>",
+            "can use `e.message`",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{detail:{message:string}})=>send({round:s.round,text:e.detail.message})}/>",
+            "can use `e.message`",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message.trim()})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:e.message.length,text:\"\"})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:`${e.message}!`})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message===\"\"?\"none\":\"some\"})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send(e)}/>",
+            "Name each field that the handler takes",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>{send({round:s.round,text:e.message});}}/>",
+            "write one handler call",
+        ),
+        (
+            "<cf-message-input oncf-send={({message=\"\"})=>send({round:s.round,text:message})}/>",
+            "without a default",
+        ),
+        (
+            "<button onClick={(e)=>send({round:s.round,text:\"\"})}>Send</button>",
+            "`oncf-send` of a `<cf-message-input>`",
+        ),
+        (
+            "<cf-input oncf-focus={(e)=>send({round:s.round,text:\"\"})}/>",
+            "On `<cf-input>`",
+        ),
+    ] {
+        refused_with(&request(&EVENT_ARROW.replace("VIEW", view)), message, view);
+    }
+    // The file is in every event, so the handler's field is not optional.
+    let source = EVENT_ARROW
+        .replace(
+            "files:{file:BlobRef;name:string}[]",
+            "files?:{file:BlobRef;name:string}[]",
+        )
+        .replace("e.files[0]?.file", "undefined")
+        .replace(
+            "VIEW",
+            "<cf-file oncf-files={(e)=>add({round:s.round,files:e.files})}/>",
+        );
+    refused_with(
+        &request(&source),
+        "write it without `?`",
+        "an optional file",
     );
 }
 

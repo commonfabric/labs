@@ -33,8 +33,8 @@ type NativeProps<Props> =
     : unknown);
 
 type NativeIntrinsic = {
-  [Tag in keyof globalThis.JSX.IntrinsicElements]: Tag extends
-    keyof SentEvents ? Sending<
+  [Tag in keyof globalThis.JSX.IntrinsicElements]: Tag extends keyof SentEvents
+    ? Sending<
       NativeProps<globalThis.JSX.IntrinsicElements[Tag]>,
       SentEvents[Tag]
     >
