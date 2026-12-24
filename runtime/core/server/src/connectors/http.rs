@@ -33,10 +33,13 @@ use super::{Connector, Delivery, Frame, Reply};
 use crate::auth::hex;
 
 /// Host-only binding. Fetch uses an origin, model generation a full endpoint.
-/// All configured header values are sensitive.
 pub struct HttpConfig {
     pub sink_id: SinkId,
     pub url: Uri,
+
+    /// The headers that each request has. An authorization, and each value that
+    /// is marked as sensitive, is a secret: a response that repeats it is
+    /// refused.
     pub headers: HeaderMap,
     pub idempotency_header: HeaderName,
     pub timeout: Duration,
@@ -370,7 +373,8 @@ impl Endpoint {
                 "authorization" | "proxy-authorization" => {
                     raw.split_once(' ').map_or(raw, |(_, token)| token.trim())
                 }
-                _ => raw,
+                _ if value.is_sensitive() => raw,
+                _ => continue,
             };
             // `valid` looks for the credential in encoded responses, where JSON
             // writes these characters in another way.

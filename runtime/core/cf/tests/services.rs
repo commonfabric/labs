@@ -137,10 +137,10 @@ impl Provider {
             return;
         }
         let (kind, reply) = if head.starts_with("POST /v1/chat/completions ") {
-            assert!(
-                head.to_ascii_lowercase()
-                    .contains("authorization: bearer token")
-            );
+            let head = head.to_ascii_lowercase();
+            for header in ["authorization: bearer token", "x-caller: answer"] {
+                assert!(head.contains(header), "{head}");
+            }
             let body: Value = serde_json::from_str(&body).unwrap();
             let asked = body["messages"].as_array().unwrap().last().unwrap();
             let text = format!("Answer to {}", asked["content"].as_str().unwrap());
@@ -350,6 +350,8 @@ fn model(provider: &Provider) -> Value {
         "kind": "model",
         "address": format!("http://{}/v1/chat/completions", provider.address),
         "credential_file": "model.json",
+        // An answer may repeat this value, unlike the token.
+        "headers": { "x-caller": "Answer" },
         "models": ["small"],
     })
 }

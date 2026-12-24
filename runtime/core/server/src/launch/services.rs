@@ -18,7 +18,10 @@ use crate::{
         service_id,
     },
 };
-use axum::http::{HeaderMap, HeaderValue, Method, Uri, header::AUTHORIZATION};
+use axum::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Uri,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+};
 use commonfabric_core_exec::outbox::{Recipient, SinkSpec};
 use serde::Deserialize;
 
@@ -31,6 +34,11 @@ pub(super) struct Service {
 
     /// The file with the origin of the address and the token for it.
     credential_file: Option<PathBuf>,
+
+    /// What each request has beside its own headers, for example to tell a
+    /// gateway who calls. A secret does not belong here.
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     recipient: Option<Audience>,
     methods: Option<Vec<String>>,
     response_headers: Option<Vec<String>>,
@@ -172,6 +180,28 @@ fn authorization(path: &Path, public: &Path, url: &Uri) -> HostResult<HeaderMap>
     Ok([(AUTHORIZATION, value)].into_iter().collect())
 }
 
+/// Adds the `given` headers to those of the credential.
+fn add_headers(headers: &mut HeaderMap, given: BTreeMap<String, String>) -> HostResult<()> {
+    for (name, value) in given {
+        let header = name.parse::<HeaderName>().ok();
+        let value = value.parse::<HeaderValue>().ok();
+        let (Some(header), Some(value)) = (header, value) else {
+            return Err(format!("The header {name:?} in \"headers\" is invalid").into());
+        };
+        let secret = ["authoriz", "cookie", "key", "secret", "token"];
+        if secret.iter().any(|part| header.as_str().contains(part)) {
+            return Err(format!(
+                "The header {name:?} is for a secret, which belongs in \"credential_file\""
+            )
+            .into());
+        }
+        if header == CONTENT_TYPE || headers.insert(header, value).is_some() {
+            return Err(format!("The header {name:?} in \"headers\" is set twice").into());
+        }
+    }
+    Ok(())
+}
+
 impl Service {
     /// Refuses a field that has no meaning for this kind.
     fn check_fields(&self) -> HostResult<()> {
@@ -225,10 +255,11 @@ impl Service {
                     .into(),
             );
         }
-        let headers = match &self.credential_file {
+        let mut headers = match &self.credential_file {
             Some(file) => authorization(&base.join(file), public, &address)?,
             None => HeaderMap::new(),
         };
+        add_headers(&mut headers, self.headers)?;
         let methods = self.methods.unwrap_or_else(|| vec!["GET".into()]);
         let methods = methods
             .iter()
@@ -460,6 +491,18 @@ mod tests {
             "another origin",
         );
         refused(http("credential_file", json!("none.json")), "none.json");
+        for (headers, reason) in [
+            (
+                json!({ "X-Api-Key": "one" }),
+                "belongs in \"credential_file\"",
+            ),
+            (json!({ "content-type": "text/plain" }), "is set twice"),
+            (json!({ "X-Caller": "a", "x-caller": "b" }), "is set twice"),
+            (json!({ "x caller": "a" }), "is invalid"),
+            (json!({ "x-caller": "a\nb" }), "is invalid"),
+        ] {
+            refused(http("headers", headers), reason);
+        }
         refused(http("methods", json!(["TRACE"])), "must be an origin");
         refused(http("limits", json!({ "attempt_ms": 0 })), "must not be 0");
         refused(

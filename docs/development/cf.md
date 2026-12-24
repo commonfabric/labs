@@ -112,6 +112,7 @@ A request whose service has no entry is not sent, and the page reads an error.
 | `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for a raw body that is sent to one address |
 | `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
 | `credential_file` | A file with the origin of the address and a token |
+| `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
 | `recipient` | Who learns what the service receives: `deployment` or `everyone`. Required, except for `model`, where it is `deployment` |
 | `models` | For `model`: the names of the models that a pattern may ask for. A request that names none uses the first |
 | `model_header` | For `model`: a header that repeats the name of the model, for a gateway that routes by it |
