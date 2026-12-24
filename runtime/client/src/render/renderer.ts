@@ -349,11 +349,8 @@ export interface RendererOptions {
   ) => (() => void) | undefined;
 }
 
-/** Local refusal before a component consumes the gesture or its draft. */
-export const changedReview = {
-  class: "guard",
-  detail: "The action changed. Review it and try again.",
-} as const;
+/** The page no longer shows what the person saw when they made a gesture. */
+export const changedReview = { class: "evidence" } as const;
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
@@ -537,6 +534,8 @@ export class Renderer {
       }
       case "Refused":
         this.#options.onRefused?.(change);
+        return;
+      case "Baseline":
         return;
       case "Unmount":
       case "SetHole":
