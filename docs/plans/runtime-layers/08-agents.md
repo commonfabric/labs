@@ -24,6 +24,9 @@ new. This carries out statements 6 to 9 and checks 1, 2 and 4 of the guide.
   `ReleasedByAction`) accepts an agent's statement for that action. An author
   who wants the person's own hand, as for a vote, lists `Press` among the
   required evidence. Otherwise change 9 leaves these fields to the press.
+- A run that carries out a standing instruction works for the person who gave
+  the instruction. Otherwise it works for whoever's event led to it, and an
+  agent of Ana cannot answer visitors who have none.
 - The server believes the statement of an agent's session, as it believes the
   session about what the model had read. Otherwise change 9 needs words that the
   person's own program signed, and an agent in a terminal has none.
@@ -284,12 +287,18 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    limits of the note in place of `User(person)`.
 8. **Standing instructions.** `StandingByAction`, in the places of change 5.
    `agent_bytes` sends a standing instruction only if the row that the atom
-   names still holds the text. An example, and a list in Home of what the
-   person's agents keep doing, with "Stop", which removes the row and cancels
-   its runs (`cancel-request`, plan 6). _Tests:_ a run on a schedule sends the
-   report; after "Stop" the next one prepares it and asks. _A person notices:_
-   "Every Friday, send the report to the team" works. +300. Depends on 6, 7 and
-   change 2 of plan 7.
+   names still holds the text. A run that carries out a standing instruction
+   works for the person who gave it, with that person's access and limit,
+   whoever's event led to the run. So Ana's agent can answer what visitors
+   write, if Ana asked for that once. The visitor's text stays data. The control
+   shows how many runs a day the instruction allows, 50 without a number, and
+   what arrives later waits for the next day. An example, and a list in Home of
+   what the person's agents keep doing, with "Stop", which removes the row and
+   cancels its runs (`cancel-request`, plan 6). _Tests:_ a run on a schedule
+   sends the report; a visitor who may only send gets an answer, reads nothing
+   else of Ana's, and cannot start run 51; after "Stop" the next one prepares it
+   and asks. _A person notices:_ "Every Friday, send the report to the team"
+   works. +300. Depends on 6, 7 and change 2 of plan 7.
 9. **An agent states what it does.** `Stated` in `protocol/src/interaction.rs`
    as `Authority::Stated`, accepted only from a session that acts for somebody.
    `prepare` in `application/event.rs` applies `release` to the stated

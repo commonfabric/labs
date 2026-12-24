@@ -257,7 +257,9 @@ works for the agent as in the person's own session.
 An event that nobody sent, such as one from a rule or a clock, carries no press
 either and names no author. It runs with the access of the person who created
 the instance, and for a value that each person has of their own, of that person.
-A run of an agent has the access of the person whose event led to it.
+A run of an agent has the access of the person whose event led to it. If it
+carries out a standing instruction (statement 9), it has the access of the
+person who gave that.
 
 **9. Ask a person only what they can judge, once, and only where it matters.**
 Work inside the fabric that shows nothing to anybody new needs no permission.
