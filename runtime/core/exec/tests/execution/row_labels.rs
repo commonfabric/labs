@@ -732,11 +732,8 @@ fn an_element_keeps_its_author_when_an_array_changes() {
         tasks.insert(1, written_by("alice"), "alice", None);
         let output = tasks.list().unwrap();
         let value = first_field(&first_field(&output.rows[0].record));
-        assert_eq!(
-            matches!(&*value.value, Value::Text(t) if **t == *"alice"),
-            kept,
-            "{body}"
-        );
+        let alice = Value::Text("alice".into());
+        assert_eq!(*value.value == alice, kept, "{body}");
         let label = tasks.labels.resolve(&value.label).unwrap();
         let integrity = if kept { written_by("alice") } else { PUBLIC }.integrity;
         assert_eq!(label.integrity(), integrity, "{body}");
