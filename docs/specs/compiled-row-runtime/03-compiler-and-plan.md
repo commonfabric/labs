@@ -455,7 +455,13 @@ an `Apply`.
   of everything the shared work read. If that work fails, so does the
   operator, and it reports this failure before one in a row. In a view, only
   the values that use the failed work are unavailable (VIEW-79). Work under a
-  condition that depends on the row stays with the row.
+  condition that depends on the row stays with the row. A function has at
+  most 64 parameters, and a row that uses more results than that receives
+  the others in one record. A value in the record can also take the label
+  of what the shared work read for the others. A record cannot hold a list
+  of rows. All the work stays with the row where too many of the results
+  are such lists, and where the compiler has used up its fixed allowance
+  for this analysis. A notice then points to the list.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 

@@ -33,14 +33,19 @@ pub(in crate::directory) struct Ui {
 }
 
 impl Ui {
-    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn load(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> Option<Self> {
         let lineage = plan.header.lineage;
         let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
             } else {
-                install::local_bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, plan, hash).ok()?.inputs
             })
         } else {
             None
@@ -297,6 +302,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    if !assets
+        .entries
+        .get(&installed.hash)?
+        .parts
+        .composed()
+        .is_empty()
+    {
+        return Some(true);
+    }
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
@@ -450,7 +464,8 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let seed =
+            install::local_bindings(live.core.store(), &installed.plan, installed.hash).ok()?;
         let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
@@ -541,7 +556,7 @@ pub(super) fn collection<'a>(
                                 return Err(unavailable());
                             }
                             child.ui = Some(
-                                Ui::load(store, &child.plan, row.instance)
+                                Ui::load(store, &child.plan, child.hash, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
@@ -602,7 +617,12 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.entries.get(&member.plan)?;
-                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let ui = Ui::load(
+                    store,
+                    asset.installed.verified().executable(),
+                    member.plan,
+                    id,
+                )?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
                 } else {
@@ -1303,6 +1323,7 @@ impl Subscription {
                 })
                 .ok()?;
             windows.origins = projection.origins;
+            windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
