@@ -84,6 +84,8 @@ pub(super) struct Schema<'a> {
     states: Vec<Vec<&'a PlanTable<ParameterId, InputId>>>,
     /// The number of fields that a value of each record or row type must have.
     required_fields: Vec<usize>,
+    /// Whether every attribute is one that a new plan may set.
+    pub listed_attributes: Cell<bool>,
     pub facts: Facts<'a>,
 }
 
@@ -110,6 +112,11 @@ impl RecordFields<'_> {
 }
 
 impl<'a> Schema<'a> {
+    pub(super) fn list_attribute(&self, listed: bool) {
+        self.listed_attributes
+            .set(self.listed_attributes.get() && listed);
+    }
+
     pub(super) fn member_record(&self, id: TypeId) -> Check {
         let (role, subject) = match self.ty(id)? {
             TypeDef::Record { fields } if fields.len() == 2 => (fields.get(&0), fields.get(&1)),
@@ -166,6 +173,7 @@ impl<'a> Schema<'a> {
             grouped: PlanSet::new(),
             states: vec![Vec::new(); plan.functions.len()],
             required_fields: vec![0; plan.types.len()],
+            listed_attributes: Cell::new(true),
             facts: Facts::new(plan, budget, predecessor)?,
         };
         let mut grouped = Vec::new();
