@@ -57,7 +57,7 @@ const PROGRESS_SENT: &str = "The message was sent.";
 /// `heading` and the first of what a check found, each in a line of its own.
 fn unmatched(heading: &str, found: &[String]) -> String {
     let mut text = String::from(heading);
-    for line in found.iter().take(16) {
+    for line in found.iter().take(schema_check::NAMED) {
         text.push_str("\n- ");
         text.push_str(line);
     }

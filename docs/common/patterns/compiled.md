@@ -1206,6 +1206,88 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Search text
+
+`searchText` finds the rows whose text holds the words of a query, best match
+first. Suppose a bakery has orders for several shops, and a clerk searches the
+open orders of one shop by customer and note.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  searchText,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  customer: string;
+  note: string;
+  shop: string;
+  done: boolean;
+}
+
+interface State {
+  orders: Default<Order[], []>;
+  shop: PerSession<Default<string, "Harbor">>;
+  query: PerSession<Default<string, "">>;
+}
+
+const add = handler<Order, State>((order, s) => {
+  s.orders.push(order);
+});
+const setQuery = handler<{ detail: { value: string } }, State>((event, s) => {
+  s.query = event.detail.value;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const open = s.orders.filter((o) => !o.done && o.shop === s.shop)
+    .map((o) => ({ customer: o.customer, text: `${o.customer} ${o.note}` }));
+  const hits = searchText(open, s.query, { fields: (o) => [o.text] });
+  return {
+    add: add(s),
+    [UI]: (
+      <main>
+        <cf-input
+          aria-label="Search orders"
+          value={s.query}
+          oncf-input={setQuery(s)}
+        />
+        <ul>{hits.slice(0, 20).map((hit) => <li>{hit.row.customer}</li>)}</ul>
+      </main>
+    ),
+  };
+});
+```
+
+The server keeps an index of the words for each `searchText` call, so a search
+reads only the rows that hold them. This works for a stored collection and for
+any chain of `filter` and `map` over one, under these conditions:
+
+- **The callbacks read only the row they are given.** They do not follow a
+  reference or read another collection.
+- **Other values are compared with `===`.** In a `filter`, a term such as
+  `o.shop === s.shop` or `o.baker === viewer` compares a value of the row with
+  an input of the pattern or with the viewer. Join such terms with `&&`.
+- **There are at most 32 steps.** Each `map` and each term of a `filter` is a
+  step.
+
+A search is refused when a callback or a searched field reads a value that the
+viewer may not read. A `filter` runs for every row, so this includes rows that
+it leaves out. What follows the `filter` runs only for the rows that it keeps.
+The terms of a `filter` run from left to right, so begin with the one that
+leaves out the rows with such values.
+
+Any other search reads its whole input each time, and is refused when the input
+has more than 4,096 rows. The compiler then gives a notice that names the
+reason. Often a comparison can be stored with the row. For example,
+`o.total > s.limit` cannot use the index, and `o.large === s.large` can when the
+handler writes `large`.
+
 ## Send an event for each row
 
 `once(verb, event)` inside a `map` calls a verb once for each row of a stored
