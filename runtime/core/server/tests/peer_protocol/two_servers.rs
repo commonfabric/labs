@@ -9,7 +9,7 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{BOOTSTRAP_EXECUTION_PROFILE, TemplateNode, TypeDef, ViewId},
+    plan::{BOOTSTRAP_EXECUTION_PROFILE, ExecutablePlan, TemplateNode, TypeDef, ViewId},
 };
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -260,7 +260,19 @@ struct Pair {
     /// The public key of the home's space, which an event names.
     space_key: Vec<u8>,
     /// The home's plan and its hash.
-    plan: (commonfabric_core_ir::plan::ExecutablePlan, PlanHash),
+    plan: (ExecutablePlan, PlanHash),
+}
+
+/// Reads the plan of an instance that exports `note`, with its hash.
+async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
+    let mut peer = host.open(OWNER, installed.space()).await;
+    peer.watch(1, installed, ["note"]).await;
+    let hash = peer.image().await.provider_plan_hash;
+    peer.send(Request::Plan { plan_hash: hash }).await;
+    let Reply::PlanData { bytes, .. } = peer.reply().await else {
+        panic!("Expected a plan")
+    };
+    (decode_executable(&bytes).unwrap(), hash)
 }
 
 impl Pair {
@@ -298,13 +310,7 @@ impl Pair {
         // The client that created the space keeps its key.
         let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
         let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
-        let mut peer = consumer.open(OWNER, home.space()).await;
-        peer.watch(1, &home, ["note"]).await;
-        let hash = peer.image().await.provider_plan_hash;
-        peer.send(Request::Plan { plan_hash: hash }).await;
-        let Reply::PlanData { bytes, .. } = peer.reply().await else {
-            panic!("Expected a plan")
-        };
+        let plan = plan_of(&consumer, &home).await;
         Self {
             cluster,
             source,
@@ -314,7 +320,7 @@ impl Pair {
             profile,
             space_key,
             home,
-            plan: (decode_executable(&bytes).unwrap(), hash),
+            plan,
         }
     }
 
@@ -1171,17 +1177,25 @@ async fn a_board_with_editors_draws_the_instances_that_it_lists() {
     pair.stop().await;
 }
 
-/// CLIENT-41. The root of a space draws the same instances as any other page.
+/// CLIENT-41. The root of a space draws the same instances as any other page,
+/// with a text editor, without one, and with no field beside the list.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_root_with_editors_draws_the_instances_that_it_lists() {
-    let mut pair = Pair::start_with("consumer", WRITING, PROFILE).await;
+async fn a_root_draws_the_instances_that_it_lists() {
+    let mut pair = Pair::start_with("consumer", DRAWING, PROFILE).await;
     let mut owner = pair.consumer.client(OWNER).await;
-    pair.home = pair.install_root(&mut owner, 44, WRITING, false).await;
-    let home = &pair.home.instance;
-    let card = pair.neighbor(&mut owner, 50, DRAWN).await;
-    show(&mut owner, home, &pair.profile.instance, 60).await;
-    show(&mut owner, home, &card, 61).await;
-    pair.draws(&[&card]).await;
+    let bare = DRAWING
+        .replace("; note: Default<string, \"none\">", "")
+        .replace("<p>{s.note}</p>", "")
+        .replace("s.note", "\"none\"");
+    for (source, n) in [(WRITING, 50), (DRAWING, 70), (bare.as_str(), 90)] {
+        pair.home = pair.install_root(&mut owner, n, source, false).await;
+        pair.plan = plan_of(&pair.consumer, &pair.home).await;
+        let home = &pair.home.instance;
+        let card = pair.neighbor(&mut owner, n + 4, DRAWN).await;
+        show(&mut owner, home, &pair.profile.instance, n + 6).await;
+        show(&mut owner, home, &card, n + 7).await;
+        pair.draws(&[&card]).await;
+    }
     drop(owner);
     pair.stop().await;
 }

@@ -103,13 +103,26 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
-/// Returns whether `plan` has a place for the view of a referenced instance.
-/// The instance can have any plan, which the browser may not hold.
+/// Returns whether `plan` shows an instance that a row of its own names. Such an
+/// instance can have any plan, and the browser does not get it. The plans of the
+/// items of a `Members` input are installed with the page, so the browser draws
+/// those items itself.
 fn shows_members(plan: &ExecutablePlan) -> bool {
-    plan.templates
-        .values()
-        .flat_map(|template| client::projected::sites(&template.root))
-        .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+    let installed = |view| {
+        let inputs = dependencies(plan, [ViewInput::View { view }]);
+        inputs.iter().any(|input| {
+            let ViewInput::Members { collection, .. } = input else {
+                return false;
+            };
+            matches!(collection, CollectionSource::Binding { .. })
+        })
+    };
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+            && !installed(template.view)
+    })
 }
 
 /// Returns whether a page that mounts `plans` needs the server to compose its
@@ -572,11 +585,8 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        // `DeliveryKind::select` keeps a page that shows instances here only
-        // if it has a text editor.
-        let shows_members = !plan.interface.text_editors.is_empty()
-            && (shows_members(plan)
-                || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified())));
+        let shows_members = shows_members(plan)
+            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
