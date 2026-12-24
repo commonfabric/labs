@@ -4316,7 +4316,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     }
     let check = unit_event(&mut owner, app, "check", 8).await;
     let reply = invoke(&mut owner, check).await;
-    assert_eq!(refusal(&reply).class(), ReasonClass::NotFound);
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::NotFound);
     server.stop().await;
 }
 
@@ -4346,7 +4346,7 @@ export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s),
     }
     let copy = unit_event(&mut owner, app, "copy", 9).await;
     let reply = invoke(&mut owner, copy).await;
-    assert_eq!(refusal(&reply).class(), ReasonClass::Policy);
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::Policy);
     server.stop().await;
 }
 
@@ -4401,7 +4401,7 @@ export const Page=pattern((s:PatternState<State>)=>({check:check(s), stop:stop(s
     ] {
         let event = unit_event(&mut owner, target, verb, n).await;
         let reply = invoke(&mut owner, event).await;
-        let reason = refusal(&reply);
+        let reason = refusal_reason(&reply);
         assert_eq!((reason.class(), reason.detail()), (class, detail), "{n}");
         shows(open(&server, 1, app, &page).await, "0");
     }
@@ -4475,7 +4475,7 @@ export const Page=pattern((s:PatternState<State>)=>({check:check(s), mark:mark(s
     for target in [app, sender] {
         let event = unit_event(&mut reader, target, "check", nonces.next().unwrap()).await;
         let reply = invoke(&mut reader, event).await;
-        let reason = refusal(&reply);
+        let reason = refusal_reason(&reply);
         assert_eq!(
             (reason.class(), reason.detail()),
             (ReasonClass::Handler, Some(&no))
@@ -4520,7 +4520,11 @@ export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
     for (n, app, target, verb) in [(8, direct, direct, "copy"), (9, through, sender, "send")] {
         let event = unit_event(&mut owner, target, verb, n).await;
         let reply = invoke(&mut owner, event).await;
-        assert_eq!(refusal(&reply).class(), ReasonClass::NotFound, "{verb}");
+        assert_eq!(
+            refusal_reason(&reply).class(),
+            ReasonClass::NotFound,
+            "{verb}"
+        );
         shows(open(&server, 1, app, &page).await, "0");
     }
     invoke_unit(&mut owner, board, "review", 10).await;
@@ -4559,7 +4563,7 @@ export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{s.se
     let app = instance(&mut owner, space, &page, 4, &inputs).await;
     let copy = unit_event(&mut owner, app, "copy", 5).await;
     let reply = invoke(&mut owner, copy).await;
-    assert_eq!(refusal(&reply).class(), ReasonClass::NotFound);
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::NotFound);
     shows(open(&server, 1, app, &page).await, "nothing");
     invoke_unit(&mut owner, board, "review", 6).await;
     invoke_unit(&mut owner, app, "copy", 7).await;
@@ -4603,7 +4607,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     for (n, verb) in (6..).zip(["small", "good", "bad"]) {
         let event = unit_event(&mut owner, app, verb, n).await;
         let reply = invoke(&mut owner, event).await;
-        seen.push((verb, refusal(&reply).class()));
+        seen.push((verb, refusal_reason(&reply).class()));
     }
     // The member itself has no value for `small`. A record that holds a failed
     // field is no argument for a handler.
@@ -4619,7 +4623,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-fn refusal(frame: &FrameMessage) -> &call::Reason {
+fn refusal_reason(frame: &FrameMessage) -> &call::Reason {
     match &frame.replies[0].kind {
         Outcome::Rejected { reason } => reason,
         Outcome::Receipt(receipt) => match &receipt.disposition {
