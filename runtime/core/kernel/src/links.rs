@@ -74,42 +74,50 @@ fn an_outside_link_leaves_with_whoever_may_lift_its_limits() {
         integrity: vec![direct_event("did:ana".into())],
         ..label
     };
-    let follow = |labels: &[Label], viewer, constant| {
+    let follow = |labels: &[&Label], viewer, constant| {
+        let labels: Vec<_> = labels.iter().copied().cloned().collect();
         for url in ["mailto:ana@example.org", "TEL:+15550123"] {
             assert_eq!(
-                may_follow(url, labels, viewer, constant),
+                may_follow(url, &labels, viewer, constant),
                 !labels.is_empty()
             );
         }
-        may_follow("https://example.org/", labels, viewer, constant)
+        may_follow("https://example.org/", &labels, viewer, constant)
     };
 
     // Typed: whoever each limit names, and nobody else.
     let own = typed(private(&["did:ana"]));
-    assert!(follow(&[own.clone()], "did:ana", false));
-    assert!(!follow(&[own.clone()], "did:ben", false));
+    assert!(follow(&[&own], "did:ana", false));
+    assert!(!follow(&[&own], "did:ben", false));
     let shared = typed(private(&["did:ana", "did:ben"]));
-    assert!(follow(&[shared], "did:ben", false));
+    assert!(follow(&[&shared], "did:ben", false));
     let mut both = own.clone();
     both.confidentiality
         .push(vec![Atom::User("did:ben".into())]);
-    assert!(!follow(&[both], "did:ana", false));
+    assert!(!follow(&[&both], "did:ana", false));
     let mut expiring = own;
     expiring.confidentiality.push(vec![Atom::Expires(7)]);
-    assert!(!follow(&[expiring], "did:ana", false));
+    assert!(!follow(&[&expiring], "did:ana", false));
     // What chose the address counts too.
     let entered = typed(public.clone());
-    let chosen_by = |name| [private(&[name]), entered.clone()];
-    assert!(follow(&chosen_by("did:ana"), "did:ana", false));
-    assert!(!follow(&chosen_by("did:ben"), "did:ana", false));
+    assert!(follow(
+        &[&private(&["did:ana"]), &entered],
+        "did:ana",
+        false
+    ));
+    assert!(!follow(
+        &[&private(&["did:ben"]), &entered],
+        "did:ana",
+        false
+    ));
 
     // A constant, and an address that code composed. Only the label of the text
     // itself can say that a person entered it.
-    assert!(follow(&[public.clone()], "did:ana", true));
-    assert!(!follow(&[public.clone()], "did:ana", false));
-    assert!(!follow(&[entered, public], "did:ana", false));
+    assert!(follow(&[&public], "did:ana", true));
+    assert!(!follow(&[&public], "did:ana", false));
+    assert!(!follow(&[&entered, &public], "did:ana", false));
     for constant in [false, true] {
-        assert!(!follow(&[private(&["did:ana"])], "did:ana", constant));
+        assert!(!follow(&[&private(&["did:ana"])], "did:ana", constant));
         assert!(!follow(&[], "did:ana", constant));
     }
 }

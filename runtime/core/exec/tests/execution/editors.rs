@@ -688,7 +688,7 @@ mod outside_links {
             &labels,
             1,
             // A person can paste spaces around an address.
-            [(KEY, Value::Text(format!(" {INPUT}\n").into()))],
+            [(KEY, Value::Text(format!(" {INPUT}\n").as_str().into()))],
         );
         let direct = Label {
             integrity: vec![commonfabric_core_kernel::links::direct_event(
