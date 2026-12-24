@@ -6,10 +6,10 @@ use super::{json::App, *};
 fn app(body: &str) -> App {
     App::new(&format!(
         r#"import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
-        type State = {{ written: Default<string, ""> }};
+        type State = {{ written: Default<string, "">; kept: Default<number[], []> }};
         function drop(list: number[]) {{ list.pop(); list[0] = 5; }}
         const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ {body} }});
-        export default pattern((s: PatternState<State>) => ({{ written: s.written, load: load(s) }}));"#
+        export default pattern((s: PatternState<State>) => ({{ written: s.written, kept: s.kept, load: load(s) }}));"#
     ))
 }
 
@@ -153,12 +153,24 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
     }
 }
 
+/// An assignment to the state stores what the array holds at that moment.
+#[test]
+fn an_array_can_change_after_it_was_stored() {
+    let mut app = app("const a = [3, 1, 2]; s.kept = a; a.push(4); a[0] = 5;
+        s.kept = [...a, ...s.kept]; a.pop();
+        s.written = `${JSON.stringify(s.kept)} ${JSON.stringify(a)}`;");
+    let run = app.load_as_reference("", 1_000_000);
+    let expected = "[5,1,2,4,3,1,2] [5,1,2]";
+    assert_eq!(app.written(&run, "written"), json::text(expected));
+}
+
 /// The limit is the one of an array. The refusal names it.
 #[test]
 fn a_group_with_too_many_entries_ends_the_event_and_stores_nothing() {
     let mut app = app("s.written = \"started\";
         const m = new Map<string, number[]>();
-        for (let i = 0; i < text.length; i++) {
+        const length = text.length;
+        for (let i = 0; i < length; i++) {
           const g = m.get(\"a\") ?? [];
           g.push(i);
           m.set(\"a\", g);
@@ -219,7 +231,7 @@ fn grouping_costs_about_the_same_for_each_entry() {
         let mut app = app(&format!(
             "{before}
              const length = text.length;
-             for (let i = 0; i < length; i++) {{ const k = String(i % {groups}); {step} }}
+             for (let i = 0; i < length; i++) {{ const k = JSON.stringify(i % {groups}); {step} }}
              let sum = 0;
              for (const g of {values}) sum += {count};
              s.written = JSON.stringify(sum);"

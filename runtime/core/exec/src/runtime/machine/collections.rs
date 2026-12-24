@@ -620,7 +620,6 @@ impl Machine<'_, '_, '_> {
     /// holds too, such as a snapshot.
     fn unshare(&mut self, local: &mut LocalCollection, len: usize) -> Step<()> {
         if Rc::strong_count(&local.datum.value) > 1 {
-            panic!("PROBE: a second owner");
             self.charge(len as u64)?;
             self.allocate(local.datum.value.allocation_bytes())?;
             local.capacity = len;
