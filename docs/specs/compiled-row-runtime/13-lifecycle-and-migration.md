@@ -324,7 +324,9 @@ source with the plan.
   `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
   for an instance that does not exist. To another instance that reads its
   exports, it is as if it were removed: a view shows its fallback, and an
-  event that needs such an export is refused.
+  event that needs such an export is refused. A call to it from another space
+  (XSPACE-67) is refused as `not-found`. A call that still waits when the plan
+  that made it is refused ends as `plan-changed`.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
