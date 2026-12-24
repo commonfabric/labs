@@ -2443,13 +2443,14 @@ mod tests {
         assert!(diff(&image, &after).is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_address_of_a_part_replaces_only_its_reference() {
         let (view, column) = (ViewId(1), 0);
         let mut image = window(2);
         for row in &mut image.get_mut(&(view, 0)).unwrap().rows {
             let reference = Field {
-                value: Some(Stored::Ref(row.id)),
+                value: Some(Stored::Ref(*row.id.as_bytes())),
                 labels: vec![Label::default()],
                 ..withheld()
             };
