@@ -32,8 +32,8 @@ pub use prediction::{AllocationCause, Target};
 pub mod release;
 mod session;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
-    update_rows, valid_input,
+    ConfirmedRow, Extent, MissingTarget, RowEdit, Targets, decode_field, encode_field, materialize,
+    materialize_with, session_key, storage_columns, update_image, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 

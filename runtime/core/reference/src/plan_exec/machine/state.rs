@@ -97,6 +97,15 @@ impl Machine<'_, '_, '_> {
         Ok(row)
     }
 
+    /// Whether an earlier event or this one removed the row.
+    pub(super) fn removed(&self, key: &RowKey) -> bool {
+        self.environment.world.tombstones.contains_key(key)
+            || self
+                .changes
+                .iter()
+                .any(|entry| matches!(&entry.change, Change::Remove(row) if row == key))
+    }
+
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
         let relation = self.relation_existence(key.relation)?;

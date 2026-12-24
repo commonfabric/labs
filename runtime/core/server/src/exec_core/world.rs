@@ -1061,10 +1061,6 @@ impl Worlds {
             entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
-            // A mutable borrow alone invalidates every cached predicate.
-            if entry.world.tombstones.contains_key(&row_key) {
-                entry.world.tombstones.remove(&row_key);
-            }
             let current = if self.touched.contains(&(k, id)) {
                 overlay
                     .ok_or("Uncommitted view read")?
@@ -1075,6 +1071,20 @@ impl Worlds {
                 source.slot(&id).and_then(|slot| source.row(slot))
             };
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
+            // Rows that refer to a missing row have to be decoded again when it
+            // comes back.
+            let missing = [
+                entry.world.tombstones.is_empty(),
+                entry.world.hidden.is_empty(),
+            ];
+            if current.is_some() && missing.contains(&false) {
+                let mut home = row_key.clone();
+                rebuild |= plan.relations.keys().any(|&relation| {
+                    home.relation = relation;
+                    entry.world.tombstones.contains_key(&home)
+                        || entry.world.hidden.contains_key(&home)
+                });
+            }
             // Other rows can still refer to a disappearing target. A replaced
             // row can also be the last user of a class checked by check_local.
             // Rehydrate when a row-level update cannot retire that state.
@@ -1376,14 +1386,20 @@ impl Projection {
                 &self.classes,
             ))?;
         } else {
-            checked(client::update_rows(
+            let targets = client::Targets {
+                held: &self.references,
+                missing: client::MissingTarget::Gone(&|r| {
+                    client::Extent::whole_if(self.loaded.contains(&r))
+                }),
+            };
+            checked(client::update_image(
                 &mut self.world,
                 policy,
                 plan,
                 changed,
                 &self.classes,
-                &self.dictionary.public(),
-                &self.references,
+                &mut self.dictionary,
+                targets,
             ))?;
         }
         Ok(())

@@ -1099,6 +1099,13 @@ unambiguously, so use distinct interfaces for separate collections.
   `PerUser` and `Confidential` collections.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
+- **Removed rows.** A stored reference stays when its row is removed. Make the
+  field optional if people can remove the row, as in `lesson?: Lesson`. It is
+  then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
+  a handler. Through a required field, a view shows nothing in that one place,
+  and `isUnavailable(note.lesson.title)` is `true`. A handler that reads through
+  it is refused. It can still compare the reference, replace it, or remove the
+  row that holds it.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value

@@ -167,7 +167,7 @@ impl<'a> Walk<'a, '_> {
 
     fn read(&mut self, key: &RowKey) -> Option<Option<&'a crate::Row>> {
         if self.plan.relations.get(&key.relation)?.scope != Scope::PerSpace
-            || self.world.omitted.contains_key(key)
+            || self.world.withholds(key)
         {
             return None;
         }

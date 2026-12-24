@@ -216,6 +216,7 @@ pub(in crate::directory) struct Foreign {
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
+    extents: super::Extents,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
@@ -348,7 +349,9 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        let missing = client::MissingTarget::Gone(&|r| self.extents.of(r));
+        let mut world =
+            client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         let id = Id::from_bytes(policy.instance);
         world.issue_instance = Some(id);
         inputs::attach(plan, &policy, &mut world)?;
@@ -1481,6 +1484,7 @@ impl Live {
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
                 rows,
+                extents: nested.extents.clone(),
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,

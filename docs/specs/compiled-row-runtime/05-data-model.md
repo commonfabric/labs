@@ -180,7 +180,23 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-14.** Two references are equal when they name the same thing.
   Equality reads no row.
 - **DATA-15.** A reference whose target was removed reads as absent. It does
-  not fault, and it does not read as a row of defaults.
+  not fault, and it does not read as a row of defaults. An optional field
+  that holds such a reference is `undefined`, in a view and in a handler. A
+  field that is not optional has no absent value, so what a view reads
+  through it is unavailable in that place (VIEW-79), and a handler that
+  reads through it is refused (LANG-44). Everything that does not read
+  through the reference keeps its value, and the reference can be replaced
+  and the row that holds it removed.
+
+  That the target is gone is told only to a reader who may know that it
+  existed. This is so if the label of the reference covers the label of the
+  target's collection, since whoever reads the reference may then know of
+  the row. If the collection's label is the same for everybody and the
+  reference's does not cover it, the field keeps its reference, and a read
+  through it observes the collection's label before it finds nothing. If the
+  collection's label differs from person to person, a missing row can also
+  be one that this reader may not see, and the read has the outcome that it
+  has for such a row.
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

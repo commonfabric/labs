@@ -722,6 +722,7 @@ pub(super) struct Page {
 
 pub(crate) struct Inputs {
     pub rows: Vec<client::ConfirmedRow>,
+    pub extents: crate::directory::application::Extents,
     pub classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
@@ -742,7 +743,11 @@ impl super::Worlds {
     ) -> Option<Result<views::Image, (ReadFailure, bool)>> {
         let verified = installed.verified();
         let plan = verified.executable();
-        let Inputs { mut rows, classes } = inputs;
+        let Inputs {
+            mut rows,
+            extents,
+            classes,
+        } = inputs;
         // Only public scalar pages with no time-sensitive facts can
         // preserve decoded values across label dictionaries.
         let retain = !check_loads()
@@ -831,7 +836,8 @@ impl super::Worlds {
             } else {
                 std::mem::take(&mut rows)
             };
-            client::materialize(&policy, plan, input, &mut labels, &classes).ok()?
+            let missing = client::MissingTarget::Gone(&|r| extents.of(r));
+            client::materialize_with(&policy, plan, input, &mut labels, &classes, missing).ok()?
         };
         crate::directory::application::inputs::attach(plan, &policy, &mut world)?;
         super::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;

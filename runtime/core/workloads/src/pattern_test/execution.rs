@@ -784,8 +784,10 @@ impl Runner<'_> {
             &mut self.labels,
             &mut classes,
         )?;
-        let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
-            .map_err(|e| format!("policy resolution: {e:?}"))?;
+        let missing = client::MissingTarget::Gone(&|_| client::Extent::Whole);
+        let labels = &mut self.labels;
+        let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)
+            .map_err(|e| format!("reading the stored rows: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
         commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
             .ok_or("invalid collection input")?;

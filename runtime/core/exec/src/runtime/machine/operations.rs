@@ -854,7 +854,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 }
                 self.use_read_label(&link.label)?;
-                let unavailable = self
+                let mut unavailable = self
                     .environment
                     .world
                     .references
@@ -864,7 +864,17 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::read_refused());
                 }
                 if unavailable.is_none() {
-                    self.read_field(key, *field, &link)?;
+                    let read = self.read_field(key, *field, &link);
+                    // A handler in the browser does not run without the row,
+                    // since the server can have it.
+                    let known = self.handler.is_none() || !self.environment.world.partial;
+                    match read {
+                        Ok(_) => {}
+                        Err(failure) if known && failure.is_removed_row() => {
+                            unavailable = Some(UnavailableReason::Error);
+                        }
+                        Err(failure) => return Err(failure),
+                    }
                 }
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }

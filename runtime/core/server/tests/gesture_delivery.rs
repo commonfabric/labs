@@ -1694,6 +1694,82 @@ export default pattern((s: PatternState<State>) => {
     app.shutdown().await;
 }
 
+/// A photo and an open card name a stop that another window removes.
+#[tokio::test]
+async fn a_page_stays_open_when_another_window_removes_a_row_that_it_refers_to() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+type Stop = { name: string };
+type Photo = { caption: string; stop: Stop; also?: Stop };
+type State = {
+  stops: Default<Stop[], []>;
+  photos: Default<Photo[], []>;
+  kept?: PerUser<Stop>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.photos.push({ caption: "Boats", stop, also: stop });
+});
+const keep = handler<void, State>((_, s) => { s.kept = s.stops.at(0); });
+const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={photo(s)}>Photo</button>
+  <button onClick={keep(s)}>Keep</button>
+  <button onClick={show(s)}>Show</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.stops.length}</b>
+  {s.photos.map((p) => <p><i>{p.caption}</i><em>{p.stop.name}</em><u>{p.also?.name ?? "none"}</u></p>)}
+  <q>{s.kept?.name ?? "none"}</q>
+  <span>{s.open?.name ?? "none"}</span>
+</main> }));"#;
+    let compiled = compile(source);
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em", "u", "q"].map(|tag| view.one(tag).text.clone())
+    };
+    // Two windows of one person, and a second person.
+    let signers = [1, 1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for name in ["Add", "Photo", "Keep"] {
+        let done = app.fire(0, click(name)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    for viewer in 0..3 {
+        app.fire(viewer, click("Show")).await;
+        assert_eq!(app.view(viewer).one("span").text, "Harbor");
+    }
+    assert_eq!(texts(&app, 1), ["1", "Boats", "Harbor", "Harbor", "Harbor"]);
+    assert_eq!(texts(&app, 2), ["1", "Boats", "Harbor", "Harbor", "none"]);
+
+    let removed = app.fire(0, click("Remove")).await;
+    assert!(matches!(removed.outcome, Some(Outcome::Committed { .. })));
+    for viewer in 0..3 {
+        assert_eq!(texts(&app, viewer), ["0", "Boats", "", "none", "none"]);
+        assert_ne!(app.view(viewer).one("span").text, "Harbor");
+    }
+    // The page goes on working in each window.
+    for (viewer, stops) in [(0, "1"), (1, "2"), (2, "3")] {
+        app.fire(viewer, click("Add")).await;
+        assert_eq!(texts(&app, viewer), [stops, "Boats", "", "none", "none"]);
+        app.fire(viewer, click("Show")).await;
+        assert_eq!(app.view(viewer).one("span").text, "Harbor");
+    }
+    app.reload(1).await;
+    assert_eq!(texts(&app, 1), ["3", "Boats", "", "none", "none"]);
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..3 {
+        assert_eq!(texts(&app, viewer), ["3", "Boats", "", "none", "none"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;

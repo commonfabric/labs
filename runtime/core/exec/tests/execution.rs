@@ -8331,6 +8331,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[path = "execution/failures.rs"]
 mod failures;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/removed_targets.rs"]
+mod removed_targets;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;
 #[cfg(not(target_arch = "wasm32"))]

@@ -81,7 +81,7 @@ impl Machine<'_, '_, '_> {
 
     /// Resolves the existence label shared by a present and an absent row.
     pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
-        if self.environment.world.omitted.contains_key(key) {
+        if self.environment.world.withholds(key) {
             return Err(Failure::read_refused());
         }
         crate::cfc::row_membership(self.environment.world, key, self.labels)
@@ -141,11 +141,29 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Whether an earlier event or this one removed the missing row. A browser
+    /// cannot tell, and does not have every row.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn removed(&self, key: &RowKey) -> bool {
+        let world = self.environment.world;
+        world.partial
+            || world.tombstones.contains_key(key)
+            || self
+                .overlay
+                .staged
+                .iter()
+                .any(|entry| matches!(&entry.change, Change::Remove(row) if row == key))
+    }
+
     pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
         self.observe_existence(key, link)?;
         // Updating the observation leaves the overlay and snapshot unchanged.
         // Borrow the authenticated row so field reads copy only that field.
-        Ok(self.row(key).ok_or(RunFault::MissingRow)?)
+        match self.row(key) {
+            Some(row) => Ok(row),
+            None if self.removed(key) => Err(Failure::removed_row()),
+            None => Err(RunFault::MissingRow.into()),
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
