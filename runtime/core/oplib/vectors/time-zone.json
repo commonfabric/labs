@@ -1,0 +1,783 @@
+{
+  "format": 1,
+  "family": "time-zone",
+  "cases": [
+    {
+      "operation": "name",
+      "inputs": [
+        "UTC"
+      ],
+      "output": "UTC"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "Europe/Zurich"
+      ],
+      "output": "Europe/Zurich"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "america/new_york"
+      ],
+      "output": "America/New_York"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "US/Eastern"
+      ],
+      "output": "US/Eastern"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "Asia/Calcutta"
+      ],
+      "output": "Asia/Calcutta"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "Etc/GMT+5"
+      ],
+      "output": "Etc/GMT+5"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "+05:30"
+      ],
+      "output": "+05:30"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "-0800"
+      ],
+      "output": "-08:00"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "-00"
+      ],
+      "output": "+00:00"
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "+24"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "+1"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "+01:3"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "Zürich"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        {
+          "utf16": [
+            55296
+          ]
+        }
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "Europe"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "name",
+      "inputs": [
+        "W. Europe Standard Time"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d371ada7f000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d371ada80000"
+        }
+      ],
+      "output": {
+        "f64": "40bc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a17092527f000"
+        }
+      ],
+      "output": {
+        "f64": "40bc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a170925280000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "c2815ade34248800"
+        }
+      ],
+      "output": {
+        "f64": "409be80000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "c2815ade34248000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "42a8b618e5600000"
+        }
+      ],
+      "output": {
+        "f64": "40bc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "c33eb208c2dc0000"
+        }
+      ],
+      "output": {
+        "f64": "40a0000000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "433eb208c2dc0000"
+        }
+      ],
+      "output": {
+        "f64": "40bc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "433eb208c2dc0001"
+        }
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "7ff8000000000000"
+        }
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "fff0000000000000"
+        }
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "America/New_York",
+        {
+          "f64": "c25aa4f6fe000000"
+        }
+      ],
+      "output": {
+        "f64": "c0cc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "America/New_York",
+        {
+          "f64": "c283c604e26c0800"
+        }
+      ],
+      "output": {
+        "f64": "c0d1588000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "America/New_York",
+        {
+          "f64": "c283c604e26c0000"
+        }
+      ],
+      "output": {
+        "f64": "c0d1940000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Dublin",
+        {
+          "f64": "428020165a13f800"
+        }
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Dublin",
+        {
+          "f64": "428020165a140000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Dublin",
+        {
+          "f64": "42802fda1c600000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Australia/Lord_Howe",
+        {
+          "f64": "4280128ff1200000"
+        }
+      ],
+      "output": {
+        "f64": "40e3560000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Australia/Lord_Howe",
+        {
+          "f64": "42802fda1c600000"
+        }
+      ],
+      "output": {
+        "f64": "40e2750000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "America/Ojinaga",
+        {
+          "f64": "427842b568000000"
+        }
+      ],
+      "output": {
+        "f64": "c0d5180000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "America/Ojinaga",
+        {
+          "f64": "42784cafba400000"
+        }
+      ],
+      "output": {
+        "f64": "c0d5180000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Europe/Lisbon",
+        {
+          "f64": "4267cce7ef800000"
+        }
+      ],
+      "output": {
+        "f64": "40ac200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "-08:00",
+        {
+          "f64": "0000000000000000"
+        }
+      ],
+      "output": {
+        "f64": "c0dc200000000000"
+      }
+    },
+    {
+      "operation": "offset",
+      "inputs": [
+        "Nowhere",
+        {
+          "f64": "0000000000000000"
+        }
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d3751c8ff000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "4279d371ada7f000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d3751c900000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "4279d371ada80000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d376d4040000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "4279d373651c0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "4279d3788b780000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "4279d371ada80000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a170c856a0000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427a1705a79a0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a170c94100000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427a1705b6400000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a171002f7f000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427a17092527f000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Europe/Zurich",
+        {
+          "f64": "427a171002f80000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427a170c94100000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "America/Sao_Paulo",
+        {
+          "f64": "42766dc04e400000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "42766dca9af80000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "America/Sao_Paulo",
+        {
+          "f64": "42766dc04e400000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "42766dca9af80000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "America/Toronto",
+        {
+          "f64": "c2774f0e87400000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "c2774efd5cb80000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "America/Toronto",
+        {
+          "f64": "c2774f0e87400000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "c2774eff142c0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Pacific/Apia",
+        {
+          "f64": "427348c441800000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427348e696900000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Pacific/Apia",
+        {
+          "f64": "427348c441800000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "427348e696900000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Pacific/Apia",
+        {
+          "f64": "427348ed74600000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "4273490fc9700000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Pacific/Apia",
+        {
+          "f64": "42734916a7400000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "427348e696900000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Pacific/Apia",
+        {
+          "f64": "42734916a7400000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "427348e696900000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "+05:30",
+        {
+          "f64": "0000000000000000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "c172e1fc00000000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "+05:30",
+        {
+          "f64": "0000000000000000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "c172e1fc00000000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "UTC",
+        {
+          "f64": "c33eb208c2dc0000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "c33eb208c2dc0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "UTC",
+        {
+          "f64": "c33eb208c2dc0000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "c33eb208c2dc0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "UTC",
+        {
+          "f64": "433eb208c2dc0000"
+        },
+        false
+      ],
+      "output": {
+        "f64": "433eb208c2dc0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "UTC",
+        {
+          "f64": "433eb208c2dc0000"
+        },
+        true
+      ],
+      "output": {
+        "f64": "433eb208c2dc0000"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "UTC",
+        {
+          "f64": "433eb208c2dcea60"
+        },
+        false
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Nowhere",
+        {
+          "f64": "0000000000000000"
+        },
+        false
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "instant",
+      "inputs": [
+        "Nowhere",
+        {
+          "f64": "0000000000000000"
+        },
+        true
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    }
+  ]
+}
