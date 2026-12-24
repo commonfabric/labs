@@ -437,9 +437,9 @@ impl Machine<'_, '_, '_> {
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             // A comparison with a value that is not available has no answer. In
             // a view it ends only its own expression (VIEW-79).
-            if left.reason().or(right.reason()).is_some() {
+            if let Some(reason) = left.reason().or(right.reason()) {
                 return Err(if self.isolated {
-                    Failure::unavailable()
+                    Failure::unavailable(reason)
                 } else {
                     Failure::invalid_value()
                 });
@@ -598,7 +598,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));
@@ -866,9 +866,14 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                if unavailable.is_none() {
-                    self.read_field(key, *field, &link)?;
-                }
+                let unavailable = match unavailable {
+                    None => {
+                        let value = self.read_field(key, *field, &link)?;
+                        self.use_label(&value.label)?;
+                        value.withheld().then_some(UnavailableReason::Refused)
+                    }
+                    unavailable => unavailable,
+                };
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {
@@ -1493,8 +1498,8 @@ impl Machine<'_, '_, '_> {
             native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
         self.operand(&disclosure)?;
         // A prompt that could not be computed is not sent (VIEW-80).
-        if row.has_failure() {
-            return Err(Failure::unavailable());
+        if let Some(reason) = row.reason() {
+            return Err(Failure::unavailable(reason));
         }
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {

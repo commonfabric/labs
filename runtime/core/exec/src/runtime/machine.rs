@@ -37,7 +37,7 @@ enum FailureKind {
     /// A resource fault that names its bound.
     Bound(Limit, u64),
     /// An operand that is a failed value.
-    Unavailable,
+    Unavailable(UnavailableReason),
     Policy,
 }
 
@@ -64,7 +64,7 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Unavailable(reason) => Some(*reason),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -81,8 +81,8 @@ impl Failure {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn unavailable() -> Self {
-        Self(Box::new(FailureKind::Unavailable))
+    fn unavailable(reason: UnavailableReason) -> Self {
+        Self(Box::new(FailureKind::Unavailable(reason)))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -504,7 +504,7 @@ pub(crate) fn execute(
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy | FailureKind::Unavailable => {
+                FailureKind::Policy | FailureKind::Unavailable(_) => {
                     return Err(crate::Refusal::Refused);
                 }
                 FailureKind::Run(RunFault::FuelExhausted) => {
@@ -662,12 +662,14 @@ impl<'p> Machine<'p, '_, '_> {
         self.available(value)
     }
 
-    /// Stops a computation of a view whose input failed (VIEW-80).
+    /// Stops a computation of a view whose input failed or is withheld (VIEW-80).
     fn available(&self, value: Datum) -> Step<Datum> {
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
+        match *value.value {
+            Value::Reason(reason) if self.isolated && value.failed() => {
+                Err(Failure::unavailable(reason))
+            }
+            _ => Ok(value),
         }
-        Ok(value)
     }
 
     /// Stops at a value of another instance that failed. A view goes on with
@@ -765,8 +767,11 @@ impl<'p> Machine<'p, '_, '_> {
         while let Some((value, depth)) = stack.pop() {
             self.operand(&value.label)?;
             self.branch_on()?;
-            if self.isolated && value.failed() {
-                return Err(Failure::unavailable());
+            if let Value::Reason(reason) = *value.value
+                && self.isolated
+                && value.failed()
+            {
+                return Err(Failure::unavailable(reason));
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -1296,7 +1301,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
         // A refused read and a source that is not there yet stop the view.
         if self.isolated && counters.take_failure().is_some() {
-            return Err(Failure::unavailable());
+            return Err(Failure::unavailable(UnavailableReason::Error));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

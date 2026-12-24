@@ -518,7 +518,7 @@ impl Read<'_, '_> {
             // Each expression that uses a failed value fails by itself. A
             // value that is refused or not there yet stops the query, and so
             // does a wish that nothing answers.
-            let failed = self.evaluator.isolated && value.failed();
+            let failed = self.evaluator.isolated && value.failed() && !value.withheld();
             if matches!(*value.value, Value::Reason(_))
                 && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
@@ -2254,6 +2254,17 @@ impl Read<'_, '_> {
                 row.fields.get(field),
                 self.labels,
             )?;
+            // A view shows the row without a field that its reader may not
+            // read. Neither the field's label nor its state is observed.
+            if self.evaluator.isolated
+                && !cfc::readable(&value, self.evaluator.session.clearance(), self.labels)
+                    .map_err(|_| Refusal::Refused)?
+            {
+                let withheld = cfc::withheld(&self.shared, self.evaluator.session, self.labels)
+                    .map_err(|_| Refusal::Refused)?;
+                fields.insert(field.0, withheld);
+                continue;
+            }
             let mut remaining = self.fuel.remaining();
             let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
                 .map_err(|error| {
@@ -2360,7 +2371,7 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.evaluator.isolated && value.failed();
+        let failed = self.evaluator.isolated && value.failed() && !value.withheld();
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
@@ -2557,8 +2568,9 @@ impl Read<'_, '_> {
     fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
         if self.evaluator.isolated && value.has_failure() {
             let label = value.joined_label(self.labels);
+            let reason = value.reason().unwrap_or(UnavailableReason::Error);
             self.counts.unavailable = Some(crate::availability::Unavailable {
-                reason: UnavailableReason::Error.into(),
+                reason: reason.into(),
                 label: label.map_err(|_| Refusal::Refused)?,
             });
             return Err(Refusal::Refused);

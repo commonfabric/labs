@@ -313,6 +313,21 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
+/// Stands in a view for a field that the reader may not read (VIEW-83). `place`
+/// is the label of what the reader does see, such as the row. Only the reader
+/// may read the answer, which is the same for every value of the field.
+pub(crate) fn withheld(
+    place: &TimedLabel,
+    reader: &Session,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, KernelFault> {
+    let label = reader.viewer_label(labels)?;
+    Ok(Datum::new(
+        Value::Reason(ir::UnavailableReason::Refused),
+        labels.join_ids(place, &label)?,
+    ))
+}
+
 /// Adds the label that the plan declares for the place of a value.
 pub(crate) fn declare(
     labels: &mut LabelDictionary,

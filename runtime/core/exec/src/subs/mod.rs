@@ -360,6 +360,26 @@ fn shareable(plan: &ExecutablePlan, id: QueryId, seen: &mut PlanKeys<QueryId>) -
         })
 }
 
+fn output_readable(
+    output: &QueryOutput,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, Refusal> {
+    let refused = |_| Refusal::Refused;
+    if !labels
+        .can_access_id(clearance, &output.existence)
+        .map_err(refused)?
+    {
+        return Ok(false);
+    }
+    for row in &output.rows {
+        if !cfc::readable(&row.record, clearance, labels).map_err(refused)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct Computation {
     query: QueryId,
     params: Vec<Datum>,
@@ -404,6 +424,10 @@ impl<'a> Frame<'a> {
                         &computed.viewer,
                         self.labels,
                     )
+                    && let Ok(output) = &computed.output
+                    // A view replaces what its reader may not read, so another
+                    // person can use only a result that they may read whole.
+                    && output_readable(output, evaluator.session.clearance(), self.labels)?
                 {
                     return computed.output.clone();
                 }

@@ -300,6 +300,28 @@ impl Machine<'_, '_, '_> {
         Ok(value)
     }
 
+    /// Whether the reader of a view may read this field, whatever it holds. This
+    /// observes nothing, since the answer can be for the reader alone.
+    fn may_read_field(
+        &mut self,
+        key: &RowKey,
+        field: FieldId,
+        declared: &TimedLabel,
+    ) -> Step<bool> {
+        let clearance = self.environment.session.clearance();
+        if !self.labels.can_access_id(clearance, declared)? {
+            return Ok(false);
+        }
+        let stored = self
+            .row(key)
+            .and_then(|row| row.fields.get(&field))
+            .cloned();
+        Ok(match stored {
+            Some(value) => crate::cfc::readable(&value, clearance, self.labels)?,
+            None => true,
+        })
+    }
+
     fn read_stored_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let column = FieldUse {
             relation: key.relation,
@@ -317,6 +339,16 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
+        if self.isolated && !self.may_read_field(key, field, &declared)? {
+            self.existence(key, link)?;
+            let place = self.operation_label()?;
+            let value = crate::cfc::withheld(&place, self.environment.session, self.labels)?;
+            if self.trace_reads {
+                let place = (key.clone(), field);
+                self.overlay.reads.fields.insert(place, value.clone());
+            }
+            return Ok(value);
+        }
         self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
         let mut value = row
