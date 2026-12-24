@@ -1371,6 +1371,9 @@ fn storing() -> String {
         ("addSecret", "s.board.add({by:s.board.n+s.secret});"),
         ("keepShown", "s.secret=s.board.n;"),
         ("approveShown", "s.approved=s.board.n;"),
+        ("signShown", "s.signed=s.board.n;"),
+        ("keepApproved", "s.secret=s.approved;"),
+        ("signApproved", "s.signed=s.approved;"),
         (
             "addOther",
             r#"if (s.other===undefined) throw new Error("Not connected.");
@@ -1412,13 +1415,15 @@ fn storing() -> String {
             {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
         ]>; approved:Confidential<AddIntegrity<Default<number,3>,"approved">,readonly [
             {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+        ]>; signed:Confidential<AddIntegrity<Default<number,3>,"signed">,readonly [
+            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
         ]>;"#,
     )
     .replace("s.board=board;", "s.board=board; s.other=board;")
     .replace("const reset =", &format!("{handlers}const reset ="))
     .replace(
         "reset:reset(s),",
-        &format!("reset:reset(s),secret:s.secret,approved:s.approved,{exports}"),
+        &format!("reset:reset(s),secret:s.secret,approved:s.approved,signed:s.signed,{exports}"),
     )
 }
 
@@ -1462,8 +1467,9 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
 }
 
 /// Persons 1 and 2 can read the board, and person 3 only the view. The space of
-/// the view has not stored a value with the readers of the board before. The field
-/// `approved` also adds a certificate to its values, without a reviewed press.
+/// the view has not stored a value with the readers of the board before. The fields
+/// `approved` and `signed` also add a certificate to their values, without a
+/// reviewed press.
 #[tokio::test]
 async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
     let mut spaces = Spaces::with(&keeping(), &storing()).await;
@@ -1473,7 +1479,11 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
     let mut other = spaces.server.as_ref().unwrap().connect(3).await;
     let added = spaces.verb("addOne", []).await;
     assert_eq!(refused(&added), None, "{added:?}");
-    for (name, field) in [("keepShown", "secret"), ("approveShown", "approved")] {
+    for (name, field) in [
+        ("keepShown", "secret"),
+        ("approveShown", "approved"),
+        ("signShown", "signed"),
+    ] {
         let field = export(&spaces.view_shape, field).id;
         let before = read_rows(&mut other, spaces.view, field).await;
         assert_value(&before, Value::Number(3f64.to_bits()));
@@ -1487,6 +1497,15 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
         }
         let hidden = answered(&mut other, spaces.view, field).await;
         assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
+    }
+    // A copy of `approved` keeps its certificate. The space has stored that label,
+    // but not the one with both certificates, and `signed` adds only its own.
+    for (name, expected) in [
+        ("keepApproved", None),
+        ("signApproved", Some(ReasonClass::Policy)),
+    ] {
+        let copied = spaces.verb(name, []).await;
+        assert_eq!(refused(&copied), expected, "{name}: {copied:?}");
     }
     spaces.stop().await;
 }
