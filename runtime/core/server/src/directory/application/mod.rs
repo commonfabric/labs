@@ -1441,7 +1441,15 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&did(&actor.0), &clearance, policy.time) {
+                // The session reads with its own access or with that of the
+                // person it reads for (IDENT-24), as it reads a row.
+                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
+                    reference.readable(&did(&actor.0), clearance, policy.time)
+                };
+                if !readable(&clearance)
+                    && !delegated
+                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
+                {
                     return None;
                 }
                 dependencies.insert(edge.instance);
@@ -2087,16 +2095,19 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                for value in classes.values() {
-                    let shape = labels.resolve(value).ok()?;
+                let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
                         && auth.admits_read_label(&label);
-                    if !own && !via_person {
-                        return None;
-                    }
+                    (own || via_person).then_some(())
+                };
+                for value in classes.values() {
+                    admitted(labels.resolve(value).ok()?)?;
+                }
+                for reference in references.values() {
+                    admitted(&reference.label(&did(&actor.0))?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());
