@@ -1,5 +1,7 @@
 use super::*;
-use commonfabric_core_exec::wish::{Root, Sources, Unavailable, home_space};
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_exec::wish::Sources;
+use commonfabric_core_exec::wish::{Root, Unavailable, home_space};
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 use std::sync::Arc;
 
