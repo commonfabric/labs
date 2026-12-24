@@ -3556,20 +3556,20 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage the executor's exact label
+            // with the row and the consumed gesture. A certificate needs the
+            // review, also where the label has an author, unless a firing or a
+            // call brought it as evidence of its argument.
             let reviewed = covered
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
                     .is_some();
             let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
+            let certified = has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }));
+            let admitted = !certified
+                || matches!(input, Input::Demand(..) | Input::Call(_))
                 || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
                 || match has(|atom| {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
