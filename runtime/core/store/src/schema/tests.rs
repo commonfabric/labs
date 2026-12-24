@@ -9,6 +9,34 @@ use super::{
     packed::Layout,
 };
 
+/// CLIENT-46: an outcome has the same layout with and without places.
+#[cfg(feature = "server")]
+#[test]
+fn the_log_keeps_the_place_of_a_row_in_the_number_of_its_ordinal() {
+    use super::{outcome::Minted, projection::Place};
+    let place = Some(Place::new([0x11; 32]));
+    let row = |ordinal, place| Minted {
+        site: [1; 32],
+        ordinal,
+        place,
+        id: [2; 32],
+    };
+    for (ordinal, place, number, read) in [
+        (5, None, 5, None),
+        (5, place, 0x9111_1111_1100_0005_u64, place),
+        // The number has no room for a place beside this ordinal.
+        (1 << 24, place, 1 << 24, None),
+    ] {
+        let bytes = rmp_serde::to_vec(&row(ordinal, place)).unwrap();
+        let plain = rmp_serde::to_vec(&([1u8; 32], number, [2u8; 32])).unwrap();
+        assert_eq!(bytes, plain);
+        let decoded: Minted = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, row(ordinal, read));
+        let report = serde_json::to_value(row(ordinal, place)).unwrap();
+        assert_eq!(report["ordinal"], ordinal);
+    }
+}
+
 #[test]
 fn t_store_17_packed_codec_rejects_wrong_fields_and_corrupt_offsets() {
     let layout = Layout::new(

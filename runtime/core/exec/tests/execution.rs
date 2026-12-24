@@ -3145,8 +3145,33 @@ fn mounted_references_route_both_field_and_verb_gestures() {
     }
 }
 
+/// CLIENT-46: the server compares the place that a page predicted with its own.
 #[test]
-fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependents() {
+fn each_run_of_one_plan_gives_a_new_row_the_same_place() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut other = plan.clone();
+    let unused = other.relations[&REL].clone();
+    other.relations.insert(RelationId(9), unused);
+    let place = |plan: &ExecutablePlan| {
+        let mut first = baseline(plan);
+        first.rows.clear();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        core.submit(click(instance), 1.).unwrap();
+        let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let (_, cause) = follow.causes.iter().next().unwrap();
+        cause.creation.place.unwrap()
+    };
+    assert_eq!(place(&plan), place(&plan));
+    assert_ne!(place(&plan), place(&other));
+}
+
+#[test]
+fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_event() {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     for allocated in [false, true] {
@@ -3163,14 +3188,10 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
         assert_eq!(follow.causes.len(), 1);
         let (provisional, cause) = follow.causes.iter().next().unwrap();
         assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
-        assert_eq!(
-            cause,
-            &AllocationCause {
-                event: create.id.clone(),
-                site: SiteId([3; 32]),
-                ordinal: 0
-            }
-        );
+        assert_eq!(cause.event, create.id);
+        let made = &cause.creation;
+        assert_eq!((made.site, made.ordinal), (SiteId([3; 32]), 0));
+        assert!(made.place.is_some());
         let mut allocations = vec![Allocation {
             site: SiteId([4; 32]),
             ordinal: 0,
@@ -3183,17 +3204,24 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 confirmed: [8; 32],
             });
         }
-        let settlement = Settlement {
+        let created = Settlement {
             id: create.id,
             outcome: Outcome::Committed,
             allocations,
         };
-        for sequence in 2..=3 {
+        // The server can find the row by its place although the answer lists
+        // no row with the predicted ordinal.
+        let refused = Settlement {
+            id: follow.id.clone(),
+            outcome: Outcome::Refused,
+            allocations: vec![],
+        };
+        for (sequence, settlement) in (2..).zip([created.clone(), created, refused]) {
             core.frame(Frame {
                 sequence,
                 plans: vec![],
                 deltas: vec![],
-                settlements: vec![settlement.clone()],
+                settlements: vec![settlement],
             })
             .unwrap();
             let batch = core.tick(3.).unwrap();
@@ -3201,7 +3229,7 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 batch.changes.iter().any(
                     |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
                 ),
-                !allocated && sequence == 2
+                sequence == 4
             );
         }
     }

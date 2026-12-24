@@ -103,7 +103,7 @@ dedicated worker.
   still stands for the same row and view. It uses the values that the page
   showed. New baselines of other views do not matter. Otherwise, for example
   because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the action
+  the gesture for lack of evidence and tells the person that the page
   changed. It also refuses a gesture that two new baselines of its
   view overtook, because it keeps only one earlier page, and a gesture that
   carries evidence, because the evidence names a delivery that the page no
@@ -598,16 +598,25 @@ the only source of confirmed state.
   computes for a view, such as a group or a join. These rows keep their
   identifiers when a reconnection starts a new session, so their elements
   stay on the page. When another person signs in, the page starts with new
-  identifiers. A later event names a predicted row by its cause
-  within client event _e_: the allocation site and the ordinal at that
-  site (DATA-17). The outcome of _e_ lists the identifiers the server
-  minted, each with its site and ordinal, and the core rekeys the rows
-  whose causes match. The server's run can allocate differently from the
-  prediction, because another commit changed what the handler read. A
-  later event that names a predicted allocation the outcome does not hold
-  is refused, with a reason that says so, and is never applied to another
-  row. A row the server created and the client did not predict arrives in
-  the frame.
+  identifiers. The outcome of the client event _e_ that created a row lists
+  the identifiers the server minted, each with its allocation site and the
+  ordinal at that site (DATA-17), and the core rekeys the rows whose sites
+  and ordinals match. The server's run can allocate differently from the
+  prediction, because another commit changed what the handler read. A later
+  event therefore names a predicted row by its cause within _e_: the
+  allocation site and the _place_ of the creation. The place is a digest of
+  the plan, and of the calls and the arms that led to the instruction. The
+  server keeps the place of each row it minted with the outcome in its log.
+  A later event that names a place in which the server's run created no row
+  is refused with `evidence`, and is never applied to another row. The same
+  holds for a place that two rows of _e_ share. Every pass of a loop reaches
+  the same instructions, so a row that a loop creates has no place. An event
+  can name it once the outcome of _e_ has arrived, and is refused before.
+  No outcome that is sent states a place, because a place tells what the
+  handler branched on. The core therefore cannot tell whether a named row
+  exists where no site and ordinal match, and keeps the later event pending
+  until its own outcome arrives. A row the server created and the client did
+  not predict arrives in the frame.
 - **CLIENT-47.** The server runs one session's events for one space in the
   order the client sent them. A dependency that names a client event the
   server has no record of is refused at once. When an event is refused, each
@@ -1837,7 +1846,9 @@ run in a native application in place of a browser.
   second and queues an edit of it, and another commit makes the condition
   true before the server runs the handler. The edit applies to the row of
   the second site. With a prediction of a row the server does not create,
-  the edit is refused and changes no row.
+  the edit is refused and changes no row. The same holds for a handler that
+  creates a row in one of two places, where another row has the ordinal of
+  the predicted one, and for a row that a loop creates.
 - **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
   adds another to a new room. The second person's open screen shows the room
   without a refresh. Every action in a workload's acceptance test names what

@@ -159,13 +159,13 @@ impl Edits {
                 Change::Create(row, _) => {
                     reordered.insert(row.relation);
                     if let Some(allocations) = &mut allocations {
-                        let &(site, ordinal) = run
+                        let created = run
                             .observations
                             .allocations
                             .get(&row.id)
                             .ok_or("Missing creation cause")?;
-                        allocations.extend_from_slice(&site.0);
-                        allocations.extend_from_slice(&ordinal.to_le_bytes());
+                        allocations.extend_from_slice(&created.site.0);
+                        allocations.extend_from_slice(&created.ordinal.to_le_bytes());
                         allocations.extend_from_slice(row.id.as_bytes());
                     }
                     self.edited.insert(row.clone());
