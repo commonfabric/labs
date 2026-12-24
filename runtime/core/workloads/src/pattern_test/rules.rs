@@ -181,7 +181,7 @@ impl Rules {
         let held = self.held.values().map(|h| h.due);
         let timed = self.timed.values().map(|t| t.next);
         let periods = self.periods.values().map(|p| p.next);
-        let asking = self.asking.values().copied();
+        let asking = self.asking.values().map(|a| a.due);
         let waiting = held.chain(timed).chain(periods).chain(asking);
         waiting.filter(|&due| due <= end).min()
     }
@@ -798,6 +798,7 @@ impl Runner<'_> {
         let allowed = !plan.interface.trusted_actions.contains_key(&handler)
             && !plan.interface.reviewed_writers.contains(&handler);
         let relation = relation(&plan, rule);
+        let runs_agent = agent(&plan, rule).is_some();
         let repeats = matches!(definition.trigger, RuleTrigger::Schedule { .. });
         // Another member's evaluation may miss events of the creator.
         if runner.is_some() {
@@ -824,7 +825,7 @@ impl Runner<'_> {
                 .before
                 .as_ref()
                 .is_some_and(|b| b.contains(&marker))
-                && agent(&plan, rule).is_some()
+                && runs_agent
             {
                 done = false;
                 continue;

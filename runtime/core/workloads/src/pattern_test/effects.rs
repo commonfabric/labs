@@ -418,11 +418,7 @@ impl Runner<'_> {
     }
 
     /// The stored responses that one projection waits for.
-    pub(super) fn awaited(
-        &mut self,
-        snap: &Snapshot,
-        projected: &Requests,
-    ) -> Result<BTreeSet<Id>> {
+    pub(super) fn awaited(&mut self, snap: &Snapshot, projected: &Requests) -> Result<Set<Id>> {
         let asked = self.asked(snap, projected)?.into_iter();
         let absent = asked.filter(|(_, request)| request.absent);
         let absent = absent.map(|(key, _)| key.row_id(&snap.identity));
@@ -443,14 +439,15 @@ impl Runner<'_> {
         let viewer = self.actors[self.session_principals[actor]]
             .session
             .principal;
-        let plan = self.instances[index].plan.verified();
         let installer = self.effects.installer;
         let now = self.time as u64;
         let mut asked = self.asked(snap, projected)?;
+        let plan = self.instances[index].plan.verified();
+        let runs_agent = matches!(consumer, Consumer::Rule(id) if rules::agent_rule(&plan, id));
         // A time's chain leaves the earlier requests of an `agent` call to a
         // person's change.
         if let Some(before) = self.rules.before.as_ref()
-            && matches!(consumer, Consumer::Rule(id) if rules::agent_rule(&plan, id))
+            && runs_agent
         {
             asked.retain(|(key, request)| {
                 !request.absent || !before.contains(&key.row_id(&snap.identity))

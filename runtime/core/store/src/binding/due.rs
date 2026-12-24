@@ -367,7 +367,7 @@ mod tests {
         for (ingress, outcome, left) in [(1, refused, 1), (2, EventOutcome::Accepted(vec![]), 0)] {
             let event = QueuedEvent {
                 ingress,
-                principal: crate::events::PrincipalId([9; 32]),
+                principal: [9; 32],
                 target: due(1, 50).target.encode(),
                 retry_key: Some(vec![1; 32]),
                 plan_hash: [2; 32],
