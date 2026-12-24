@@ -1229,6 +1229,50 @@ export const Page = pattern((s:PatternState<State>)=>({ask:ask(s),fill:fill(s)})
     spaces.stop().await;
 }
 
+/// The page rule lets the composer clear its draft with the call because no other
+/// instance can start that call. If one could, its choice would decide what the
+/// tab keeps, and the draft could carry it into the board's space.
+#[tokio::test]
+async fn a_call_from_another_instance_sends_no_draft_and_clears_none() {
+    use super::gesture::{Harness, click};
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type State = {composer:InstanceRef<{send:Verb<void>}>};
+const ask = handler<void,State>((_,{composer})=>{composer.send();});
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<button onClick={ask(s)}>Ask</button>
+}));
+"#;
+    let composer = composing("send:send(s),").replace("<p>{s.note}</p>", "<b>{s.draft}</b>");
+    let mut spaces = Spaces::new(&composer).await;
+    spaces.restart(Spaces::open_view).await;
+    let lock = pattern(&mut spaces.owner, spaces.view_home, caller, 200).await;
+    let bound = [("composer", Value::Ref(spaces.view.1))];
+    let caller = instance(&mut spaces.owner, spaces.view_home, &lock, 201, &bound).await;
+    let page = lock.views.active["entry#Page.[UI]"];
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let addr = spaces.server.as_ref().unwrap().addr;
+    let mut tab = Harness::visit(addr, &[(spaces.view, view, 2)]).await;
+    let draft = |tab: &Harness| tab.view(0).one("b").text.clone();
+
+    tab.fire(0, click("Edit")).await;
+    assert_eq!(draft(&tab), "3");
+    tab.turn(0, caller, page).await;
+    let asked = tab.fire(0, click("Ask")).await.outcome.unwrap();
+    assert_eq!(refused(&asked), Some(ReasonClass::Policy), "{asked:?}");
+    spaces.count(0.0).await;
+    tab.turn(0, spaces.view, view).await;
+    assert_eq!(draft(&tab), "3");
+
+    // The person can still send that draft from the composer itself.
+    let sent = tab.fire(0, click("Send")).await.outcome.unwrap();
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    spaces.count(3.0).await;
+    assert_eq!(draft(&tab), "0");
+    spaces.stop().await;
+}
+
 /// A board with a field that only the person who wrote it can read.
 fn keeping() -> String {
     BOARD

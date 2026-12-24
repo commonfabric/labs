@@ -3923,10 +3923,10 @@ export const Note=pattern((s:PatternState<State>)=>({add:add(s),title:`${s.n}`})
             let board = install(&mut client, 30, board).await?;
             let code = r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Verb, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
-interface State {card?:InstanceRef<{title:string}>; board:InstanceRef<{add:Verb<void>}>; rows:Default<{name:string}[],[]>; count?:PerSession<string>}
-const tally=handler<void,Pick<State,"rows"|"count"|"board">>((_,s)=>{s.count=`${s.rows.length} rows`;s.board.add();});
+interface State {card?:InstanceRef<{title:string}>; board:InstanceRef<{add:Verb<void>}>; note?:PerSession<string>}
+const add=handler<void,Pick<State,"note"|"board">>((_,s)=>{s.note="Added";s.board.add();});
 export const Page=pattern((s:PatternState<State>)=>({
-    [UI]: <div><p>{s.card?.title}</p><p>{s.count}</p><button onClick={tally(s)}>Tally</button></div>
+    [UI]: <div><p>{s.card?.title}</p><p>{s.note}</p><button onClick={add(s)}>Add</button></div>
 }));
 "#;
             let (page, lock) = install_bound(&mut client, 20, code, &note, Some(&board)).await?;
@@ -3940,7 +3940,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 socket::subscription(reader, id.to_vec(), instance.to_vec(), false, view).await;
             assert!(has_text(&first.rows, false, "Before"));
             let hash = client.describe_labeled(&page).await?.plan_hash;
-            let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
+            let press = event(id, *instance, lock.handlers.active["entry#add"], hash, 70);
 
             let leaf = shared.turn(space(&note)?).await.unwrap();
             let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
@@ -3956,7 +3956,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             let [delta] = &settled.deltas[..] else {
                 panic!("Expected what the press left: {settled:?}")
             };
-            let left: Vec<u8> = "0 rows".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let left: Vec<u8> = "Added".encode_utf16().flat_map(u16::to_le_bytes).collect();
             for bytes in [&press.client_event_id, &left] {
                 assert!(delta.delta.windows(bytes.len()).any(|w| w == bytes));
             }

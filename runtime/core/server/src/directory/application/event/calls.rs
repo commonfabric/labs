@@ -21,12 +21,10 @@ use crate::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     RowKey, World,
-    across::{
-        page::{Inputs, page},
-        receiver::{Source, receivers},
-    },
+    across::page::{Inputs, page},
     client::views::Field,
     members::member_argument,
+    receiver::{Source, receivers},
     runtime::{Observations, Run},
     space_instance::{Busy, QueueSlot},
 };

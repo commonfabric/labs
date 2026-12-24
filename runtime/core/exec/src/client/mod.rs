@@ -8,9 +8,9 @@ use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, T
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
-    across::receiver::callable,
     cfc::Session,
     eval::{EvalCounters, Evaluator, EventOrigin},
+    receiver::callable,
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };

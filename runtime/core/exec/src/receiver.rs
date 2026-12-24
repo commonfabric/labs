@@ -28,7 +28,7 @@ pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> 
 }
 
 /// The places that a handler can take an instance reference from.
-pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
+pub(crate) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
     let reads = &def.effects.reads;
     let events = match plan.types.get(def.argument_row_type.0 as usize) {
         Some(TypeDef::Row { fields }) => Some(fields),
@@ -161,7 +161,7 @@ fn named_rows(value: &Datum, rows: &mut Vec<RowKey>) {
 }
 
 /// The field that an input names a writable reference to.
-pub(super) fn written_field(plan: &ExecutablePlan, input: InputId) -> Option<FieldUse> {
+pub(crate) fn written_field(plan: &ExecutablePlan, input: InputId) -> Option<FieldUse> {
     let ty = plan.inputs.get(&input)?.ty;
     let TypeDef::Reference {
         kind: RefKind::Writable { row_type, field },
@@ -213,7 +213,7 @@ fn holds(plan: &ExecutablePlan, ty: TypeId, test: impl Fn(&RefKind) -> bool) -> 
 }
 
 /// The state inputs whose values the handler's body uses.
-pub(super) fn used_inputs(plan: &ExecutablePlan, def: &HandlerDef) -> Option<Vec<InputId>> {
+pub(crate) fn used_inputs(plan: &ExecutablePlan, def: &HandlerDef) -> Option<Vec<InputId>> {
     let function = plan.functions.get(def.function.0 as usize)?;
     let used = function.body.used_values();
     Some(
