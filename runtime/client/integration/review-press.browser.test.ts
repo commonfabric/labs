@@ -385,12 +385,16 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
   },
 
   async "a fade that has not ended"(press, page) {
-    await press.style("section", "opacity:0.5;transition:opacity 60s linear");
     await press.wait(SETTLED);
-    // Chrome starts the transition when it computes the style.
     await page.locator("section").evaluate((section) => {
+      // Reading the style makes Chrome take over each step by itself. In one
+      // step, the first change would fade too, and the last would undo it.
+      const { style } = section as HTMLElement;
+      style.opacity = "0.5";
       void getComputedStyle(section).opacity;
-      (section as HTMLElement).style.opacity = "1";
+      style.transition = "opacity 60s linear";
+      void getComputedStyle(section).opacity;
+      style.opacity = "1";
       return getComputedStyle(section).opacity;
     });
     await page.locator(share).press("Enter");
