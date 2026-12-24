@@ -1,10 +1,12 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  describeSettled,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
   newSpace,
+  resolveSettled,
   type RowDriver,
   type RowSession,
 } from "@commonfabric/lib-shell/row";
@@ -235,7 +237,7 @@ function watchInlineSpaces(
         try {
           const connection = await connect(targetSpace);
           if (disposed || active.get(host)?.token !== token) return;
-          const resolved = await connection.driver.resolve(address);
+          const resolved = await resolveSettled(connection.driver, address);
           if (disposed || active.get(host)?.token !== token) return;
           if (resolved.kind !== "found") {
             showFailure(host, entry, token, "Inline space unavailable.");
@@ -243,7 +245,10 @@ function watchInlineSpaces(
           }
           const instance = resolved.target.kind === "row" &&
               resolved.target.instance || resolved.entity;
-          const description = await connection.driver.describe(instance);
+          const description = await describeSettled(
+            connection.driver,
+            instance,
+          );
           if (disposed || active.get(host)?.token !== token) return;
           const ui = interfaceView(resolved, description);
           if (!ui) {
@@ -572,7 +577,9 @@ export async function displayPanels(
     : root(did);
   // Home recovery can retire its own engine. On other spaces, a pending
   // join can make an initially missing address accessible.
-  const initial = directoryFirst ? undefined : await driver.resolve(address);
+  const initial = directoryFirst
+    ? undefined
+    : await resolveSettled(driver, address);
   const deferSidebar = initial?.kind === "found";
   if (!deferSidebar && !await registrationReady()) return;
   const retry = !deferSidebar && await populateSidebar(false);
@@ -580,10 +587,13 @@ export async function displayPanels(
     await membersPanel(app, device, connection, did, directory);
     return;
   }
-  const result = initial && !retry ? initial : await driver.resolve(address);
+  const result = initial && !retry
+    ? initial
+    : await resolveSettled(driver, address);
   if (result.kind === "unavailable") throw new Error("Server unavailable");
   if (result.kind === "notFound") {
-    const reserved = await driver.resolve(
+    const reserved = await resolveSettled(
+      driver,
       root(did).replace(/~root$/, "~space"),
     );
     if (reserved.kind === "unavailable") throw new Error("Server unavailable");
@@ -595,7 +605,7 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    const description = await driver.describe(instance);
+    const description = await describeSettled(driver, instance);
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;

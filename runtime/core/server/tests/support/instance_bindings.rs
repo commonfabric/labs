@@ -254,6 +254,16 @@ async fn space_for_root(owner: &mut Socket) -> Space {
     (id(10), create(owner, &space).await)
 }
 
+/// Adds a label class to the store of a space that no server has open.
+pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
+    let database = sharded_path(&dir.join("directory/data"), space).join("space.sqlite");
+    let mut store = Store::open(database).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
 async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
@@ -266,14 +276,7 @@ async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     )
     .await;
     server.stop().await;
-    let class = {
-        let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
-        let mut store = Store::open(database).unwrap();
-        LabelStore::open(&store)
-            .unwrap()
-            .write(&mut store, |tx| tx.intern_class(alice()))
-            .unwrap()
-    };
+    let class = intern(dir, target.0, alice());
     let server = Server::start(dir, 99).await;
     let owner = server.connect(1).await;
     (server, owner, target, class)
@@ -1207,7 +1210,7 @@ async fn bind_title(
     .await;
 }
 
-async fn bind_input(
+pub(super) async fn bind_input(
     owner: &mut Socket,
     target: Space,
     id: [u8; 32],
@@ -3446,6 +3449,97 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let signed = signer.press(&mut page, unlisted, 33).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
     server.stop().await;
+}
+
+// CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
+// a reviewed press, or the writer of a field that does. No press causes the run
+// when a member joins, so it is refused. The person joins, and the space keeps
+// the refused event.
+#[tokio::test]
+async fn a_rule_on_joining_does_not_skip_the_review_that_a_verb_needs() {
+    use commonfabric_core_store::log::{EventOutcome, RefusalReason};
+    let source = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal}
+    from "@commonfabric/pattern-language";
+type State={history:Default<{count:number}[],[]>};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.history.push({count:members().length});});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,counts:s.history.map(row=>row.count)};
+});
+"#;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let writer = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal,
+    type TrustedActionUiContract,type TrustedActionWrite} from "@commonfabric/pattern-language";
+type State={last:TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.last="joined";});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,last:s.last};
+});
+"#;
+    // An event with this contract needs the press for any write.
+    let field = r#"TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">"#;
+    let event = r#"handler<TrustedActionUiContract<Entry,"Record","Joined">,"#;
+    let contract = writer
+        .replace(field, r#"Default<string,"none">"#)
+        .replace("handler<Entry,", event);
+    let writer = pattern(&mut owner, space, writer, 3).await;
+    let writer = instance(&mut owner, space, &writer, 4, &[]).await;
+    let contract = pattern(&mut owner, space, &contract, 5).await;
+    let contract = instance(&mut owner, space, &contract, 6, &[]).await;
+    let counts = lock.views.active["entry#Page.counts"];
+    let join = |n| SpaceVerb::Grant(person(n), Role::Reader);
+    commit(&mut owner, space, 230, join(3)).await;
+    let unlisted = rows(&mut owner, app, counts, None).await;
+    assert_eq!(ids(&unlisted).len(), 1);
+
+    let action = serde_json::json!({
+        "plan": hex::encode(describe_app(&mut owner, app).await.plan_hash.0),
+        "verb": lock.exports.active["verb:entry#Page.record"],
+        "template": hex::encode([9; 32]),
+        "action": "confirm",
+        "purpose": "record",
+        "inputs": {}
+    });
+    server.stop().await;
+    let settings = dir.path().join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = serde_json::json!([action]);
+    std::fs::write(&settings, policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    commit(&mut owner, space, 231, join(4)).await;
+    let mut member = server.connect(4).await;
+    let listed = rows(&mut member, app, counts, None).await;
+    assert_eq!(ids(&listed), ids(&unlisted));
+    server.stop().await;
+
+    let data = sharded_path(&dir.path().join("spaces/data"), space.0);
+    let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
+    let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
+        ORDER BY ingress DESC LIMIT 1";
+    for (instance, reason) in [
+        (app, ReasonClass::Evidence),
+        (writer, ReasonClass::Policy),
+        (contract, ReasonClass::Evidence),
+    ] {
+        let outcome: Vec<u8> = database
+            .query_row(last, [&instance.1[..]], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            EventOutcome::decode(&outcome).unwrap(),
+            EventOutcome::Refused(RefusalReason::class(reason))
+        );
+    }
 }
 
 /// A board whose verb is the only writer of `last`, and needs a reviewed press

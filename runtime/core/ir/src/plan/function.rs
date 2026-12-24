@@ -12,6 +12,10 @@ identifiers!(u32;
     LibraryOpId,
 );
 
+/// The most parameters that a function can have. The verifier keeps the
+/// parameters a value comes from as the bits of one number.
+pub const MAX_PARAMETERS: usize = 64;
+
 record! {
     Function {
         signature: TypeId,
