@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame, MemberSelection, Unreadable, transfer_export},
+    exec_core::composition::{
+        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+    },
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -227,7 +229,9 @@ struct PreparedExports {
     // A spread can read from several declaring plans. Keep its upstream
     // observations for invalidation without treating it as a scalar cache.
     dependencies_only: bool,
-    fields: BTreeMap<String, client::views::Field>,
+    /// The prepared values, and whether each is plain
+    /// ([`crate::exec_core::composition::Exported`]).
+    fields: BTreeMap<String, (client::views::Field, bool)>,
     homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
     sources: BTreeMap<Space, Observation>,
     /// Spaces read through images. A new image reaches this reader, but the
@@ -622,7 +626,7 @@ impl Live {
         Some(source)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
+    pub(super) fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -702,8 +706,12 @@ impl Live {
                 reader.hash(),
                 interface,
             );
-            if let Some(source) = worker.foreign.borrow().get(&key)
-                && let Some(head) = worker.directory.upgrade()?.heads.get(address.space)
+            let directory = worker.directory.upgrade()?;
+            let elsewhere = directory.elsewhere(address.space);
+            // The files of a space that left can still be open here.
+            if !elsewhere
+                && let Some(source) = worker.foreign.borrow().get(&key)
+                && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
@@ -756,10 +764,15 @@ impl Live {
                         &host.session,
                         |name, ty, shape, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
-                            let field = exports.fields.get(name).ok_or("Uncached member")?;
-                            field.restore(schema, ty, labels).map(Ok).map_err(|error| {
-                                format!("Invalid cached projection: {error:?}").into()
-                            })
+                            let (field, plain) =
+                                exports.fields.get(name).ok_or("Uncached member")?;
+                            let value = field
+                                .restore(schema, ty, labels)
+                                .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
+                            Ok(Ok(Exported {
+                                value,
+                                plain: *plain,
+                            }))
                         },
                     ) {
                         return Some(Err(error));
@@ -792,8 +805,7 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            let directory = worker.directory.upgrade()?;
-            if directory.elsewhere(address.space) {
+            if elsewhere {
                 return self
                     .project_remote(
                         &directory,
@@ -1413,8 +1425,8 @@ impl Live {
                         shape,
                         &mut counters,
                     )?;
-                    let value = match transfer_export(export, &nested.labels, labels, &audience)? {
-                        Ok(value) => value,
+                    let export = match transfer_export(export, &nested.labels, labels, &audience)? {
+                        Ok(export) => export,
                         // The cache holds values. It has no reason labels.
                         Err(reason) => {
                             cacheable = false;
@@ -1425,15 +1437,16 @@ impl Live {
                     // The scalar field cache does not encode occurrence IDs.
                     if shape.is_some_and(|s| s.sequence) {
                         cacheable = false;
-                        return Ok(Ok(value));
+                        return Ok(Ok(export));
                     }
-                    match client::views::Field::pack(schema, ty, &value, labels) {
+                    match client::views::Field::pack(schema, ty, &export.value, labels) {
                         Ok(field) => {
-                            exports.fields.insert(name.to_owned(), field);
+                            let prepared = (field, export.plain);
+                            exports.fields.insert(name.to_owned(), prepared);
                         }
                         Err(_) => cacheable = false,
                     }
-                    Ok(Ok(value))
+                    Ok(Ok(export))
                 },
             ) {
                 return Some(Err(error));
@@ -2275,7 +2288,10 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
-    pub refused_writer: Option<commonfabric_core_store::space::Provenance>,
+    /// Who signed for the person, if no session takes part in the commit.
+    pub writer: Option<commonfabric_core_store::space::Provenance>,
+    /// Who created `child` for the person, if no session takes part.
+    pub creator_delegate: Option<PrincipalId>,
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
@@ -2293,6 +2309,10 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// A call into another space, which is the event's only change.
+    pub call: Option<super::event::calls::Outgoing>,
+    /// The call whose outcome this event's batch records.
+    pub settles: Option<super::event::calls::Settled>,
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
@@ -2328,6 +2348,7 @@ impl Effects {
             && self.edits == other.edits
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.call == other.call
             && destination(self) == destination(other)
     }
 
@@ -2874,6 +2895,21 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 /// its request ended too early.
 #[cfg(test)]
 const LATE: &str = "The interval ended before the page was open";
+
+#[tokio::test]
+async fn demand_stays_warm_in_a_pattern_that_renders_another() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, generateText, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Badge=pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??s.name,[UI]:<div><Badge name={s.name}/></div>};
+});
+"#,
+        Check::Clock,
+    ).await
+}
 
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
@@ -4312,8 +4348,7 @@ export default Page;
                 }
                 let reply = exchange(&mut socket, message.encode()?).await;
                 assert!(
-                    matches!(&reply, ServerMessage::Frame(f) if matches!(&f.outcomes[0].kind,
-                    crate::protocol::Outcome::Refused { reason } if reason.class() == crate::protocol::ReasonClass::Unavailable)),
+                    matches!(&reply, ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Busy{..})),
                     "{reply:?}"
                 );
                 assert!(shared.heads.get(source).unwrap().root.positions().batch > before);
