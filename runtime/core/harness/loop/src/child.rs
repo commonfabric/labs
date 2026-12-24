@@ -32,6 +32,7 @@ use crate::{
 const NO_SUCH_PROFILE: &str = "This session's profile names no child profile of that name.";
 const NOT_WITHIN: &str = "The child's profile is not within the bounds of this session.";
 const NOT_STARTED: &str = "The child run could not be started.";
+const BESIDE_CHILDREN: &str = "another call was run beside child runs";
 const TOO_LARGE: &str = "What the child run returned is larger than its bound.";
 const NO_MATCH: &str = "What the child run returned does not match the schema of its return.";
 
@@ -558,10 +559,10 @@ impl Run {
     ) -> (Vec<Option<Performed>>, Option<Stop>) {
         let mut performed: Vec<Option<Performed>> = group.iter().map(|_| None).collect();
         let mut stop = None;
-        let costs = self.shared_costs().unwrap_or_else(|failed| {
-            stop = Some(failed);
-            Vec::new()
-        });
+        let costs = self
+            .shared_costs()
+            .map_err(|failed| stop = Some(failed))
+            .unwrap_or_default();
         let mut places = Vec::new();
         let mut driven = Vec::new();
         for (place, prepared) in group.iter_mut().enumerate() {
@@ -572,9 +573,7 @@ impl Run {
                     continue;
                 }
                 Action::Loop(_) | Action::Invoke { .. } => {
-                    stop = stop.or(Some(Stop::Fail(failure::corrupt(
-                        "another call was run beside child runs",
-                    ))));
+                    stop.get_or_insert(Stop::Fail(failure::corrupt(BESIDE_CHILDREN)));
                     continue;
                 }
             };
