@@ -11,7 +11,10 @@
 ///
 /// `deno task compare-row-plans` asks for a line where a pattern in this
 /// repository shows the change. That their plans stay the same does not show
-/// that every plan does, so when in doubt, add a line.
+/// that every plan does, so when in doubt, add a line. Where a pattern shows a
+/// looser label, other writers, a retired number, a refusal or a plan that only
+/// one compiler makes, the line names these effects at its end, as in
+/// `[integrity relaxed, writers]`.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
@@ -29,7 +32,10 @@ const PLAN_CHANGES: &[&str] = &[
     "`src` takes only a stored file.",
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
-    "A handler that asks whether a member of an instance is available takes the member.",
+    "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
+    "An editor can be bound to a private text.",
+    "A handler that uses a member of an instance waits for the server, and one that asks whether a member is available takes it.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

@@ -2288,7 +2288,9 @@ mod tests {
                     .iter()
                     .position(|entry| entry.name == provider.name)
                     .unwrap();
-                for descriptor in &provider.tools {
+                // A tool that the entry does not list has no reason.
+                let listed = |tool: &&ToolDescriptor| entries[place].tools.contains(&tool.name);
+                for descriptor in provider.tools.iter().filter(listed) {
                     let described = DescribedTool {
                         sink: None,
                         descriptor: descriptor.clone(),
