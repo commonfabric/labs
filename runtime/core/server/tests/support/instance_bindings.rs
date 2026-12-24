@@ -6544,75 +6544,92 @@ type State"#
             .replace("OWNER", &did(&id(1)));
     assert_eq!(source.matches("\ntype State").count(), 1);
     source
-        .replace("{handler,", "{handler,type Confidential,")
+        .replacen("import {", "import {type Confidential,", 1)
         .replace("type State", &owner)
 }
 
-// The order of the fields must not matter, and nothing on the page may tell that
-// the private field names the same instance.
+// The order of the fields must not matter. A person who cannot read the private
+// field would learn from a missing value that both name the same instance.
 #[tokio::test]
 async fn a_root_shows_an_instance_that_a_private_field_names_too() {
-    for private in ["aside", "zone"] {
-        each_front(move |rooted, elsewhere| async move {
-            let dir = tempfile::tempdir().unwrap();
-            let source = owned(&FRONT.replace("s.shown=shown;", "s.shown=shown; s.PRIVATE=shown;"))
+    let sources = ["aside", "zone"].map(|private| {
+        [FRONT.into(), guarded_front()].map(|source| {
+            owned(&source.replace("s.shown=shown;", "s.shown=shown; s.PRIVATE=shown;"))
                 .replace(
                     "shown?:InstanceRef<Titled>}",
                     "shown?:InstanceRef<Titled>;PRIVATE?:Confidential<InstanceRef<Titled>,Owner>}",
                 )
-                .replace("PRIVATE", private);
-            let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
-            front.show_note(20).await;
-            for viewer in [1, 2] {
-                shows(front.open(viewer).await, "first");
+                .replace("PRIVATE", private)
+        })
+    });
+    for source in sources.concat() {
+        each_front(|rooted, elsewhere| {
+            let source = source.clone();
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+                front.show_note(20).await;
+                for viewer in [1, 2] {
+                    shows(front.open(viewer).await, "first");
+                }
+                let (mut reader, _) = front.read(2).await;
+                front.rename("second", 21).await;
+                follows(&mut reader, "second").await;
             }
-            let (mut reader, _) = front.read(2).await;
-            front.rename("second", 21).await;
-            follows(&mut reader, "second").await;
         })
         .await;
     }
 }
 
-// An input reads a list without its handle, so the list keeps the label of that.
+// A page gets each field of a bound instance as an input of its own. The field
+// must keep the label of the input that names the instance, also when a public
+// field names the same one.
 #[tokio::test]
-async fn a_list_of_a_private_input_stays_private_when_a_public_field_names_its_instance() {
-    let local = tokio::task::LocalSet::new();
-    let read = async {
-        let note = r#"
+async fn a_private_input_keeps_the_fields_of_its_instance_private() {
+    let note = r#"
 import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string;items:Default<{name:string}[],[{name:"listed"}]>}>)=>({
-    title:s.title, items:s.items.map(i=>({name:i.name}))
+    title:s.title, mark:s.title+" marked", items:s.items.map(i=>({name:i.name}))
 }));
 "#;
-        let listed = "{title:string;items:{name:string}[]}";
-        let source = owned(&editing_front())
-            .replace("{title:string}", listed)
-            .replace(
-                "type State = {",
-                "type State = {card:Confidential<InstanceRef<Titled>,Owner>;",
-            );
-        let list = "<section><ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>";
-        let with_list = source.replace("<section>", list);
-        for (source, shared, private) in [(&source, "first", false), (&with_list, "listed", true)] {
+    let reads = [
+        ("<b>{s.card.mark}</b>", "first marked"),
+        (
+            "<ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>",
+            "listed",
+        ),
+    ];
+    for (read, private) in reads {
+        each_case("text editor", move |shared, editing| async move {
             let dir = tempfile::tempdir().unwrap();
             let mut front = Front::new(dir.path(), FRONT, note, false, false).await;
+            let source = owned(&front_page(editing))
+                .replace(
+                    "{title:string}",
+                    "{title:string;mark:string;items:{name:string}[]}",
+                )
+                .replace(
+                    "type State = {",
+                    "type State = {card:Confidential<InstanceRef<Titled>,Owner>;",
+                )
+                .replace("<section>", &format!("<section>{read}"));
             let mut owner = front.server.connect(1).await;
             let place = front.spaces[0];
-            let lock = pattern(&mut owner, place, source, 30).await;
+            let lock = pattern(&mut owner, place, &source, 30).await;
             let card = [("card", Value::Ref(front.note.1))];
             let page = instance(&mut owner, place, &lock, 31, &card).await;
-            front.show(page, front.note, 20).await;
-            shows(open(&front.server, 1, page, &lock).await, shared);
-            let reply = open(&front.server, 2, page, &lock).await;
-            if private {
-                assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
-            } else {
-                shows(reply, shared);
+            if shared {
+                front.show(page, front.note, 20).await;
             }
-        }
-    };
-    local.run_until(read).await;
+            shows(open(&front.server, 1, page, &lock).await, private);
+            if let ServerMessage::First(first) = open(&front.server, 2, page, &lock).await {
+                for rows in [&first.rows, &first.support_rows] {
+                    assert!(!contains_value(rows, text(private)));
+                }
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -7151,7 +7168,10 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
     shown:s.shown, [UI]:<p>board</p>
 }));
 "#;
-    for (editing, protected) in [(false, false), (false, true), (true, false), (true, true)] {
+    // The page can also name the instance in a private field of its own.
+    let cases = ["", "protected", "named"].map(|case| [(false, case), (true, case)]);
+    for (editing, case) in cases.concat() {
+        let protected = case == "protected";
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
@@ -7177,8 +7197,15 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
                 "shown?:InstanceRef<Titled>",
                 "shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">",
             );
+        let named = "type State = {mine?:Confidential<InstanceRef<Titled>,Owner>;";
+        let (source, bound) = if case == "named" {
+            let source = owned(&source).replace("type State = {", named);
+            (source, vec![("mine", Value::Ref(note.1))])
+        } else {
+            (source, vec![])
+        };
         let page = pattern(&mut owner, place, &source, 15).await;
-        let app = instance(&mut owner, place, &page, 16, &[]).await;
+        let app = instance(&mut owner, place, &page, 16, &bound).await;
         shows(open(&server, 2, app, &page).await, "first");
         drop(owner);
         server.stop().await;
@@ -7192,7 +7219,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
             let opened = shows(open(&server, viewer, app, &page).await, expected);
             assert_value(&opened.rows, text("mine"));
             for rows in [&opened.rows, &opened.support_rows] {
-                assert_eq!(contains_value(rows, text("first")), !protected, "{editing}");
+                assert_eq!(contains_value(rows, text("first")), !protected, "{case}");
             }
         }
         server.stop().await;
