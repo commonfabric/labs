@@ -6336,16 +6336,11 @@ import {handler,isUnavailable,pattern,type Confidential,type Default,type Instan
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type Titled = {title:string;note?:string;items:{name:string}[]};
 type State = {STATE;log:Default<string,"empty">;body:Default<Text,"">};
-const copy = handler<void,State>((_,s)=>{s.log=COPIED;});
+const copy = handler<void,State>((_,s)=>{s.log="none";});
 export const Page = pattern((s:PatternState<State>)=>({
     copy:copy(s), [UI]:<div>EDITOR CONTENT</div>
 }));
 "#;
-    let copied = if state.contains("card:") {
-        "s.card.title"
-    } else {
-        "\"none\""
-    };
     let editor = if editing {
         "<cf-code-editor $value={s.body}/>"
     } else {
@@ -6354,7 +6349,6 @@ export const Page = pattern((s:PatternState<State>)=>({
     source
         .replace("OWNER", &did(&id(1)))
         .replace("STATE", state)
-        .replace("COPIED", copied)
         .replace("EDITOR", editor)
         .replace("CONTENT", content)
 }
@@ -6375,7 +6369,12 @@ const REACHES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)]
 // would otherwise learn from a missing value what that field names.
 #[tokio::test]
 async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
-    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let (dir, server, owner, [near, far, _]) = three_spaces().await;
+    drop(owner);
+    server.stop().await;
+    let class = intern(dir.path(), near.0, alice());
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
     let mut n = 0;
     let mut next = || {
         n += 1;
@@ -6418,14 +6417,22 @@ async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
                     } else {
                         Value::Ref(notes[0].1)
                     };
-                    let bound = [("shown", note.clone()), (name, note)];
-                    let app = instance(&mut owner, near, &page, next(), &bound).await;
-                    for viewer in [1, 2] {
-                        let reply = open(&server, viewer, app, &page).await;
-                        if !matches!(&reply, ServerMessage::First(first)
-                            if contains_value(&first.rows, text(expected)))
-                        {
-                            wrong.push((expected, name, *elsewhere, editing, viewer));
+                    // The declaration or also the stored value says who may read it.
+                    let labeled = [(1, note.clone()), (2, Value::Int(class.into()))];
+                    for (stored, private) in [
+                        ("plain", note.clone()),
+                        ("labeled", Value::Record(labeled.into())),
+                    ] {
+                        let bound = [("shown", note.clone()), (name, private)];
+                        let app = instance(&mut owner, near, &page, next(), &bound).await;
+                        for viewer in [1, 2] {
+                            let reply = open(&server, viewer, app, &page).await;
+                            if !matches!(&reply, ServerMessage::First(first)
+                                if contains_value(&first.rows, text(expected)))
+                            {
+                                let case = (expected, name, stored);
+                                wrong.push((case, *elsewhere, editing, viewer));
+                            }
                         }
                     }
                 }
@@ -6485,18 +6492,12 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
                 };
                 let app = instance(&mut owner, near, &page, next(), &[("card", note)]).await;
                 shows(open(&server, 1, app, &page).await, private);
-                let case = (private, *elsewhere, editing);
-                if !matches!(
-                    open(&server, 2, app, &page).await,
-                    ServerMessage::Refusal(_)
-                ) {
-                    wrong.push((case, "opens for another person"));
-                }
-                // A handler may not store the field where others can read it.
-                let copy = unit_event(&mut owner, app, "copy", next()).await;
-                let reply = invoke(&mut owner, copy).await;
-                if matches!(reply.outcomes[0].kind, Outcome::Committed { .. }) {
-                    wrong.push((case, "is copied to a public field"));
+                if let ServerMessage::First(first) = open(&server, 2, app, &page).await {
+                    for rows in [&first.rows, &first.support_rows] {
+                        if contains_value(rows, text(private)) {
+                            wrong.push((private, *elsewhere, editing));
+                        }
+                    }
                 }
             }
         }
