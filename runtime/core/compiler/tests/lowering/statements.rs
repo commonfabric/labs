@@ -176,7 +176,7 @@ fn a_case_can_depend_on_what_a_test_before_it_assigned() {
             CompileResponse::Analyzed {
                 executable: Some(compiled),
                 ..
-            } => compiled.flows[0].decision,
+            } => compiled.flows[0].decision.clone(),
             CompileResponse::Rejected(errors) => {
                 assert_eq!(errors[0].rule, "D18", "{body}: {errors:?}");
                 continue;
