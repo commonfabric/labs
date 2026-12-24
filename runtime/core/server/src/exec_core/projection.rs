@@ -892,16 +892,16 @@ impl Read<'_> {
                     if demand.remote.contains(&id) {
                         result.insert((id, slot), window.pop_first().expect("single window").1);
                     }
-                    Ok(restored
+                    let restored = restored
                         .remove(&(view.query, slot))
-                        .ok_or(Refusal::Missing)?
-                        .map(|output| output.rows))
+                        .ok_or(Refusal::Missing)?;
+                    // Such a page may also compute the list itself, so it is
+                    // not enough to look for the reason in what it gets.
+                    if restored.is_err() && !self.list_reasons() {
+                        return Err(Refusal::Refused);
+                    }
+                    Ok(restored.map(|output| output.rows))
                 });
-                let walk = if walk.is_ok() && views::has_reason(&result) && !self.list_reasons() {
-                    Err(Refusal::Refused)
-                } else {
-                    walk
-                };
                 if let Some(error) = page_error {
                     // Do not reuse the walk's placeholder refusal on retry.
                     demand.cache.park();

@@ -3695,6 +3695,83 @@ fn removes(delta: &[u8]) -> bool {
         .any(|e| matches!(e, Edit::Remove(_)))
 }
 
+// VIEW-79 and CONN-5. Only who may read what a list depends on learns that the
+// list failed. For everyone else the page ends, whether the list fails or not,
+// and so it does for a page that cannot show a reason.
+#[tokio::test]
+async fn a_failed_list_tells_nothing_to_who_may_not_read_its_filter() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {type Confidential, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type State = {note:string; secret:Confidential<string, Owner>; items:{title:string}[]};
+const differs = (secret:string, title:string): boolean => {
+    if (secret === "bad") throw new Error("bad");
+    return secret !== title;
+};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div><i>{s.note}</i><ul>{s.items.filter(i=>differs(s.secret, i.title)).map(i=><li>{i.title}</li>)}</ul></div>,
+}));
+"#
+    .replace("OWNER", &socket::key(1).did().to_string());
+    let lock = pattern(&mut owner, space, &source, 1).await;
+    commit(
+        &mut owner,
+        space,
+        2,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut refusals = vec![];
+    for (n, secret) in [(3, "good"), (4, "bad")] {
+        let inputs = [
+            ("note", text("here")),
+            ("secret", text(secret)),
+            ("items", items(&lock, "Tea")),
+        ];
+        let page = instance(&mut owner, space, &lock, n, &inputs).await;
+        let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
+            panic!("the owner may see the page")
+        };
+        let edits = decode_projection(&first.rows, false).unwrap();
+        let reasons: Vec<_> = edits
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => *reason,
+                _ => None,
+            })
+            .collect();
+        if secret == "bad" {
+            assert_eq!(reasons, [UnavailableReason::Error]);
+        } else {
+            assert_eq!(reasons, []);
+        }
+        let reply = open(&server, 3, page, &lock).await;
+        assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        refusals.push(format!("{reply:?}"));
+
+        let url = format!("ws://{}/ws", server.addr);
+        let base = vec!["base".into()];
+        let (mut older, _) =
+            socket::open_with_features(url, 1, socket::browser(), None, base).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let reply = open_view(&mut older, subscription(page.0, page.1, view)).await;
+        assert_eq!(
+            matches!(reply, ServerMessage::First(_)),
+            secret == "good",
+            "{reply:?}"
+        );
+    }
+    assert_eq!(refusals[0], refusals[1]);
+    server.stop().await;
+}
+
 // XSPACE-51. A revoked reader loses what it already sees, whatever the shape
 // of the view and however many spaces lie between.
 #[tokio::test]

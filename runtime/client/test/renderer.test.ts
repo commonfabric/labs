@@ -837,6 +837,62 @@ describe("Renderer", () => {
       expect(root.textContent).toBe("blueblue");
     });
 
+    it("shows a failed list in its place and leaves the list beside it", () => {
+      const { root, document, renderer } = fixture();
+      const first = { instance: 1, list: 0 };
+      const second = { instance: 1, list: 1 };
+      renderer.registerTemplate(
+        key(1),
+        template(element("main", [listNode, element("p", [listNode])])),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(element("span", [{ kind: "Hole", hole: 0 }]), [
+          { kind: "Text" },
+        ]),
+      );
+      renderer.registerTemplate(key(3), template(element("input")));
+      const reason = (reason: "loading" | "failed" | undefined): Change => ({
+        kind: "ListReason",
+        list: second,
+        reason,
+      });
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(first, 2, "draft", undefined, 3),
+        ...insert(second, 3, "row"),
+        setHole(3, 0, "Rye"),
+      ])).toEqual([]);
+      const [main] = root.elements("main");
+      const [input] = main.elements("input");
+      input.focus();
+      input.value = "typed";
+      const failed = "This list is not available.";
+      for (
+        const [change, text] of [
+          [[{ kind: "ListRemove", list: second, key: "row" }], ""],
+          [[reason("failed")], failed],
+          [[reason("failed")], failed],
+          [[reason("loading")], ""],
+          [[reason("failed")], failed],
+          [
+            [
+              ...insert(second, 4, "row"),
+              setHole(4, 0, "Oat"),
+              reason(undefined),
+            ],
+            "Oat",
+          ],
+        ] satisfies [Change[], string][]
+      ) {
+        expect(renderer.apply(change)).toEqual([]);
+        expect(main.elements("p")[0].textContent).toBe(text);
+        expect(main.elements("input")[0]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("typed");
+      }
+    });
+
     it("tells an editor of an instance inside the page from the page's own", () => {
       const bound: [number, boolean][] = [];
       const { renderer } = fixture({
