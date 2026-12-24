@@ -664,15 +664,17 @@ can be sent back unchanged. The Rust client returns such text as
   - A `question` has a `kind`, a `challenge` and `terms`. Answer it with
     `{"id":ID,"op":"answer","challenge":"CHALLENGE","confirmed":true}`, using the
     ID of the request. Any other answer declines, and so does closing stdin.
+  - `connect` returns the `principal` and `deployment` of the connection. The
+    session reads no input until it has one, so the reply shows that later
+    requests can be sent.
   - Closing stdin or sending a malformed line or invalid request ID ends
     subscriptions and drains outstanding requests before exit.
     If the connection fails, start a new session, reopen views and check
     outstanding event IDs with `outcome` before retrying a write.
   - `cf session --recover` replaces a lost connection instead. It requires a
     pinned deployment. It starts without a connection and writes a line with ID 0
-    and the status `ready`. `connect` opens a new connection and returns its
-    `principal` and `deployment`. Each connection reads the key and delegation
-    files again.
+    and the status `ready`. `connect` opens a new connection. Each connection
+    reads the key and delegation files again.
     After a loss, the session makes one attempt to connect if there is a follow
     to reopen or a request to run again. If that fails, or nothing needs the
     connection, it waits for the next request or `connect`. It does not retry on

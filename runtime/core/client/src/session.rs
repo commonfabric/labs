@@ -22,8 +22,9 @@ use commonfabric_core_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, Uri, body::Bytes, client::conn::http1};
+use hyper::{Request, StatusCode, Uri, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
@@ -166,6 +167,15 @@ async fn connect_socket(url: &str, tls: Arc<TlsConfig>) -> Result<Socket> {
     {
         return Err("Row protocol missing".into());
     }
+    // A subscriber may send nothing for hours. If its peer vanishes without
+    // closing the connection, as when the computer sleeps or changes networks,
+    // only unanswered probes end it. They take about a minute to do so.
+    SockRef::from(socket.get_ref().get_ref()).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )?;
     Ok(socket)
 }
 
@@ -197,13 +207,16 @@ where
     let response = sender.send_request(request).await?;
     if !response.status().is_success() {
         let message = format!("Server returned {}", response.status());
-        return Err(if response.status() == hyper::StatusCode::NOT_FOUND {
-            ClientError::NotFound(message)
-        } else {
-            ClientError::Refused {
-                class: Some(response.status().to_string()),
+        return Err(match response.status() {
+            StatusCode::NOT_FOUND => ClientError::NotFound(message),
+            // A proxy answers with these for a deployment it cannot reach.
+            StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => ClientError::Unreachable(message),
+            status => ClientError::Refused {
+                class: Some(status.to_string()),
                 message,
-            }
+            },
         }
         .into());
     }

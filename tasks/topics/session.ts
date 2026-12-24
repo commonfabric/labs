@@ -94,6 +94,10 @@ export class Session implements AsyncDisposable {
   readonly #queues = new Map<number, ReadableStreamDefaultController<Reply>>();
   readonly #done: Promise<void>;
   #error?: Error;
+
+  /** Whether cf has answered a request, and so has had a connection. */
+  #answered = false;
+  #connected?: Promise<unknown>;
   #id = 0;
   constructor(board: Board) {
     this.board = board;
@@ -124,15 +128,21 @@ export class Session implements AsyncDisposable {
         const value = JSON.parse(line);
         if (!value.id) throw failure(understand(failed, value));
         const { id, reply } = understand(envelope, value);
+        this.#answered = true;
         const queue = this.#queues.get(id);
         if (!queue) continue;
-        if (!["first", "delta", "committed"].includes(reply.status)) {
+        if (
+          !["connected", "first", "delta", "committed"].includes(reply.status)
+        ) {
           queue.error(failure(reply));
           this.#queues.delete(id);
         } else queue.enqueue(reply);
       }
     }
-    throw new Error("The cf session ended. Reopen Topics to reconnect.");
+    throw new CfFailure({
+      status: "unreachable",
+      message: "The cf session ended",
+    });
   }
 
   #send(value: unknown) {
@@ -170,6 +180,15 @@ export class Session implements AsyncDisposable {
     throw new Error("Missing cf reply.");
   }
 
+  /**
+   * Returns once cf has a connection. It takes requests before then, and fails
+   * them all if it cannot connect.
+   */
+  async connected() {
+    await (this.#connected ??= this.request({ op: "connect" }));
+    if (this.#error) throw this.#error;
+  }
+
   read(view: string, value?: Parameter) {
     return this.request({
       op: "read",
@@ -195,6 +214,16 @@ export class Session implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose]() {
+    // Until cf has a connection it reads no input, so closing its input would
+    // not end it before it gives up connecting.
+    if (!this.#answered && !this.#error) {
+      try {
+        this.#child.kill();
+      } catch (error) {
+        // It has already ended.
+        if (!(error instanceof TypeError)) throw error;
+      }
+    }
     try {
       await this.#input.close();
     } catch (error) {

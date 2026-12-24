@@ -1210,6 +1210,22 @@ async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn an_idle_websocket_probes_for_a_peer_that_vanished() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}/ws", listener.local_addr()?);
+    let (socket, _peer) = tokio::try_join!(
+        connect_socket(&url, ClientConfig::default().tls()?),
+        accept_socket(&listener)
+    )?;
+    let tcp = SockRef::from(socket.get_ref().get_ref());
+    assert!(tcp.keepalive()?);
+    let longest =
+        tcp.tcp_keepalive_time()? + tcp.tcp_keepalive_interval()? * tcp.tcp_keepalive_retries()?;
+    assert!(longest <= TIMEOUT, "{longest:?}");
+    Ok(())
+}
+
 /// Each busy wait the client reports.
 fn notices(client: &mut Client) -> Arc<std::sync::Mutex<Vec<crate::BusyNotice>>> {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1671,15 +1687,19 @@ async fn a_list_is_read_whole_or_refused() -> Result<()> {
 
 /// Serves `description` to one request.
 async fn serve_description(listener: &TcpListener, description: &Json) -> Result<()> {
+    serve(listener, "200 OK", &description.to_string()).await
+}
+
+/// Answers one request with `status` and `text`.
+async fn serve(listener: &TcpListener, status: &str, text: &str) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut stream, _) = listener.accept().await?;
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         request.push(stream.read_u8().await?);
     }
-    let text = description.to_string();
     let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
     stream.write_all(reply.as_bytes()).await?;
@@ -1725,6 +1745,39 @@ async fn discovery_refuses_a_description_requiring_an_unknown_feature_before_its
             "retry_after_ms": null,
         })
     );
+    Ok(())
+}
+
+/// Only a proxy's report that it found no deployment is a lost connection.
+#[tokio::test]
+async fn discovery_through_a_proxy_reports_a_deployment_it_cannot_reach() -> Result<()> {
+    for (status, unreachable) in [
+        ("502 Bad Gateway", true),
+        ("503 Service Unavailable", true),
+        ("504 Gateway Timeout", true),
+        ("500 Internal Server Error", false),
+        ("403 Forbidden", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let authority = listener.local_addr()?.to_string();
+        let config = ClientConfig::default();
+        let (result, served) = tokio::join!(
+            discover(&authority, false, &config),
+            serve(&listener, status, "")
+        );
+        served?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            ClientError::is_lost_connection(error.as_ref()),
+            unreachable,
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("Server returned {status}"))
+        );
+    }
     Ok(())
 }
 
