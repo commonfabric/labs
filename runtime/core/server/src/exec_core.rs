@@ -3886,6 +3886,7 @@ impl ExecSpaceCore {
 
     /// Applies session edits from an authenticated writer before releasing
     /// the batch to any of this session's mounts.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_controls(
         &mut self,
         id: SessionId,

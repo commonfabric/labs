@@ -334,6 +334,7 @@ impl Engine {
             .mounted_controls(session, instance, hash, requested)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_controls(
         &mut self,
         peer: &Peer,
