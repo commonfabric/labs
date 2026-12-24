@@ -1295,6 +1295,84 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// A row stores the labels that its values brought along, and not the readers that
+/// its pattern declares. These hold for a link to the field as well.
+#[tokio::test]
+async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
+    let source = r#"
+import {
+    pattern, handler, type PatternState, type Default, type Confidential, type CurrentPrincipal, type Principal,
+    type UserRole, UI,
+} from "@commonfabric/pattern-language";
+type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
+type State = {guest: Principal; items: ITEMS};
+const write = handler<void, State>((_, s) => { s.items.push({title: "item"}); });
+export const Page = pattern((s: PatternState<State>) => ({write: write(s), [UI]: <p>{s.items.length}</p>}));
+"#;
+    let items = "Default<{title: string}[], []>";
+    let title =
+        |readers: &str| items.replace("string", &format!("Confidential<string, {readers}>"));
+    let (first, current) = (r#"Person<"OWNER">"#, "Person<CurrentPrincipal>");
+    for (items, readers) in [
+        (items.to_owned(), [true; 3]),
+        (title(first), [true, false, false]),
+        (
+            title(r#"readonly [UserRole<"guest">]"#),
+            [false, true, false],
+        ),
+        (title(current), [true; 3]),
+        (
+            format!("Confidential<{items}, {first}>"),
+            [true, false, false],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        for reader in [2, 3] {
+            let grant = SpaceVerb::Grant(person(reader), Role::Reader);
+            commit(&mut owner, target, 8 + reader, grant).await;
+        }
+        let source = source
+            .replace("ITEMS", &items)
+            .replace("OWNER", &did(&id(1)));
+        let page = pattern(&mut owner, target, &source, 1).await;
+        let guest = [("guest", text(&did(&id(2))))];
+        let app = instance(&mut owner, target, &page, 2, &guest).await;
+        invoke_unit(&mut owner, app, "write", 3).await;
+        let reader = pattern(&mut owner, target, LINKED_TITLE, 4).await;
+        server.stop().await;
+
+        let store = Store::open(database(dir.path(), target.0)).unwrap();
+        let relation = page.relations.active["entry#Page.items"];
+        let key = schema::RelationKey {
+            lineage: lineage(&page),
+            relation: RelationId(relation),
+        };
+        let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
+            panic!("one row")
+        };
+        assert!(row.field_labels.is_empty() && row.labels == Default::default());
+        let field = FieldSource {
+            instance: app.1,
+            relation,
+            row: row.id,
+            field: page.fields[&relation].active["title"],
+        };
+        let (_, linked) = linked_instance(store, &reader, Label::default(), field);
+        let server = Server::start(dir.path(), 99).await;
+        for (person, reads) in (1..).zip(readers) {
+            let answer = open(&server, person, (target.0, linked), &reader).await;
+            match answer {
+                ServerMessage::First(first) if reads => assert_value(&first.rows, text("item")),
+                ServerMessage::Refusal(_) if !reads => {}
+                _ => panic!("{items}, person {person}: {answer:?}"),
+            }
+        }
+        server.stop().await;
+    }
+}
+
 /// Creates an instance of `page` whose input `title` is linked to a field of a
 /// row that the owner has read.
 pub(super) async fn link(
@@ -1490,6 +1568,45 @@ async fn a_private_root_publishes_only_to_its_reader() {
     shows(open(&server, 1, app, &page).await, "Alice only");
     shows(open(&server, 2, app, &page).await, "missing");
     server.stop().await;
+}
+
+/// The row holds no label, so only the root's plan can withhold the title.
+#[tokio::test]
+async fn a_wish_has_the_readers_that_the_root_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 7, grant).await;
+    let source = r#"
+import {handler,pattern,type Confidential,type Default,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"OWNER"}];
+type State = {title:Confidential<Default<string,"">,Owner>};
+const write = handler<{},State>((_,s)=>{ s.title = "written"; });
+export const Page = pattern((s:PatternState<State>):{title:Confidential<string,Owner>; write:Verb<{}>; [UI]:JSX.Element}=>({
+    title:s.title, write:write(s), [UI]: <p>{s.title}</p>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let card = save_as(&mut owner, target, &source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    invoke_unit(&mut owner, root, "write", 3).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 4).await;
+    let app = instance(&mut owner, target, &page, 5, &[]).await;
+    shows(open(&server, 1, app, &page).await, "written");
+    shows(open(&server, 2, app, &page).await, "missing");
+    server.stop().await;
+
+    let store = Store::open(database(dir.path(), target.0)).unwrap();
+    let key = schema::RelationKey {
+        lineage: lineage(&card),
+        relation: RelationId(card.relations.active["entry#Page/PerSpace"]),
+    };
+    let rows = store.read(|s| s.scan_relation(key)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].field_labels.is_empty() && rows[0].labels == Default::default());
 }
 
 /// The handler gets the whole state, so its call carries the wish.

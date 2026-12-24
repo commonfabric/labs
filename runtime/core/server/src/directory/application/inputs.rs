@@ -6,7 +6,8 @@ use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_ir::plan::PolicyClause;
+use commonfabric_core_kernel::{Clause, Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -625,8 +626,13 @@ impl Inputs {
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
-    plan.policies
-        .values()
+    policy_parameters(plan.policies.values())
+}
+
+fn policy_parameters<'a>(
+    policies: impl Iterator<Item = &'a PolicyDef>,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    policies
         .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
@@ -664,12 +670,37 @@ pub(crate) fn roles_with_references(
     references: &References,
     labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
+    resolve_roles(parameters(plan), bindings, references, labels)
+}
+
+/// The policies that a plan declares for a stored field: for the existence of
+/// its row, for all fields of the row and for this one.
+pub(crate) fn policies<'a>(
+    plan: &'a ExecutablePlan,
+    column: &FieldUse,
+) -> Option<Vec<&'a PolicyDef>> {
+    let relation = plan.relations.get(&column.relation)?;
+    let row = &relation.policies;
+    let field = relation.fields.get(&column.field)?.floor;
+    [row.existence, row.declared_floor, field]
+        .into_iter()
+        .flatten()
+        .map(|id| plan.policies.get(&id))
+        .collect()
+}
+
+fn resolve_roles<'a>(
+    parameters: impl Iterator<Item = &'a AtomParameter>,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+    labels: Option<&LabelStore>,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters(plan) {
+    for p in parameters {
         let AtomParameter::Input { input } = p else {
             continue;
         };
@@ -715,6 +746,40 @@ impl Reference {
     }
 }
 
+/// The readers that a plan declares for a linked field. A rule that names the
+/// current person adds nothing, because it means whoever reads, and a link has
+/// one label for every reader.
+fn declared_readers(
+    plan: &ExecutablePlan,
+    column: &FieldUse,
+    bindings: &BTreeMap<InputId, Binding>,
+    labels: &LabelStore,
+) -> Option<Vec<Clause>> {
+    let names_reader = |clause: &PolicyClause| {
+        clause
+            .alternatives
+            .iter()
+            .flat_map(|a| &a.parameters)
+            .any(|p| {
+                let reader = AtomParameter::Context {
+                    value: ContextValue::Principal,
+                };
+                *p == reader
+            })
+    };
+    let mut rules: Vec<_> = policies(plan, column)?.into_iter().cloned().collect();
+    for rule in &mut rules {
+        rule.confidentiality.clauses.retain(|c| !names_reader(c));
+    }
+    let used = policy_parameters(rules.iter());
+    let roles = resolve_roles(used, bindings, &References::new(), Some(labels))?;
+    let mut readers = Vec::new();
+    for rule in &rules {
+        readers.extend(exec_core::audience(rule, "", &roles).ok()?.confidentiality);
+    }
+    Some(readers)
+}
+
 /// Resolves the source at the reader's snapshot. `plan` returns the plan that the
 /// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
@@ -754,11 +819,13 @@ pub(crate) fn reference(
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let personal =
-        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
-    if personal {
+    let Some(plan) = plan(src.plan)? else {
+        return Ok(None);
+    };
+    if plan.interface.field_scopes.contains_key(&column) {
         return Ok(None);
     }
+    let bindings = snapshot.bindings(source)?;
     Ok((|| {
         let value = stored.fields.get(&edge.field)?;
         if has_reference(value) {
@@ -777,10 +844,17 @@ pub(crate) fn reference(
             let next = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &next).ok()?;
         }
-        let label = labels.dictionary().resolve(&label).ok()?.clone();
-        if !label.exchange_units().is_empty() {
+        let stored_label = labels.dictionary().resolve(&label).ok()?;
+        if !stored_label.exchange_units().is_empty() {
             return None;
         }
+        // LABEL-72. The stored labels leave out what the installed plan declares.
+        let declared = declared_readers(&plan, &column, &bindings, labels)?;
+        let label = FactoredLabel::try_from(Label {
+            confidentiality: [stored_label.confidentiality(), &declared].concat(),
+            integrity: stored_label.integrity().to_vec(),
+        })
+        .ok()?;
         Some(Reference {
             value: value.clone(),
             label,
