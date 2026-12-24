@@ -503,8 +503,8 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         policy: None,
         edits: vec![],
     };
-    let public = LabelDictionary::new().public();
-    let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
+    let labels = LabelDictionary::new();
+    let text = |text: &str| Datum::new(Value::Text(text.into()), labels.public());
 
     for typed_before_the_outcome in [true, false] {
         let (mut core, instance) = mount_draft(source, |_| {});
@@ -516,7 +516,6 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             relation: key.relation,
             field: *field,
         };
-        let labels = LabelDictionary::new();
         let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
         let result = SessionResult {
             event: event.id.clone(),
