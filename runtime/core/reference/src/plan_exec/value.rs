@@ -64,20 +64,17 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
-    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
-        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
-        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -87,7 +84,6 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
-        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -156,10 +152,6 @@ pub struct Datum {
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
-    // Selection follows projections and aliases, even after a snapshot.
-    // Only paths with deferred work need rebuilding at the boundary.
-    pub(super) pending_selection: bool,
-    pub(super) selected: bool,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
@@ -226,15 +218,12 @@ impl Datum {
             .max()
             .unwrap_or(0);
         let nested_aliases = value.children().any(Datum::has_aliases);
-        let pending_selection = value.children().any(|child| child.pending_selection);
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
-            pending_selection,
-            selected: false,
             alias: None,
         }
     }
@@ -249,8 +238,6 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
-        self.selected |= other.selected;
-        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -265,18 +252,11 @@ impl Datum {
             .max()
             .unwrap_or(0);
         self.nested_aliases = self.value.children().any(Datum::has_aliases);
-        self.pending_selection = self.value.children().any(|child| child.pending_selection);
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
-        self.pending_selection |= child.pending_selection;
-    }
-
-    pub(super) fn mark_selected(&mut self) {
-        self.pending_selection |= !self.selected && self.height != 0;
-        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {

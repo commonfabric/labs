@@ -88,7 +88,11 @@ media type in `Content-Type`. Supply the returned receipt with the file in the
 event. For `POST /api/fetch`, use the same authorization header and a JSON body
 with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value.
+subscription and permission to read the value. If the file belongs to another
+space, the session also needs a role that reads there. The server cannot yet
+fetch a file whose space another server holds. If the value cannot be evaluated
+because a space that it reads is unavailable, the answer is 503 with
+`Retry-After`.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
@@ -129,16 +133,48 @@ that was waiting for its handler in the backup is handled again, and the
 requests that the handler makes are sent. A request that the backup shows as not
 sent ends as expired and is not sent again, but its response is lost.
 
-Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
-backup. Copy and restore each space directory whole, so `space.sqlite`, its
-`-wal` file and its `-synced` file come from one moment. A space whose log is
-older than its `-synced` file does not open. A directory without a catalog
-requires a one-time scan to import registrations and recover writers. Subsequent
-starts reconcile only marked writers, interrupted creations and deletions, and
-pending effects. Disabling connectors leaves pending effects marked for
-recovery. The catalog also holds creator counts, revocations, one-shot wake
-deadlines and follow subscriptions. Deleting the catalog loses schedules and
-subscriptions.
+A backup of a stopped deployment holds the whole of `data/spaces`: `records`,
+`data`, `restore`, and `catalog.sqlite` with its SQLite sidecars. Restore them
+together. The server serves a space only under its registration in `records`,
+and the journal in `restore` holds what an older database must not forget. Copy
+and restore each space directory whole, so `space.sqlite`, its `-wal` file and
+its `-synced` file come from one moment. A space whose log is older than its
+`-synced` file does not open.
+
+A start fails and removes nothing if a space with content in `data` has no
+registration and either `records` or the catalog is absent. The message says how
+many registrations are missing and names the directories under `records` where
+up to five of them belong. Restore `records` from the backup that holds `data`
+and start again. If you do not want one of the spaces, move its directory out of
+`data` instead. Do not start an earlier version of the server on these files,
+because it deletes spaces that have no registration.
+
+A creation can stop before its registration. If its directory in `data` has only
+the files of a new database and the database has no content, the next start
+removes them and logs this. Any other file in that directory keeps all of them.
+
+With a catalog, the server starts, does not serve a space whose registration is
+missing, and keeps its files. Only the deployment's own space is needed for the
+start, which fails with the same message if that registration is missing. A
+catalog can mark a space with content as a creation that did not finish, for
+example if it is older than `data`. The server keeps this space too. Restore its
+registration. Moving its directory out of `data` does not help while `restore`
+has a `.pub` or `.entries` file for it.
+
+A start also fails and removes nothing if `catalog.sqlite` cannot be read. If
+another process has locked it, or if the server has no permission to read it,
+correct that and start again. If the file is damaged, move it and its sidecars
+away. The next start builds the catalog from `records` and from the journals in
+`restore`, which hold the revocations. The schedules and subscriptions are lost.
+Restore the file from a backup only together with the rest of that backup,
+because an older catalog can lack later revocations.
+
+A directory without a catalog requires a one-time scan to import registrations
+and recover writers. The server logs this. Subsequent starts reconcile only
+marked writers, interrupted creations and deletions, and pending effects.
+Disabling connectors leaves pending effects marked for recovery. The catalog
+also holds creator counts, revocations, one-shot wake deadlines and follow
+subscriptions. Deleting the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -192,10 +228,12 @@ Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
 `acts_for_ms` and `reads_for_ms`. Each has the same environment override
 convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`. The
-`represents_ms` and `reads_for_ms` caps each default to 2,592,000,000 ms (30
-days). The browser shell issues device and profile read grants for that
-lifetime. A lower cap rejects the corresponding grants. `lifetime_ms` controls
-the session renewal schedule separately.
+`represents_ms`, `acts_for_ms` and `reads_for_ms` caps each default to
+2,592,000,000 ms (30 days). The browser shell issues device and profile read
+grants for that lifetime, and `cf delegation issue --acts-for` issues agent
+links for it. A lower cap rejects the corresponding grants. A person who revokes
+a delegation ends its sessions at once, whatever its remaining lifetime.
+`lifetime_ms` controls the session renewal schedule separately.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
@@ -224,6 +262,13 @@ the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 `transactions` it counted on the space's writer connection and auxiliary
 projection readers. A line holds no content of the space. The setting has no
 field in the configuration file and is read once at startup.
+
+Each space decodes and verifies a plan before it first runs it, and keeps the
+verified plan in memory by its hash. Two spaces that run the same plan hold a
+copy each. A plan that a session or a request uses stays in memory. The server
+keeps up to an estimated 256 MiB of the plans that open spaces have used and
+nothing uses at the moment, and removes the least recently used first. The next
+use of a removed plan decodes and verifies it again.
 
 The space engine keeps a checked image for each subscription. Row exports use
 the declared output columns even on a browser connection. Indexed windows can
@@ -405,6 +450,17 @@ session cannot see. The router renews the client's session, so a renewal on a
 stream ends it. A session that ends for another reason ends the stream without a
 CRAB `closing`, since the router's client session goes on.
 
+A revoked delegation is the exception. The router knows no revocations, so when
+the server ends or refuses a session and has the revocation of one of its
+delegations on record, the stream's last frame is the CRAB message `closing`
+with the reason `authority`, and the router ends the client's session for good.
+When the gate refuses the space of such a session, this `closing` takes the
+place of the refusal. The server does not send it when the revocation records
+are unavailable. It then resets a new stream and ends an open one without a
+`closing`, and the client can open its session again once the records are back.
+A delegation that has expired and is not revoked gets no `closing` either,
+because the router ends the client's session at that time itself.
+
 A client may name only an identifier the server has sent to its session
 ([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
 The router splits one client session into a stream for each space, so the server
@@ -423,8 +479,8 @@ there is one. It logs at most 32 for each client session.
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
 whenever the gate reports a change for the space, so an idle stream is refused
-too. A refused stream receives the refusal and ends; other streams on the
-connection carry on.
+too. A refused stream receives the refusal, or the `closing` of a revoked
+delegation in its place, and ends; other streams on the connection carry on.
 
 Every other path to a space answers to the same gate, at whatever epoch the host
 serves the space: the session socket, uploads and downloads, followers'
@@ -436,8 +492,11 @@ A server without an interconnect has no gate.
 Each admission is a `WritePermit`, which the server holds until the request has
 committed, failed or been abandoned. To move a space, seal its gate, await
 `drained`, and then take the final cut: the cut holds every write the gate
-admitted, and nothing commits after it. `GateTable` is a gate the operator sets
-directly. Its epochs only grow, including after it forgets a space.
+admitted, and nothing commits after it. Before the gate forgets the space, its
+`space_location` must return where the space is now. Otherwise readers on other
+servers hide the space's values for at least a lease. `GateTable` is a gate the
+operator sets directly. Its epochs only grow, including after it forgets a
+space.
 
 `Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
 interconnect. Its `evict_space` closes every file the server holds open for a

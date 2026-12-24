@@ -87,13 +87,35 @@ impl LibraryOp {
                 }
                 data.insert(0, Data::Scalar(ScalarValue::String(source.to_utf16())));
                 data.insert(1, Data::Scalar(ScalarValue::String(flags)));
-                from_data(
-                    collections::run_text(op, data, fuel).map_err(library_fault)?,
-                    label,
-                )
+                let found = collections::run_text(op, data, fuel).map_err(library_fault)?;
+                let datum = |value| Datum::new(value, label.clone());
+                Ok(match (op, found) {
+                    ("exec" | "match", Data::Null) => Value::Union {
+                        tag: 0,
+                        payload: datum(Value::Null),
+                    },
+                    ("exec" | "match", found) => Value::Union {
+                        tag: 1,
+                        payload: datum(matched(found, label)?),
+                    },
+                    ("matchAll", Data::Array(items)) => {
+                        let items = items
+                            .into_iter()
+                            .map(|item| matched(item, label).map(datum));
+                        Value::Array(items.collect::<Result<_, _>>()?)
+                    }
+                    (_, found) => from_data(found, label)?,
+                })
             }
         }
     }
+}
+
+/// Runs an operation that only chooses and orders elements, see
+/// [`BootstrapLibraryOp::choose`].
+pub(super) fn choose(id: LibraryOpId, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    BootstrapLibraryOp::choose(id.0, args, fuel).map_err(library_fault)
 }
 
 /// Runs a JSON operation whose constant operand is the shape of its type.
@@ -157,7 +179,7 @@ fn library_fault(error: Error) -> RunFault {
     }
 }
 
-fn to_data(datum: &Datum) -> Result<Data, RunFault> {
+pub(super) fn to_data(datum: &Datum) -> Result<Data, RunFault> {
     Ok(match &*datum.value {
         Value::Undefined => collections::UNDEFINED,
         Value::Null => Data::Null,
@@ -212,6 +234,18 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
                 .collect::<Result<_, RunFault>>()?,
         ),
     })
+}
+
+/// Numbers the parts of a match, and its named groups, in their order.
+fn matched(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
+    let Data::Record(parts) = data else {
+        return from_data(data, label);
+    };
+    let parts = (0..).zip(parts).map(|(id, (_, part))| {
+        let part = matched(part, label)?;
+        Ok((id, Datum::new(part, label.clone())))
+    });
+    Ok(Value::Record(parts.collect::<Result<_, RunFault>>()?))
 }
 
 fn text(value: &Value) -> Result<&Text, RunFault> {
@@ -439,4 +473,50 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
         _ => return Err(RunFault::UnknownLibraryOperation),
     }
     .map_err(fault)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::LabelDictionary;
+
+    #[test]
+    fn a_match_has_numbered_parts_and_a_tag_for_null() {
+        let public = LabelDictionary::new().public();
+        let datum = |value| Datum::new(value, public.clone());
+        let text = |text: &str| datum(Value::Text(text.into()));
+        let find = |op, input: &str, global| {
+            let regex = Constant::Regex {
+                source: "(?<first>a)?(?<last>b)".into(),
+                global,
+                ignore_case: false,
+                multiline: false,
+                dot_all: false,
+                unicode: false,
+            };
+            let fuel = &mut Fuel::new(65536);
+            let run = LibraryOp::RegExp(op);
+            datum(
+                run.run(&[text(input)], Some(&regex), &public, fuel)
+                    .unwrap(),
+            )
+        };
+        let absent = datum(Value::Undefined);
+        let texts = Value::Array(vec![text("b"), absent.clone(), text("b")]);
+        let groups = Value::Record([(0, absent), (1, text("b"))].into());
+        let parts = [datum(texts), datum(number(1.)), text("xb"), datum(groups)];
+        let found = datum(Value::Record((0..).zip(parts).collect()));
+        let nullable = |tag, payload| datum(Value::Union { tag, payload });
+        for op in ["exec", "match"] {
+            assert_eq!(find(op, "xb", false), nullable(1, found.clone()));
+            assert_eq!(find(op, "x", false), nullable(0, datum(Value::Null)));
+        }
+        let texts = datum(Value::Array(vec![text("b")]));
+        assert_eq!(find("match", "xb", true), nullable(1, texts));
+        assert_eq!(
+            find("matchAll", "xb", true),
+            datum(Value::Array(vec![found]))
+        );
+        assert_eq!(find("search", "xb", false), datum(number(1.)));
+    }
 }

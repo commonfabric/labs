@@ -22,7 +22,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{PublicKey, SigningKey, verify_cose};
+use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -140,6 +140,38 @@ pub struct Sessions(
 );
 
 impl Sessions {
+    /// A registry that holds only the server's own session for `principal`.
+    /// The session has the rights of that person acting as themselves, belongs
+    /// to no connection and has no end. Returns it with its token.
+    pub(crate) fn detached(
+        principal: PrincipalId,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        let random = || random().map_err(|_| "No randomness for a session");
+        let token = random()?;
+        let verified = chain::direct(principal, None, now(), random()?)
+            .map_err(|_| "Invalid principal of a detached session")?;
+        let session = Active {
+            verified: Arc::new(verified.clone()),
+            expires: u64::MAX,
+            requirements: Requirements {
+                understands: vec![],
+                requires: vec![],
+            },
+            end: watch::channel(None).0,
+            _client: None,
+            router_identity: None,
+        };
+        let registry = Registry {
+            presence_configured: false,
+            features: Features {
+                offers: vec![],
+                requires: vec![],
+            },
+            sessions: BTreeMap::from([(token, session)]),
+        };
+        Ok((Self(Arc::new(Mutex::new(registry)), None), verified, token))
+    }
+
     /// Bound only for a deployment configured with presence limits.
     pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
         self.1.as_ref()
@@ -197,6 +229,20 @@ impl Sessions {
                 }
             }
         }
+    }
+
+    /// Ends the sessions that one of `revocations` revokes. This asks no
+    /// provider, so a session whose issuer's records are unavailable stays
+    /// open, and its next use is refused.
+    pub(crate) fn end_revoked(&self, revocations: &[Revocation]) {
+        let mut registry = self.0.lock().expect("sessions");
+        registry.sessions.retain(|_, s| {
+            let revoked = s.verified.revoked_by(revocations);
+            if revoked {
+                close(&s.end, Closing::Authority);
+            }
+            !revoked
+        });
     }
 
     pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {

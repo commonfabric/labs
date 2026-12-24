@@ -354,6 +354,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
             allocations: vec![],
         }],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: None,
             request_id: None,
@@ -1065,6 +1066,7 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
     assert_eq!(event.subscription, 1);
 
     let delta = |subscription, row| ConfirmedDelta {
+        session: vec![],
         subscription,
         request_id: None,
         policy: None,
@@ -1730,6 +1732,7 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(denied),
             request_id: None,
@@ -1785,6 +1788,7 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 subscription: 1,
                 space_position: 2,
@@ -3269,6 +3273,7 @@ fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             subscription: 1,
             space_position: sequence,
@@ -3513,6 +3518,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(BrowserPolicy {
                 mounts: Some(vec![]),
@@ -4217,6 +4223,31 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
     });
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
     assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+
+    // Without a policy, a frame brings only values of the session. The
+    // recipient keeps its rows.
+    let mut values = delta(3, vec![]);
+    values.deltas[0].policy = None;
+    let kept = CheckedFrame::check(&values, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    assert!(CheckedFrame::check(&commit, &[], &kept, &releases).is_ok());
+    assert!(CheckedFrame::check(&values, &[], &state, &foreign).is_err());
+    let mut later = first.policy.clone();
+    later.time += 1;
+    let release = Release {
+        plan: &verified,
+        policy: &later,
+        session: &first.session,
+    };
+    assert!(CheckedFrame::check(&values, &[], &state, &[(1, release)].into()).is_err());
+    // Such a frame does not answer a request for a window.
+    values.deltas[0].request_id = Some(2);
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+    values.deltas[0].request_id = None;
+    values.deltas[0].edits = vec![RowEdit::Put(Box::new(linked(3, 1)))];
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+
     commit.settlements[0].id = vec![2];
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
 }
@@ -4817,12 +4848,26 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         BytesSha256,
     ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
+        (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
+        (
+            ArrayToSpliced,
+            LibraryOp::Collection(Family::Array, "toSpliced"),
+        ),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6256,6 +6301,7 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: Some(2),
             policy: None,
@@ -6488,6 +6534,18 @@ mod json;
 mod bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
@@ -6504,11 +6562,18 @@ mod foreign_files;
 mod lookups;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
 mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[path = "execution/elements.rs"]
+mod elements;
 
 #[test]
 fn dynamic_style_checks_the_whole_declaration_list() {
@@ -7174,6 +7239,34 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             },
         },
     });
+    // The caller decides by a private value whether the operation runs.
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut body = PureBody::new(vec![boolean, INT]);
+    let arm = |instructions, value| {
+        Box::new(Arm {
+            arguments: vec![ValueId(1)],
+            body: Block {
+                parameters: vec![INT],
+                result: Some(INT),
+                instructions,
+                exit: Exit::Yield { value: Some(value) },
+            },
+        })
+    };
+    let call = Operation::Call {
+        function: id,
+        arguments: vec![ValueId(0)],
+    };
+    let value = body.add(
+        INT,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(vec![instruction(Some(INT), call)], ValueId(1)),
+            no: arm(vec![], ValueId(0)),
+        },
+    );
+    let caller = body.finish(&mut plan, INT, value);
+    plan.functions[caller.0 as usize].calls.insert(id);
     let module = [6; 32];
     let symbol = Text::from("tally");
     let policy = ModulePolicy {
@@ -7230,21 +7323,32 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
     let identity = SpaceIdentity::new(&[42; 32]);
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
-        let run = Evaluator::new(
-            &verified,
-            &world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .function(
-            id,
-            vec![Datum::new(Value::Int(3), private.clone())],
-            &mut labels,
-            1000,
-        )
-        .unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let arguments = vec![
+            Datum::new(Value::Bool(true), private.clone()),
+            Datum::new(Value::Int(3), labels.public()),
+        ];
+        let run = evaluator
+            .function(caller, arguments, &mut labels, 1000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(*result.value, Value::Int(3));
+        // The endorsement covers the operation and not the caller's choice.
+        assert_eq!(
+            labels.can_write_ids(&result.label, &labels.public()),
+            Ok(false)
+        );
+        let run = evaluator
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), private.clone())],
+                &mut labels,
+                1000,
+            )
+            .unwrap();
         let result = run.result.unwrap();
         assert_eq!(*result.value, Value::Int(3));
         assert_eq!(

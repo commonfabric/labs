@@ -5,6 +5,16 @@
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
+/// Where a ranker gets its rows and their searched fields.
+pub(super) enum Ranker {
+    /// Both are arrays of the function that calls it. The result has no positions.
+    Snapshot,
+    /// The rows are those of a query's node, and the ranker computes the fields.
+    Query,
+    /// An index gives the fields of each row of a query's node.
+    Index(Value),
+}
+
 pub(super) fn options<'a>(
     f: &Frame,
     e: &'a Expression<'a>,
@@ -514,7 +524,10 @@ impl<'a> Lower<'a, '_> {
                 probe
             });
         }
-        if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
+        if matches!(
+            name,
+            "isReady" | "isUnavailable" | "isRefused" | "isSyncing"
+        ) {
             if matches!(name, "isRefused" | "isReady")
                 && let Expression::CallExpression(call) = args[0].get_inner_expression()
                 && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole" || name == "members")
@@ -537,7 +550,8 @@ impl<'a> Lower<'a, '_> {
                     missing
                 });
             }
-            if name == "isUnavailable"
+            let syncing = name == "isSyncing";
+            if (syncing || name == "isUnavailable")
                 && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
             {
                 let source = match args[0].get_inner_expression() {
@@ -577,8 +591,14 @@ impl<'a> Lower<'a, '_> {
                             .iter()
                             .find(|(_, f)| f.name.current.index_key() == name.as_bytes())
                             .ok_or_else(|| f.fail("unknown export"))?;
-                        (LibraryOpId::MEMBER_UNAVAILABLE, id)
-                    } else if matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
+                        let kind = if syncing {
+                            LibraryOpId::MEMBER_SYNCING
+                        } else {
+                            LibraryOpId::MEMBER_UNAVAILABLE
+                        };
+                        (kind, id)
+                    } else if !syncing
+                        && matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
                     {
                         (LibraryOpId::VIEW_UNAVAILABLE, ExportFieldId(0))
                     } else {
@@ -597,6 +617,9 @@ impl<'a> Lower<'a, '_> {
                         },
                         trace,
                     ));
+                }
+                if syncing {
+                    return Err(f.fail("check a member of a referenced instance"));
                 }
                 let arg = self.expr(f, args[0])?;
                 return Ok(f.push(
@@ -708,9 +731,13 @@ impl<'a> Lower<'a, '_> {
         if !matches!(name, "searchText" | "nearest") {
             return Err(f.fail("unsupported authoring call"));
         }
+        if name == "searchText" {
+            self.snapshot_search(f, c, args[0]);
+        }
         let rows = self.expr(f, args[0])?;
         let target = self.expr(f, args[if name == "searchText" { 1 } else { 2 }])?;
-        self.rank(f, c, rows, target, false).map(|(v, _)| v)
+        self.rank(f, c, rows, target, Ranker::Snapshot)
+            .map(|(v, _)| v)
     }
 
     pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {
@@ -728,17 +755,16 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn rank(
+    /// The function that gives a row's searched fields or its vector, the type
+    /// of its result, and how the call ranks the rows.
+    pub(super) fn search_spec(
         &mut self,
-        f: &mut Frame,
+        f: &Frame,
         c: &'a CallExpression<'a>,
-        rows: Value,
-        target: Value,
-        indexed: bool,
-    ) -> Result<(Value, TypeId)> {
+    ) -> Result<(&'a Expression<'a>, TypeId, SearchSpec)> {
         let text = matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="searchText");
         let arg = |i: usize| c.arguments.get(i).and_then(Argument::as_expression);
-        let (key, key_ty, spec) = if text {
+        Ok(if text {
             let opts = options(f, arg(2).ok_or_else(|| f.fail("missing search options"))?)?;
             let key = *opts.get("fields").ok_or_else(|| f.fail("missing fields"))?;
             let weights = match opts.get("weights") {
@@ -789,13 +815,26 @@ impl<'a> Lower<'a, '_> {
                 self.scalar(&self.graph.checked(&f.file, span)?.clone())?,
                 SearchSpec::Vector { metric },
             )
-        };
+        })
+    }
+
+    pub(super) fn rank(
+        &mut self,
+        f: &mut Frame,
+        c: &'a CallExpression<'a>,
+        rows: Value,
+        target: Value,
+        ranker: Ranker,
+    ) -> Result<(Value, TypeId)> {
+        let (key, key_ty, spec) = self.search_spec(f, c)?;
+        let text = matches!(spec, SearchSpec::Text { .. });
+        let indexed = !matches!(ranker, Ranker::Snapshot);
         let TypeDef::Array { element: row } = self.plan.types[rows.ty.0 as usize] else {
             return Err(f.fail("invalid search source"));
         };
         // Computed keys retain the ordinary array map. The postings reader
         // accepts only direct field reads on the row being ranked.
-        let direct = indexed
+        let direct = matches!(ranker, Ranker::Query)
             && matches!(
                 self.direct_key(&f.file, key),
                 Some(Expression::ArrayExpression(_))
@@ -806,7 +845,10 @@ impl<'a> Lower<'a, '_> {
                     kind: RefKind::RowRef { .. }
                 }
             );
-        let keys = if direct {
+        let given = matches!(ranker, Ranker::Index(_));
+        let keys = if let Ranker::Index(keys) = ranker {
+            keys
+        } else if direct {
             let mut extractor = self.frame(&f.file, true);
             let param = extractor.param(row);
             let fields = self.callback_value(&mut extractor, key, param)?;
@@ -855,15 +897,19 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("invalid search result"));
         };
         // A structural row type in the source can denote a stored row.
-        // Keep the scan's reference type in both the ranker and its query edge.
-        let hit = if indexed
-            && text
-            && let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
-            && fields[&0].ty != row
+        // Keep the source's reference type in both the ranker and its result.
+        let names: &[&str] = if text {
+            &["row", "score", "spans"]
+        } else {
+            &["distance", "row"]
+        };
+        let at = u32::from(!text);
+        let hit = if let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
+            && fields[&at].ty != row
         {
             let mut fields = fields.clone();
-            fields.insert(0, field_type(row));
-            self.record_type(vec!["row".into(), "score".into(), "spans".into()], fields)
+            fields.insert(at, field_type(row));
+            self.record_type(names.iter().map(|&n| n.into()).collect(), fields)
         } else {
             hit
         };
@@ -872,7 +918,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             hit
         };
-        let ranked = self.rank_map(f, ranks, entry, direct, |this, inner, item| {
+        let ranked = self.rank_map(f, ranks, entry, direct || given, |this, inner, item| {
             let pos = inner.column(&item, 0, int);
             let score = inner.column(&item, 1, number);
             let source = inner.push(
@@ -890,7 +936,7 @@ impl<'a> Lower<'a, '_> {
                     vec!["end".into(), "field".into(), "start".into()],
                     (0..3).map(|i| (i, field_type(number))).collect(),
                 );
-                let coords = this.rank_map(inner, raw, actual, direct, |_, body, v| {
+                let coords = this.rank_map(inner, raw, actual, direct || given, |_, body, v| {
                     // The ranker emits field, start, end. Record slots are alphabetical.
                     let fields = [1, 2, 0]
                         .into_iter()

@@ -326,7 +326,7 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
     }
 }
 
-fn author(name: &str) -> IntegrityAtom {
+pub(super) fn author(name: &str) -> IntegrityAtom {
     IntegrityAtom::AuthoredBy {
         sender: name.into(),
         message_id: None,
@@ -808,7 +808,7 @@ fn confidential_event_fields_retain_the_original_author() {
 }
 
 #[test]
-fn a_branch_or_loop_breaks_the_copy_only_when_it_selects_the_input() {
+fn a_branch_or_a_loop_passes_on_the_author_of_the_input() {
     for source in [ValueId(0), ValueId(3), ValueId(4)] {
         let mut plan = attested_plan();
         let edit = plan.handlers[&EDIT].function.0 as usize;
@@ -861,14 +861,7 @@ fn a_branch_or_loop_breaks_the_copy_only_when_it_selects_the_input() {
         };
         let authors = [author("other")];
         let stored = create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap();
-        assert_eq!(
-            stored[1],
-            if source == ValueId(0) {
-                authors.to_vec()
-            } else {
-                vec![]
-            }
-        );
+        assert_eq!(stored[1], authors);
     }
 }
 
@@ -1870,7 +1863,6 @@ fn check_intermediate(source: Source) {
         return;
     }
     if let Source::Forward(projection) = source {
-        let selected = projection != Projection::Direct;
         let receiver_plan = receiver_plan();
         let provider = verify_plan(&receiver_plan).unwrap();
         let binding = commonfabric_core_exec::members::Member {
@@ -1886,14 +1878,10 @@ fn check_intermediate(source: Source) {
         };
         assert_eq!(
             *fields[&COUNT.0].value,
-            Value::Bool(!selected || projection == Projection::GuardedSend),
+            Value::Bool(true),
             "LabelMeets for {projection:?}"
         );
-        let expected = if selected {
-            vec![]
-        } else {
-            vec![author("alice")]
-        };
+        let expected = [author("alice")];
         assert_eq!(
             labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
             expected,
@@ -1913,21 +1901,18 @@ fn check_intermediate(source: Source) {
         return;
     }
     let (text, expected) = match source {
-        Source::ConditionalWrite | Source::AfterReturnGuard => ("alice", vec![]),
         Source::MixedOverwrite => ("replacement", vec![]),
-        Source::Record | Source::AfterFallthrough => ("alice", vec![author("alice")]),
-        _ => ("second", vec![]),
+        Source::Record
+        | Source::ConditionalWrite
+        | Source::AfterReturnGuard
+        | Source::AfterFallthrough => ("alice", vec![author("alice")]),
+        _ => ("second", vec![author("second")]),
     };
     let Change::Set(_, KEY, out) = &edits.last().unwrap().change else {
         panic!("expected output")
     };
     assert_eq!(*out.value, Value::Text(text.into()));
     assert_eq!(labels.resolve(&out.label).unwrap().integrity(), expected);
-    let expected = if matches!(source, Source::AfterFallthrough) {
-        vec![]
-    } else {
-        expected
-    };
     for edit in &edits[..edits.len() - 1] {
         let Change::Set(_, TMP, tmp) = &edit.change else {
             panic!("expected intermediate record")
@@ -1935,10 +1920,17 @@ fn check_intermediate(source: Source) {
         let Value::Record(fields) = &*tmp.value else {
             unreachable!()
         };
-        assert_eq!(
-            labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
-            expected
-        );
+        let staged = &fields[&KEY.0];
+        // Each author wrote their own name.
+        let own = ["alice", "second"].map(author);
+        let expected = own
+            .into_iter()
+            .filter(|atom| {
+                matches!(atom, IntegrityAtom::AuthoredBy { sender, .. }
+                    if *staged.value == Value::Text(sender.as_str().into()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels.resolve(&staged.label).unwrap().integrity(), expected);
     }
 }
 
@@ -2028,7 +2020,7 @@ fn a_firing_preserves_only_unchanged_text_through_a_plain_field() {
 }
 
 #[test]
-fn a_guarded_return_strips_nested_authorship_while_fallthrough_preserves_it() {
+fn a_return_in_a_branch_passes_on_nested_authorship() {
     for guarded in [false, true] {
         let mut plan = fixture();
         let boolean = plan_type(&mut plan, TypeDef::Bool);
@@ -2101,42 +2093,38 @@ fn a_guarded_return_strips_nested_authorship_while_fallthrough_preserves_it() {
         assert_eq!(*leaf.value, Value::Text("hi".into()));
         assert_eq!(
             labels.resolve(&leaf.label).unwrap().integrity(),
-            if guarded {
-                vec![]
-            } else {
-                vec![author("alice")]
-            }
+            [author("alice")]
         );
     }
 }
 
 #[test]
-fn a_selected_destination_drops_nested_authorship_on_both_writes() {
+fn a_selected_destination_keeps_nested_authorship_on_both_writes() {
     check_intermediate(Source::SelectedDestination);
 }
 
 #[test]
-fn a_conditional_write_drops_nested_authorship() {
+fn a_conditional_write_keeps_nested_authorship() {
     check_intermediate(Source::ConditionalWrite);
 }
 
 #[test]
-fn an_early_return_controls_subsequent_row_writes() {
+fn a_row_write_after_an_early_return_keeps_nested_authorship() {
     check_intermediate(Source::AfterReturnGuard);
 }
 
 #[test]
-fn an_early_return_strips_authorship_from_a_direct_member_projection() {
+fn a_direct_member_projection_after_an_early_return_keeps_its_author() {
     check_intermediate(Source::Forward(Projection::GuardedDirect));
 }
 
 #[test]
-fn an_early_return_strips_authorship_when_label_meets_checks_an_earlier_projection() {
+fn label_meets_after_an_early_return_finds_the_author_of_an_earlier_projection() {
     check_intermediate(Source::Forward(Projection::GuardedCheck));
 }
 
 #[test]
-fn an_early_return_strips_nested_authorship_from_a_prebuilt_member_message() {
+fn a_prebuilt_member_message_after_an_early_return_keeps_nested_authorship() {
     check_intermediate(Source::Forward(Projection::GuardedSend));
 }
 
@@ -2146,17 +2134,17 @@ fn a_fallthrough_branch_preserves_an_unrelated_copy() {
 }
 
 #[test]
-fn a_return_inside_a_loop_controls_subsequent_field_writes() {
+fn a_field_write_after_a_return_inside_a_loop_keeps_nested_authorship() {
     check_intermediate(Source::Forward(Projection::GuardedField));
 }
 
 #[test]
-fn an_array_lookup_drops_nested_authorship_before_projection() {
+fn an_array_lookup_keeps_nested_authorship() {
     check_intermediate(Source::Forward(Projection::ArrayGet));
 }
 
 #[test]
-fn indexed_row_projections_drop_authorship_across_the_scan_size_boundary() {
+fn indexed_row_projections_keep_authorship_across_the_scan_size_boundary() {
     let mut plan = scan_plan(false);
     let signature = plan_type(
         &mut plan,
@@ -2264,19 +2252,15 @@ fn indexed_row_projections_drop_authorship_across_the_scan_size_boundary() {
             panic!("expected the projected field")
         };
         assert_eq!(*fields[&KEY.0].value, Value::Int(42));
-        assert!(
-            labels
-                .resolve(&fields[&KEY.0].label)
-                .unwrap()
-                .integrity()
-                .is_empty()
+        assert_eq!(
+            labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
+            [author("alice")]
         );
     }
 }
 
 #[test]
-fn a_map_lookup_drops_nested_authorship_before_projection() {
-    // Inspect the lookup itself since a branch to unwrap it also selects a value.
+fn a_map_lookup_keeps_nested_authorship() {
     let mut plan = fixture();
     let string = plan_type(&mut plan, TypeDef::String);
     let record = record_type(&mut plan, &[string]);
@@ -2332,17 +2316,14 @@ fn a_map_lookup_drops_nested_authorship_before_projection() {
         panic!("expected a map entry")
     };
     assert_eq!(*fields[&KEY.0].value, Value::Text("alice".into()));
-    assert!(
-        labels
-            .resolve(&fields[&KEY.0].label)
-            .unwrap()
-            .integrity()
-            .is_empty()
+    assert_eq!(
+        labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
+        [author("alice")]
     );
 }
 
 #[test]
-fn only_direct_projections_supply_authorship_to_label_meets_and_member_handlers() {
+fn every_projection_supplies_authorship_to_label_meets_and_member_handlers() {
     for projection in [
         Projection::Direct,
         Projection::LoopRecord,
@@ -2361,17 +2342,17 @@ fn a_literal_can_replace_authorship_and_transformation_evidence_without_a_floor(
 }
 
 #[test]
-fn a_staged_branch_selection_drops_nested_authorship() {
+fn a_staged_branch_selection_keeps_nested_authorship() {
     check_intermediate(Source::SelectedRecord);
 }
 
 #[test]
-fn a_staged_array_item_drops_authorship_before_the_field_is_read_back() {
+fn a_staged_array_item_keeps_nested_authorship() {
     check_intermediate(Source::IndexedRecord);
 }
 
 #[test]
-fn a_staged_loop_result_drops_nested_authorship() {
+fn a_staged_loop_result_keeps_nested_authorship() {
     check_intermediate(Source::LoopResult);
 }
 
@@ -2381,27 +2362,8 @@ fn a_staged_unchanged_record_keeps_nested_authorship() {
 }
 
 #[test]
-fn a_branch_selected_row_drops_the_authorship_of_its_field() {
+fn a_branch_selected_row_keeps_the_authorship_of_its_field() {
     check_intermediate(Source::SelectedRow);
-}
-
-#[test]
-fn a_projection_keeps_the_provenance_of_the_version_it_read() {
-    let plan = intermediate_plan(Source::Record);
-    let body = &plan.functions[plan.handlers[&EDIT].function.0 as usize].body;
-    let row = commonfabric_core_ir::identity::Id::from_bytes([1; 32]);
-    let mut provenance = FieldProvenance::default();
-    // Slot 4 reads the staged record. Slot 5 projects its text.
-    provenance.write(RECORDS, row, TMP, false);
-    provenance.read(RECORDS, row, TMP, 4);
-    provenance.write(RECORDS, row, TMP, true);
-    assert!(!body.copies_field(4, KEY, 6, &provenance));
-
-    let mut provenance = FieldProvenance::default();
-    provenance.write(RECORDS, row, TMP, true);
-    provenance.read(RECORDS, row, TMP, 4);
-    provenance.write(RECORDS, row, TMP, false);
-    assert!(body.copies_field(4, KEY, 6, &provenance));
 }
 
 #[test]
@@ -2517,7 +2479,7 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
 }
 
 #[test]
-fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linear_work() {
+fn a_session_batch_keeps_authorship_through_a_loop_with_linear_work() {
     let mut plan = fixture();
     let boolean = plan_type(&mut plan, TypeDef::Bool);
     let text = plan_type(&mut plan, TypeDef::String);
@@ -2528,8 +2490,8 @@ fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linea
     let zero = plan_constant(&mut plan, INT, Literal::Int { value: 0 });
     let one = plan_constant(&mut plan, INT, Literal::Int { value: 1 });
 
-    // The loop projects the same batch on every iteration. Only the indexed
-    // row escapes through the helper, then a local in its caller.
+    // The loop projects the same batch on every iteration. The indexed row
+    // leaves through the helper and then a local in its caller.
     let mut helper = PureBody::new(vec![event]);
     let start = helper.constant(INT, zero);
     let mut body = PureBody::new(vec![event, INT]);
@@ -2687,13 +2649,12 @@ fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linea
             *fields[&0].value,
             Value::Text(Text::from((count - 1).to_string().as_str()))
         );
-        assert_eq!(
-            labels.resolve(&fields[&0].label).unwrap().integrity(),
-            &[author("alice")]
-        );
-        for leaf in [&fields[&1], &last[&0]] {
+        for leaf in [&fields[&0], &fields[&1], &last[&0]] {
             assert_eq!(leaf.value, fields[&0].value);
-            assert!(labels.resolve(&leaf.label).unwrap().integrity().is_empty());
+            assert_eq!(
+                labels.resolve(&leaf.label).unwrap().integrity(),
+                [author("alice")]
+            );
         }
         [run.fuel_used, expected.fuel_used]
     };
@@ -2705,7 +2666,7 @@ fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linea
 }
 
 #[test]
-fn mutations_through_either_alias_strip_only_selected_entries() {
+fn mutations_through_either_alias_keep_nested_authorship() {
     for through_selected in [false, true] {
         check_alias_push(through_selected);
     }
@@ -2765,18 +2726,8 @@ fn check_alias_push(through_selected: bool) {
         panic!("expected both arrays")
     };
     assert_eq!(items.len(), 4);
-    for (i, item) in items.iter().enumerate() {
-        let Value::Record(fields) = &*item.value else {
-            panic!("expected a row")
-        };
-        assert_eq!(
-            labels.resolve(&fields[&0].label).unwrap().integrity(),
-            if i < 2 || (through_selected && i == 3) {
-                vec![]
-            } else {
-                vec![author("alice")]
-            }
-        );
+    for item in items {
+        assert_authored_row(&labels, item, "hi");
     }
 }
 
@@ -2786,6 +2737,16 @@ fn differential_result(
     args: Vec<Datum>,
     labels: &mut LabelDictionary,
 ) -> Datum {
+    differential(plan, function, args, labels).unwrap()
+}
+
+/// Runs a function in the engine and in the reference and compares the results.
+pub(super) fn differential(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    args: Vec<Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, commonfabric_core_exec::runtime::RunFault> {
     let verified = verify_plan(plan).unwrap();
     let viewer = session(labels, "alice", 0);
     let identity = SpaceIdentity::new(&[1; 32]);
@@ -2798,9 +2759,22 @@ fn differential_result(
         .unwrap();
     assert_eq!(run.bound, None);
     assert_eq!(run.fuel_used, expected.fuel_used);
-    let result = run.result.unwrap();
-    assert_eq!(oracle_value(&result), expected.result.unwrap());
-    result
+    assert_eq!(run.fuel_label, expected.fuel_label);
+    match (run.result, expected.result) {
+        (Ok(result), Ok(expected)) => {
+            assert_eq!(oracle_value(&result), expected);
+            Ok(result)
+        }
+        (Err(actual), Err(expected)) => {
+            assert_eq!(actual.label, expected.label);
+            assert_eq!(
+                format!("{:?}", actual.fault),
+                format!("{:?}", expected.fault)
+            );
+            Err(actual.fault)
+        }
+        (actual, expected) => panic!("{actual:?}, not {expected:?}"),
+    }
 }
 
 fn authored_row(labels: &mut LabelDictionary, text: &str) -> Datum {
@@ -2814,27 +2788,24 @@ fn authored_row(labels: &mut LabelDictionary, text: &str) -> Datum {
     Datum::new(Value::Record([(0, leaf)].into()), labels.public())
 }
 
-fn assert_selected_row(labels: &LabelDictionary, row: &Datum, text: &str) {
+fn assert_authored_row(labels: &LabelDictionary, row: &Datum, text: &str) {
     let Value::Record(fields) = &*row.value else {
         panic!("expected a row")
     };
     assert_eq!(*fields[&0].value, Value::Text(text.into()));
-    assert!(
-        labels
-            .resolve(&fields[&0].label)
-            .unwrap()
-            .integrity()
-            .is_empty()
+    assert_eq!(
+        labels.resolve(&fields[&0].label).unwrap().integrity(),
+        [author("alice")]
     );
 }
 
 #[test]
-fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
+fn a_guarded_push_keeps_the_author_of_the_inserted_record() {
     check_guarded_push(false);
 }
 
 #[test]
-fn a_guarded_helper_push_strips_the_inserted_record_through_the_original_alias() {
+fn a_guarded_helper_push_keeps_the_author_of_the_inserted_record() {
     check_guarded_push(true);
 }
 
@@ -2895,7 +2866,7 @@ fn check_guarded_push(through_helper: bool) {
             panic!("expected an array")
         };
         assert_eq!(items.len(), 1);
-        assert_selected_row(&labels, &items[0], expected);
+        assert_authored_row(&labels, &items[0], expected);
     }
 }
 
@@ -3021,7 +2992,7 @@ fn freezing_repeated_selected_batches_shares_the_immutable_snapshot() {
         };
         assert_eq!(rows.len(), 80);
         for (i, row) in rows.iter().enumerate() {
-            assert_selected_row(&labels, row, &i.to_string());
+            assert_authored_row(&labels, row, &i.to_string());
         }
     }
 }
@@ -3085,7 +3056,7 @@ fn array_set_returns_the_live_destination_on_both_paths() {
 }
 
 #[test]
-fn guarded_map_replacement_and_set_enumeration_strip_inserted_keys_and_values() {
+fn map_replacement_and_set_enumeration_keep_the_authors_of_keys_and_values() {
     let mut plan = fixture();
     let text = plan_type(&mut plan, TypeDef::String);
     let row = record_type(&mut plan, &[text]);
@@ -3169,9 +3140,12 @@ fn guarded_map_replacement_and_set_enumeration_strip_inserted_keys_and_values() 
     };
     for key in [&pair[&0], &keys[0]] {
         assert_eq!(*key.value, Value::Text("key".into()));
-        assert!(labels.resolve(&key.label).unwrap().integrity().is_empty());
+        assert_eq!(
+            labels.resolve(&key.label).unwrap().integrity(),
+            [author("alice")]
+        );
     }
-    assert_selected_row(&labels, &pair[&1], "replacement");
+    assert_authored_row(&labels, &pair[&1], "replacement");
 }
 
 // The label of the presence stays on a value that the field holds, and the
@@ -3244,7 +3218,7 @@ fn an_optional_field_of_a_record_holds_its_value_with_the_label_of_its_presence(
 }
 
 #[test]
-fn pattern_equality_observes_selection_only_on_fields_inherited_by_record_with() {
+fn a_pattern_reference_keeps_the_authors_of_its_bindings_through_a_list_and_record_with() {
     let mut plan = fixture();
     let message = message_type(&mut plan);
     plan.interface
@@ -3335,6 +3309,7 @@ fn pattern_equality_observes_selection_only_on_fields_inherited_by_record_with()
     let Value::Record(fields) = &*result.value else {
         panic!("expected comparisons")
     };
-    assert_eq!(*fields[&0].value, Value::Bool(true));
+    // The other reference binds the same text without an author.
+    assert_eq!(*fields[&0].value, Value::Bool(false));
     assert_eq!(*fields[&1].value, Value::Bool(false));
 }

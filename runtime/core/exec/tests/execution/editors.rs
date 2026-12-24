@@ -140,6 +140,26 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             property("content"),
             ["first", "second"],
         ),
+        ("cf-avatar", "name", property("name"), ["Ada", "Ben"]),
+        ("cf-chip", "label", property("label"), ["Ada", "Ben"]),
+        (
+            "cf-badge",
+            "color",
+            property("color"),
+            ["danger", "neutral"],
+        ),
+        (
+            "cf-list-item",
+            "description",
+            property("description"),
+            ["first", "second"],
+        ),
+        (
+            "cf-input",
+            "placeholder",
+            property("placeholder"),
+            ["first", "second"],
+        ),
         ("textarea", "rows", Attribute, ["3", "4"]),
         ("cf-textarea", "rows", property("rows"), ["3", "4"]),
         (
@@ -306,6 +326,24 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             SinkKind::Property,
             "private",
         ),
+        (
+            "cf-copy-button",
+            "text",
+            SinkClass::ComponentProperty {
+                property: "text".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-map",
+            "center",
+            SinkClass::ComponentProperty {
+                property: "center".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
     ] {
         let (mut plan, relation) = display_plan(tag, name, sink);
         if tag == "img" {
@@ -364,11 +402,22 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         assert!(!format!("{cause:?}").contains(text));
         assert_eq!(diagnose(|| ()).1, None);
     }
-    let (anchor, _) = display_plan("a", "href", SinkClass::Url);
-    assert_eq!(
-        verify_plan(&anchor).unwrap_err(),
-        commonfabric_core_verify::PlanRejection::InvalidTemplate
-    );
+    // A space may still hold a plan that loads an image from an address.
+    for (tag, name, stored) in [
+        ("a", "href", false),
+        ("img", "src", true),
+        ("video", "poster", true),
+        ("cf-avatar", "src", true),
+    ] {
+        let (plan, _) = display_plan(tag, name, SinkClass::Url);
+        let verified = verify_plan(&plan);
+        assert_eq!(verified.is_ok(), stored, "{tag} {name}");
+        assert_eq!(
+            verified.and_then(|plan| plan.admit_new()).unwrap_err(),
+            commonfabric_core_verify::PlanRejection::InvalidTemplate,
+            "{tag} {name}"
+        );
+    }
     let (unknown, _) = display_plan(
         "cf-unknown",
         "content",
@@ -747,5 +796,127 @@ mod outside_links {
         // The existence ceiling applies independently of the row label.
         output.rows[0].label = Label::default();
         check_release(&plan, output, "");
+    }
+}
+
+#[test]
+fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+    use commonfabric_core_exec::{
+        InstalledPlan,
+        render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
+    };
+
+    struct Nested<'a>(&'a InstalledPlan, &'a World);
+
+    impl Snapshot for Nested<'_> {
+        fn child(
+            &self,
+            _: &ChildKey,
+            _: &PlanTable<InputId, Datum>,
+        ) -> Result<ChildSnapshot<'_>, Refusal> {
+            Ok(ChildSnapshot {
+                installed: self.0,
+                instance: vec![3],
+                world: self.1,
+                provider: None,
+                view: VIEW,
+            })
+        }
+
+        fn minimum(
+            &self,
+            _: InterfaceId,
+            _: commonfabric_core_ir::identity::Id,
+        ) -> Result<(ExportFieldId, Datum), Refusal> {
+            Err(Refusal::Missing)
+        }
+    }
+
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let text = Value::Text("Ada".into());
+    for (tag, name, secret, shown) in [
+        ("cf-avatar", "name", true, true),
+        ("cf-copy-button", "text", true, false),
+        ("cf-copy-button", "text", false, true),
+    ] {
+        let (mut plan, relation) = display_plan(
+            tag,
+            name,
+            SinkClass::ComponentProperty {
+                property: name.into(),
+            },
+        );
+        plan.header.lineage = LineageId([7; 32]);
+        let hash = executable_hash(&plan).unwrap();
+        let child = InstalledPlan::install(&encode_executable(&plan).unwrap(), hash).unwrap();
+        let mut data = world(&labels);
+        insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            1,
+            [(KEY, text.clone())],
+        );
+        if secret {
+            data.field_labels.insert((relation, KEY), private.clone());
+        }
+
+        let mut parent = fixture();
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site: SiteId([3; 32]),
+                mode: SubPlanMode::Once,
+                target: SubPlanTarget::Plan { hash },
+                bindings: Default::default(),
+            },
+        );
+        parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
+        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        };
+        let parent =
+            commonfabric_core_verify::verify_plan_with_imports(&parent, &[&child]).unwrap();
+        let own = world(&labels);
+        let batch = Composition::default().refresh(
+            &Evaluator::new(
+                &parent,
+                &own,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&parent, viewer.clone()),
+            &Nested(&child, &data),
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        );
+        // The child stays on the page, without the value that it may not send.
+        let commands = batch.unwrap().commands;
+        let mounted = |command: &Command| matches!(command, Command::MountSlot { .. });
+        assert!(commands.iter().any(mounted), "{tag} {name}");
+        assert_eq!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::Render(Change::SetHole { value, .. }) if *value.value == text
+            )),
+            shown,
+            "{tag} {name}"
+        );
     }
 }

@@ -19,19 +19,20 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{FieldType, InterfaceId},
+    plan::{FieldType, InterfaceId, UnavailableReason},
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
     events::PrincipalId, instances::ExternalInstance, log::RemoteBasisEntry, schema::Role,
 };
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
+use tokio_util::sync::DropGuard;
 
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
-    interconnect::GateRefusal,
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
+    interconnect::{GateRefusal, SpaceLocation},
 };
 
 /// The position of a remote space that one image shows. A later cut orders
@@ -200,10 +201,15 @@ impl ExportImage {
             world,
             session,
             |name, ty, shape, labels| {
-                let value = (!self.pending.contains(name))
-                    .then(|| self.export(&plan, name, ty, shape, labels))
-                    .flatten();
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                if self.pending.contains(name) {
+                    return Ok(Err(Unreadable::Syncing(labels.public())));
+                }
+                let value = self.export(&plan, name, ty, shape, labels);
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;
@@ -223,10 +229,11 @@ pub enum RemoteLookup {
     Ready(Arc<ExportImage>),
     /// No image is held and a fetch could supply one.
     Pending,
-    /// The space's host refused the viewer. It gives no reason, so an absent
-    /// instance and a forbidden one look alike.
+    /// The space's host refused the viewer, or no server is known to hold the
+    /// space. It gives no reason, so an absent instance, a forbidden one and a
+    /// space that never existed look alike.
     Refused,
-    /// The space's host cannot be reached.
+    /// A server is known to hold the space, and it cannot be reached.
     Unavailable,
 }
 
@@ -308,10 +315,11 @@ impl Arrivals {
         }
     }
 
-    /// Whether a live view of this viewer reads `space`. A view counts only
-    /// once the turn that first evaluated it has ended.
+    /// Whether a live view of this viewer reads `space` through its images.
+    /// A view counts only once the turn that first evaluated it has ended.
     pub fn watched(&self, space: SpaceId, viewer: PrincipalId, authority: [u8; 32]) -> bool {
-        let Some(directory) = self.0.upgrade() else {
+        // A view reads a space that this server holds in place.
+        let Some(directory) = self.0.upgrade().filter(|shared| shared.elsewhere(space)) else {
             return false;
         };
         // The last reference to a peer must not drop under the lock.
@@ -394,9 +402,16 @@ pub(super) struct Pass {
     viewer: Option<Viewer>,
     reads: BTreeMap<ImageKey, RemoteLookup>,
     cuts: BTreeMap<(Viewer, SpaceId), (ImageKey, Cut)>,
+    /// The instances that a later image can still show the viewer.
+    awaited: BTreeSet<(Viewer, SpaceId, Id)>,
+    /// The spaces that this server holds and could not open. One that never
+    /// existed or was deleted opens without an error.
+    pub closed: BTreeSet<SpaceId>,
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
+    /// The other spaces that could not be read now, but might be read later.
+    pub lacking: BTreeSet<SpaceId>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -435,23 +450,61 @@ impl Pass {
                     } else {
                         (key.clone(), image.cut)
                     };
+                    self.await_image(key);
                     self.lack(view, older, Some(cut));
                     return RemoteLookup::Pending;
                 }
             },
-            RemoteLookup::Refused | RemoteLookup::Unavailable => (),
+            RemoteLookup::Unavailable => {
+                self.await_image(key);
+            }
+            RemoteLookup::Refused => (),
         }
         found
+    }
+
+    /// Why a view that could not project `target` has no values of it.
+    /// XSPACE-56 has a source that is loading or out of reach read as
+    /// `syncing`. Any other cause reads as `refused`, which tells the viewer
+    /// nothing more. `busy` holds the local spaces that gave no turn.
+    pub fn absence(
+        &self,
+        directory: &Shared,
+        target: &ExternalInstance,
+        busy: &BTreeSet<SpaceId>,
+    ) -> UnavailableReason {
+        let awaited = self.viewer.is_some_and(|viewer| {
+            self.awaited
+                .contains(&(viewer, target.space, target.instance))
+        });
+        let closed = self.closed.contains(&target.space);
+        if awaited || closed || busy.contains(&target.space) && !directory.unlocated(target.space) {
+            UnavailableReason::Syncing
+        } else {
+            UnavailableReason::Refused
+        }
+    }
+
+    fn await_image(&mut self, key: &ImageKey) {
+        self.lacking.insert(key.space);
+        self.awaited
+            .insert((key.read_by(), key.space, key.instance));
     }
 
     // An event names every image it lacks before the directory requests
     // them, outside the turn. A view has no later point to do so.
     fn lack(&mut self, view: &dyn RemoteView, key: ImageKey, stale: Option<Cut>) {
+        self.await_image(&key);
         if self.display {
             view.need(key);
         } else {
             self.missing.insert(key, stale);
         }
+    }
+
+    /// Whether this evaluation asked for an image of `space`.
+    pub fn consulted(&self, space: SpaceId) -> bool {
+        self.reads.keys().any(|key| key.space == space)
     }
 
     /// Whether the view now answers differently for an image of `space`.
@@ -544,12 +597,28 @@ impl Pass {
     pub fn absorb(&mut self, other: Self) {
         self.reads.extend(other.reads);
         self.cuts.extend(other.cuts);
+        self.awaited.extend(other.awaited);
+        self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
+        self.lacking.extend(other.lacking);
     }
 }
 
 impl Shared {
+    /// Whether nothing shows that `id` exists. A space that never existed
+    /// reads as one that refuses the viewer (XSPACE-56).
+    fn unlocated(&self, id: SpaceId) -> bool {
+        let gate = self.gate.as_ref();
+        gate.is_some_and(|gate| {
+            matches!(
+                gate.check(&did(&id), 0),
+                Err(GateRefusal::GateClosed { current: None })
+            )
+        }) && self.space_location(id) == SpaceLocation::Unknown
+            && !self.has_departed(id)
+    }
+
     /// Whether `id` can only be read through the remote view. A space this
     /// host has sealed is still its own.
     pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
@@ -562,8 +631,77 @@ impl Shared {
             })
     }
 
+    /// Refreshes the views that read `space` after each change of the gate's
+    /// answer that lets them read it, in place or through the remote view,
+    /// until the returned guard drops. A space that moves commits nothing
+    /// here, so its views would not learn of the move otherwise.
+    pub(super) fn follow_gate(&self, space: SpaceId) -> Option<DropGuard> {
+        // Without a runtime no request has run, so there is no view.
+        let runtime = self.runtime.get()?;
+        let mut changes = self.gate.as_ref()?.changes(&did(&space));
+        let ended = self.stop.child_token();
+        let guard = ended.clone().drop_guard();
+        let directory = self.weak.clone();
+        let follow = async move {
+            while changes.changed().await.is_ok() {
+                let Some(directory) = directory.upgrade() else {
+                    return;
+                };
+                if directory.readable(space).await {
+                    directory.refresh_readers(space);
+                }
+            }
+        };
+        self.tasks.spawn_on(
+            async move {
+                ended.run_until_cancelled(follow).await;
+            },
+            runtime,
+        );
+        Some(guard)
+    }
+
+    /// Whether the views that read `space` can read it now. While they cannot,
+    /// they keep what they show.
+    async fn readable(self: &Arc<Self>, space: SpaceId) -> bool {
+        // The last reference to a peer must not drop under the lock.
+        let peers: Vec<_> = {
+            let watchers = self.watchers.lock().unwrap();
+            let entries = watchers.get(&space).into_iter().flatten();
+            entries.filter_map(|(_, peer)| peer.upgrade()).collect()
+        };
+        if self.elsewhere(space) {
+            // A wish reads its viewer's home only in place.
+            return peers.iter().any(|peer| !peer.uses_home(space));
+        }
+        let Ok(turn) = self.turn(space).await else {
+            return false;
+        };
+        if !peers.iter().any(|peer| peer.uses_home(space)) {
+            return true;
+        }
+        let directory = self.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            directory
+                .publish_loaded(turn)
+                .map_err(|error| error.to_string())
+        });
+        match opened.await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                crate::auth::log_error("Cannot reopen a home for its views", error);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     fn remote_changed(self: &Arc<Self>, space: SpaceId) {
         self.arrivals.send_replace(());
+        self.refresh_readers(space);
+    }
+
+    fn refresh_readers(self: &Arc<Self>, space: SpaceId) {
         // Without a runtime no request has run, so no view can be stale.
         if let Some(runtime) = self.runtime.get() {
             let directory = self.clone();

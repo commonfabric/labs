@@ -135,11 +135,17 @@ const actions = Object.fromEntries(
     .map((name) => [name, name]),
 );
 
-/** Runs a program in `cwd` and returns what it prints. */
-async function output(cwd: string, command: string, args: string[]) {
+/** Runs a program in `cwd`, with `env` added, and returns what it prints. */
+async function output(
+  cwd: string,
+  command: string,
+  args: string[],
+  env: Record<string, string> = {},
+) {
   const { success, stdout } = await new Deno.Command(command, {
     args,
     cwd,
+    env,
     stderr: "inherit",
   }).output();
   if (!success) throw new Error(command + " failed");
@@ -184,14 +190,14 @@ export function serverBenchmark(limitPercent: number): Benchmark {
     paths: ["runtime/core"],
     versionMinutes: 40,
     async prepare(root) {
+      // Each version keeps its programs in its own checkout.
+      const target = join(core(root), "target");
       const messages = await output(core(root), "cargo", [
-        ...["build", "--release", "--locked"],
-        // Each version keeps its programs in its own checkout.
-        ...["--target-dir", join(core(root), "target")],
+        ...["build", "--release", "--locked", "--target-dir", target],
         ...["--package", "commonfabric-core-workloads"],
         ...["--test", "topics-figures", "--example", "gate-a"],
         "--message-format=json-render-diagnostics",
-      ]);
+      ], { CARGO_BUILD_BUILD_DIR: target });
       programs.set(root, builtPrograms(messages));
     },
     programs: [

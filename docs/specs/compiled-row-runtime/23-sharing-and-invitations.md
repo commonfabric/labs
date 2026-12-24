@@ -357,7 +357,14 @@ mail.
   ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
-  changes who may call a verb.
+  changes who may call a verb. A person who can read a page can send the verb
+  from the page if the page binds the handler application that the pattern
+  exports. That person can also press a control whose handler can only call
+  verbs of other instances and change session state, unless the handler requires
+  the owner. Each called instance checks the role of the person in its own space
+  (XSPACE-67). Any other handler that is bound in a page and not exported needs
+  a `writer` when its event reaches the server, whatever its event type
+  declares. A `sender` still sees no page.
 
   ```text
   const leaveNote = handler<
@@ -469,7 +476,11 @@ from, and what the engine does not hold for it.
   6. An offer to each subject, as the table above builds one, with a
      reference to the root.
   7. The control's event, with a reference to the root and the subjects
-     that were granted.
+     that were granted. The new space can be on another server than the
+     instance that receives the event. An answer that leaves the event
+     unsettled ([XSPACE-66](12-across-spaces-and-servers.md)) has the client
+     send the same event again under the same identifier, for a bounded
+     time. After that the run stays in the home space to be resumed.
 
   Each step has a read that shows whether it took effect (SHARE-20). A
   client that resumes a run holds evidence for no grant, because evidence

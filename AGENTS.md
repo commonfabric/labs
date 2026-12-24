@@ -63,42 +63,13 @@ it, or file it as an open problem if the change at hand cannot fix it. A
 document, comment, or historical record that says a weakness is accepted,
 deliberate, or out of scope is not a reason to leave it.
 
-### Spaces and servers are not security boundaries
-
-Labels protect data, and a value keeps its label wherever it goes. Spaces and
-servers only decide where data is stored and who runs the code. Whatever works
-between two instances in one space therefore works across spaces and servers,
-under the same label and role checks. A crossing needs infrastructure that
-passes things around, and nothing else.
-
-Before you add a refusal or a check to protect something that crosses a space or
-a server, ask whether you would add it between two instances in one space. If
-not, leave it out. Limits that keep the infrastructure working, such as those on
-hops, retries and message sizes, are not meant here. These are the usual reasons
-for adding a protection, and why they do not hold:
-
-- **"The value leaves its space, so people there could read it."** Sending a
-  value does not disclose it. Its label travels with it, and the other space
-  shows it only to people whom the label allows.
-- **"The other space might not respect the label."** The runtime relies on every
-  server that holds data to apply the label rules. Authentication shows which
-  server it is, not that it does so. Whether to trust a server is a question
-  about the whole server, and a check on one operation does not answer it.
-- **"The receiving field declares no label for this."** The field accepts or
-  refuses the value by the rule that applies inside one space.
-- **"That the call happened at all reveals something."** What decided about a
-  call adds its label to what the call writes. That is no reason to stop it.
-- **"The author of the view could misuse the person's access."** The other space
-  checks the role of the person who acts, as for a call that they make there
-  directly. The view's author gains nothing.
-- **"Refusing is the safe choice for now."** A refusal protects nothing that the
-  label does not protect already. It breaks a feature, and later work builds on
-  it as if it were a rule.
-
-If you find a leak that these answers do not cover, it exists inside one space
-too. Fix the label rule, so that the fix applies everywhere. If infrastructure
-is missing, build it, or report the operation as not supported yet. Do not call
-that a policy, and do not write it into a specification as a rule.
+A refusal that no label, no missing evidence and no stated limit requires is a
+defect too. Something that is broken, away or ended is not such a refusal, and
+says so. Read `docs/development/runtime-layers.md` before you add, move or
+remove a check, a refusal or a label rule in the runtime, and before you treat
+another space, another server, an agent or one particular pattern differently.
+It says which part of the runtime decides what, and why the usual reasons for a
+restriction do not hold.
 
 ### Writing Code
 
@@ -141,6 +112,12 @@ If `CF_TEST_RECORDS_KEY_FILE` is unset and no reporting key is installed
 file that does not exist, mention once per session, as a friendly suggestion,
 that `deno task test-records-key setup` is worth running once your user
 contributes regularly (`docs/development/test-records.md`, "Getting a key").
+
+If a test run prints `test records: Google no longer accepts the reporting key`,
+test runs on this machine are not reported: the key has stopped being accepted,
+for example because it was revoked or its account disabled. Tell your user once
+per session, in a message that starts with 🐸, that
+`deno task test-records-key setup` makes a new key.
 
 ### Pattern Development
 

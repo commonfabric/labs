@@ -10,13 +10,20 @@ use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
+    plans::verified::SpacePlans,
     protocol::{ClientMessage, ServerMessage, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
-use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, RulePrincipal, VerbId};
-use commonfabric_core_store::{binding::Store, instances::Instance};
+use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
+use commonfabric_core_ir::plan::{
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
+    UnavailableReason, VerbId,
+};
+use commonfabric_core_store::{
+    binding::Store,
+    instances::{ExternalInstance, Instance},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -52,6 +59,7 @@ impl WorldPool {
             let (send, jobs) = std::sync::mpsc::channel::<Job>();
             let thread = std::thread::Builder::new()
                 .name("row-engine".into())
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     let mut spaces = BTreeMap::new();
                     for job in jobs {
@@ -300,7 +308,7 @@ impl Engine {
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
         bytes: &[u8],
-    ) -> Option<std::cell::Ref<'_, commonfabric_core_ir::plan::ExecutablePlan>> {
+    ) -> Option<std::cell::Ref<'_, crate::plans::verified::PlanAsset>> {
         std::cell::Ref::filter_map(self.core.borrow(), |core| core.matching_plan(hash, bytes)).ok()
     }
 }
@@ -329,6 +337,7 @@ impl Engine {
             .mounted_controls(session, instance, hash, requested)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_controls(
         &mut self,
         peer: &Peer,
@@ -336,6 +345,8 @@ impl Engine {
         hash: commonfabric_core_ir::plan::PlanHash,
         batch: u64,
         edits: Option<&super::application::Controls>,
+        call: Option<u64>,
+        returned: Option<commonfabric_core_exec::client::SessionResult>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -345,9 +356,38 @@ impl Engine {
                 hash,
                 batch,
                 edits,
+                call,
+                returned,
                 columns_changed,
             );
         }
+    }
+
+    /// Leaves in the page of `peer` what `call` changes there when it commits.
+    /// Gives false if no page shows the instance on its own.
+    pub(super) fn await_call(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+        values: &super::application::Controls,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            let session = client.session.acting.id;
+            self.core.get_mut().await_call(session, page, call, values)
+        })
+    }
+
+    /// Takes what `call` still changes in the page of `peer`. Gives nothing if
+    /// the page has gone.
+    pub(super) fn awaited(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+    ) -> Option<super::application::Controls> {
+        let session = self.clients.get(&peer.id)?.session.acting.id;
+        self.core.get_mut().awaited(session, page, call)
     }
 
     pub(super) fn delivered_file(
@@ -459,7 +499,10 @@ impl LinkReads {
                 }
             },
         };
-        turn.slot.wake(directory, space).ok()?;
+        if turn.slot.wake(directory, space).is_err() {
+            self.remote.closed.insert(space);
+            return None;
+        }
         if let Some(head) = directory.heads.get(space)
             && let Some(prior) = self.observed.insert(space, head.clone())
             && !Arc::ptr_eq(&head, &prior)
@@ -467,6 +510,10 @@ impl LinkReads {
             self.busy.insert(space);
         }
         Some(turn)
+    }
+
+    fn absence(&self, directory: &Shared, target: &ExternalInstance) -> UnavailableReason {
+        self.remote.absence(directory, target, &self.busy)
     }
 }
 
@@ -748,31 +795,28 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
-    ) -> HostResult<
-        Option<(
-            commonfabric_core_store::instances::ExternalInstance,
-            super::application::ProviderExpiry,
-        )>,
-    > {
+    ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
+    {
+        let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
-            return Ok(None);
+            return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
-            return Ok(None);
+            return refused;
         }
         let Some(target) = external(handle)?
             .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
         else {
-            return Ok(None);
+            return refused;
         };
         if target.space == self.space || !peer.verified.covers(&target.space) {
-            return Ok(None);
+            return refused;
         }
         let Some(directory) = self.directory.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         // Concurrent recipients share these source turns. A second reader
         // must wait until the first has returned its borrowed reservations.
@@ -788,24 +832,24 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
-                return Ok(Some((target, super::application::ProviderExpiry(None))));
+                return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
             let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
             else {
-                return Ok(None);
+                return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
                 reads.remote.read(directory.remote.as_ref(), &key)
             else {
-                return Ok(None);
+                return Ok(Err(reads.absence(&directory, &target)));
             };
             // XSPACE-59. The provider followed these edges without knowing
             // the edge that leads to it from here.
             if image.hops >= super::wave::MAX_DERIVATION_HOPS
                 || image.sources.iter().any(|s| s.space_id == self.space)
             {
-                return Ok(None);
+                return refused;
             }
             let LinkReads {
                 observed, remote, ..
@@ -816,21 +860,22 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                     .iter()
                     .any(|(_, head)| remote.contradicts(view, &head.basis()))
             {
-                return Ok(None);
+                return Ok(Err(UnavailableReason::Syncing));
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
             let edge = (handle, interface, mark);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
-                .map(|()| (target, current)));
+                .map(|()| (target, current))
+                .ok_or(UnavailableReason::Refused));
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(None);
+            return Ok(Err(reads.absence(&directory, &target)));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
-            return Ok(None);
+            return refused;
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
@@ -897,12 +942,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
         }
         match result {
-            Some(Ok(expiry)) if ready => Ok(Some((target, expiry))),
+            Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
-                Ok(None)
+                refused
             }
-            _ => Ok(None),
+            // Another source on the path is busy or shows a different cut.
+            _ if !ready => Ok(Err(UnavailableReason::Syncing)),
+            _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
 }
@@ -912,8 +959,9 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
-/// Selects the authenticated engine writer for reviewed actions and row
-/// verbs. A mounted browser uses its handler namespace for ordinary input.
+/// Selects the authenticated engine writer for reviewed actions, row verbs
+/// and calls into another space. A mounted browser uses its handler namespace
+/// for ordinary input.
 pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
@@ -939,7 +987,7 @@ pub(super) fn invocation(
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
-        || super::system::standalone(installed.hash)
+        || live.application.supplied.contains(installed.hash)
     {
         return Some(export);
     }
@@ -972,7 +1020,12 @@ pub(super) fn invocation(
             .executable_bytes(commonfabric_core_ir::plan::PlanHash(hash))
             .ok()
             .flatten()
-            .and_then(|bytes| commonfabric_core_ir::plan::decode_executable(&bytes).ok())
+            .and_then(|bytes| {
+                let hash = commonfabric_core_ir::plan::PlanHash(hash);
+                live.application
+                    .plans
+                    .declared(live.core.store(), hash, &bytes)
+            })
             // An unknown version can still name a mounted handler. Let its
             // session report PlanChanged before interpreting its arguments.
             .map_or_else(
@@ -987,11 +1040,13 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests and fires the rules that run as their writer.
+    // stages requests, calls the instances that stored references name and
+    // evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
+                || calls_references(&installed.plan, h)
                 || installed
                     .plan
                     .rules
@@ -1007,14 +1062,37 @@ pub(super) fn invocation(
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
+    // The queue commits only the events of writers.
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
+        && live.page_role(peer, event, &installed.plan) < Role::Writer;
     (directory_only
+        || admits_reader
         || directory_mounted
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
-        || policy.requires_review(&installed, handler)
-        || installed.plan.interface.opened_handlers.contains(&handler))
+        || policy.requires_review(installed.hash, &installed.plan, handler)
+        || installed.plan.interface.opened_handlers.contains(&handler)
+        || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
+}
+
+/// Whether a handler calls an instance through an interface that none of the
+/// plan's `Members` inputs lists. The queue finds a called instance only in the
+/// collection of such an input.
+fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    handler.effects.sends.iter().any(|target| {
+        let EventTarget::Member { interface, .. } = *target else {
+            return false;
+        };
+        let members = TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        };
+        !plan
+            .inputs
+            .values()
+            .any(|input| plan.types[input.ty.0 as usize] == members)
+    })
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an
@@ -1040,11 +1118,14 @@ pub(super) fn upgraded_plan(
                 || peer.verified.paired_bytes(event).is_some()
                 || current.plan.interface.reviewed_writers.contains(&handler)))
         && let Some(bytes) = live.core.executable_bytes(PlanHash(previous))?
-        && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+        && let Some(old) =
+            live.application
+                .plans
+                .declared(live.core.store(), PlanHash(previous), &bytes)
         && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
         && crate::describe::same_call(&old, &current.plan, verb)
         && current.plan.interface.verbs[&verb].handler == handler
-        && !policy.requires_review(&current, handler)
+        && !policy.requires_review(current.hash, &current.plan, handler)
         && !current.plan.interface.opened_handlers.contains(&handler)
     {
         return Ok(Some(current.hash));
@@ -1058,7 +1139,7 @@ pub(super) fn any_provider(
     peer: &Peer,
     instance: SpaceId,
     plan: &ExecutablePlan,
-    matches: impl Fn(&ExecutablePlan) -> bool,
+    matches: impl Fn(&crate::plans::verified::PlanAsset) -> bool,
 ) -> bool {
     use commonfabric_core_ir::{
         identity::Id,
@@ -1110,7 +1191,7 @@ pub(super) fn any_provider(
 }
 
 impl Live {
-    pub(super) fn attach_head(&self, directory: &Shared) -> HostResult<()> {
+    pub(super) fn attach_head(&mut self, directory: &Shared) -> HostResult<()> {
         let id = self.core.space_id();
         let mut engine = match self.application.space.take() {
             Some(engine) if engine.head_reader().load().is_none() => engine,
@@ -1121,7 +1202,7 @@ impl Live {
         };
         engine.open_directory(self.core.store(), id)?;
         if self.application.home {
-            engine.directory_home(&self.core, &directory.homes)?;
+            engine.directory_home(&mut self.core, &directory.homes, &self.application.plans)?;
         }
         directory.heads.insert(id, engine.head_reader());
         self.application.pages.replace(engine.pages());
@@ -1281,6 +1362,7 @@ impl Live {
                 peer.limits.clone(),
                 self.generation,
                 self.application.space.get_mut().take(),
+                &self.application.plans,
             )?;
             engine.journal_gap_gen = self.journal_gap_gen;
             store = writer;
@@ -1767,6 +1849,7 @@ impl Live {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         mut store: Store,
         directory: &Shared,
@@ -1775,14 +1858,16 @@ impl Engine {
         limits: Limits,
         generation: u64,
         existing: Option<ExecSpaceCore>,
+        plans: &SpacePlans,
     ) -> HostResult<(Self, Store)> {
         let policy = &directory.policy;
         let founder = store.root_founder()?.unwrap_or(actor);
         let space = SpaceInstance::open(store, policy.sender_role)?;
-        let assets = PlanAssets::directory(&space, root)?;
-        let seed = match root.and_then(|r| assets.root(r.plan)) {
-            Some(asset) => {
-                install::bindings(space.store(), asset.installed.verified().executable())?
+        let assets = PlanAssets::directory(&space, root, plans)?;
+        let seed = match root.and_then(|r| Some((r.plan, assets.root(r.plan)?))) {
+            Some((hash, asset)) => {
+                let plan = asset.installed.verified().executable();
+                install::bindings(space.store(), plan, hash)?
             }
             None => Default::default(),
         };
@@ -1805,7 +1890,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -1822,6 +1907,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());
@@ -2299,6 +2385,7 @@ impl Interrupted {
             self.limits.clone(),
             generation,
             None,
+            &SpacePlans::new(directory.plans.clone()),
         )?;
         engine.core.get_mut().retry_subscriptions(
             self.subscriptions
@@ -2576,6 +2663,45 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
     Ok(())
 }
 
+/// Covers the threads that take work from others, and not the one that parks
+/// spaces. Runs again in a process of its own, because an overflow ends the
+/// process and with it every other test.
+#[test]
+fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
+    use crate::launch::EVALUATION_STACK_BYTES;
+    const CHILD: &str = "CF_TEST_STACK_OF_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    // More than a thread has by default.
+    #[inline(never)]
+    fn fill() -> bool {
+        let block = [1_u8; EVALUATION_STACK_BYTES / 2];
+        std::hint::black_box(&block)[0] == 1
+    }
+    let dir = tempfile::tempdir()?;
+    crate::launch::runtime()?.block_on(async {
+        let directory = super::Directory::open(dir.path(), Default::default())?;
+        assert!(crate::http::lookup_pool()?.lookup(fill).await?);
+        assert!(directory.shared.worlds.project(fill).unwrap().recv()?);
+        assert!(crate::exec_core::projection_pool().unwrap().install(fill));
+        assert!(tokio::task::spawn_blocking(fill).await?);
+        Ok(())
+    })
+}
+
 #[test]
 fn engine_worlds_survive_turns_and_retire_with_the_engine() -> HostResult<()> {
     let pool = WorldPool::new(1)?;
@@ -2671,6 +2797,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         queue.request(session.clone(), request, 1)?;
         let (next, next_store, _, _) = engine.pump(store, 1, None)?;
@@ -2788,6 +2915,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
     };
 
@@ -2909,6 +3037,161 @@ mod recovery {
     #[test]
     fn panic_restarts_both_readers_and_a_reconnected_reader_gets_updates() -> HostResult<()> {
         exercise(Case::Publication)
+    }
+
+    #[tokio::test]
+    async fn a_waiting_event_gets_the_space_after_one_response() -> HostResult<()> {
+        assert_eq!(turns(3, 0, true).await?, [(2, 0), (1, 0), (0, 0)]);
+        Ok(())
+    }
+
+    /// EFFECT-83. A request has a deadline, and a response that has arrived has
+    /// none. Still, neither stands still for more than ten turns.
+    #[tokio::test]
+    async fn waiting_requests_leave_every_tenth_turn_to_a_response() -> HostResult<()> {
+        let mut expected = vec![];
+        for turn in 1..=23 {
+            let stored = [10, 20, 23].iter().filter(|&&at| at <= turn).count();
+            expected.push((3 - stored, turn));
+        }
+        assert_eq!(turns(3, 23, true).await?, expected);
+        Ok(())
+    }
+
+    /// One turn reads at most 16 responses. Nothing wakes the space for the
+    /// next turn except the delivery itself.
+    #[tokio::test]
+    async fn a_delivery_goes_on_until_all_responses_are_stored() -> HostResult<()> {
+        let left = turns(17, 0, false).await?;
+        assert!(left.len() > 1);
+        assert_eq!(left.last(), Some(&(0, 0)));
+        Ok(())
+    }
+
+    /// Delivers `responses` and sends `requests`, which get no answer. Returns how
+    /// many responses are left and how many requests were sent each time that a
+    /// waiting event gets the space, until the delivery has nothing left to do.
+    async fn turns(
+        responses: usize,
+        requests: usize,
+        single_response: bool,
+    ) -> HostResult<Vec<(usize, usize)>> {
+        use super::super::routing::tests::{connect, create_space};
+        use crate::connectors::{Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_store::{
+            events::pending_internal,
+            labels::{Grant, LabelStore},
+        };
+
+        /// Keeps the channel of each request open.
+        #[derive(Clone, Default)]
+        struct Silent(Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Frame>>>>);
+        impl Connector for Silent {
+            fn sink_id(&self) -> [u8; 32] {
+                [5; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                let (sender, frames) = tokio::sync::mpsc::channel(1);
+                self.0.lock().unwrap().push(sender);
+                Reply::Deferred(frames)
+            }
+        }
+        let sent = Silent::default();
+        let mut registry = Registry::default();
+        let spec = SinkSpec {
+            sink_id: sent.sink_id(),
+            ceiling: vec![],
+            integrity: vec![],
+            response_confidentiality: vec![],
+            repeatable: false,
+            idempotent: false,
+            max_retries: 0,
+            max_response_bytes: 1,
+        };
+        registry.register(spec, sent.clone(), vec![])?;
+
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = CreationPolicy {
+            default: Some(1),
+            single_response,
+            ..Default::default()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let principal = peer.session.principal;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let root = Instance {
+                id: commonfabric_core_ir::identity::Id::from_bytes(instance),
+                lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                plan: PlanHash([0; 32]),
+                owner: None,
+            };
+            for _ in 0..responses {
+                store = suspend_connector(store, principal, root, None)?.0;
+            }
+            // This one has no connector, so it records a response for each.
+            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+            let long = std::time::Duration::from_secs(60);
+            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let mut store = dispatcher.into_store();
+            assert_eq!(store.read(pending_internal)?.len(), responses);
+            let user = commonfabric_core_kernel::Atom::User(crate::auth::did(&principal.0));
+            LabelStore::open(&store)?.write(&mut store, |tx| {
+                tx.record_grant(Grant {
+                    id: [6; 32],
+                    kind: "send".into(),
+                    resource: [5; 32],
+                    grantee: user,
+                    deadline: None,
+                })
+            })?;
+            for _ in 0..requests {
+                store = suspend_connector(store, principal, root, None)?.0;
+            }
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.pending = true;
+            Ok(live)
+        })?;
+        shared.deliver(turn);
+        // Another event always waits while the space has a turn. Some of them
+        // run before the delivery asks for its next one.
+        let mut seen = vec![];
+        let delivery = async {
+            let mut waiting = Box::pin(shared.turn(id));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            let mut delivering = true;
+            while delivering && seen.last() != Some(&(0, requests)) {
+                let turn = waiting.await.unwrap();
+                delivering = turn.slot.delivering.is_some();
+                let live = turn.slot.live.as_ref().unwrap();
+                let left = live.core.store().read(pending_internal)?.len();
+                seen.push((left, sent.0.lock().unwrap().len()));
+                waiting = Box::pin(shared.turn(id));
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), delivery).await??;
+        seen.dedup();
+        Ok(seen)
     }
 
     #[tokio::test]
@@ -3261,10 +3544,12 @@ mod recovery {
             lineage: root.lineage,
             relation: REL,
         };
-        let indexes = store.indexes(relation)?;
+        let indexes = match publish {
+            Some(_) => store.indexes(relation)?,
+            None => Default::default(),
+        };
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        let key = [publish.unwrap_or(4); 32];
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
             grant: [6; 32],
@@ -3275,6 +3560,7 @@ mod recovery {
             owning_row: None,
         };
         let batch = sequencer.durable().batch + 1;
+        let key = [publish.unwrap_or(batch as u8); 32];
         sequencer.submit(
             vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
             &mut |_: &_, _: &mut OverlayView<'_>| {
@@ -3427,6 +3713,15 @@ mod recovery {
         }
         store.park()?;
         let shared = &directory.shared;
+        if matches!(case, Case::Linked) {
+            // The home runs the copies that its space keeps.
+            shared.load_home(id)?;
+            let home = shared.homes.get(id).unwrap();
+            let turn = shared.available(id).unwrap();
+            let plans = &turn.slot.live.as_ref().unwrap().application.plans;
+            let kept = plans.verified(hash, &home.asset().bytes);
+            assert!(Arc::ptr_eq(home.asset(), &kept.unwrap()));
+        }
         if matches!(case, Case::Edits) {
             let mut writer = shared.available(id).unwrap();
             writer.slot.wake(shared, id)?;
@@ -3535,6 +3830,7 @@ mod recovery {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             })
         };
         let event = |n: u8| {
@@ -3663,7 +3959,6 @@ mod recovery {
         }
         if matches!(case, Case::ExternalLinks) {
             use crate::exec_core::DirectoryLinks;
-            use commonfabric_core_store::instances::ExternalInstance;
 
             let target = ExternalInstance {
                 space: id,

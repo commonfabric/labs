@@ -10,10 +10,6 @@ use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
-fn submit_draft(source: &str) -> Result<Submission, Refusal> {
-    submit_with_plan(source, |_| {})
-}
-
 fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
     let (first, _) = draft(source, prepare);
     let mut core = BrowserCore::default();
@@ -41,6 +37,8 @@ fn draft(
     let mut first = baseline(&plan);
     first.rows.clear();
     first.policy.partition = 41;
+    // Only an identifier of this length names an instance that can have rows.
+    first.subscription.instance = vec![7; 32];
     // A declared floor still excludes an omitted slot when it resolves to public.
     for &id in plan.policies.keys() {
         first.policy.bindings.insert(id, 0);
@@ -70,26 +68,18 @@ fn draft(
     (first, compiled)
 }
 
-fn submit_with_plan(
-    source: &str,
-    prepare: impl FnOnce(&mut ExecutablePlan),
-) -> Result<Submission, Refusal> {
-    let (mut core, instance) = mount_draft(source, prepare);
-    core.submit_with(
-        Gesture {
-            event_type: "cf-input".into(),
-            payload: [(
-                "detail".into(),
-                GesturePayload::Literal(Literal::String {
-                    value: "Milk".into(),
-                }),
-            )]
-            .into(),
-            ..click(instance)
-        },
-        2.,
-        Ok,
-    )
+fn submit_draft(source: &str) -> Result<Submission, Refusal> {
+    let (mut core, instance) = mount_draft(source, |_| {});
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+fn typed(instance: u32, text: &str) -> Gesture {
+    let value = Literal::String { value: text.into() };
+    Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    }
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -125,6 +115,45 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
     ] {
         let (mut core, instance) = mount_draft(&source.replace("CHOICE", choice), |_| {});
         assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), expected);
+    }
+}
+
+/// CLIENT-48: the handler runs in the browser, either alone or
+/// before the server, and refuses the gesture there.
+#[test]
+fn a_handler_that_throws_in_the_browser_shows_its_message() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<void, List>((_, s) => {
+        const full = s.draft === "";
+        s.draft = "Milk";
+        if (full) throw new Error("The list is full.");
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <button onClick={edit(s)}>{s.draft}</button>,
+    }));
+    "#;
+    for prediction in [
+        Prediction::SessionLocal,
+        Prediction::Predict { holes: [].into() },
+    ] {
+        let (mut core, instance) = mount_draft(source, |plan| {
+            for template in plan.templates.values_mut() {
+                if let TemplateNode::Element { events, .. } = &mut template.root {
+                    for binding in events.values_mut() {
+                        binding.prediction = prediction.clone();
+                    }
+                }
+            }
+        });
+        let refused = core.submit_with(click(instance), 2., Ok).unwrap();
+        assert!(refused.event.is_none());
+        let text = "The list is full.".into();
+        assert_eq!(refused.render.changes, [Change::Threw { text }]);
+        assert!(core.tick(3.).unwrap().changes.is_empty());
     }
 }
 
@@ -255,6 +284,41 @@ fn a_session_edit_hides_a_child_that_the_last_delivery_holds() {
 }
 
 #[test]
+fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<{ step: number }, List>(({ step }, s) => {
+        let text = "";
+        for (let i = 0; i < 4; i += step) {
+            if (text === "xx") break;
+            text += "x";
+        }
+        while (step === 0) {}
+        s.draft = text;
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = edit(s);
+        return { [UI]: <button onClick={() => change({ step: STEP })}>{s.draft}</button> };
+    });
+    "#;
+    for (step, draft) in [
+        ("1", Some("xx")),
+        ("3", Some("xx")),
+        ("5", Some("x")),
+        ("0", None),
+    ] {
+        let (mut core, instance) = mount_draft(&source.replace("STEP", step), |_| {});
+        let submission = core.submit_with(click(instance), 2., Ok);
+        match draft {
+            Some(draft) => assert_draft(submission.unwrap(), draft),
+            None => assert_eq!(submission.err(), Some(Refusal::Refused)),
+        }
+    }
+}
+
+#[test]
 fn switching_a_null_branch_replaces_the_buttons_and_their_bindings() {
     let source = r#"
         import { handler, pattern, type PatternState, type Default, type PerSession, UI }
@@ -359,91 +423,342 @@ fn a_bound_verb_receives_a_present_optional_argument() {
     );
 }
 
+/// This page lacks the text that the button replaces, so only the server can
+/// run the handler, and it needs the draft for that (CLIENT-53). The person who
+/// typed the draft is its author, which does not make it private.
+#[test]
+fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type Draft = { draft: PerSession<string | undefined> };
+    type List = Draft & { saved: Default<string, ""> };
+    const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    const save = handler<void, List>((_, s) => {
+        s.saved = s.draft ?? "No draft";
+        s.draft = undefined;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div>
+            <cf-input value={s.draft ?? ""} oncf-input={edit(s)} />
+            <button onClick={save(s)}>Save</button>
+        </div>
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let sent = |core: &mut BrowserCore, time| {
+        let gesture = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let event = core.submit(gesture, time).unwrap().event.unwrap();
+        let sent = event.session_values.into_values().map(|v| v.value);
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
+    core.submit(typed(instance, "Milk"), 3.).unwrap();
+    assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
+}
+
+/// CLIENT-54: the page lacks the stored text that the button reads, so the value
+/// of the draft comes with the outcome. Text that the person typed after the
+/// press stays, whether they typed it before that outcome, or before the rows
+/// that follow it later.
+#[test]
+fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type Draft = { draft: PerSession<Default<string, "">> };
+    type List = Draft & { saved: Default<string, ""> };
+    const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    const append = handler<void, List>((_, s) => { s.draft += s.saved; });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div>
+            <cf-input value={s.draft} oncf-input={edit(s)} />
+            <button onClick={append(s)}>Append</button>
+        </div>
+    }));
+    "#;
+    let plan = decode_executable(&compile_pattern(source).plan_bytes).unwrap();
+    let press = |core: &mut BrowserCore, instance, time| {
+        let gesture = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        core.submit(gesture, time).unwrap().event.unwrap()
+    };
+    let sent = |event: Event| event.session_values.into_values().next().unwrap().value;
+    let delta = |session| ConfirmedDelta {
+        session,
+        window: None,
+        subscription: 1,
+        space_position: 2,
+        user_position: None,
+        request_id: None,
+        policy: None,
+        edits: vec![],
+    };
+    let labels = LabelDictionary::new();
+    let text = |text: &str| Datum::new(Value::Text(text.into()), labels.public());
+
+    for typed_before_the_outcome in [true, false] {
+        let (mut core, instance) = mount_draft(source, |_| {});
+        core.submit(typed(instance, "Milk"), 2.).unwrap();
+        let event = press(&mut core, instance, 3.);
+        let (key, field) = event.session_values.keys().next().unwrap();
+        let ty = &plan.relations[&key.relation].fields[field].ty;
+        let slot = FieldUse {
+            relation: key.relation,
+            field: *field,
+        };
+        let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
+        let result = SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            values: vec![(slot, left)],
+        };
+        let mut frame = settled(2, event.id, Outcome::Committed);
+        frame.deltas.push(delta(vec![result]));
+
+        if typed_before_the_outcome {
+            core.submit(typed(instance, "Eggs"), 4.).unwrap();
+        }
+        core.frame(frame).unwrap();
+        core.tick(5.).unwrap();
+        if !typed_before_the_outcome {
+            let next = press(&mut core, instance, 6.);
+            assert_eq!(sent(next), text("Saved").value);
+            core.submit(typed(instance, "Eggs"), 7.).unwrap();
+            core.frame(Frame {
+                sequence: 3,
+                plans: vec![],
+                settlements: vec![],
+                deltas: vec![delta(vec![])],
+            })
+            .unwrap();
+            core.tick(8.).unwrap();
+        }
+        let next = press(&mut core, instance, 9.);
+        assert_eq!(sent(next), text("Eggs").value);
+    }
+}
+
 #[test]
 fn optional_item_does_not_block_local_typing() {
     assert_local_typing(submit_draft(SESSION_LIST).unwrap());
 }
 
-#[test]
-fn missing_required_input_still_refuses() {
-    let required = SESSION_LIST.replace("minted: Default<number, 0>", "minted: number");
-    assert!(matches!(submit_draft(&required), Err(Refusal::Refused)));
-}
-
-fn per_user_counter(ty: &str) -> String {
+/// SESSION_LIST with another type for `minted`, a stored field that this page
+/// lacks.
+fn with_counter(ty: &str) -> String {
     SESSION_LIST
-        .replace("type PerSession,", "type PerSession, type PerUser,")
         .replace(
-            "minted: Default<number, 0>",
-            &format!("minted: PerUser<{ty}>"),
+            "type PerSession,",
+            "type PerSession, type PerUser, type Confidential, type CurrentPrincipal,",
         )
+        .replace("minted: Default<number, 0>", &format!("minted: {ty}"))
 }
 
-/// A verified plan may retain a state parameter that no instruction reads.
-/// Compile the counter as required to keep its slot, then give it a default
-/// before verification. This exercises the browser even when the compiler
-/// omits unused references to initialized fields.
-fn submit_with_unused_counter(source: &str) -> Result<Submission, Refusal> {
-    submit_with_plan(source, |plan| {
-        let def = plan
-            .relations
-            .values_mut()
-            .find(|def| def.scope == Scope::PerUser)
-            .unwrap();
-        assert_eq!(def.fields.len(), 1);
-        let column = def.fields.values_mut().next().unwrap();
-        column.default = Some(ConstantId(plan.constants.len() as u32));
-        plan.constants.push(Constant::Value {
-            ty: column.ty.ty,
-            value: Literal::Number {
-                value: Number::new(0.0),
-            },
-        });
-    })
-}
-
+/// The state type of the handler has the counter, and the handler does not use
+/// it.
 #[test]
-fn omitted_unused_per_user_counter_does_not_block_local_typing() {
-    assert_local_typing(submit_with_unused_counter(&per_user_counter("number")).unwrap());
-}
-
-#[test]
-fn omitted_required_per_user_counter_still_refuses() {
-    assert!(matches!(
-        submit_draft(&per_user_counter("number")),
-        Err(Refusal::Refused)
-    ));
-}
-
-#[test]
-fn using_an_omitted_per_user_counter_requires_the_server() {
-    for edit in [
-        "if (s.minted === 0) s.draft = detail.value;",
-        "s.minted = 1; s.draft = detail.value;",
+fn an_unused_counter_that_the_page_lacks_does_not_block_local_typing() {
+    for ty in [
+        "number",
+        "PerUser<number>",
+        r#"PerUser<Confidential<number, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
     ] {
-        let source =
-            per_user_counter("Default<number, 0>").replace("s.draft = detail.value;", edit);
-        let submission = submit_draft(&source).unwrap();
-        assert!(submission.event.is_some());
-        assert!(!submission.render.changes.iter().any(
-            |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
-        ));
+        assert_local_typing(submit_draft(&with_counter(ty)).unwrap());
     }
 }
 
 #[test]
-fn an_omitted_per_user_field_with_a_floor_still_refuses() {
-    let source = per_user_counter(
-        r#"Confidential<number, readonly [{
-          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-        }]>"#,
-    )
-    .replace(
-        "type PerUser,",
-        "type PerUser, type Confidential, type CurrentPrincipal,",
+fn using_a_counter_that_the_page_lacks_requires_the_server() {
+    for ty in ["number", "PerUser<number>", "PerUser<Default<number, 0>>"] {
+        for edit in [
+            "if (s.minted === 0) s.draft = detail.value;",
+            "s.minted = 1; s.draft = detail.value;",
+        ] {
+            let source = with_counter(ty).replace("s.draft = detail.value;", edit);
+            let submission = submit_draft(&source).unwrap();
+            assert!(submission.event.is_some(), "{ty} {edit}");
+            assert!(
+                !submission.render.changes.iter().any(
+                    |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
+                ),
+                "{ty} {edit}"
+            );
+        }
+    }
+}
+
+/// A page sends its drafts with an event. The space holds the other fields of
+/// the session as the instance was created with them.
+#[test]
+fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
+    let mut app = json::App::new(
+        r#"
+    import {handler, pattern, type Default, type PatternState, type PerSession}
+        from "@commonfabric/pattern-language";
+    type State = {
+        draft: PerSession<Default<string, "">>;
+        note: PerSession<Default<string, "">>;
+    };
+    const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+    const clear = handler<void, State>((_, s) => { s.note = ""; });
+    export default pattern((s: PatternState<State>) => ({
+        draft: s.draft, note: s.note, copy: copy(s), clear: clear(s),
+    }));
+    "#,
     );
-    assert!(matches!(
-        submit_with_unused_counter(&source),
-        Err(Refusal::Refused)
-    ));
+    let sent = |name| [(name, Value::Text("Milk".into()))];
+    assert!(!app.reads_stored("copy", &sent("draft")));
+    assert!(app.reads_stored("copy", &sent("note")));
+    assert!(app.reads_stored("copy", &[]));
+    assert!(!app.reads_stored("clear", &[]));
+}
+
+/// Types into a page whose saved plan passes an unused counter to the handler,
+/// as plans of earlier compilers do. The compiler keeps the counter only for an
+/// integrity requirement, which this takes out of the plan again.
+fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
+    let source = r#"
+    import {
+      type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
+      type PerSession, type PerUser, type RequiresIntegrity, UI,
+    } from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "">>;
+        minted: TYPE;
+    };
+    const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />
+    }));
+    "#
+    .replace("TYPE", ty);
+    let (mut core, instance) = mount_draft(&source, |plan| {
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), 2);
+        for input in plan.inputs.values_mut() {
+            input.requires_integrity = None;
+        }
+        for relation in plan.relations.values_mut() {
+            for column in relation.fields.values_mut() {
+                column.ty.requires_integrity = None;
+            }
+        }
+        for ty in &mut plan.types {
+            if let TypeDef::Row { fields } = ty {
+                for field in fields.values_mut() {
+                    field.requires_integrity = None;
+                }
+            }
+        }
+        for policy in plan.policies.values_mut() {
+            policy.integrity = IntegrityExpr::None;
+        }
+        for template in plan.templates.values_mut() {
+            if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
+                &mut template.root
+            {
+                for event in events.values_mut() {
+                    event.prediction = Prediction::SessionLocal;
+                }
+            }
+        }
+        if let Err(rejection) = commonfabric_core_verify::verify_plan(plan) {
+            panic!("The edited plan is refused: {rejection:?}");
+        }
+    });
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+#[test]
+fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
+    assert_local_typing(
+        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
+            .unwrap(),
+    );
+    for ty in [
+        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
+        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
+    ] {
+        assert!(
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            "{ty}"
+        );
+    }
+}
+
+/// CLIENT-54: a later event carries the value without its label, so a value
+/// goes to the tab only if every read of its field adds the same clauses again.
+#[test]
+fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        let confidentiality = vec![vec![Atom::User(name.into())]];
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let instance = [9; 32];
+    for (declared, label, returned) in [
+        (&public, &public, true),
+        (&ada, &public, true),
+        (&ada, &ada, true),
+        (&public, &ada, false),
+        (&ben, &ada, false),
+    ] {
+        let mut world = world(&labels);
+        world.field_labels.insert((REL, KEY), declared.clone());
+        let value = Datum::new(Value::Int(3), label.clone());
+        let write = Staged {
+            bound_verbs: Default::default(),
+            text: None,
+            change: Change::Set(session_key(instance, REL, 0), KEY, value),
+            destination: Destination::Field(REL, KEY),
+            site: InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![],
+                instruction: 0,
+            },
+            label: public.clone(),
+        };
+        let run = Run {
+            branch_label: public.clone(),
+            result: Ok(Datum::new(Value::Undefined, public.clone())),
+            changes: vec![write],
+            observations: Default::default(),
+            fuel_used: 0,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        let values = session_values(&plan, HANDLER, &world, &run, instance, 0, &labels);
+        assert_eq!(
+            values.map(|values| values.len()),
+            returned.then_some(1),
+            "{label:?} in a field that declares {declared:?}"
+        );
+    }
 }

@@ -287,10 +287,12 @@ Checks run in four places:
   comes from something the server did not construct itself. The server never
   builds the evidence it then verifies, and no evidence field has a default
   that passes.
-- **LABEL-99.** An event that no session sent has the acting principal
-  that a record fixes, where that principal's own act made the record. A
-  rule's firing has the rule's principal (VIEW-63). An upgrade that a
-  follow admits has the follow's issuer
+- **LABEL-99.** An event that no session sent has the acting principal that a
+  record fixes, where that principal's own act made the record. A rule's
+  firing has the rule's principal (VIEW-63). That of an event issued once in
+  the space scope is the creator of the instance, whom the record of its
+  creation names (VIEW-90). An upgrade that a follow admits has the follow's
+  issuer
   ([FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)).
   A runtime update has no acting principal and names the host (LIFE-90).
   The server chooses no acting principal for any event, and it tests the
@@ -300,18 +302,19 @@ Checks run in four places:
   an event carries no evidence of a gesture. For an upgrade under a follow
   the owner ruled this, and it is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of
-  that principal for every decision: its role, what it reads, its user
-  partition, and the integrity of what its handler writes (LABEL-46). It is
-  not that person's gesture and it states nothing new in their name. It
-  carries no evidence (LABEL-25), and it adds no authorship to a value. It
-  does not attest that a row represents that person, because the handler
-  chose which values the row holds. A value keeps the integrity it had: a
-  field a person authored keeps that authorship where a firing passes it on
-  unchanged, and text that a handler composes has the integrity of the
-  handler's plan and no person's. A connector's response and a tool call the
-  engine makes for a model follow the same rule. A request to an agent
-  harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
+- **LABEL-108.** A firing of an issue (VIEW-90) is an event of the principal
+  it runs as for every decision: its role, what it reads, its user partition,
+  and the integrity of what its handler writes (LABEL-46). It is not that
+  person's gesture and it states nothing new in their name. It carries no
+  evidence (LABEL-25), and it adds no authorship to a value. It does not
+  attest that a row represents that person, because the handler chose which
+  values the row holds. A value keeps the integrity it had: a field a person
+  authored keeps that authorship where a firing passes it on unchanged
+  (LABEL-116), also into an optional field or one of several types, and text
+  that a handler composes has the integrity of the handler's plan and no
+  person's. A connector's response and a tool call the engine makes for a
+  model follow the same rule. A request to an agent harness is judged by this
+  ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
@@ -406,6 +409,25 @@ the meaning. In summary:
   after that point carries the branch label, whether or not the branch
   assigned it. A value that an untaken arm would have assigned, an early
   return, and a failed assertion are therefore all covered.
+- **LABEL-116.** A value that a function passes on unchanged keeps its
+  integrity, however it was chosen (§8.4.3). This holds for an element read by
+  its position, an element of a list made with `concat`, `with`, `toSpliced`,
+  or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
+  argument and a result of a call, a value held in a local, and a value that
+  an instance reads from the output of another one. What led to the choice
+  adds its confidentiality and takes no integrity away (§8.9.2): the
+  condition, the position, and the branch label. A text that Ada wrote is
+  therefore Ada's wherever a pattern shows it, stores it from a firing
+  (LABEL-108), or sends it. The value's integrity does not state who made the
+  choice. Evidence that an endorsed operation produced the value (§8.7.2)
+  covers what the operation read, so the value loses it where a module policy
+  governs what led to the choice (§3.8.4). A value that an operation computes,
+  from one operand or from several, is a new value. It has only the integrity
+  that all operands and the branch label share and that LABEL-15 lets survive
+  a computation. A record of which an instance reads only some fields from
+  another one is a new value too, and each field keeps what it had. A constant
+  chosen by a condition has no author either, also where a person wrote what
+  the condition reads.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -607,22 +629,24 @@ timing the engine reports, and an audit record.
   the viewer, and each is checked as any hole is, the address under the label
   its reference carries (DATA-12). An outside link is an egress. Following it
   sends the URL to its destination: the site an `http` or `https` URL names,
-  the mail program and the addressee for `mailto`, and the dialer for `tel`.
-  An inside link whose target is on another deployment sends that deployment
-  the address, as the person ([ADDR-5](18-addresses.md#the-authority)). The
-  label kernel decides each as it decides any release: the value is sent to
-  the client only where its label flows to the destination under the release
+  the mail program and the addressee for `mailto`, and the dialer for `tel`. An
+  inside link whose target is on another deployment sends that deployment the
+  address, as the person ([ADDR-5](18-addresses.md#the-authority)). The label
+  kernel decides each as it decides any release: the value is sent to the
+  client only where its label flows to the destination under the release
   ceiling that applies, and it is refused otherwise. What admits a release is
   the integrity of where the URL came from, and the person's activation is the
   act that sends it. A URL that is a constant of the plan carries the plan's
   integrity and no data. A URL that carries a person's authorship and reached
-  the hole unchanged is that person's own (LABEL-46). A URL that code composed
-  from other values, a search location built from a query included, is
-  released only by an exchange rule whose guard is intent stated upstream,
-  such as the authored query it was built from. The rules are those §13.13 of
-  the specification gives an agent's browser session for a navigation, read
-  for a person's own browser. No surface of the host reviews a URL, and
-  nothing is sent before the person acts
+  the hole unchanged is that person's own (LABEL-46), also where the view chose
+  it from several (LABEL-116). The label of what led to the choice is added to
+  the URL's, so a choice that depends on data the destination may not have is
+  refused. A URL that code composed from other values, a search location built
+  from a query included, is released only by an exchange rule whose guard is
+  intent stated upstream, such as the authored query it was built from. The
+  rules are those §13.13 of the specification gives an agent's browser session
+  for a navigation, read for a person's own browser. No surface of the host
+  reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
@@ -967,6 +991,14 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-7. Atom classes.** For each class in the atom registry, an atom
   of that class on an input is present or absent on a derived output as the
   registry says.
+  A text that a person wrote is passed on by position, through `map`,
+  `filter`, `find`, and `reduce`, through `concat`, `with`, `toSpliced`, and
+  `toSorted`, through `?:`, `&&`, `??`, and `switch`,
+  through a loop, and through a helper. It keeps its author each time, and
+  so does a text that a condition on another person's row selects
+  (LABEL-116). A text that an instance reads from another one keeps it too.
+  The same text with a character added has no author, and neither has a
+  constant that a condition selects.
 - **T-LABEL-8. Lattice.** A plan that relies on a pair the kernel cannot
   derive is refused at installation. Renumbering identifiers changes no
   decision.
@@ -1165,7 +1197,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   or a model's result. A URL that holds a field above the release ceiling is
   refused whatever its link's text shows. An inside link whose reference was
   taken from a list the viewer may not read is refused though its target is
-  public. No request leaves the client for any of these before an activation.
+  public. A view can choose between URLs that a person typed. The link is
+  refused where the viewer alone may read what the choice depends on. No
+  request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1261,10 +1295,12 @@ identifier that no parked or open row cites, or when a parked or open
 row's requirement that has been built has no marker. It runs at every
 milestone's gate, and its list is what the owner reads at the revisit.
 
-A marked site refuses where the proposal is in doubt: it never admits a flow or
-a write that the proposed requirement would refuse, and where the proposal is
-itself a relaxation, the site is behind a setting that is off unless a
-deployment turns it on. [Settings for proposed
+Where the proposal is in doubt, a marked site does what the ruled requirements
+already decide. It refuses nothing that they admit, and admits nothing that they
+refuse. Refusing more is not the safe choice
+([Runtime layers](../../development/runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
+Where the proposal is itself a relaxation, the site is behind a setting that is
+off unless a deployment turns it on. [Settings for proposed
 relaxations](#settings-for-proposed-relaxations) lists them. After the build
 the owner goes through every parked and open row with what was learned, rules
 on it, and the ruling is filed with the CFC specification under the
@@ -1348,7 +1384,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 | Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
-| The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
+| The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose event began the chain that made it due. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 | Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
 | What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |

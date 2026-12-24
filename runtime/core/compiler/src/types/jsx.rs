@@ -21,6 +21,9 @@ impl<'a> Checker<'a, '_> {
                     if *inner == T::Opaque {
                         return Err(self.error(x.span(), UNKNOWN));
                     }
+                    if let T::Temporal(kind) = inner {
+                        return Err(self.error(x.span(), &kind.text()));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
@@ -116,7 +119,7 @@ impl<'a> Checker<'a, '_> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
-                c.expr(&branch.test, None)?;
+                c.condition(&branch.test)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
@@ -409,10 +412,7 @@ impl<'a> Checker<'a, '_> {
             }
             if tag == "img" {
                 props.insert("alt".into(), Field::new(T::String));
-                props.insert(
-                    "src".into(),
-                    Field::new(T::Union(vec![T::String, T::Blob].into())),
-                );
+                props.insert("src".into(), Field::new(T::Blob));
             }
             if matches!(tag, "audio" | "video") {
                 props.insert("src".into(), Field::new(T::Blob));
@@ -804,6 +804,7 @@ fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
 
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
+/// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
 fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
         ("input", "onInput" | "onChange") => match checkable(open) {

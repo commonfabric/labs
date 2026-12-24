@@ -974,6 +974,7 @@ async fn exercise_burst(
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let ServerMessage::First(f) =
             ServerMessage::decode(&exchange(&mut browser, request.encode().unwrap()).await)
@@ -1438,12 +1439,9 @@ async fn t_tgt_15_viewer_class_memory_bound() {
                 }
             }
         }
-        assert!(
-            values
-                .iter()
-                .flat_map(|(_, fields)| fields.values())
-                .any(|v| v == &commonfabric_core_store::schema::Value::text(&"same".into()))
-        );
+        // Nobody wrote the control, so everyone reads its default and the
+        // store holds no row of it (DATA-23).
+        assert!(values.is_empty(), "{values:?}");
         let current = (root.plan, values);
         assert_eq!(&current, controls.get_or_insert_with(|| current.clone()));
     }
@@ -1464,6 +1462,7 @@ async fn t_tgt_15_viewer_class_memory_bound() {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap();

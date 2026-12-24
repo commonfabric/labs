@@ -29,6 +29,22 @@ pub(crate) fn content<'a>(
     (field.optional && !tagged).then_some(content)
 }
 
+/// Gives a value the form in which a type that includes `undefined` holds it.
+/// A delivered row can hold the value of such a column without `Some`. A reason
+/// stays as it is, because an expression looks for it at the top.
+pub fn with_presence(plan: &ExecutablePlan, ty: TypeId, value: Datum) -> Datum {
+    if matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. })
+        && !matches!(
+            *value.value,
+            Value::Some(_) | Value::Undefined | Value::Reason(_)
+        )
+    {
+        let label = value.label.clone();
+        return Datum::new(Value::Some(value), label);
+    }
+    value
+}
+
 /// As `content`. The label of the field's presence moves to the value.
 pub(crate) fn present(
     plan: &ExecutablePlan,
@@ -38,8 +54,7 @@ pub(crate) fn present(
 ) -> Result<Option<Datum>, Refusal> {
     content(plan, field, value)
         .map(|content| {
-            let content = value.project(content, labels);
-            let mut content = content.map_err(|_| Refusal::Refused)?;
+            let mut content = content.clone();
             content.label = crate::cfc::observe(labels, &content.label, &value.label)?;
             Ok(content)
         })
@@ -243,11 +258,12 @@ fn matches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::{IntegrityAtom, Label, TimedLabel};
+    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, TimedLabel};
 
-    // A value that a pattern selected is no longer the work of its author.
+    // The value is passed on unchanged and keeps its author. Whoever may not know
+    // whether the field is present may not read it.
     #[test]
-    fn an_optional_field_of_an_event_drops_the_authorship_of_a_selected_value() {
+    fn an_optional_field_of_an_event_keeps_the_author_and_the_label_of_its_presence() {
         let mut plan = crate::browser_fixture::fixture();
         let text = TypeId(plan.types.len() as u32);
         let field = FieldType {
@@ -262,34 +278,27 @@ mod tests {
         });
         let mut labels = LabelDictionary::new();
         let public = labels.public();
-        let authored = Label {
-            integrity: vec![IntegrityAtom::AuthoredBy {
-                sender: "alice".into(),
-                message_id: None,
-            }],
-            ..Default::default()
-        };
-        let authored = labels.intern(authored).unwrap();
-        let text = |label: &TimedLabel| Datum::new(Value::Text("a".into()), label.clone());
-        for (select_event, select_field, expected) in [
-            (false, false, &authored),
-            (false, true, &public),
-            (true, false, &public),
-        ] {
-            let mut value = Datum::new(Value::Some(text(&authored)), public.clone());
-            if select_field {
-                value.strip_authorship(&mut labels).unwrap();
-            }
-            let mut sent = Datum::new(Value::Record([(0, value)].into()), public.clone());
-            if select_event {
-                sent.strip_authorship(&mut labels).unwrap();
-            }
-            event(&plan, row, &mut sent, &mut labels).unwrap();
-            let Value::Record(fields) = &*sent.value else {
-                panic!("expected an event")
+        let author = vec![IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        }];
+        let secret = vec![vec![Atom::User("alice".into())]];
+        let [authored, presence, both] = [
+            (vec![], author.clone()),
+            (secret.clone(), vec![]),
+            (secret, author),
+        ]
+        .map(|(confidentiality, integrity)| {
+            let label = Label {
+                confidentiality,
+                integrity,
             };
-            let read = sent.project(&fields[&0], &mut labels).unwrap();
-            assert_eq!(read, text(expected));
-        }
+            labels.intern(label).unwrap()
+        });
+        let text = |label: &TimedLabel| Datum::new(Value::Text("a".into()), label.clone());
+        let sent = |value| Datum::new(Value::Record([(0, value)].into()), public.clone());
+        let mut event = sent(Datum::new(Value::Some(text(&authored)), presence));
+        super::event(&plan, row, &mut event, &mut labels).unwrap();
+        assert_eq!(event, sent(text(&both)));
     }
 }

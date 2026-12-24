@@ -28,11 +28,8 @@ describe("compiled programs", { ignore: !native }, () => {
       queries: 150,
     });
     expect(failures).toEqual([]);
-    // Spreading a conditional or a call result.
-    expect(new Set(refusals)).toEqual(
-      new Set(["function\tPLAN-14\tmissing checked expression type"]),
-    );
-    expect(ran).toBeGreaterThan(330);
+    expect(refusals).toEqual([]);
+    expect(ran).toBe(350);
   });
 
   it("keep the newest 200 of the visits logged in Lunch Poll", async () => {

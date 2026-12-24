@@ -12,6 +12,7 @@ mod presence;
 mod selection;
 mod shared;
 mod style;
+pub(super) use shared::TOTAL_WORK as SHARE_WORK;
 pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =
@@ -66,6 +67,8 @@ struct Projection {
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
+    /// Properties that take public data only, with their names and places.
+    public: Vec<(FieldId, String, Error)>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -95,6 +98,7 @@ impl Projection {
             editors: PlanMap::new(),
             private_texts: vec![],
             deferred: Map::new(),
+            public: vec![],
         }
     }
 
@@ -197,7 +201,7 @@ impl<'a> Lower<'a, '_> {
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();
@@ -788,6 +792,18 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Records the properties of a finished page or list item that take public
+    /// data only. The trace of a computed value holds the conditions around it
+    /// by now.
+    fn record_public(&mut self, file: &str, p: &mut Projection) -> Result<()> {
+        for (field, name, at) in std::mem::take(&mut p.public) {
+            let value = self.carried(file, &p.values[field.0 as usize].1.trace)?;
+            self.public_properties
+                .push(flow::PublicProperty { name, at, value });
+        }
+        Ok(())
+    }
+
     fn install_template(
         &mut self,
         frame: Option<&Frame>,
@@ -928,6 +944,114 @@ impl<'a> Lower<'a, '_> {
             LabelTarget::ElementExistence { query, node },
         ] {
             self.plan.labels.insert(target, LabelExpr::Dynamic);
+        }
+    }
+
+    /// Replaces each parameter that holds a whole collection by a scan, and
+    /// returns the relations. A function takes the rows of its sources before
+    /// its other arguments.
+    pub(super) fn scan_collections(
+        &mut self,
+        query: QueryId,
+        collections: &Map<InputId, RelationId>,
+        parameters: &mut Vec<Parameter>,
+        nodes: &mut Vec<QueryNode>,
+        sources: &mut Vec<QueryEdge>,
+    ) -> Set<RelationId> {
+        let mut scans = Set::new();
+        parameters.retain(|p| {
+            let ParameterSource::Input { input } = p.source else {
+                return true;
+            };
+            let Some(&relation) = collections
+                .get(&input)
+                .filter(|_| self.plan.inputs[&input].wish.is_none())
+            else {
+                return true;
+            };
+            let node = NodeId(nodes.len() as u32);
+            let row = self.plan.relations[&relation].row_type;
+            let reference = TypeDef::Reference {
+                kind: RefKind::RowRef { row_type: row },
+            };
+            let row_type = self.plan.types.iter().position(|t| *t == reference);
+            let row_type = TypeId(row_type.unwrap() as u32);
+            nodes.push(QueryNode {
+                row_type,
+                operator: Operator::Scan { relation },
+            });
+            sources.push(QueryEdge { node, row_type });
+            scans.insert(relation);
+            for target in [
+                LabelTarget::ElementExistence { query, node },
+                LabelTarget::ElementOrder { query, node },
+            ] {
+                self.plan
+                    .labels
+                    .insert(target, LabelExpr::Existence { relation });
+            }
+            false
+        });
+        scans
+    }
+
+    /// Refuses a function that reads a wished collection and does not handle
+    /// its refusal.
+    pub(super) fn wishes_guarded(
+        &self,
+        f: &Frame,
+        collections: &Map<InputId, RelationId>,
+        parameters: &[Parameter],
+        guard_slots: &Map<InputId, ValueId>,
+        live: &Map<ValueId, ValueId>,
+    ) -> Result<()> {
+        if parameters.iter().any(|p| {
+            let ParameterSource::Input { input } = p.source else {
+                return false;
+            };
+            collections.contains_key(&input)
+                && self.plan.inputs[&input].wish.is_some()
+                && guard_slots
+                    .get(&input)
+                    .is_none_or(|slot| !live.contains_key(slot))
+        }) {
+            return Err(f.fail("handle refusal before reading a wished collection"));
+        }
+        Ok(())
+    }
+
+    /// Adds what a query reads through its function: rows, and the inputs of
+    /// the queries that the function runs, such as that of a request's answer.
+    pub(super) fn count_reads(&self, function: FunctionId, inputs: &mut Set<ViewInput>) {
+        let reads = &self.plan.functions[function.0 as usize].effects.reads;
+        for nested in &reads.queries {
+            inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
+        }
+        for &relation in &reads.relations {
+            inputs.insert(ViewInput::Relation { relation });
+        }
+    }
+
+    /// Records what a query pays for the collections that it scans.
+    pub(super) fn count_scans(
+        &mut self,
+        file: &str,
+        span: Span,
+        scans: &Set<RelationId>,
+        inputs: &mut Set<ViewInput>,
+    ) {
+        for &relation in scans {
+            inputs.insert(ViewInput::Relation { relation });
+            self.plan
+                .interface
+                .relation_work
+                .insert(relation, work(scans.clone()));
+            self.notice(
+                file,
+                span,
+                "VIEW-11",
+                "Recomputing this projection scans an unbounded collection.",
+            );
         }
     }
 
@@ -1216,6 +1340,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
+            p.public.extend(arm.public);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1434,6 +1559,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = std::mem::take(&mut shared.values);
             p.deferred.append(&mut shared.deferred);
+            p.public.append(&mut shared.public);
             self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
         } else {
             self.element_body(f, p, x, id.name.as_str(), &mut choices)?
@@ -1728,7 +1854,8 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src" && self.stored_file(value.ty) {
+                        let sink = if key == "src" {
+                            // The verifier refuses anything but a stored file.
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1749,8 +1876,6 @@ impl<'a> Lower<'a, '_> {
                                     );
                                 }
                             }
-                        } else if key == "src" {
-                            SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
                                 property: key.into(),
@@ -1769,13 +1894,23 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        // The row holds an empty text for a bound editor. The text
+                        // itself comes in the editor's stream, whose readers the
+                        // server checks.
+                        let editor = tag == "cf-code-editor" && id.name == "$value";
+                        if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
+                        {
+                            let at = self.graph.error(&f.file, a.span, "D18", "");
+                            let field = FieldId(p.values.len() as u32);
+                            p.public.push((field, format!("{tag} {key}"), at));
+                        }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),
                             _ => None,
                         };
                         let hole = p.hole(value, sink);
                         p.private_texts.extend(private.map(|text| (hole, text)));
-                        if tag == "cf-code-editor" && id.name == "$value" {
+                        if editor {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
                             };
@@ -2046,14 +2181,16 @@ impl<'a> Lower<'a, '_> {
             handles.insert(ParameterId(array.id.0), (sub_plan, element));
             self.instances.insert(start, array);
         }
-        // Apply receives source arrays before scalar query arguments.
-        for (name, input, relation) in self
+        // Apply receives source arrays before its other arguments. A stored
+        // collection is a source, and a wished one is an argument.
+        let mut lists: Vec<_> = self
             .state
             .iter()
             .filter(|(_, s)| s.field.is_none())
             .map(|(n, s)| (n.clone(), s.input, s.relation))
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        lists.sort_by_key(|(_, input, _)| self.plan.inputs[input].wish.is_some());
+        for (name, input, relation) in lists {
             let row_type = self.plan.relations[&relation].row_type;
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
@@ -2150,20 +2287,29 @@ impl<'a> Lower<'a, '_> {
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
         {
-            for (name, definition, source, input) in [
+            let mut context = vec![
                 (
-                    "viewer",
+                    "viewer".to_owned(),
                     TypeDef::Principal,
                     ParameterSource::Viewer,
                     ViewInput::Viewer,
                 ),
                 (
-                    "utcDay",
+                    "utcDay".to_owned(),
                     TypeDef::Date,
                     ParameterSource::CurrentDate,
                     ViewInput::CurrentDate,
                 ),
-            ] {
+            ];
+            context.extend(self.periods()?.into_iter().map(|seconds| {
+                (
+                    period::name(seconds),
+                    TypeDef::Time,
+                    ParameterSource::TimeBucket { seconds },
+                    ViewInput::TimeBucket { seconds },
+                )
+            }));
+            for (name, definition, source, input) in context {
                 let ty = self.ty(definition);
                 let v = f.param(ty);
                 parameters.push(Parameter {
@@ -2172,7 +2318,7 @@ impl<'a> Lower<'a, '_> {
                     ty,
                 });
                 inputs.insert(input);
-                f.context.insert(name.into(), v);
+                f.context.insert(name, v);
             }
         }
         // Allocate caller arguments before the body emits instructions. Each
@@ -2488,10 +2634,12 @@ impl<'a> Lower<'a, '_> {
                     projection.hole(value, SinkClass::Title);
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
-                self.ui_issues(&f, &parameters, &inputs)?;
+                let lists = (body.body.span, &collections);
+                self.page_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
+                self.record_public(&f.file, &mut projection)?;
                 (
                     projection
                         .values
@@ -2705,10 +2853,10 @@ impl<'a> Lower<'a, '_> {
                 name: format!("output {name}"),
                 value,
                 branch: f.branch.clone(),
+                earlier: f.earlier.clone(),
                 ceiling,
                 dynamic,
             });
-            let mut scans = Set::new();
             let mut bound = vec![];
             parameters.retain(|p| {
                 if p.source == ParameterSource::Caller
@@ -2722,45 +2870,15 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            if parameters.iter().any(|p| {
-                let ParameterSource::Input { input } = p.source else {
-                    return false;
-                };
-                collections.contains_key(&input)
-                    && self.plan.inputs[&input].wish.is_some()
-                    && guard_slots
-                        .get(&input)
-                        .is_none_or(|slot| !live.contains_key(slot))
-            }) {
-                return Err(base.fail("handle refusal before reading a wished collection"));
-            }
+            self.wishes_guarded(&base, &collections, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
-            parameters.retain(|p| {
-                if let ParameterSource::Input { input } = p.source
-                    && self.plan.inputs[&input].wish.is_none()
-                    && let Some(&relation) = collections.get(&input)
-                {
-                    let node = NodeId(nodes.len() as u32);
-                    let rel = &self.plan.relations[&relation];
-                    let row_type = self.plan.types.iter().position(|t|matches!(t,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==rel.row_type)).map(|id|TypeId(id as u32)).unwrap();
-                    nodes.push(QueryNode {
-                        row_type,
-                        operator: Operator::Scan { relation },
-                    });
-                    sources.push(QueryEdge { node, row_type });
-                    scans.insert(relation);
-                    self.plan.labels.insert(
-                        LabelTarget::ElementExistence { query, node },
-                        LabelExpr::Existence { relation },
-                    );
-                    self.plan.labels.insert(
-                        LabelTarget::ElementOrder { query, node },
-                        LabelExpr::Existence { relation },
-                    );
-                    return false;
-                }
-                true
-            });
+            let scans = self.scan_collections(
+                query,
+                &collections,
+                &mut parameters,
+                &mut nodes,
+                &mut sources,
+            );
             for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
                 let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
                 let row_type = self.plan.relations[&owner].row_type;
@@ -2807,33 +2925,8 @@ impl<'a> Lower<'a, '_> {
                 )?;
             }
             let function = self.finish(f, result, false)?;
-            for nested in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-            {
-                inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
-            }
-            for &relation in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .relations
-            {
-                inputs.insert(ViewInput::Relation { relation });
-            }
-            for &relation in &scans {
-                inputs.insert(ViewInput::Relation { relation });
-                self.plan
-                    .interface
-                    .relation_work
-                    .insert(relation, work(scans.clone()));
-                self.notice(
-                    file,
-                    body.body.span,
-                    "VIEW-11",
-                    "Recomputing this projection scans an unbounded collection.",
-                );
-            }
+            self.count_reads(function, &mut inputs);
+            self.count_scans(file, body.body.span, &scans, &mut inputs);
 
             let site = self
                 .lock
@@ -2849,28 +2942,9 @@ impl<'a> Lower<'a, '_> {
             } else if indexed {
                 Operator::Apply { sources, function }
             } else {
-                let arguments = parameters
-                    .iter()
-                    .map(|p| {
-                        if let ParameterSource::Input { input } = p.source {
-                            inputs.insert(ViewInput::Binding { input });
-                            if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id))
-                            {
-                                guards.push(GuardedInput {
-                                    parameter: p.id,
-                                    path: vec![],
-                                    consumer: function,
-                                });
-                                return QueryArgument::GuardedParameter {
-                                    id: p.id,
-                                    path: vec![],
-                                    available: slot.0 == p.id.0,
-                                };
-                            }
-                        }
-                        QueryArgument::Parameter { id: p.id }
-                    })
-                    .collect();
+                let arguments;
+                (arguments, guards) =
+                    query_arguments(&parameters, &guard_slots, &live, function, &mut inputs);
                 Operator::ApplyWithArguments {
                     sources,
                     arguments,
@@ -3034,7 +3108,8 @@ impl<'a> Lower<'a, '_> {
             }
             self.plan.functions.pop();
         }
-        Ok(())
+        let lists = (body.body.span, &collections);
+        self.serve_silent_issues(&base, lists, &parameters, &inputs, &guard_slots)
     }
 }
 
@@ -3068,12 +3143,51 @@ fn compact_with_caller(
                 ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
                 ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
                 ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                ParameterSource::TimeBucket { seconds } => {
+                    inputs.remove(&ViewInput::TimeBucket { seconds })
+                }
                 _ => false,
             };
             false
         }
     });
     Ok(ids)
+}
+
+/// The arguments of a query's function, and the inputs among them whose
+/// refusal the function handles. `live` maps the slots that compaction kept.
+pub(super) fn query_arguments(
+    parameters: &[Parameter],
+    guard_slots: &Map<InputId, ValueId>,
+    live: &Map<ValueId, ValueId>,
+    function: FunctionId,
+    inputs: &mut Set<ViewInput>,
+) -> (Vec<QueryArgument>, Vec<GuardedInput>) {
+    let mut guards = vec![];
+    let arguments = parameters
+        .iter()
+        .map(|p| {
+            if let ParameterSource::Input { input } = p.source {
+                // Compaction removes an input with each parameter that it
+                // removes, also when another parameter still reads it.
+                inputs.insert(ViewInput::Binding { input });
+                if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id)) {
+                    guards.push(GuardedInput {
+                        parameter: p.id,
+                        path: vec![],
+                        consumer: function,
+                    });
+                    return QueryArgument::GuardedParameter {
+                        id: p.id,
+                        path: vec![],
+                        available: slot.0 == p.id.0,
+                    };
+                }
+            }
+            QueryArgument::Parameter { id: p.id }
+        })
+        .collect();
+    (arguments, guards)
 }
 
 fn collection_target(op: &Operation) -> Option<ValueId> {
@@ -3257,6 +3371,14 @@ fn needs_iteration(block: &Block) -> bool {
     })
 }
 
+/// Whether a loop starts each pass with the arguments of the pass before. No
+/// argument bounds the passes of such a loop, so it can run until the fuel ends.
+fn repeats(body: &Block) -> bool {
+    matches!(&body.exit, Exit::Branch { target }
+        if target.kind == BranchKind::Continue
+            && target.arguments.iter().zip(0..).all(|(arg, i)| arg.0 == i))
+}
+
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
@@ -3298,8 +3420,9 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
-// Handler arms and loops forward the frame in slot order. A parameter
-// used anywhere keeps its transfers on every path, including their labels.
+// Handler arms and loops forward the frame in slot order. A loop can add
+// slots after it, such as the accumulator of `reduce`. A parameter used
+// anywhere keeps its transfers on every path, including their labels.
 fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
     if unused.is_empty() {
         return Ok(());
@@ -3342,13 +3465,11 @@ fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
             })?,
         }
         visit_frames(&mut ins.operation, |args, body| {
-            if !args
-                .iter()
-                .copied()
-                .eq((0..body.parameters.len() as u32).map(ValueId))
-                || unused.last().is_some_and(|id| id.0 as usize >= args.len())
-            {
-                unused.clear();
+            unused.retain(|id| args.get(id.0 as usize) == Some(id));
+            for (i, arg) in args.iter().enumerate() {
+                if arg.0 as usize != i {
+                    unused.remove(arg);
+                }
             }
             state_uses(body, unused)
         })?;
@@ -3524,7 +3645,9 @@ fn retain_projection(
                     || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
         };
         let used = match &ins.operation {
-            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Loop { body, .. } if ins.result.is_none() => {
+                needs_iteration(body) || repeats(body)
+            }
             Operation::Call { .. } if ins.result.is_none() => false,
             _ => ins.result.is_none() || live.contains(&ValueId(next)),
         } || effects.operation(&ins.operation, &private).is_break();
@@ -3570,320 +3693,97 @@ fn operands(op: &mut Operation, visit: impl FnMut(&mut ValueId)) -> Result<()> {
 fn block_operands(
     op: &mut Operation,
     projection: bool,
-    mut visit: impl FnMut(&mut ValueId),
+    visit: impl FnMut(&mut ValueId),
 ) -> Result<()> {
     use Operation::*;
-    match op {
-        RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
-        Block { arm } => arm.arguments.iter_mut().for_each(visit),
-        If { condition, yes, no } => {
-            visit(condition);
-            yes.arguments
-                .iter_mut()
-                .chain(&mut no.arguments)
-                .for_each(visit)
-        }
-        Switch {
-            value,
-            arms,
-            default,
-        } => {
-            visit(value);
-            for a in arms.values_mut().chain(default.as_deref_mut()) {
-                a.arguments.iter_mut().for_each(&mut visit)
-            }
-        }
-        Loop { initial, .. } => initial.iter_mut().for_each(visit),
-        RequireIntegrity {
-            value: left,
-            meets: right,
-        }
-        | NumberArithmetic { left, right, .. }
-        | NumberCompare { left, right, .. }
-        | IntCompare { left, right, .. }
-        | IntArithmetic { left, right, .. }
-        | EnumEq { left, right }
-        | BoolEq { left, right }
-        | BlobEq { left, right }
-        | RefEq { left, right }
-        | ArrayPush {
-            array: left,
-            value: right,
-        }
-        | ArrayGet {
-            array: left,
-            index: right,
-            ..
-        }
-        | MapGet {
-            map: left,
-            key: right,
-        }
-        | MapHas {
-            map: left,
-            key: right,
-        }
-        | MapDelete {
-            map: left,
-            key: right,
-        }
-        | SetDelete {
-            set: left,
-            value: right,
-        }
-        | SetHas {
-            set: left,
-            value: right,
-        }
-        | SetAdd {
-            set: left,
-            value: right,
-        }
-        | SearchRanks {
-            keys: left,
-            target: right,
-            ..
-        } => {
-            visit(left);
-            visit(right)
-        }
-        LabelMeets { value, .. }
-        | FieldGet { reference: value }
-        | ToVector { numbers: value }
-        | ContextNumber { value }
-        | ReasonIs { value, .. }
-        | OptionalIsSome { value }
-        | OptionalSome { value }
-        | OptionalGet { value }
-        | Not { value }
-        | BlobType { value }
-        | BlobSize { value }
-        | NumberNegate { value }
-        | ArrayLen { array: value }
-        | Convert { value, .. }
-        | RowProbe { row: value, .. }
-        | RowResolve { row: value, .. }
-        | RowGet { row: value, .. }
-        | RecordGet { record: value, .. }
-        | SetValues { set: value }
-        | MapEntries { map: value }
-        | SetSize { set: value }
-        | SetClear { set: value }
-        | MapClear { map: value }
-        | ArrayPop { array: value }
-        | ArrayShift { array: value }
-        | Embedding { text: value, .. }
-        | LocalSet { value, .. }
-        | UnionGet { union: value, .. }
-        | UnionNew { value, .. }
-        | ArrayReverse { array: value } => visit(value),
-        Request {
-            arguments, owner, ..
-        } => {
-            arguments.iter_mut().for_each(&mut visit);
-            if let Some(owner) = owner {
-                visit(owner);
-            }
-        }
-        Issue {
-            event, key, owner, ..
-        } => {
-            visit(event);
-            visit(key);
-            if let Some(owner) = owner {
-                visit(owner);
-            }
-        }
-        MyRole { viewer, reference } => {
-            visit(viewer);
-            if let Some(reference) = reference {
-                visit(reference);
-            }
-        }
-        PrincipalOf {
-            values: elements, ..
-        }
-        | ArrayNew { elements }
-        | ArrayConcat { arrays: elements }
-        | Library {
-            arguments: elements,
-            ..
-        }
-        | Query {
-            arguments: elements,
-            ..
-        }
-        | Call {
-            arguments: elements,
-            ..
-        }
-        | SetNew { values: elements } => elements.iter_mut().for_each(visit),
-        RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
-        ArraySort {
-            array, captures, ..
-        } => {
-            visit(array);
-            captures.iter_mut().for_each(visit)
-        }
-        ArraySet {
-            array,
-            index,
-            value,
-        } => {
-            visit(array);
-            visit(index);
-            visit(value)
-        }
-        ArraySplice {
-            array,
-            start,
-            delete,
-            insert,
-        } => {
-            visit(array);
-            visit(start);
-            visit(delete);
-            insert.iter_mut().for_each(visit)
-        }
-        ArrayFill {
-            array,
-            value,
-            start,
-            end,
-        } => {
-            visit(array);
-            visit(value);
-            visit(start);
-            end.iter_mut().for_each(visit)
-        }
-        ArraySlice { array, start, end } => {
-            visit(array);
-            visit(start);
-            end.iter_mut().for_each(visit)
-        }
-        MapNew { entries } => {
-            for e in entries {
-                visit(&mut e.key);
-                visit(&mut e.value)
-            }
-        }
-        MapSet { map, key, value } => {
-            visit(map);
-            visit(key);
-            visit(value)
-        }
-        _ if projection => {
-            return Err(Error::error(
-                "",
-                "PLAN-61",
-                "unsupported projection operation",
-            ));
-        }
-        Context { .. } | PatternRef { .. } => {}
-        RowCreate { record: value, .. }
-        | RowRemove { row: value }
-        | Enqueue { request: value, .. }
-        | Send { event: value, .. }
-        | Copy { value } => visit(value),
-        FieldSet {
-            reference: left,
-            value: right,
-        }
-        | RowSet {
-            row: left,
-            value: right,
-            ..
-        }
-        | RowMoveAfter {
-            row: left,
-            previous: right,
-        }
-        | SendVerb {
-            reference: left,
-            event: right,
-        }
-        | SendMember {
-            member: left,
-            event: right,
-            ..
-        }
-        | Distance { left, right, .. } => {
-            visit(left);
-            visit(right)
-        }
-        InstanceCreate { bindings, .. } => bindings.values_mut().for_each(visit),
-        InstanceCreateRef {
-            reference,
-            bindings,
-            ..
-        }
-        | PatternBind {
-            reference,
-            bindings,
-        } => {
-            visit(reference);
-            bindings.values_mut().for_each(visit)
-        }
-        ReasonOf { .. } => {}
-        IntNegate { value }
-        | DecimalNegate { value }
-        | UnionTag { value }
-        | MapSize { map: value }
-        | RowExists { row: value }
-        | CollectionRead { collection: value }
-        | OutputRead { output: value, .. } => visit(value),
-        DecimalArithmetic { left, right, .. }
-        | DecimalCompare { left, right, .. }
-        | CollectionAppend {
-            collection: left,
-            value: right,
-        }
-        | CollectionRemove {
-            collection: left,
-            occurrence: right,
-        }
-        | CollectionPointRead {
-            collection: left,
-            reference: right,
-        } => {
-            visit(left);
-            visit(right)
-        }
-        RecordWith { record, fields } => {
-            visit(record);
-            fields.iter_mut().for_each(|field| visit(&mut field.value))
-        }
-        CollectionInsert {
-            collection,
-            value,
-            before,
-        } => {
-            visit(collection);
-            visit(value);
-            visit(before)
-        }
-        CollectionMove {
-            collection,
-            occurrence,
-            before,
-        } => {
-            visit(collection);
-            visit(occurrence);
-            before.iter_mut().for_each(visit)
-        }
-        TextSearch { arguments, .. } | Nearest { arguments, .. } => {
-            arguments.iter_mut().for_each(visit)
-        }
-        QueryRef {
-            reference,
-            arguments,
-            ..
-        } => {
-            visit(reference);
-            arguments.iter_mut().for_each(visit)
-        }
+    if projection
+        && !matches!(
+            op,
+            RowSeek { .. }
+                | Constant { .. }
+                | RowScan { .. }
+                | OptionalNone
+                | Null
+                | LocalGet { .. }
+                | Block { .. }
+                | If { .. }
+                | Switch { .. }
+                | Loop { .. }
+                | RequireIntegrity { .. }
+                | NumberArithmetic { .. }
+                | NumberCompare { .. }
+                | IntCompare { .. }
+                | IntArithmetic { .. }
+                | EnumEq { .. }
+                | BoolEq { .. }
+                | BlobEq { .. }
+                | RefEq { .. }
+                | ArrayPush { .. }
+                | ArrayGet { .. }
+                | MapGet { .. }
+                | MapHas { .. }
+                | MapDelete { .. }
+                | SetDelete { .. }
+                | SetHas { .. }
+                | SetAdd { .. }
+                | SearchRanks { .. }
+                | LabelMeets { .. }
+                | FieldGet { .. }
+                | ToVector { .. }
+                | ContextNumber { .. }
+                | ReasonIs { .. }
+                | OptionalIsSome { .. }
+                | OptionalSome { .. }
+                | OptionalGet { .. }
+                | Not { .. }
+                | BlobType { .. }
+                | BlobSize { .. }
+                | NumberNegate { .. }
+                | ArrayLen { .. }
+                | Convert { .. }
+                | RowProbe { .. }
+                | RowResolve { .. }
+                | RowGet { .. }
+                | RecordGet { .. }
+                | SetValues { .. }
+                | MapEntries { .. }
+                | SetSize { .. }
+                | SetClear { .. }
+                | MapClear { .. }
+                | ArrayPop { .. }
+                | ArrayShift { .. }
+                | Embedding { .. }
+                | LocalSet { .. }
+                | UnionGet { .. }
+                | UnionNew { .. }
+                | ArrayReverse { .. }
+                | Request { .. }
+                | Issue { .. }
+                | MyRole { .. }
+                | PrincipalOf { .. }
+                | ArrayNew { .. }
+                | ArrayConcat { .. }
+                | Library { .. }
+                | Query { .. }
+                | Call { .. }
+                | SetNew { .. }
+                | RecordNew { .. }
+                | ArraySort { .. }
+                | ArraySet { .. }
+                | ArraySplice { .. }
+                | ArrayFill { .. }
+                | ArraySlice { .. }
+                | MapNew { .. }
+                | MapSet { .. }
+        )
+    {
+        return Err(Error::error(
+            "",
+            "PLAN-61",
+            "unsupported projection operation",
+        ));
     }
+    op.visit_operands(visit);
     Ok(())
 }
 

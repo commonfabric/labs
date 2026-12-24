@@ -2,20 +2,47 @@
 //! (PLAN-96). It is no part of a plan or its hash.
 
 /// One line for each change after which the compiler can give another plan for
-/// the same source. Add the line for a change at the end. Two changes that are
-/// written at the same time then conflict in git, so each gets a version of
-/// its own.
+/// the same source or refuse it, or the verifier can refuse an installed plan.
+/// Add the line for a change at the end. Two changes that are written at the
+/// same time then conflict in git, so each gets a version of its own.
 ///
 /// Lines are only ever added. A revert keeps the line of the change it takes
 /// back and adds one, because stored plans can already name that version.
 ///
-/// When in doubt, add a line. That the plans of the patterns in this repository
-/// stay the same does not show that every plan does.
+/// `deno task compare-row-plans` asks for a line where a pattern in this
+/// repository shows the change. That their plans stay the same does not show
+/// that every plan does, so when in doubt, add a line. Where a pattern shows a
+/// looser label, other writers, a retired number, a refusal or a plan that only
+/// one compiler makes, the line names these effects at its end, as in
+/// `[integrity relaxed, writers]`.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
     "A private field can be exported under its own name.",
+    "`isSyncing` accepts a member of a referenced instance.",
+    "Dates are read and written by a module that also holds `Temporal`.",
+    "A lock keeps its number for the input of a response.",
+    "A derived value can read the start of a period with `time`.",
+    "A function in a pattern body takes only the context values that it uses.",
+    "A child cannot take a list whose rows have no fields and no `interface`.",
+    "A handler can hold each form of loop, with `break` and `continue`.",
+    "A row repeats nothing for a check that the rows of its list share.",
+    "A match has the groups of its regular expression, and a condition takes operands of any type.",
+    "`src` takes only a stored file.",
+    "The lock names requests and applied references by what holds them.",
+    "A handler takes no state field that it does not use.",
+    "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
+    "An editor can be bound to a private text.",
+    "A request or an event on a page can read a whole list and a wished input.",
+    "A `switch` takes a plain string or number, and any statement can return.",
+    "Each call of a generic function has the types of its own type arguments.",
+    "The lock names searches, required integrity and the instances of a handler.",
+    "A row can use more shared values than a function has parameters.",
+    "A function in a handler can create an instance.",
+    "The lock names the `fetch` calls of a handler.",
+    "A request that only a function with a parameter reads has a query of its own. [refused]",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

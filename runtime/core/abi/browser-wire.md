@@ -5,6 +5,13 @@ starts with `CRAB 01`. A reply starts with that header and a status byte. Status
 zero introduces the payloads below. Status one uses the scalar ABI error
 envelope.
 
+The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
+name the bound that the page reached, as a limit name, a space and a decimal
+value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
+the other limits of an evaluation appear only when the viewer may see every row
+that the evaluation was given, with all of its contents. Otherwise the detail is
+empty.
+
 ## Primitives
 
 Unsigned integers, signed 64-bit integers, and binary64 use little-endian bytes.
@@ -127,9 +134,14 @@ canonical envelopes.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
-  number and returns an empty success payload. Each subscription must resume
-  through a catch-up or a fresh baseline before a live resync can reuse its
-  confirmed request. The first accepted baseline names the new session.
+  number. Its success payload is empty, or it is a list with a u32 subscription
+  number and a blob for each subscription whose view reads values that the tab
+  gave to its own fields. The host puts the blob, which is encoded as the
+  session values of an event, into the `subscribe` of the new session and names
+  no positions there. The blob is empty if none of the values can be sent. Each
+  subscription must resume through a catch-up or a fresh baseline before a live
+  resync can reuse its confirmed request. The first accepted baseline names the
+  new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
   list of named payload fields. Each entry is text then a value. Payload values
@@ -146,7 +158,7 @@ canonical envelopes.
   with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
   tag 2 with row target and u32 field. The session input blob is empty or a list
   of row target, u32 field, and value triples. An expected refusal succeeds with
-  a Refused command and no outbound event.
+  a Refused or a Threw command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
@@ -285,10 +297,15 @@ transport carries unchanged.
   exactly one label, which is the label of the reason.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
-  update preserves an existing row's support status. A zero-length blob leaves
-  rows unchanged. To confirm a window change, the correlated delta appends an
-  optional 32-byte cursor and a u32 count after the edit list, including an
-  explicit zero edit count when the rows are unchanged.
+  update preserves an existing row's support status. Tag 3 carries the edits of
+  the views. Tag 4 carries a blob with the values that one event of this session
+  left in its session fields: the identifier of the event, a plan hash, and a
+  list of values. A value is a u32 relation, a u32 field, the state and value of
+  a view field, a list of label blobs, and a list of row references, each with
+  its u32 relation. A zero-length blob leaves rows unchanged. To confirm a
+  window change, the correlated delta appends an optional 32-byte cursor and a
+  u32 count after the edit list, including an explicit zero edit count when the
+  rows are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob
@@ -382,11 +399,12 @@ numbers, and 2 session local.
 | ListRemove | 6   | List reference, row identity                                         |
 | Rekey      | 7   | List reference, old row identity, new row identity                   |
 | Refused    | 8   | Optional event identifier                                            |
+| Threw      | 11  | Text with the message of a handler that refused in the browser       |
 
-A parent is tag 0 for a root or tag 1 followed by a list reference. A refusal
-carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte, 2 i64, 3
-binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values, 9 a list
-of u32 field and value pairs, and 10 u32 relation and row identity.
+A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
+command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
+2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values,
+9 a list of u32 field and value pairs, and 10 u32 relation and row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

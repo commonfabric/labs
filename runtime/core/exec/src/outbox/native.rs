@@ -113,18 +113,19 @@ pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
         })
 }
 
-/// Includes the presence of every optional and every nested author value.
-pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
-    let mut label = data.label.clone();
-    for child in data.children() {
-        let nested = disclosure(child, labels)?;
-        label = labels.join_ids(&label, &nested).ok()?;
-    }
-    Some(label)
+/// Whether a view of `plan` reads the response to a request through `input`.
+/// The compiler makes an [`Operation::Request`] for each request, so only a plan
+/// that has not been compiled again has such an input. The host gives it no
+/// value, and a page shows its default. The input of a dialog is another case.
+pub fn is_response_input(plan: &ExecutablePlan, input: InputId) -> bool {
+    plan.rules.iter().any(|(&id, rule)| {
+        matches!(rule.trigger, RuleTrigger::Demand { .. }) && self::input(plan, id) == Some(input)
+    })
 }
 
-fn public_data(data: &Datum, labels: &LabelDictionary) -> bool {
-    data.label == labels.public() && data.children().all(|child| public_data(child, labels))
+/// Includes the presence of every optional and every nested author value.
+pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+    data.joined_label(labels).ok()
 }
 
 fn present(data: &Datum) -> &Value {
@@ -163,7 +164,7 @@ impl Request {
 
     /// HTTP requests require a public payload, including all nested fields.
     pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        if !public_data(payload, labels) || (demand && Self::idle(payload)) {
+        if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
             return None;
         }
         let Value::Record(fields) = present(payload) else {
@@ -595,6 +596,41 @@ pub fn read_tool(
         .map(|r| r.field(field).ok().cloned())
         .collect::<Option<_>>()?;
     Some((rows, label))
+}
+
+#[test]
+fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
+    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let sender = String::from("did:alice");
+    let authored = IntegrityAtom::AuthoredBy {
+        sender: sender.clone(),
+        message_id: None,
+    };
+    let private = vec![vec![Atom::User(sender.clone())]];
+    for (integrity, confidentiality, sent) in [
+        (vec![], vec![], true),
+        (vec![authored.clone()], vec![], true),
+        (vec![crate::runtime::direct_event(sender)], vec![], true),
+        (vec![authored], private, false),
+    ] {
+        let label = Label {
+            confidentiality,
+            integrity,
+        };
+        let label = labels.intern(label).unwrap();
+        let field =
+            |text: &str, label: &TimedLabel| Datum::new(Value::Text(text.into()), label.clone());
+        let fields = [
+            (0, field("/read", &label)),
+            (1, field("GET", &public)),
+            (2, field("", &public)),
+        ];
+        let payload = Datum::new(Value::Record(fields.into()), public.clone());
+        let request = Request::public(&payload, &labels, true);
+        assert_eq!(request.is_some(), sent, "{label:?}");
+    }
 }
 
 #[test]

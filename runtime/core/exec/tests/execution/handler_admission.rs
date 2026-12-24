@@ -9,7 +9,7 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_exec::runtime::RunFault;
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 
 struct Handler {
     root: String,
@@ -77,6 +77,22 @@ function read(s: State): number { return lookup(s); }
 function save(s: State, value: number): void { s.visible = value; }
 const run = handler<void, State>((_, s) => { BODY });"#;
         Self::new(&declaration.replace("POLICY", policy).replace("BODY", body))
+    }
+
+    /// Installs the plan as another compiler could write it, with `claim` in
+    /// place of each statement about what a write depends on.
+    fn claimed(&self, claim: &LabelExpr) -> Result<InstalledPlan, PlanRejection> {
+        let mut plan = self.installed.verified().executable().clone();
+        for (target, label) in &mut plan.labels {
+            if matches!(
+                target,
+                LabelTarget::SinkValue { .. } | LabelTarget::SinkBranch { .. }
+            ) {
+                label.clone_from(claim);
+            }
+        }
+        let hash = executable_hash(&plan).unwrap();
+        InstalledPlan::from_executable(plan, hash)
     }
 
     #[track_caller]
@@ -325,5 +341,282 @@ const run = handler<{ id: number }, State>(({ id }, s) => { BODY });"#;
         }
         handler.check(Observation::Event, false, PublicWrites(2));
         handler.check(Observation::Event, true, WriteRefused);
+    }
+}
+
+/// Checks that `body` writes once if it never reads the secret, and that the
+/// write is refused once it reads a private one. `skips` says that a secret of
+/// one leaves out the write.
+#[track_caller]
+fn check_jump(body: &str, skips: bool) {
+    check_jump_of(Handler::guarded(body), body, skips);
+}
+
+#[track_caller]
+fn check_jump_of(handler: Handler, body: &str, skips: bool) {
+    let [write] = handler.flows.as_slice() else {
+        panic!("{body}: {:?}", handler.flows);
+    };
+    assert_eq!(write.decision, Decision::DecidedAtRunTime, "{body}");
+    assert!(
+        write.branch.iter().any(|read| read.read == "secret"),
+        "{body}: {:?}",
+        write.branch
+    );
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    let expected = if skips { ReturnAfterRead } else { WriteRefused };
+    handler.check(OPEN_ONE, true, expected);
+}
+
+#[test]
+fn a_write_later_in_the_pass_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", true), ("continue", true)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!("for (const x of [1]) {{ {guard} s.visible = 1; }}"),
+            format!("for (let i = 0; i < 1; i++) {{ {guard} s.visible = 1; }}"),
+            format!("let i = 0; while (i < 1) {{ i++; {guard} s.visible = 1; }}"),
+            format!("let i = 0; do {{ i++; {guard} s.visible = 1; }} while (i < 1);"),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_at_the_start_of_the_next_pass_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", true), ("continue", false)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!(
+                "let n = 0; for (const x of [1, 2]) {{ if (n > 0) s.visible = 1; n = 1; {guard} }}"
+            ),
+            format!("for (let i = 0; i < 2; i++) {{ if (i > 0) s.visible = 1; {guard} }}"),
+            format!("let i = 0; while (i < 2) {{ if (i > 0) s.visible = 1; i++; {guard} }}"),
+            format!("let i = 0; do {{ if (i > 0) s.visible = 1; i++; {guard} }} while (i < 2);"),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_after_the_loop_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", false), ("continue", false)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!("for (const x of [1, 2]) {{ {guard} }} s.visible = 1;"),
+            format!("for (let i = 0; i < 2; i++) {{ {guard} }} s.visible = 1;"),
+            format!("let i = 0; while (i < 2) {{ i++; {guard} }} s.visible = 1;"),
+            format!("let i = 0; do {{ i++; {guard} }} while (i < 2); s.visible = 1;"),
+            // The jump of the inner loop also reaches the rest of the outer one.
+            format!(
+                "for (const x of [1]) {{ for (const y of [1, 2]) {{ {guard} }} s.visible = 1; }}"
+            ),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_after_a_loop_that_may_run_no_pass_depends_on_its_passes() {
+    for (jump, skips) in [("return", true), ("break", false), ("continue", false)] {
+        let guard = format!("if (s.secret > 0) {jump};");
+        for body in [
+            format!("let i = 0; while (s.gate && i < 2) {{ i++; {guard} }} s.visible = 1;"),
+            format!("for (let i = 0; s.gate && i < 2; i++) {{ {guard} }} s.visible = 1;"),
+            format!(
+                "const xs = s.gate ? [1, 2] : []; for (const x of xs) {{ {guard} }} s.visible = 1;"
+            ),
+        ] {
+            check_jump(&body, skips);
+            let one = if skips { ReturnAfterRead } else { WriteRefused };
+            Handler::guarded_by("Confidential", &body).check_mixed(
+                PublicWrites(1),
+                WriteRefused,
+                one,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_depends_on_the_test_and_on_the_update_of_a_loop() {
+    for (body, skips) in [
+        (
+            "let i = 0; while (s.gate && s.secret > i) i++; s.visible = 1;",
+            false,
+        ),
+        (
+            "let i = 0; do i++; while (s.gate && s.secret > i); s.visible = 1;",
+            false,
+        ),
+        (
+            "for (let i = 0; s.gate && s.secret > i; i++) {} s.visible = 1;",
+            false,
+        ),
+        (
+            "for (let i = 0; i < 2; i += s.gate ? 1 + s.secret : 1) {} s.visible = 1;",
+            false,
+        ),
+        // The second pass runs only if the test allows it.
+        (
+            "let i = 0; do { if (i > 0) s.visible = 1; i++; } while (i < 2 && (!s.gate || s.secret < 1));",
+            true,
+        ),
+        (
+            "for (let i = 0; i < 2; i += s.gate ? 1 + s.secret : 1) { if (i > 0) s.visible = 1; }",
+            true,
+        ),
+    ] {
+        check_jump(body, skips);
+    }
+}
+
+/// Not every pass reads the secret before the write, so only admission can
+/// refuse it.
+#[test]
+fn a_write_in_every_pass_depends_on_the_reads_of_all_passes() {
+    for (body, closed, one) in [
+        (
+            "for (let i = 0; i < 2; i++) { s.visible = 1; if (s.secret > 0) break; }",
+            WriteRefused,
+            WriteRefused,
+        ),
+        (
+            "let n = 0; for (let i = 0; i < 2; i++) { s.visible = 1; if (s.gate) n = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "let i = 0; while (i < 2) { i++; const n = s.gate ? s.secret : 0; s.visible = n; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "for (const x of [1, 2]) { if (s.gate) { if (s.secret > 0) continue; } s.visible = x; }",
+            PublicWrites(2),
+            ReturnAfterRead,
+        ),
+        (
+            "let last = 0; for (const x of [1, 2]) { s.visible = last; if (s.gate) last = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+    ] {
+        let mut handler = Handler::guarded_by("Confidential", body);
+        handler.check_mixed(closed, WriteRefused, one);
+        // The engine refuses the same runs without the word of the compiler.
+        let public = LabelExpr::Join { terms: vec![] };
+        let refused = handler.claimed(&public).err();
+        assert_eq!(refused, Some(PlanRejection::UnderivableFlow), "{body}");
+        handler.installed = handler.claimed(&LabelExpr::Dynamic).unwrap();
+        handler.check_mixed(closed, WriteRefused, one);
+    }
+}
+
+#[test]
+fn a_value_depends_on_the_passes_that_did_not_leave_the_loop() {
+    // The function returns the same number for every secret, but only because
+    // each pass compares the secret again.
+    let source = "
+type State = { secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean };
+function count(s: State): number {
+  let n = 0;
+  for (;;) {
+    if (n > 1) return 1;
+    n++;
+    if (s.gate && s.secret > 5) break;
+  }
+  return 1;
+}
+const run = handler<void, State>((_, s) => { s.visible = count(s); });";
+    let handler = Handler::new(source);
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+}
+
+#[test]
+fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
+    let value = "(s.gate ? s.secret : 0)";
+    for body in [
+        format!("switch {value} {{ case 1: break; default: s.visible = 1; }}"),
+        format!("switch {value} {{ case 1: case 2: break; case 0: s.visible = 1; }}"),
+        format!("switch (1) {{ case {value}: break; default: s.visible = 1; }}"),
+        format!("switch (one) {{ default: case 2: s.visible = 1; break; case {value}: break; }}"),
+        format!("switch (one) {{ case 2: case {value}: break; default: s.visible = 1; }}"),
+    ] {
+        check_jump(&format!("const one: number = 1; {body}"), true);
+    }
+}
+
+#[test]
+fn a_write_does_not_depend_on_a_case_after_the_one_that_matched() {
+    let handler = |switch: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+const run = handler<void, State>((_, s) => {{ const one: number = 1; {switch} }});"
+        ))
+    };
+    for switch in [
+        "switch (one) { case 1: case s.secret: s.visible = 1; }",
+        "switch (one) { case 1: s.visible = 1; break; case s.secret: }",
+    ] {
+        let handler = handler(switch);
+        assert_ne!(handler.flows[0].decision, Decision::Refused, "{switch}");
+        for allowed in [true, false] {
+            handler.check(OPEN_ZERO, allowed, PublicWrites(1));
+        }
+    }
+    // The first case does not match, so the second one is read.
+    let handler = handler("switch (one) { case 2: case s.secret: break; default: s.visible = 1; }");
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(OPEN_ZERO, true, WriteRefused);
+}
+
+#[test]
+fn a_write_after_a_switch_depends_on_how_its_cases_end() {
+    let switches = |one: &str| {
+        [
+            format!("switch (s.gate ? 'open' : 'shut') {{ case 'open': {one} default: }}"),
+            format!(
+                "const door = doorOf(s.gate); switch (door.kind) {{ case 'open': {one} case 'shut': break; }}"
+            ),
+        ]
+    };
+    let handler = |body: &str, result: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+type Door = {{ kind: 'open' }} | {{ kind: 'shut' }};
+function doorOf(gate: boolean): Door {{ if (gate) return {{ kind: 'open' }}; return {{ kind: 'shut' }}; }}
+{result}
+const run = handler<void, State>((_, s) => {{ {body} }});"
+        ))
+    };
+    for (one, skips) in [
+        ("if (s.secret > 0) return; break;", true),
+        ("if (s.secret > 0) break; break;", false),
+        ("if (s.secret > 0) { return; } else { break; }", true),
+    ] {
+        for body in switches(one) {
+            let body = format!("{body} s.visible = 1;");
+            check_jump_of(handler(&body, ""), &body, skips);
+        }
+    }
+    for body in switches("if (s.secret > 0) continue; break;") {
+        let body = format!("for (const x of [1]) {{ {body} s.visible = 1; }}");
+        check_jump_of(handler(&body, ""), &body, true);
+    }
+    // The function returns the same number for every secret.
+    for body in switches("if (s.secret > 0) return 1; break;") {
+        let pick = format!("function pick(s: State): number {{ {body} return 1; }}");
+        check_jump_of(handler("s.visible = pick(s);", &pick), &body, false);
     }
 }

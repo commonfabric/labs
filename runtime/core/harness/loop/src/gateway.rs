@@ -164,6 +164,12 @@ pub struct ModelRequest<'a> {
     pub model: &'a ModelChoice,
     /// The instructions the profile gives the model.
     pub instructions: Option<&'a str>,
+    /// What the harness tells the model of the result the run owes
+    /// (AGENT-15). It has the instructions' authority and follows them as a
+    /// message of its own: the schema in it often differs between runs whose
+    /// instructions are the same, and a service that reuses a prompt it has
+    /// read reuses the part before the first difference.
+    pub owed_result: Option<&'a str>,
     /// The tools the session offers. Empty for a summary.
     pub tools: &'a [OfferedTool],
     /// The context.

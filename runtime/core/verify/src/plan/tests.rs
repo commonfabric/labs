@@ -3584,6 +3584,47 @@ fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields
 }
 
 #[test]
+fn an_element_that_can_be_absent_has_an_optional_type() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let maybe = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    for (out_of_range, result, other) in [
+        (OutOfRange::Fault, INT, maybe),
+        (OutOfRange::Absent, maybe, INT),
+    ] {
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(INT), Operation::Constant { constant }),
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(0)],
+                },
+            ),
+            instruction(
+                Some(result),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(0),
+                    out_of_range,
+                },
+            ),
+        ];
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[2].result = Some(other);
+        });
+    }
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
@@ -5575,11 +5616,13 @@ fn sinks_match_every_template_use_site() {
     let id = HoleId(0);
     for (name, sink, component, valid) in [
         ("title", SinkClass::Attribute, false, true),
-        ("href", SinkClass::Url, false, true),
+        ("href", SinkClass::Url, false, false),
         ("href", SinkClass::InsideLink, false, false),
         ("href", SinkClass::OutsideLink, false, false),
         ("HREF", SinkClass::Text, false, false),
         ("src", SinkClass::Text, false, false),
+        ("src", SinkClass::Url, false, false),
+        ("src", SinkClass::Url, true, false),
         ("style", SinkClass::Text, false, false),
         ("innerHTML", SinkClass::Text, false, false),
         ("aria-label", SinkClass::Attribute, true, true),
@@ -5668,7 +5711,7 @@ fn sinks_match_every_template_use_site() {
                 events: PlanTable::new(),
             }
         };
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
     plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
     assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
@@ -6661,6 +6704,207 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
     }
 }
 
+/// Whether a space takes this plan as a new one.
+fn admits_new(plan: &ExecutablePlan) -> bool {
+    verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
+}
+
+/// Replaces the root template with one node whose attributes are string constants.
+fn plan_with_constants(
+    names: &[&str],
+    node: impl FnOnce(PlanTable<Text, Attribute>) -> TemplateNode,
+) -> ExecutablePlan {
+    let mut plan = query_fixture();
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "x".into() },
+    });
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let attributes = names
+        .iter()
+        .map(|name| (Text::from(*name), Attribute::Constant { value }))
+        .collect::<Vec<_>>();
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = node(PlanTable::from_iter(attributes));
+    plan
+}
+
+#[test]
+fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
+    for (tag, name, valid) in [
+        ("button", "popover", false),
+        ("button", "popovertarget", false),
+        ("button", "popoverTargetAction", false),
+        ("button", "command", false),
+        ("button", "commandfor", false),
+        ("button", "interestfor", false),
+        ("button", "formtarget", false),
+        ("button", "autofocus", false),
+        ("div", "popover", false),
+        ("div", "inert", false),
+        ("div", "contenteditable", false),
+        ("div", "accesskey", false),
+        ("div", "nonce", false),
+        ("div", "value", false),
+        ("area", "href", false),
+        ("area", "target", false),
+        ("img", "referrerpolicy", false),
+        ("img", "usemap", false),
+        ("img", "crossorigin", false),
+        ("video", "poster", false),
+        ("video", "autoplay", false),
+        ("source", "src", false),
+        ("input", "src", false),
+        ("img", "src", false),
+        ("audio", "src", false),
+        ("video", "src", false),
+        ("template", "shadowrootmode", false),
+        ("div", "class", true),
+        ("div", "CLASS", true),
+        ("div", "id", true),
+        ("div", "slot", true),
+        ("div", "aria-label", true),
+        ("div", "aria-owns", false),
+        ("div", "data-from", true),
+        ("div", "lang", true),
+        ("input", "dir", true),
+        ("button", "type", true),
+        ("button", "disabled", true),
+        ("input", "placeholder", true),
+        ("select", "name", true),
+        ("textarea", "rows", true),
+        ("progress", "max", true),
+        ("time", "dateTime", true),
+        ("video", "controls", true),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        assert_eq!(admits_new(&plan), valid, "{tag} {name}");
+    }
+}
+
+/// A space verifies its stored plans whenever it opens, so a plan from an
+/// earlier compiler must verify even where a new one is refused.
+#[test]
+fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
+    for (tag, name) in [
+        ("button", "popover"),
+        ("div", "contenteditable"),
+        ("img", "loading"),
+        ("ol", "start"),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidTemplate), "{tag} {name}");
+    }
+
+    let hole = HoleId(0);
+    let source = [(Text::from("src"), Attribute::Hole { hole })];
+    for component in [false, true] {
+        for (file, sink, stored, new) in [
+            (false, SinkClass::Url, true, false),
+            (true, SinkClass::Url, true, false),
+            (true, SinkClass::BlobSource, !component, !component),
+            (false, SinkClass::BlobSource, false, false),
+        ] {
+            let mut plan = plan_with_constants(&[], |_| {
+                let attributes = PlanTable::from_iter(source.clone());
+                if component {
+                    TemplateNode::Component {
+                        component: "cf-avatar".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        properties: attributes,
+                    }
+                } else {
+                    TemplateNode::Element {
+                        tag: "img".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        attributes,
+                    }
+                }
+            });
+            let (field, ty) = if file {
+                optional_file(&mut plan)
+            } else {
+                (FIELD, INT)
+            };
+            let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+            holes.insert(hole, Hole { field, ty, sink });
+            let case = format!("component {component}, file {file}");
+            assert_eq!(verify_plan(&plan).is_ok(), stored, "{case}");
+            assert_eq!(admits_new(&plan), new, "{case}");
+        }
+    }
+}
+
+/// Adds an optional file to the fixture's row, as the Profile page stores its picture.
+fn optional_file(plan: &mut ExecutablePlan) -> (FieldId, TypeId) {
+    let id = FieldId(1);
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(id, field(ty));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let mut definition = relation.fields[&FIELD].clone();
+    definition.ty = field(ty);
+    definition.default = None;
+    relation.fields.insert(id, definition);
+    (id, ty)
+}
+
+#[test]
+fn attribute_holes_on_components_take_only_the_common_attributes() {
+    for (name, valid) in [
+        ("popover", false),
+        ("commandfor", false),
+        ("color", false),
+        ("href", false),
+        ("background", false),
+        ("src", false),
+        ("lang", false),
+        ("aria-owns", false),
+        ("class", true),
+        ("aria-label", true),
+        ("data-from", true),
+    ] {
+        let hole = HoleId(0);
+        let sink = match name {
+            "src" | "href" | "background" => SinkClass::Url,
+            _ => SinkClass::Attribute,
+        };
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: "cf-button".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: [(name.into(), Attribute::Hole { hole })].into(),
+        });
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FIELD,
+                ty: INT,
+                sink,
+            },
+        );
+        assert_eq!(admits_new(&plan), valid, "{name}");
+    }
+}
+
 #[test]
 fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
     for url in [
@@ -6739,6 +6983,40 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
             properties: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+#[test]
+fn concat_takes_an_optional_element_but_no_optional_list() {
+    for (nested, valid) in [(false, true), (true, false)] {
+        let mut plan = fixture();
+        let mut ty = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let value = if nested {
+            ty(TypeDef::Array { element: NUMBER })
+        } else {
+            NUMBER
+        };
+        let optional = ty(TypeDef::Optional { value });
+        let list = ty(TypeDef::Array { element: optional });
+        let body = &mut plan.functions[2].body;
+        let first = (body.parameters.len() + body.instructions.len()) as u32;
+        body.instructions
+            .push(instruction(Some(optional), Operation::OptionalNone));
+        let elements = vec![ValueId(first)];
+        body.instructions
+            .push(instruction(Some(list), Operation::ArrayNew { elements }));
+        body.instructions.push(instruction(
+            Some(list),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::ArrayConcat as u32),
+                arguments: vec![ValueId(first + 1), ValueId(first)],
+                regex: None,
+            },
+        ));
+        assert_eq!(verify_plan(&plan).err(), (!valid).then_some(OperandType));
     }
 }
 

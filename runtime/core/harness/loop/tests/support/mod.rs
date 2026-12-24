@@ -101,6 +101,8 @@ pub struct Seen {
     pub purpose: Purpose,
     pub tools: Vec<String>,
     pub context: Vec<ContextItem>,
+    /// What the request says of the result the run owes.
+    pub owed_result: Option<String>,
     pub attribution: Attribution,
     /// Everything of the request a model is shown, as text.
     pub shown: String,
@@ -179,10 +181,11 @@ impl Gateway for Script {
                     .map(|tool| tool.name.to_string())
                     .collect(),
                 context: request.context.to_vec(),
+                owed_result: request.owed_result.map(str::to_owned),
                 attribution: request.attribution.clone(),
                 shown: format!(
-                    "{:?}\n{:?}\n{:#?}",
-                    request.instructions, request.tools, request.context
+                    "{:?}\n{:?}\n{:?}\n{:#?}",
+                    request.instructions, request.owed_result, request.tools, request.context
                 ),
                 attached: request
                     .context
