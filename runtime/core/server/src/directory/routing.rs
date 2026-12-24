@@ -16652,8 +16652,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let first = RuleSpace::install(&directory, &peer, &code, |_| {}).await?;
         let second = RuleSpace::install_seeded(&directory, &peer, 10, &code, |_| {}).await?;
         let shared = &directory.shared;
+        first.open_to_all(dir.path())?;
+        second.open_to_all(dir.path())?;
         for (n, (from, to)) in (1..).zip([(&first, &second), (&second, &first)]) {
-            from.open_to_all(dir.path())?;
             let mut turn = shared.turn(from.id).await.unwrap();
             from.act(shared, &mut turn, (n, &peer), "connect", Some(to))?;
         }
@@ -16692,7 +16693,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
  const {board}=s;
  const send=save(s);
  const n=board===undefined?0:board.n;
- const kind=n>0?generateText({prompt:`${n}`}).result:undefined;
+ const kind=generateText({prompt:n>0?`${n}`:undefined}).result;
  return {connect:connect(s),send,
  saved:once(send,kind?{kind}:undefined,`${n}`).pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
