@@ -432,15 +432,25 @@ the meaning. In summary:
   has a label of its own, and each value in it keeps the label it came with.
   The container's own label covers how many values it holds and where they
   are. It carries the labels of what decided that: the position given to
-  `list[i] = value`, the position and the count given to `splice`, the key of
-  a `Map`, and each value of a `Set`, which leaves out a value that it holds
-  already. The branch label covers a change under a condition (LABEL-30). So
-  `own.push(text)` leaves `own.length` public if `text` is private, and
-  `if (text === "x") own.push("a")` makes it private. A use of the whole
-  container carries the label of everything in it. Examples are a text from
-  `join` or `JSON.stringify`, a stored field, and an argument of an event.
-  This follows CFC §8.5.6.1, which keeps the confidentiality of a container's
-  members apart from that of its structure, and §8.5.4.3.
+  `list[i] = value`, the positions given to `fill`, the position and the count
+  given to `splice`, the key of a `Map`, and each value of a `Set`, which leaves
+  out a value that it holds already. The branch label covers a change under a
+  condition (LABEL-30). So `own.push(text)` leaves `own.length` public if `text`
+  is private, and `if (text === "x") own.push("a")` makes it private.
+  - A use of the whole container carries the label of everything in it at that
+    moment. Examples are a text from `join` or `JSON.stringify`, a stored field,
+    an argument of an event, and an argument of a new instance. An array inside
+    a record counts with what it holds then, not with what it held when the
+    record was made.
+  - A value that is too deep to go into another fails with the label of
+    everything in it.
+  - A value that is added takes away the container's own integrity that it does
+    not have too.
+  - CFC §8.5.6.1 keeps the confidentiality of a container's members apart from
+    that of its structure. This label is narrower than the join of all that the
+    function read, which §8.9.1 allows to a trusted implementation: the
+    interpreter in the core, which gives each operation its explicit inputs
+    (§8.9.1.2).
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,

@@ -244,6 +244,10 @@ impl Datum {
         self.height < commonfabric_core_oplib::collections::MAX_DEPTH
     }
 
+    pub(super) fn set_height(&mut self, height: usize) {
+        self.height = height;
+    }
+
     pub(super) fn refresh_shape(&mut self) {
         self.height = self
             .value

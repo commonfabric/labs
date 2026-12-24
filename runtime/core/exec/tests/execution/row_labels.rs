@@ -733,6 +733,16 @@ fn a_container_depends_on_what_decided_its_shape() {
             false,
         ),
         (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "held.own.length",
+            true,
+        ),
+        (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "JSON.stringify(held).length",
+            false,
+        ),
+        (
             r#"const own = new Set<string>(); own.add(text);"#,
             map,
             false,
@@ -762,6 +772,57 @@ fn a_container_depends_on_what_decided_its_shape() {
         let left = fields.find(|field| matches!(&*field.value, Value::Number(_)));
         let label = if public { tasks.labels.public() } else { own };
         assert_eq!(left.unwrap().label, label, "{change} {count}");
+    }
+}
+
+/// A value that is too deep fails with the label of what is nested in it. A
+/// private element that is gone again decides nothing.
+#[test]
+fn a_nested_element_decides_whether_a_value_is_too_deep() {
+    let nested = |inner: &str, levels: u32| {
+        let first = format!("const a0 = {inner};");
+        (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
+    };
+    // Each has a text of one character 33 levels deep, or an empty array 32.
+    let bodies = [
+        format!("{} return a32.length;", nested(r#"text.split("")"#, 32)),
+        format!(
+            r#"const none: string[] = []; const own = [none, text.split("")]; own.pop();
+            {} return a31.length;"#,
+            nested("own", 31)
+        ),
+    ];
+    for (body, text, fits) in [
+        (&bodies[0], "", true),
+        (&bodies[0], "a", false),
+        (&bodies[1], "", true),
+        (&bodies[1], "a", true),
+    ] {
+        let mut app = super::json::App::new(&format!(
+            "import {{ handler, pattern, type Default, type PatternState }}
+                from '@commonfabric/pattern-language';
+            type State = {{ out: Default<string, ''> }};
+            const count = (text: string): number => {{ {body} }};
+            const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+                s.out = `${{count(text)}}`;
+            }});
+            export default pattern((s: PatternState<State>) => ({{ out: s.out, load: load(s) }}));"
+        ));
+        let results = app.compare_executors(text);
+        let [result] = results.as_slice() else {
+            panic!("expected one function of a text")
+        };
+        if fits {
+            let result = result.as_ref().unwrap();
+            assert_eq!(*result.value, Value::Number(Number::new(1.)), "{body}");
+            assert_eq!(result.label, app.labels.public(), "{body}");
+        } else {
+            let fault = commonfabric_core_exec::runtime::FaultObservation {
+                fault: RunFault::ResourceLimit,
+                label: app.labels.intern(private()).unwrap(),
+            };
+            assert_eq!(*result, Err(format!("{fault:?}")), "{body}");
+        }
     }
 }
 

@@ -522,7 +522,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let key = self.arg(frame, pair.key)?;
-                    let value = self.members(|vm| vm.arg(frame, pair.value))?;
+                    let value = self.added(|vm| vm.arg(frame, pair.value))?;
                     self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
@@ -710,8 +710,7 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::elements());
         }
         if !child.fits_child() {
-            self.operand(&child.label)?;
-            self.branch_on()?;
+            self.inspect(child, false)?;
             return Err(Failure::value_depth());
         }
         let (old, width) = match &*local.datum.value {
