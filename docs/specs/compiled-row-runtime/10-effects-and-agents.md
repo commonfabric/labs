@@ -287,12 +287,11 @@ declares one.
   read the error could store it, and the error would then outlast the
   interval. At a call site whose budget admits no request, a viewer and a
   rule both read the error.
-- **EFFECT-53.** Who pays for a request that demand triggers is
-  configuration and not a rule of the engine. The budget of EFFECT-29 names
-  a payer, chosen per sink from the principal that installed the instance,
-  the viewer whose demand fired the rule, and a budget the space's owner
-  sets. A request with no payer configured is not issued, and its value
-  reads as an error that says so.
+- **EFFECT-53.** A request that demand triggers is sent for the person who
+  created the instance, or for an owner of the space if the creator may not
+  write in it any more. This person is the request's payer. If there is
+  nobody, the request is not issued, and its value reads as an error that
+  says so.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
 - **EFFECT-82.** A failed request keeps its response row, and its value reads
@@ -300,6 +299,11 @@ declares one.
   freshness interval ends, or retention removes the row. The attempts made
   before a request counts as failed are the sink's to decide (EFFECT-13).
   The failure of one row's request does not hold back another row's.
+  Every request ends. Its answer or its failure is stored in its response
+  row also if the deployment has no such service any more, or if the person
+  for whom it was sent has lost their role. If this person loses the role
+  before an attempt is reserved, the request is canceled and its row is
+  removed (EFFECT-25), so a consumer that still needs it asks again.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
@@ -772,7 +776,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   ask for the same digest, and one changes to another digest before an
   attempt is reserved: the request is not canceled. A row changes from one
   digest to another and back before an attempt is reserved: one request is
-  pending for the first digest at the end.
+  pending for the first digest at the end. The person who created the
+  instance leaves the space while the service works: the page shows the
+  answer, and the next request is sent for the owner. The operator removes
+  the service while a request waits: its value reads as an error.
 - **T-EFFECT-6. A request that changes quickly.** Twenty changes to a request
   value in one second issue the number of requests the coalescing interval
   allows. The value never shows a response for a digest other than the
@@ -957,9 +964,10 @@ supplier's integrity counted.
 
 ## Open questions
 
-- **Who pays for a request that demand triggers.** EFFECT-53 makes the
-  payer configuration. Which payer is the default, and who may change it,
-  are not decided.
+- **Who pays for a request that demand triggers.** EFFECT-53 names the
+  person who created the instance. Change 2a of
+  [the plan for services](../../plans/runtime-layers/06-services.md) counts
+  the request for the person whose page is open.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's

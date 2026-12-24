@@ -542,28 +542,6 @@ impl Outbox {
         )
     }
 
-    /// The unanswered requests for this sink that are canceled or whose time is
-    /// over at `now`.
-    pub fn ended(&self, sink: &SinkId, now: i64) -> Result<Vec<RequestId>> {
-        self.store().db().query(
-            "SELECT idempotency_key FROM outbox WHERE binding IS NOT NULL AND state IN (0,1)
-            AND sink_id=? AND (canceled OR expires_at_ms<=?) ORDER BY batch,idempotency_key",
-            params![sink, now],
-            |r| r.get(0),
-        )
-    }
-
-    /// When the first unanswered request for this sink expires.
-    pub fn first_expiry(&self, sink: &SinkId) -> Result<Option<i64>> {
-        let mut first = self.store().db().query(
-            "SELECT min(expires_at_ms) FROM outbox
-            WHERE binding IS NOT NULL AND state IN (0,1) AND sink_id=?",
-            [sink],
-            |r| r.get(0),
-        )?;
-        Ok(first.pop().flatten())
-    }
-
     pub fn fenced(&self) -> Result<Vec<RequestId>> {
         self.store().db().query(
             "SELECT idempotency_key FROM outbox WHERE state=? ORDER BY batch,idempotency_key",

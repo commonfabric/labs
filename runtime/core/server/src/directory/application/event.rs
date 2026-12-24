@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{OutboxDispatcher, Registry, Service},
+    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note_refusal},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -2297,12 +2297,18 @@ impl Execution<'_> {
         let reason = match registry.service(name) {
             Some(service) if serves(&service) => return Ok(service),
             Some(_) => "it takes requests only from a space that everybody may read",
+            None if name.index_key() == AGENTS.as_bytes() => {
+                // Nobody could take the request, so it does not wait (change 6.7
+                // of docs/plans/runtime-layers).
+                note_refusal(AGENTS, "no server can run an agent for a pattern yet");
+                return Err(ReasonClass::Unavailable);
+            }
             None => "the server has no service with this name",
         };
         // `ReasonClass` cannot say that the server does not support a request, so
         // the log says it (change 1.1 of docs/plans/runtime-layers).
         let name = String::from_utf8_lossy(name.index_key());
-        crate::connectors::note_refusal(&name, reason);
+        note_refusal(&name, reason);
         Err(ReasonClass::Policy)
     }
 

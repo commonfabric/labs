@@ -982,12 +982,14 @@ none. State `model` only if the pattern needs that model.
 | `MissingService` | The server has no service with this name |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, or the model does not accept the `schema` of a `generateObject`. The server's log names the reason |
 | `Denied` | A value in the request has declared readers |
-| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
+| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
 | `Budget` | The call site has used its requests of this second. The request is sent later |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
 | `Closed` | The service could not be reached, or it failed |
-| `Decode` | The answer is too long, or it does not have the form that the call asks for |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
+| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
 
 Not every model can answer a `generateObject`. For example, on December 24,
 2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
@@ -1621,6 +1623,9 @@ send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
+
+No server can run an agent for a pattern yet. On a server, an `agent` call gets
+the `error` `unavailable` at once. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

@@ -139,36 +139,12 @@ pub struct Service<'a> {
 /// The services that the operator configured. Every pattern in every space
 /// reaches them by the name that its effect states. Requests and attempts always
 /// come from the space's own store.
+#[derive(Default)]
 pub struct Registry {
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
-}
-
-impl Default for Registry {
-    /// The queue of agent requests exists without configuration. A request waits
-    /// there until somebody takes it.
-    fn default() -> Self {
-        let id = service_id(AGENTS, "agent", &BTreeSet::new());
-        let spec = SinkSpec {
-            sink_id: id,
-            ceiling: vec![],
-            integrity: vec![answered_by(AGENTS)],
-            response_confidentiality: vec![],
-            repeatable: false,
-            idempotent: true,
-            max_retries: 0,
-            max_response_bytes: largest_response(),
-            recipient: Recipient::Deployment,
-        };
-        Self {
-            harnesses: BTreeMap::new(),
-            specs: [(id, spec)].into(),
-            connectors: BTreeMap::new(),
-            names: [(AGENTS.into(), (id, AGENT_LIFETIME))].into(),
-        }
-    }
 }
 
 /// Names in the log why a service gets no request. Each line is written once, and
@@ -188,9 +164,6 @@ pub(crate) fn note_refusal(service: &str, reason: &str) {
         }
     }
 }
-
-/// How long an agent request waits for somebody who takes it.
-const AGENT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Registry {
     /// Adds a service under the `name` that effects state.
@@ -610,21 +583,9 @@ impl OutboxDispatcher {
                 Progress::End => {}
             }
         }
-        let untaken = registry.untaken();
         let mut advanced = false;
-        if let Some(sink) = untaken {
-            for id in self.outbox.ended(&sink, now)? {
-                if advanced && Instant::now() >= sends_until {
-                    wake.wake_by_ref();
-                    unsent = true;
-                    break;
-                }
-                self.end_untaken(id, now)?;
-                advanced = true;
-            }
-        }
         for (id, sink) in self.outbox.ready_sinks()? {
-            if self.active.contains_key(&id) || untaken == Some(sink) {
+            if self.active.contains_key(&id) {
                 continue;
             }
             if registry.connectors.contains_key(&sink) {

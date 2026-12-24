@@ -377,8 +377,7 @@ pub(super) fn registry(
     for (name, service) in services {
         if name == AGENTS {
             return Err(format!(
-                "The service {AGENTS:?} is the queue of agent requests, which exists without an \
-                 entry"
+                "The name {AGENTS:?} is reserved for the requests of `agent`, which take no entry"
             )
             .into());
         }

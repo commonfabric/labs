@@ -233,8 +233,8 @@ impl RequestWrite {
 }
 
 impl Registry {
-    /// Delivers the agent requests of the effects with this `name` to the queue
-    /// of an instance, instead of keeping them until somebody takes them.
+    /// Delivers the requests of the effects with this `name` to a recoverable,
+    /// single-insert queue. Without a queue, a request for an agent is refused.
     pub fn register_harness(
         &mut self,
         name: &str,
@@ -253,9 +253,6 @@ impl Registry {
             return Err("Invalid harness binding".into());
         }
         let id = spec.sink_id;
-        if let Some((queue, _)) = self.names.remove(name) {
-            self.specs.remove(&queue);
-        }
         self.name(name, lifetime, spec)?;
         self.harnesses.insert(id, target);
         Ok(())
@@ -383,57 +380,29 @@ impl Registry {
     }
 
     pub(crate) fn is_harness(&self, sink: &SinkId) -> bool {
-        self.harnesses.contains_key(sink) || self.untaken() == Some(*sink)
-    }
-
-    /// The queue whose requests wait until somebody takes them. No instance
-    /// receives them.
-    pub(super) fn untaken(&self) -> Option<SinkId> {
-        let (id, _) = self.names.get(AGENTS)?;
-        (!self.harnesses.contains_key(id)).then_some(*id)
+        self.harnesses.contains_key(sink)
     }
 }
 
 impl OutboxDispatcher {
-    /// Whether each request that is left waits for a worker: a reserved row for
-    /// its event, and a pending request for somebody who takes it. Holding the
-    /// space writer across that wait would keep the worker from doing so.
+    /// A reserved row waits for a worker event. Holding the space writer
+    /// across that wait would prevent the worker from submitting its result.
     pub(crate) fn waiting_for_workers(
         &self,
         registry: &Registry,
         deadline: &mut Option<i64>,
     ) -> HostResult<bool> {
-        let untaken = registry.untaken();
-        *deadline = match untaken {
-            Some(sink) => self.outbox.first_expiry(&sink)?,
-            None => None,
-        };
-        for (id, sink) in self.outbox.ready_sinks()? {
-            if untaken == Some(sink) {
-                continue;
-            }
+        *deadline = None;
+        for id in self.outbox.ready()? {
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
-            if r.state != State::Reserved && registry.harness_queue(&r.sink_id).is_some()
-                || !registry.is_harness(&r.sink_id)
-            {
+            if r.state != State::Reserved || !registry.is_harness(&r.sink_id) {
                 return Ok(false);
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));
         }
         Ok(true)
-    }
-
-    /// Ends an agent request that nobody took in time, or that is canceled.
-    pub(super) fn end_untaken(&mut self, id: RequestId, now: i64) -> HostResult<()> {
-        let request = self.outbox.request(id)?.ok_or("Missing effect request")?;
-        let check = OutboxCheck { sinks: &self.sinks };
-        if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
-            self.outbox
-                .settle(&request, OutboxResponse::Error(reason))?;
-        }
-        Ok(())
     }
 
     pub(crate) fn take_publications(&mut self) -> BTreeSet<[u8; 32]> {

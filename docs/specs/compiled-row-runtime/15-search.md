@@ -405,9 +405,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   when the row's text is written and not when someone first searches. The
   requests of many rows are one firing (EFFECT-28), are coalesced
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
-  charged to the configured payer (EFFECT-53). No viewer's demand fires
-  these requests, so their payer is not a viewer. Until a row's response
-  is `ok`, the row is left out of the search (SEARCH-2).
+  charged to the payer of EFFECT-53. Until a row's response is `ok`, the
+  row is left out of the search (SEARCH-2).
 - **SEARCH-32.** The label of the text has to flow to the sink's ceiling
   (EFFECT-23). A row whose text does not is never sent, its embedding reads
   as an error that says so, and the row is left out. A vector carries the

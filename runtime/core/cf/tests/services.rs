@@ -43,6 +43,15 @@ export const Answer = pattern((s: PatternState<State>) => {
   };
 });"#;
 
+/// Asks an agent about each new text.
+const AGENT: &str = r#"import { agent, handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { text: Default<string, ""> }
+const write = handler<{ text: string }, State>(({ text }, s) => { s.text = text; });
+export const Summary = pattern((s: PatternState<State>) => {
+  const answer = agent<{ summary: string }>(s.text === "" ? undefined : { prompt: ["Summarize", s.text] });
+  return { write: write(s), text: s.text, summary: answer.pending ? "pending" : answer.error ?? "idle" };
+});"#;
+
 /// Asks a model about a note that only its writer may read, and about a title.
 const NOTE: &str = r#"import { generateText, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState } from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
@@ -569,4 +578,26 @@ fn the_log_names_what_a_person_does_not_see() {
         .shows("failed: Destination");
     host.logs("to the service \"model\": its \"models\" do not list \"huge\"");
     provider.received_nothing_else();
+}
+
+/// Nobody could take the request of an `agent` call, so it does not wait.
+#[test]
+fn an_agent_call_fails_at_once() {
+    let provider = Provider::start();
+    let host = Host::start(&provider, json!({}));
+    let (_, instance) = host.install(1, &host.file(AGENT));
+    let summary = host.page(1, &format!("{instance}/summary"));
+    summary.shows("idle");
+    host.done(
+        1,
+        &[
+            "call",
+            &format!("{instance}/write"),
+            r#"{"text":"A long text"}"#,
+        ],
+    );
+    summary.shows("unavailable");
+    host.page(1, &format!("{instance}/text"))
+        .shows("A long text");
+    host.logs("to the service \"harness\": no server can run an agent for a pattern yet");
 }

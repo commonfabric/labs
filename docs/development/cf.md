@@ -191,8 +191,13 @@ the whole address, it has a digest of it, and a short key can be guessed from
 that. Keep the whole address in a field of the pattern instead, and send to that
 field, as in `url: s.hook`. The lock then shows only the field's name.
 
-`agent` needs no entry. Its requests have a queue in the server under the name
-`harness`. One that nobody takes within a day reads as an error.
+No server can run an agent for a pattern yet. A call of `agent` fails at once
+with the error `unavailable`, and no entry changes that. The name `harness` is
+reserved for these calls.
+
+If a service gets no request, the server's log names the service and the reason,
+for example a model that the entry does not list. Each reason appears once until
+the server starts again.
 
 Restart after changing the configuration or rotating credentials.
 
