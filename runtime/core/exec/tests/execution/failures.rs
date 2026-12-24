@@ -480,9 +480,9 @@ export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => 
     let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
     let plan = verify_plan(&plan).unwrap();
     let query = plan.views.values().next().unwrap().query;
-    let titles = ["left", "right"].map(|name| {
-        InputId(compiled.updated_lock.exports.active[&format!("member:Reader.{name}.title")])
-    });
+    let exports = &compiled.updated_lock.exports.active;
+    let titles = ["left", "right"]
+        .map(|name| InputId(exports[&format!("member:{}.{name}.title", compiled.root)]));
     let identity = SpaceIdentity::new(&[42; 32]);
     let (bindings, writers) = Default::default();
     for (left, right, expected) in [
