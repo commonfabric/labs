@@ -45,7 +45,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::Effects;
+use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -2443,7 +2443,7 @@ impl Execution<'_> {
                 live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
             None => {
-                let labels = commonfabric_core_kernel::LabelDictionary::new();
+                let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
@@ -3373,7 +3373,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, 0)
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {

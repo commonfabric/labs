@@ -714,7 +714,7 @@ impl Live {
                 self.projection_of(peer, instance, installed, false, named, &windows, None)
             }
             None => {
-                let labels = LabelDictionary::new();
+                let labels = &mut LabelDictionary::new();
                 let execution = self.execution();
                 execution.project_with(actor, None, instance, installed, false, labels, named)
             }
