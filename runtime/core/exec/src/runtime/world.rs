@@ -7,7 +7,6 @@ use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
-use crate::Refusal;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) type SnapshotTable<V> = RowTable<V>;
@@ -826,7 +825,7 @@ impl World {
         key: &RowKey,
         field: FieldId,
         labels: &mut LabelDictionary,
-    ) -> Result<Option<TimedLabel>, Refusal> {
+    ) -> Result<Option<TimedLabel>, crate::Refusal> {
         let Some(row) = self.rows.get(key) else {
             return Ok(None);
         };
@@ -838,7 +837,7 @@ impl World {
         for part in [&row.existence, declared, &value.label] {
             label = labels
                 .join_ids(&label, part)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| crate::Refusal::Refused)?;
         }
         Ok(Some(label))
     }
