@@ -6,6 +6,7 @@ use crate::{
     markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
+    time_zone,
     value::ScalarValue,
 };
 
@@ -373,6 +374,18 @@ profile! {
     114 => HtmlToMarkdown [String] [] None, String, None,
         Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
     115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
+    116 => TimeZoneName [String] [] None, OPTIONAL_STRING, None,
+        Execute::Direct(|args, fuel| Ok(time_zone::identifier(&text(&args, 0)?, fuel)?
+            .map_or(collections::UNDEFINED, |name| Data::text(&name))));
+    117 => TimeZoneOffset [String, Number] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| Ok(time_zone::offset(&text(&args, 0)?, number(&args, 1)?, fuel)?
+            .map_or(collections::UNDEFINED, |seconds| Data::number(seconds as f64))));
+    118 => TimeZoneInstant [String, Number, Bool] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| {
+            let start = *scalar(&args, 2)? == ScalarValue::Bool(true);
+            Ok(time_zone::instant(&text(&args, 0)?, number(&args, 1)?, start, fuel)?
+                .map_or(collections::UNDEFINED, Data::number))
+        });
 }
 
 /// Looks up an operation by its portable profile ID.

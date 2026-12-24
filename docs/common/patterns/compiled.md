@@ -379,6 +379,101 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Read and compute with dates
+
+Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
+`Temporal.PlainDate` a day without a time or a zone, `Temporal.PlainDateTime` a
+day and a time without a zone, and `Temporal.ZonedDateTime` an instant with the
+time zone in which to read it.
+Declare a field with one of them, and compute with `add`, `until` and the other
+methods. `decode` reads a text that may not be a date, such as the `Date` header
+of a mail:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Mail {
+  subject: string;
+  sent: Temporal.Instant;
+}
+
+type State = {
+  zone: Default<string, "Europe/Zurich">;
+  mails: Default<Mail[], []>;
+  problem: Default<string, "">;
+};
+
+const receive = handler<{ subject: string; date: string }, State>(
+  ({ subject, date }, s) => {
+    const sent = decode<Temporal.Instant>(date);
+    if (sent.status === "fulfilled") {
+      s.mails.push({ subject, sent: sent.value });
+    } else {
+      s.problem = sent.reason;
+    }
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  problem: s.problem,
+  mails: s.mails
+    .toSorted((a, b) => Temporal.Instant.compare(b.sent, a.sent))
+    .slice(0, 50)
+    .map((mail) => {
+      const local = mail.sent.toZonedDateTimeISO(s.zone);
+      return {
+        subject: mail.subject,
+        day: local.toPlainDate().toString(),
+        answerBy: local.toPlainDate().add({ days: 3 }).toString(),
+      };
+    }),
+}));
+```
+
+`decode<Temporal.Instant>` reads ISO 8601 with an offset, such as
+`2026-12-23T10:00:00+01:00`, and the dates of mail, such as
+`Wed, 23 Dec 2026 10:00:00 +0100 (CET)`. It reads no other form. A mail that
+names its zone by letters other than `GMT`, `UT` and the North American ones is
+read as UTC, as RFC 5322 suggests, because such letters are ambiguous. An
+unreadable text gives a `reason` that does not repeat it. `from`, for example
+`Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
+texts that you wrote yourself.
+
+- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
+  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
+  start of the current period: [Show what depends on the time of
+  day](#show-what-depends-on-the-time-of-day).
+- `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
+  since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
+  date.
+- Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
+  `if (date)` are compile errors. Test a date that can be absent with
+  `date !== undefined`.
+- Write `date.toString()`, or a text of its parts, to show a date in a view.
+- Instants keep milliseconds.
+- One event can read the dates of about 100 mails, and has little budget left
+  after that. Send a longer page in several events.
+- A time zone that the runtime does not know fails: the view above would be
+  unavailable. A handler that stores the name of a zone from outside can call
+  `toZonedDateTimeISO` with it first, which refuses the event.
+- A caller outside a pattern, such as the command line, sends and gets an instant
+  as its milliseconds since 1970, a plain date as its days since 1970, and a
+  zoned date and time as `{ instant, zone }`.
+- Instants, plain dates, and plain dates with a time are stored as numbers that
+  count different things. When a new version of a pattern changes a field from
+  one of these types to another, the stored numbers stay and mean another date,
+  and nothing reports it. Add a new field instead.
+
+LANG-165 lists the members that a pattern has.
+
 ## Convert bytes and text
 
 Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
@@ -807,6 +902,49 @@ argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
+
+## Show what depends on the time of day
+
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that start after the current quarter of an hour began:
+
+```tsx
+// Shown as a compiled pattern.
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+type Slot = { label: string; start: number };
+
+export default pattern((s: PatternState<{ slots: Slot[] }>, { time }) => {
+  const now = time({ minutes: 15 });
+  return {
+    [UI]: (
+      <ul>
+        {s.slots.filter((slot) => slot.start > now).map((slot) => (
+          <li>{slot.label}</li>
+        ))}
+      </ul>
+    ),
+  };
+});
+```
+
+`time` returns the start of the current period in seconds since 1970. That is
+the unit of `time` in a handler, so a handler can store a time that the page
+compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
+that divides a day evenly. One minute is the shortest. For the date alone, use
+`utcDay`. For the hour that a clock shows in a time zone, use
+`Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(zone).hour`.
+
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
+even if nobody writes. A request to a model whose prompt contains the time is
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
 
 ## Show each reader the rows they may read
 

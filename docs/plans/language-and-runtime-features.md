@@ -52,21 +52,23 @@ the same pull request.
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
+   no rule sets the due time, and the wake fires nothing. An event of `once` can
+   depend on `time` (LANG-47), but the end of a period does not send the event.
+   Add one time per row, written
+   `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.
    A wake works in a space with nothing in memory (STORE-60). It does not need
    the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   event that waits for its allowance (VIEW-69). A wake that was missed while
+   the server was down fires once. A firing by the clock is an event of the
+   rule's principal (VIEW-63). The time and the event stay live, so a run sends
+   what the data says at its time. It has the authority of the person who last
+   changed the time or the event, checked again when it fires. A change behind a
+   reference in the event is not a change of the event, so the documentation for
+   authors says how to limit who can change such a field. A repeating run has
+   the authority of the person who created the instance. Write these rules into
+   the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the last person who changed the time or the event, a
@@ -177,12 +179,15 @@ bytes from outside keep the label they arrived with.
     headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops

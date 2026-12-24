@@ -383,7 +383,7 @@ fn main() -> ExitCode {
             commonfabric_core_store::allocator::configure();
             commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
         }
-        return tokio::runtime::Runtime::new()
+        return commonfabric_core_server::launch::runtime()
             .expect("server runtime")
             .block_on(finish(cli));
     }
