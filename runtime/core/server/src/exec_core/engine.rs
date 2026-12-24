@@ -589,30 +589,20 @@ impl ExecSpaceCore {
         {
             return Ok(());
         }
-        let assets = if descriptor.is_some() {
-            PlanAssets::directory(core, Some(root), plans)
+        let assets = if plans.refusal(root.plan).is_some() {
+            Default::default()
+        } else if descriptor.is_some() {
+            PlanAssets::directory(core, Some(root), plans)?
         } else {
-            plans.imports(store, root.plan)
-        };
-        let assets = match assets {
-            Ok(assets) => assets,
-            Err(error) => {
-                use commonfabric_core_verify::PlanRejection;
-                match error.downcast_ref::<PlanRejection>() {
-                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
-                        return Err(error);
-                    }
-                    Some(reason) => {
-                        crate::auth::log_error(
-                            &format!("Home plan {} unavailable", crate::auth::hex(&root.plan.0)),
-                            reason,
-                        );
-                        self.bindings.roots.local = Default::default();
-                        return Ok(());
-                    }
-                }
+            match plans.imports(store, root.plan) {
+                Err(_) if plans.refusal(root.plan).is_some() => Default::default(),
+                assets => assets?,
             }
         };
+        if !assets.entries.contains_key(&root.plan) {
+            self.bindings.roots.local = Default::default();
+            return Ok(());
+        }
         if descriptor.is_some() {
             let seed = install::bindings(
                 store,
@@ -784,7 +774,19 @@ impl ExecSpaceCore {
             && before != report.durable.batch
             && !self.bindings.root_required()
         {
-            return self.publish_effect(report, vec![]);
+            let head = &report.durable;
+            image.sequence(image::DeltaBatch {
+                positions: image::PositionDelta {
+                    generation: head.generation,
+                    batch: head.batch,
+                    space_position: head.space_position,
+                    partitions: head.partition_positions.clone(),
+                },
+                changes: vec![],
+            })?;
+            image.publish_durable();
+            self.bindings.publish(image.sequenced());
+            return Ok(());
         }
         install_synced(image, store, report)?;
         let state = &mut self.bindings.publication;
@@ -1139,7 +1141,7 @@ impl ExecSpaceCore {
 
 /// Applies a post-sync report from a writer that committed through the
 /// sequencer without staging its changes in the open image.
-pub(super) fn install_report(
+fn install_report(
     image: &mut MemoryImage,
     sequencer: &Sequencer,
     report: &BatchReport,

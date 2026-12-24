@@ -2,6 +2,7 @@
 
 use super::*;
 use commonfabric_core_ir::identity::SiteId;
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{Labeled, StateKey};
 use std::sync::Mutex;
 
@@ -109,14 +110,56 @@ pub(crate) fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
     ))
 }
 
-/// Only the full principal selects a durable override. A session override
-/// must never turn into an ordinary field of a shared occurrence.
+/// Gives each scoped field of a shared row its declared default, and removes a
+/// field that declares none. A value in the row itself has no owner, so no reader
+/// can receive it.
+pub(crate) fn defaults(
+    plan: &ExecutablePlan,
+    rows: &mut [ConfirmedRow],
+) -> std::result::Result<(), commonfabric_core_exec::Refusal> {
+    if plan.interface.field_scopes.is_empty() {
+        return Ok(());
+    }
+    let public = LabelDictionary::new().public();
+    for column in plan.interface.field_scopes.keys() {
+        let relation = &plan.relations[&column.relation];
+        if relation.scope != Scope::PerSpace {
+            continue;
+        }
+        let def = &relation.fields[&column.field];
+        let default = match def.default.map(|id| &plan.constants[id.0 as usize]) {
+            Some(Constant::Value { value, .. }) => {
+                let value = commonfabric_core_exec::eval::constant_datum(value, &public);
+                Some(client::encode_field(plan, def.ty.ty, &value)?)
+            }
+            _ => None,
+        };
+        for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
+            let (row, field) = (&mut row.row, column.field.0);
+            // The header of a row has neither. An absent field can have a label.
+            if row.fields.remove(&field).is_some() || row.field_labels.contains_key(&field) {
+                row.field_labels.insert(field, row.labels.existence);
+                row.reference_labels.remove(&field);
+                if let Some(default) = &default {
+                    row.fields.insert(field, default.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replaces a scoped field of a shared row by the reader's own durable value,
+/// or by its declared default. Only the full principal selects a value.
+/// A session override must never turn into an ordinary field of a shared
+/// occurrence.
 pub(crate) fn flags(
     snapshot: &binding::Snapshot,
     plan: &ExecutablePlan,
     principal: &[u8; 32],
     rows: &mut [ConfirmedRow],
 ) -> binding::Result<()> {
+    defaults(plan, rows).map_err(|_| binding::Error::Format("Invalid occurrence default"))?;
     for (column, scope) in &plan.interface.field_scopes {
         if *scope != Scope::PerUser || plan.relations[&column.relation].scope != Scope::PerSpace {
             continue;

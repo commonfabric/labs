@@ -419,7 +419,7 @@ mod tests {
     fn a_definition_names_the_search_the_format_and_the_layout() {
         let mut bytes = [[4; 32], [5; 32]].concat();
         bytes.extend([6, 0, 0, 0]);
-        bytes.extend([4, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([5, 0, 0, 0, 0, 0, 0, 0]);
         bytes.extend(crate::search::sqlite_version().as_bytes());
         let name = |layout: Layout| layout.definition(LINEAGE, PlanHash([5; 32]), QueryId(6));
         assert_eq!(name(Layout::Root), bytes);
