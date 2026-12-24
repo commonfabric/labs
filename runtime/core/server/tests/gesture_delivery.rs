@@ -4502,7 +4502,7 @@ async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler
     // The engine delivers the first page. The directory delivers the second,
     // which can show an answer. The third shows the draft as a part.
     let part = COPIED_DRAFT.replace("export default pattern(", "const Draft = pattern(")
-        + "export default pattern(() => ({ [UI]: <section><Draft /></section> }));\n";
+        + "export default pattern((_: PatternState<{}>) => ({ [UI]: <section><Draft /></section> }));\n";
     let answers = COPIED_DRAFT
         .replace("import { handler,", "import { generateText, handler,")
         .replace(
