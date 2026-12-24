@@ -921,11 +921,18 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    /// How many refreshes of each space for a source have started. The gate
+    /// can still refuse one of them.
+    #[cfg(test)]
+    pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// The refreshes that wait until the gate admits their reader, by the
+    /// reader and the source.
+    pub(super) awaiting_gate: Mutex<BTreeSet<(SpaceId, SpaceId)>>,
     /// Per-space cancellation tokens triggered when a space is unmounted or
     /// permanently closed/evicted from this host so deferred work stops waiting.
     departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
@@ -1264,6 +1271,7 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            awaiting_gate: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
             revocations_read: Default::default(),
@@ -1287,6 +1295,8 @@ impl Directory {
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
             federation: Default::default(),
@@ -1858,7 +1868,9 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
-                let mut live = live.drain_issues(None, &directory.policy)?.0;
+                let mut live = live;
+                live.application.plans = SpacePlans::new(directory.plans.clone());
+                live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
                 // The deliveries wait for the turn that opened the space.
@@ -2236,7 +2248,7 @@ impl Shared {
         failure.map_or(Ok(count), Err)
     }
 
-    fn sweep(&self, idle: Duration) -> HostResult<usize> {
+    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
         let ids: Vec<_> = self
             .registry
             .lock()
@@ -2396,7 +2408,6 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
-        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -2540,6 +2551,7 @@ impl Shared {
             }
         };
         let mut live = live;
+        live.application.plans = SpacePlans::new(self.plans.clone());
         let mut publish = || {
             directory.sync_all()?;
             self.catalog.mark_open(id, actor.0)?;

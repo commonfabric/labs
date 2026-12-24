@@ -189,11 +189,24 @@ fn child_compiler(config: &CompileConfig) -> HostResult<SubprocessCompiler> {
             {
                 SubprocessCompiler::new(exe.with_file_name("commonfabric-compiler"))
             } else {
-                SubprocessCompiler::new(exe).subcommand("compile-worker")
+                SubprocessCompiler::new(running_program(exe)).subcommand("compile-worker")
             }
         }
     };
     Ok(child.cpu_seconds(config.cpu_seconds))
+}
+
+/// Names the program of this process, whose file is at `path`.
+///
+/// A build or an installation can replace or remove that file while the server
+/// runs. On Linux the kernel names the program itself, so a compile still runs
+/// the server's own build (SERVER-51). Elsewhere it fails or runs the new file.
+fn running_program(path: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        "/proc/self/exe".into()
+    } else {
+        path
+    }
 }
 
 /// One bounded FIFO for all authenticated principals on a server.

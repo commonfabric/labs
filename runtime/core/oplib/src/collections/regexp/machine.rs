@@ -57,7 +57,8 @@ impl Lengths {
 // Nodes contain a UTF-16 unit, the first child index and a property mask,
 // stored as one column per byte. The next node's first child is the exclusive
 // end of this node's children.
-const EMOJI: &[u8; 30_705] = include_bytes!("../../../emoji.bin");
+const EMOJI: &[u8] = include_bytes!("../../../emoji.bin");
+const _: () = assert!(EMOJI.len().is_multiple_of(5));
 
 fn emoji_byte(column: usize, node: usize) -> u8 {
     EMOJI[column * (EMOJI.len() / 5) + node]
@@ -624,7 +625,9 @@ impl<'a> Machine<'a> {
             start,
             end: index,
             captures: slots
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| pair[0].zip(pair[1]))
                 .collect(),
         })
@@ -767,6 +770,6 @@ fn every_emoji_sequence_has_its_length_and_property() {
             nodes.push((child, units));
         }
     }
-    // The numbers of sequences that Unicode 17.0 lists for each property.
-    assert_eq!(counts, [1400, 12, 665, 259, 3, 1614]);
+    // The numbers of sequences that Unicode 18.0 lists for each property.
+    assert_eq!(counts, [1409, 12, 675, 259, 3, 1614]);
 }
