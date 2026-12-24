@@ -39,6 +39,11 @@ const KEYWORDS: &[&str] = &[
     "$ref",
 ];
 
+/// The names that a `type` can hold.
+const TYPES: &[&str] = &[
+    "object", "array", "string", "boolean", "null", "number", "integer",
+];
+
 /// The keywords that describe a schema and constrain nothing.
 const ANNOTATIONS: &[&str] = &[
     "$schema",
@@ -224,11 +229,11 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
 /// could hold a value to, so a schema that holds one is unsupported.
 fn well_formed(keyword: &str, value: &Value) -> bool {
     let schema = |value: &Value| value.is_object() || value.is_boolean();
+    let type_name = |value: &Value| value.as_str().is_some_and(|name| TYPES.contains(&name));
     match keyword {
         "type" => match value {
-            Value::String(_) => true,
-            Value::Array(names) => names.iter().all(Value::is_string),
-            _ => false,
+            Value::Array(names) => names.iter().all(type_name),
+            name => type_name(name),
         },
         "enum" => value.is_array(),
         "properties" => value
@@ -297,11 +302,13 @@ fn against_float(integer: i128, float: f64) -> Option<Ordering> {
 /// and none of the value's content.
 pub(crate) fn check(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
     let mut found = Vec::new();
-    Check {
+    let check = Check {
         root: schema,
         searched: Cell::new(0),
+    };
+    if let Err(Unchecked(why)) = check.walk(schema, value, "", 0, &mut found) {
+        found = vec![why];
     }
-    .walk(schema, value, "", 0, &mut found);
     if found.is_empty() { Ok(()) } else { Err(found) }
 }
 
@@ -322,6 +329,11 @@ fn type_matches(name: &str, value: &Value) -> bool {
     }
 }
 
+/// Why the check could not decide whether the value matches, with the place.
+/// This is not a mismatch, which inside a `not` or a `oneOf` lets the value
+/// match, so it ends the whole check and refuses the value.
+struct Unchecked(String);
+
 struct Check<'a> {
     root: &'a Value,
     /// How much text the patterns were searched for in, in bytes.
@@ -329,39 +341,52 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
-    fn matches(&self, schema: &Value, value: &Value, depth: u32) -> bool {
+    fn matches(
+        &self,
+        schema: &Value,
+        value: &Value,
+        at: &str,
+        depth: u32,
+    ) -> Result<bool, Unchecked> {
         let mut found = Vec::new();
-        self.walk(schema, value, "", depth, &mut found);
-        found.is_empty()
+        self.walk(schema, value, at, depth, &mut found)?;
+        Ok(found.is_empty())
     }
 
     /// Adds to `found` what of `value` does not match `schema`. `depth`
     /// counts the references followed since the walk last moved into the
     /// value.
-    fn walk(&self, schema: &Value, value: &Value, at: &str, depth: u32, found: &mut Vec<String>) {
+    fn walk(
+        &self,
+        schema: &Value,
+        value: &Value,
+        at: &str,
+        depth: u32,
+        found: &mut Vec<String>,
+    ) -> Result<(), Unchecked> {
         let place = if at.is_empty() { "the value" } else { at };
+        let unchecked = |why: &str| Err(Unchecked(format!("{place}: {why}")));
         let object = match schema {
-            Value::Bool(true) => return,
-            Value::Object(object) => object,
-            _ => {
+            Value::Bool(true) => return Ok(()),
+            Value::Bool(false) => {
                 found.push(format!("{place}: nothing is allowed here"));
-                return;
+                return Ok(());
             }
+            Value::Object(object) => object,
+            _ => return unchecked("the schema holds something else than a schema here"),
         };
         if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
             match referenced(self.root, reference) {
                 Some(schema) if depth < REFERENCE_DEPTH => {
-                    self.walk(schema, value, at, depth + 1, found);
+                    self.walk(schema, value, at, depth + 1, found)?;
                 }
-                _ => found.push(format!(
-                    "{place}: the schema's reference cannot be followed"
-                )),
+                _ => return unchecked("the schema's reference cannot be followed"),
             }
         }
         match object.get("type") {
             Some(Value::String(name)) if !type_matches(name, value) => {
                 found.push(format!("{place}: is not of the type `{name}`"));
-                return;
+                return Ok(());
             }
             Some(Value::Array(names))
                 if !names
@@ -370,7 +395,7 @@ impl Check<'_> {
                     .any(|name| type_matches(name, value)) =>
             {
                 found.push(format!("{place}: is of none of the types allowed"));
-                return;
+                return Ok(());
             }
             _ => {}
         }
@@ -414,14 +439,16 @@ impl Check<'_> {
             } else if let Some(pattern) = object.get("pattern") {
                 let searched = self.searched.get() + text.len().max(SEARCH_LEAST_BYTES);
                 if searched > SEARCHED_BYTES {
-                    found.push(format!(
-                        "{place}: brings the text to search for a `pattern` over {SEARCHED_BYTES} bytes"
+                    return unchecked(&format!(
+                        "brings the text to search for a `pattern` over {SEARCHED_BYTES} bytes"
                     ));
-                } else {
-                    self.searched.set(searched);
-                    if !expression(pattern).is_some_and(|pattern| pattern.is_match(text)) {
-                        found.push(format!("{place}: does not match the schema's `pattern`"));
-                    }
+                }
+                self.searched.set(searched);
+                let Some(pattern) = expression(pattern) else {
+                    return unchecked("the schema's `pattern` cannot be searched for");
+                };
+                if !pattern.is_match(text) {
+                    found.push(format!("{place}: does not match the schema's `pattern`"));
                 }
             }
         }
@@ -437,7 +464,7 @@ impl Check<'_> {
             }
             if let Some(schema) = object.get("items") {
                 for (index, item) in items.iter().enumerate() {
-                    self.walk(schema, item, &format!("{at}/{index}"), 0, found);
+                    self.walk(schema, item, &format!("{at}/{index}"), 0, found)?;
                 }
             }
         }
@@ -468,7 +495,7 @@ impl Check<'_> {
             for (name, member) in members {
                 let below = format!("{at}/{}", name.replace('~', "~0").replace('/', "~1"));
                 match properties.and_then(|properties| properties.get(name)) {
-                    Some(schema) => self.walk(schema, member, &below, 0, found),
+                    Some(schema) => self.walk(schema, member, &below, 0, found)?,
                     // The member's name is the model's text, so the place
                     // is stated and the name is not.
                     None => match object.get("additionalProperties") {
@@ -476,7 +503,7 @@ impl Check<'_> {
                         Some(Value::Bool(false)) => {
                             found.push(format!("{place}: holds a member the schema does not list"))
                         }
-                        Some(schema) => self.walk(schema, member, &format!("{at}/*"), 0, found),
+                        Some(schema) => self.walk(schema, member, &format!("{at}/*"), 0, found)?,
                     },
                 }
             }
@@ -484,28 +511,35 @@ impl Check<'_> {
         let members = |keyword: &str| object.get(keyword).and_then(Value::as_array);
         if let Some(all) = members("allOf") {
             for schema in all {
-                self.walk(schema, value, at, depth, found);
+                self.walk(schema, value, at, depth, found)?;
             }
         }
-        if let Some(any) = members("anyOf")
-            && !any.iter().any(|schema| self.matches(schema, value, depth))
-        {
-            found.push(format!("{place}: matches none of the alternatives"));
+        if let Some(any) = members("anyOf") {
+            let mut matched = false;
+            for schema in any {
+                // What follows the first alternative that matches decides
+                // nothing, so it is not read.
+                matched = matched || self.matches(schema, value, at, depth)?;
+            }
+            if !matched {
+                found.push(format!("{place}: matches none of the alternatives"));
+            }
         }
-        if let Some(one) = members("oneOf")
-            && one
-                .iter()
-                .filter(|schema| self.matches(schema, value, depth))
-                .count()
-                != 1
-        {
-            found.push(format!("{place}: does not match exactly one alternative"));
+        if let Some(one) = members("oneOf") {
+            let mut matched = 0;
+            for schema in one {
+                matched += u32::from(self.matches(schema, value, at, depth)?);
+            }
+            if matched != 1 {
+                found.push(format!("{place}: does not match exactly one alternative"));
+            }
         }
         if let Some(not) = object.get("not")
-            && self.matches(not, value, depth)
+            && self.matches(not, value, at, depth)?
         {
             found.push(format!("{place}: matches what the schema excludes"));
         }
+        Ok(())
     }
 }
 
@@ -761,6 +795,83 @@ mod tests {
             check(&json!({ "type": "string" }), &json!(long + "a")),
             Ok(())
         );
+    }
+
+    #[test]
+    fn what_cannot_be_checked_is_refused_whatever_stands_around_it() {
+        let long = json!("a".repeat(SEARCHED_BYTES + 1));
+        let over = "brings the text to search for a `pattern` over 65536 bytes";
+        let reference = "the schema's reference cannot be followed";
+        for (part, value, why, offered) in [
+            (json!({ "pattern": "a" }), &long, over, true),
+            (
+                json!({ "$ref": "#/$defs/loop" }),
+                &json!(1),
+                reference,
+                true,
+            ),
+            (
+                json!({ "$ref": "#/$defs/none" }),
+                &json!(1),
+                reference,
+                false,
+            ),
+            (
+                json!({ "pattern": "(" }),
+                &json!("a"),
+                "the schema's `pattern` cannot be searched for",
+                false,
+            ),
+            (
+                json!(7),
+                &json!(1),
+                "the schema holds something else than a schema here",
+                false,
+            ),
+        ] {
+            for around in [
+                part.clone(),
+                json!({ "not": part }),
+                json!({ "not": { "not": part } }),
+                json!({ "allOf": [true, part] }),
+                json!({ "allOf": [part, false] }),
+                json!({ "anyOf": [part, true] }),
+                json!({ "anyOf": [false, part] }),
+                json!({ "oneOf": [part, true] }),
+                json!({ "oneOf": [true, part] }),
+                json!({ "not": { "oneOf": [part, true] } }),
+            ] {
+                let schema = json!({
+                    "$defs": { "loop": { "$ref": "#/$defs/loop" } },
+                    "items": around,
+                });
+                assert_eq!(
+                    check(&schema, &json!([value])).unwrap_err(),
+                    [format!("/0: {why}")],
+                    "{around}"
+                );
+                assert_eq!(unsupported(&schema).is_none(), offered, "{around}");
+            }
+            // An alternative that matches decides an `anyOf`, and what
+            // follows it is not read.
+            let schema = json!({ "anyOf": [true, part] });
+            assert_eq!(check(&schema, value), Ok(()), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_type_of_another_name_is_not_supported() {
+        for name in [json!("text"), json!(["string", "text"]), json!(1)] {
+            let schema = json!({ "not": { "type": name } });
+            assert_eq!(
+                unsupported(&schema),
+                Some("/not/type: the keyword's value is not of its form".into())
+            );
+        }
+        for name in TYPES {
+            assert_eq!(unsupported(&json!({ "type": name })), None);
+            assert_eq!(unsupported(&json!({ "type": ["null", name] })), None);
+        }
     }
 
     #[test]
