@@ -371,6 +371,9 @@ These thoughts usually come before a restriction that has to be removed later.
 - **"Nobody reviewed this pattern, and it declares its own trusted control."**
   The person sees what the control shows. The press releases that, and only from
   the limits that this person may lift.
+- **"The author of the calling pattern could misuse the person's access."** The
+  called space checks the role of the person who acts, as it does when they call
+  the verb there directly. The author gains nothing.
 - **"The component or the frame could pass the value on."** What comes out has
   the limits of what went in.
 - **"The person could press without thinking."** They press a second question
