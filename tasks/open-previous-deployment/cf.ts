@@ -349,17 +349,21 @@ export class Server implements AsyncDisposable {
       ...isolated({ folder: home }),
       args: ["serve", folder],
       stdin: "null",
-      stdout: "null",
+      stdout: "piped",
       stderr: "piped",
     }).spawn();
     const log: Line[] = [];
     const listening = Promise.withResolvers<number>();
-    const ended = (async () => {
-      for await (const line of lines(child.stderr)) {
+    const read = async (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => {
+      for await (const line of lines(stream)) {
         log.push({ at: Date.now(), text: line });
         const port = /^Compiled-row server listening on .*:(\d+)$/.exec(line);
         if (port) listening.resolve(Number(port[1]));
       }
+    };
+    const ended = (async () => {
+      // A server that cannot start gives its reason on the standard output.
+      await Promise.all([read(child.stdout), read(child.stderr)]);
       const { code } = await child.status;
       const written = log.map(({ text }) => text).join("\n");
       listening.reject(

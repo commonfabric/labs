@@ -43,10 +43,22 @@ BINARY is the path of a cf, or a commit whose publication succeeded.
 --previous defaults to the last successful publication. --keep leaves the
 deployments in place and prints where they are.`;
 
-/** Returns a port of the loopback address that nothing listens on. */
+/**
+ * Returns a port of the loopback address that nothing listens on. Each server
+ * of the check uses it after the one before has ended, so it is below the
+ * ports that a system gives to outgoing connections (from 32,768 on Linux and
+ * from 49,152 on macOS). Another program could get one of those in between.
+ */
 function freePort(): number {
-  using listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  return listener.addr.port;
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    try {
+      using _listener = Deno.listen({ hostname: "127.0.0.1", port });
+      return port;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.AddrInUse)) throw error;
+    }
+  }
 }
 
 /** Makes the people's keys and the files of an empty deployment. */

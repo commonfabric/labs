@@ -7,7 +7,14 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { type Access, type Binary, command, output, Session } from "./cf.ts";
+import {
+  type Access,
+  type Binary,
+  command,
+  output,
+  Server,
+  Session,
+} from "./cf.ts";
 
 describe("cf", () => {
   let folder: string;
@@ -51,6 +58,17 @@ describe("cf", () => {
       );
       await expect(command(cf, ["call"], access)).rejects.toThrow(
         /^cf call: exit code 4\n{"status":"refused","class":"policy"}/,
+      );
+    });
+  });
+
+  describe("Server", () => {
+    it("says why cf did not start", async () => {
+      const cf = await program(
+        `echo '{"message":"Address already in use","status":"error"}'; exit 1`,
+      );
+      await expect(Server.start(cf, folder, folder)).rejects.toThrow(
+        /^cf serve: exit code 1\n{"message":"Address already in use"/,
       );
     });
   });
