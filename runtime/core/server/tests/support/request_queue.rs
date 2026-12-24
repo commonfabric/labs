@@ -149,6 +149,12 @@ pub fn home(dir: &Path) {
 }
 
 pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
+    install_pattern(dir, 10, source)
+}
+
+/// Installs the export `Work` of `source` in the space `n`. The first pattern
+/// of a space gives the lineage of its root.
+pub fn install_pattern(dir: &Path, n: u8, source: &str) -> (ExecutablePlan, String) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -168,13 +174,13 @@ pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
         panic!("{compilation:?}")
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    installed::create(dir, 10, &key(1), &plan);
+    installed::create(dir, n, &key(1), &plan);
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
         lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
     };
-    let mut store = Store::open(installed::path(dir, 10)).unwrap();
+    let mut store = Store::open(installed::path(dir, n)).unwrap();
     store
         .install_plans_with_source(
             &[SourcePlan {

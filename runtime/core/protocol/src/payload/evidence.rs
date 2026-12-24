@@ -124,7 +124,6 @@ fields!(CommandCapture {
     kernel_name,
     subject,
     surface,
-    instance,
     event_id,
     value_digest
 });
@@ -373,7 +372,6 @@ mod tests {
                 kernel_name: "commonfabric-server".into(),
                 subject: "did:ada".into(),
                 surface: "bakery".into(),
-                instance: [1; 32],
                 event_id: "e1".into(),
                 value_digest: [2; 32],
             })));

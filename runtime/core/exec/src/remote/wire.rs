@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
-    Atom, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label, PinnedSource,
-    RuntimeEnvironment,
+    Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
+    PinnedSource, RuntimeEnvironment,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
 
@@ -146,6 +146,14 @@ record!(
 );
 record!(Delta<Lease>, lease, from, labels, edits);
 record!(Dependency, source_space, generation, mirror_position);
+record!(
+    CommandCapture,
+    kernel_name,
+    subject,
+    surface,
+    event_id,
+    value_digest
+);
 record!(RepairRequest, previous, lease, projection, after, through);
 
 impl Wire for Edit {
@@ -515,8 +523,7 @@ impl Wire for IntegrityAtom {
             // RULING-PENDING(LABEL-101) Local invocation evidence stays local.
             #[cfg(not(target_arch = "wasm32"))]
             Self::PromptSlotInfluence(_) => Err(Refusal),
-            // Another server cannot check the press (LABEL-129).
-            Self::TransformedBy(_) | Self::PromptSlotBound(_) => Err(Refusal),
+            Self::TransformedBy(_) => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
@@ -551,6 +558,10 @@ impl Wire for IntegrityAtom {
                 principal.write(w)?;
                 delegate.write(w)
             }
+            Self::PromptSlotBound(capture) => {
+                w.put(&[6])?;
+                capture.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -578,6 +589,7 @@ impl Wire for IntegrityAtom {
                 principal: Wire::read(r)?,
                 delegate: Wire::read(r)?,
             },
+            6 => Self::PromptSlotBound(Box::new(Wire::read(r)?)),
             _ => return Err(Refusal),
         })
     }
@@ -590,17 +602,6 @@ fn local_control_markers_cannot_travel_as_ingest_evidence() {
     let mut label = client::supplied_label("did:alice".into());
     let authored = label.integrity.clone();
     label.integrity.push(direct_event("did:alice".into()));
-    let press = commonfabric_core_kernel::CommandCapture {
-        kernel_name: "commonfabric-server".into(),
-        subject: "did:alice".into(),
-        surface: "bakery".into(),
-        instance: [1; 32],
-        event_id: "e1".into(),
-        value_digest: [2; 32],
-    };
-    let press = IntegrityAtom::PromptSlotBound(press.into());
-    assert_eq!(press.write(&mut Writer::default()), Err(Refusal));
-    label.integrity.push(press);
     let handle = labels.intern(label).unwrap();
     assert_eq!(resolve(&labels, &handle).unwrap().integrity(), authored);
     for (channel, digest, accepted) in [
@@ -670,6 +671,13 @@ fn every_claim_that_may_travel_arrives_unchanged() {
             subject: "did:alice".into(),
         },
         IntegrityAtom::RuntimeImage { image_hash: text() },
+        IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "did:server".into(),
+            subject: "did:alice".into(),
+            surface: text(),
+            event_id: text(),
+            value_digest: [1; 32],
+        })),
     ]);
     let readers = [
         Atom::User("did:alice".into()),

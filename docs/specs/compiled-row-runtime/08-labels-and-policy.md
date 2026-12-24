@@ -358,32 +358,31 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
-- **LABEL-129.** A text that a person gave by a press can keep the evidence
-  of it. Where a control's surface lists `DirectCommand` (LANG-122), the
-  server binds the texts of the press when it has verified the gesture: the
-  texts that the person entered, those that the control disclosed, and the
-  words that the template fixes inside the control. Where the template does
-  not fix all that a control contains, as with a picture or a computed text,
-  or where it contains nothing, the name of its action stands in place of its
-  words. A nonempty text that the handler
-  of this event writes, and that equals one of these or one of these after
-  `trim()`, carries `PromptSlotBound` in its integrity, with the role
-  `direct-command`: the server's name as the kernel, the person as the
-  subject, the plan, the template and the control as the surface, the
-  instance, the event, and the digest of the text. It has no digest of what
-  the control disclosed,
-  because a reader of the text need not be a reader of every value there. A
-  pattern cannot write or declare it, and a delegate's session and a review
-  that the server's challenge starts give none.
-  It is a claim about one value, as authorship is: an unchanged copy that a
-  firing writes keeps it (LABEL-108), and any other value, a join, and a copy
-  that a person's own later event writes do not. It adds no reader of the
-  text. Who reads the text can also read who pressed which control. A run that
-  another instance asks for gets the text without the evidence, because the
-  author of that instance can put other words beside it. The evidence holds on
-  its own server only: a server removes it from what it sends to another server
-  and from what it receives. Each press makes a label of its own. A harness
-  decides what it accepts (RUN-15). The rule is proposed in
+- **LABEL-129.** A text that a person gave by a press can keep the evidence of
+  it. Where a control's surface lists `DirectCommand` (LANG-122), the server
+  binds the texts of the press when it has verified the gesture: the texts
+  that the person entered, those that the control disclosed, and the words
+  that the template fixes inside the control. Where the template does not fix
+  all that a control contains, as with a picture or a computed text, or where
+  it contains nothing, the name of its action stands in place of its words. A
+  nonempty text that the handler of this event writes, and that equals one of
+  these or one of these after `trim()`, carries `PromptSlotBound` in its
+  integrity, with the role `direct-command`: the server's name as the kernel,
+  the person as the subject, the control as the surface, the event, and the
+  digest of the text. The surface names the control by the names of its
+  surface and its action, and by its plan, its template and its node. The
+  evidence has no digest of what the control disclosed, because a reader of
+  the text need not be a reader of every value there. A pattern cannot write
+  or declare it, and a delegate's session and a review that the server's
+  challenge starts give none. It is a claim about one value, as authorship is:
+  an unchanged copy that a firing writes keeps it (LABEL-108), and any other
+  value, a join, and a copy that a person's own later event writes do not. It
+  adds no reader of the text. Who reads the text can also read who pressed
+  which control. The evidence goes where the text goes, also to another space
+  or server, as the rest of its label does. So a rule of any instance that can
+  read the text can ask for a run with the command. Each press makes a label
+  of its own. A harness decides what it accepts, and tells the model which
+  control gave the command (RUN-15). The rule is proposed in
   [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or

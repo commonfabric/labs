@@ -1538,8 +1538,13 @@ the prompt are background for the run.
 
 A press counts for one run, and only for a run of the person who pressed. In
 another person's run the text is quoted. The counter in `key` starts a new run
-for each press, also if the text is the same. If another pattern reads the text
-and asks for a run with it, that run has no command.
+for each press, also if the text is the same.
+
+Another pattern can take the command, also in another space. A person can
+approve a wish in one pattern, and a second pattern that works on wishes starts
+the agent with it. The agent is told which control gave
+the command, but the second pattern chooses the words beside it. So let the
+control say the whole command: "Order two loaves" and not "Yes".
 
 If a control shows another person's words, the press turns them into the
 command of the person who pressed. Show the whole text beside the button.

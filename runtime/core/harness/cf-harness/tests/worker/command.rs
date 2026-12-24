@@ -3,14 +3,17 @@
 
 use super::{
     press::{Press, SignedPage},
-    stock::{Deployment, address, call, connect, make_home, request_queue::*, serve_work},
+    stock::{
+        Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
+    },
     stock::{fields, instantiate, work_for},
     support::{LIMIT, World, calls, says},
 };
-use commonfabric_core_client::{Entity, Read};
+use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{CommandCapture, IntegrityAtom, Label};
 use commonfabric_core_server::{directory::CreationPolicy, protocol::Outcome};
+use commonfabric_core_store::members::{Role, Subject};
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
 
@@ -111,6 +114,8 @@ async fn a_press_on_a_button_with_fixed_words_lets_the_run_change_a_row() {
     let command = ran.command.as_ref().unwrap();
     assert_eq!(command.subject, key(1).did().as_str());
     assert_eq!(ran.baked, "rye", "{ran:?}");
+    let given = r#"the control \"Order\" of \"Bakery\""#;
+    assert!(ran.asked[0].contains(given), "{ran:?}");
 }
 
 #[tokio::test]
@@ -241,14 +246,168 @@ async fn an_unlisted_plan_gives_no_command_where_the_deployment_lists_plans() {
     bench.stop().await;
 }
 
+/// Ada approves a wish in one pattern, which starts no run.
+const WISHES: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState, type TrustedActionWriteWithIntegrity } from "@commonfabric/pattern-language";
+interface State {
+  wish: TrustedActionWriteWithIntegrity<Default<string, "">, typeof approve, "Approve", "Wishes", ["Wishes", "DirectCommand"]>;
+}
+const approve = handler<void, State>((_, s) => { s.wish = "Order bread for Saturday"; });
+export const Work = pattern((s: PatternState<State>) => ({
+  wish: s.wish,
+  [UI]: <main data-ui-pattern="Wishes" data-ui-event-integrity="Wishes DirectCommand">
+    <button data-ui-action="Approve" onClick={approve(s)}>Order bread for Saturday</button>
+  </main>,
+}));
+"#;
+
+/// Another pattern works on the wish and adds words of its own.
+const SHOP: &str = r#"
+import { agent, handler, pattern, type Default, type InstanceRef, type PatternState } from "@commonfabric/pattern-language";
+type Wishes = InstanceRef<{ wish: string }>;
+interface State {
+  wishes?: Wishes;
+  baked: Default<string, "">;
+  runs: Default<number, 0>;
+}
+const connect = handler<{ wishes: Wishes }, State>(({ wishes }, s) => { s.wishes = wishes; });
+const bake = handler<{ text: string }, State>(({ text }, s) => { s.baked = s.baked + text; });
+const again = handler<{}, State>((_, s) => { s.runs = s.runs + 1; });
+export const Work = pattern((s: PatternState<State>) => {
+  const { wishes } = s;
+  const run = agent<{ answer: string }>(
+    wishes !== undefined && wishes.wish !== ""
+      ? { prompt: ["Should everybody read this?", wishes.wish], key: s.runs, ceiling: [] }
+      : undefined,
+  );
+  return { connect: connect(s), bake: bake(s), again: again(s), baked: s.baked, run };
+});
+"#;
+
+#[tokio::test]
+async fn a_rule_of_another_instance_takes_a_command_once() {
+    take_a_wish_from(10).await;
+}
+
+#[tokio::test]
+async fn a_rule_in_another_space_takes_a_command_once() {
+    take_a_wish_from(11).await;
+}
+
+/// The wishes are the root of the space `n`, and the shop is an instance in
+/// the space 10.
+async fn take_a_wish_from(n: u8) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("public")).unwrap();
+    let (wishes, wishes_lineage) = install_pattern(root, n, WISHES);
+    let (shop, shop_lineage) = install_pattern(root, 10, SHOP);
+    // The shop stores what the run bakes where more people can read it.
+    let file = installed::path(root, n);
+    let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
+    store
+        .set_member(Subject::Everyone, Some(Role::Reader))
+        .unwrap();
+    store.park().unwrap();
+    let queue = install_queue(root);
+    home(root);
+    let serving = serve_work(root, &shop, queue, &[], CreationPolicy::default()).await;
+    let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
+    make_home(&mut owner).await;
+
+    let base = address(serving.addr, queue, "requests");
+    let space = Address::new(
+        base.authority().clone(),
+        Some(key(n).did().to_string()),
+        Some(Entity::Root),
+        vec![],
+    )
+    .unwrap();
+    instantiate(&mut owner, &space, &wishes_lineage, json!({}), 29).await;
+    let create = at(&base, Entity::SpaceInstance, vec!["instantiate".into()]).unwrap();
+    let arguments = json!({"lineage": shop_lineage, "bindings": {}, "root": false});
+    let created = call(&mut owner, create, arguments, 30).await;
+    let app = parse_lenient(created["instance"].as_str().unwrap(), None).unwrap();
+    let member = |name: &str| at(&app, app.entity().unwrap().clone(), vec![name.into()]).unwrap();
+    let arguments = json!({"wishes": space.to_string()});
+    let connected = call(&mut owner, member("connect"), arguments, 31).await;
+    assert_eq!(connected["status"], "committed", "{connected}");
+
+    let steps = [
+        calls("bake", json!({"text": "rye"})),
+        calls("submit_result", json!({"result": {"answer": "done"}})),
+        says("finished"),
+    ];
+    let steps = std::iter::repeat_n(steps, 2).flatten().collect();
+    let mut world = World::new(steps, json!({"ceiling": Label::default()}));
+    let home = owner.home_address().unwrap();
+    work_for(&mut world, 1, &home, &app, &["bake"]);
+    let mut command_line = world.command("serve");
+    command_line.arg("--requests");
+    let harness = world.serve_command(command_line);
+
+    let template = wishes.templates.values().next().unwrap();
+    let hash = executable_hash(&wishes).unwrap().0;
+    let mut page = SignedPage::open(serving.addr, n, hash, template.view.0, 1).await;
+    let press = Press {
+        plan: &wishes,
+        hash,
+        template,
+        node: 0,
+        shown: &[],
+        typed: None,
+        sequence: 1,
+    };
+    let outcome = page.press(press).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    finish(&mut owner, &member("run"), &world, 3).await;
+    let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
+    assert_eq!(shown_text(&shown), "rye");
+
+    let second = call(&mut owner, member("again"), json!({}), 32).await;
+    assert_eq!(second["status"], "committed", "{second}");
+    finish(&mut owner, &member("run"), &world, 6).await;
+    let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
+    assert_eq!(shown_text(&shown), "rye", "one press is for one run");
+
+    let asked: Vec<_> = world
+        .gateway
+        .recorded()
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    let given = r#"the control \"Approve\" of \"Wishes\""#;
+    assert!(asked[0].contains(given), "{}", asked[0]);
+    assert!(!asked[3].contains(given), "{}", asked[3]);
+    assert!(asked[4].contains("this turn holds no direct command"));
+    drop((harness, page, owner));
+    serving.stop.send(()).unwrap();
+    serving.task.await.unwrap().unwrap();
+}
+
+/// Waits until the model has been asked `count` times and no run is pending.
+async fn finish(owner: &mut Client, run: &Address, world: &World, count: usize) {
+    timeout(LIMIT, async {
+        loop {
+            let state = owner.read(run, Read::default()).await.unwrap();
+            if world.gateway.recorded().len() >= count && fields(&state)["1"] == false {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the run ends");
+}
+
 /// A server with one installed bakery, its request queue, and the Homes of
 /// the two people who can write.
 struct Bench {
     dir: tempfile::TempDir,
     plan: commonfabric_core_ir::plan::ExecutablePlan,
     serving: Deployment,
-    owner: commonfabric_core_client::Client,
-    requests: commonfabric_core_client::Address,
+    owner: Client,
+    requests: Address,
 }
 
 impl Bench {
@@ -274,8 +433,8 @@ impl Bench {
         }
     }
 
-    fn view(&self, name: &str) -> commonfabric_core_client::Address {
-        commonfabric_core_client::at(&self.requests, Entity::Root, vec![name.into()]).unwrap()
+    fn view(&self, name: &str) -> Address {
+        at(&self.requests, Entity::Root, vec![name.into()]).unwrap()
     }
 
     async fn open(&self, signer: u8) -> SignedPage {
@@ -354,7 +513,7 @@ async fn run(case: Case) -> Ran {
         json!({"ceiling": Label::default()}),
     );
     let instance = bench.open(1).await.socket.instance;
-    let app = commonfabric_core_client::at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
+    let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
     work_for(&mut world, 1, &base, &app, &["bake"]);
     let mut command_line = world.command("serve");

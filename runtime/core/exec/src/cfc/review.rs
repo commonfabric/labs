@@ -398,7 +398,6 @@ fn a_press_gives_each_text_as_it_is_and_trimmed() {
         kernel_name: "commonfabric-server".into(),
         subject: "did:ada".into(),
         surface: "bakery".into(),
-        instance: [1; 32],
         event_id: "e1".into(),
         value_digest: [0; 32],
     };

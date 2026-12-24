@@ -2047,11 +2047,9 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
 
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
-    use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
-        space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;

@@ -691,9 +691,7 @@ pub(super) fn verify_gesture(
             .clone(),
     };
     let reviewer = hex(&peer.id);
-    let pressed = m.instance.as_slice().try_into();
-    let pressed: [u8; 32] = pressed.map_err(|_| Refusal::Target)?;
-    let instance = hex(&pressed);
+    let instance = hex(&m.instance);
     let position = reader
         .read(|s| Ok(s.image_positions()?.space_position))
         .map_err(|_| Refusal::Commit)?;
@@ -728,7 +726,11 @@ pub(super) fn verify_gesture(
                 plan,
                 handler,
                 ingress,
-                instance: pressed,
+                instance: m
+                    .instance
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::Target)?,
                 template: binding.template_hash,
                 node: binding.action_node,
                 owner: binding.owning_row,
@@ -754,13 +756,14 @@ pub(super) fn verify_gesture(
         let press = CommandCapture {
             kernel_name: COMMAND_KERNEL.into(),
             subject: did(&peer.session.principal.0),
-            surface: format!(
-                "{}:{}:{}",
+            surface: serde_json::json!([
+                state.contract.trusted_pattern,
+                state.contract.action,
                 hex(&plan.0),
                 hex(&action.template_hash),
-                action.action_node
-            ),
-            instance: pressed,
+                action.action_node,
+            ])
+            .to_string(),
             event_id: hex(&id),
             value_digest: [0; 32],
         };

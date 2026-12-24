@@ -210,12 +210,7 @@ impl IntegrityAtom {
     /// Whether the claim is about exactly this value, so that an unchanged copy
     /// keeps it and a computed or replaced value does not inherit it.
     pub fn is_of_one_value(&self) -> bool {
-        self.is_authorship() || self.is_command()
-    }
-
-    /// Whether the claim says that a person gave this value as a command.
-    pub fn is_command(&self) -> bool {
-        matches!(self, Self::PromptSlotBound(_))
+        self.is_authorship() || matches!(self, Self::PromptSlotBound(_))
     }
 }
 
