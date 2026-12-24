@@ -316,14 +316,13 @@ impl<'a> Builder<'_, 'a, '_> {
         if sw.cases.len() > MAX_PATHS {
             return Err(unsupported(file, sw.span, "alternative limit"));
         }
-        // Cases without statements belong to the next case that has some.
-        let groups: Vec<_> = sw
-            .cases
-            .split_inclusive(|case| !case.consequent.is_empty())
-            .collect();
-        let default = groups
-            .iter()
-            .position(|group| group.iter().any(|case| case.test.is_none()));
+        let (groups, default) = crate::frontend::cases(sw);
+        // A test of a state field by its own name says that the field is true.
+        // A case says so only in a `switch (true)`.
+        let truth = matches!(
+            sw.discriminant.get_inner_expression(),
+            Expression::BooleanLiteral(value) if value.value
+        );
         // Without a `default`, one of the cases matches each listed value.
         let covered = default.is_none()
             && matches!(self.graph.checked(file, sw.discriminant.span()), Ok(ty) if finite(ty));
@@ -342,14 +341,16 @@ impl<'a> Builder<'_, 'a, '_> {
                     op: Op::Break,
                 });
             }
-            let mut tests = group.iter().filter_map(|case| case.test.as_ref());
-            let Some(first) = tests.next() else {
+            let mut tests = group.iter().filter_map(|case| {
+                let test = case.test.as_ref()?;
+                Some((test, if truth { test.span() } else { case.span }))
+            });
+            let Some((first, mut span)) = tests.next() else {
                 continue;
             };
             let mut block = vec![];
             self.case(file, first, &mut block)?;
-            let mut span = first.span();
-            for test in tests {
+            for (test, place) in tests {
                 block.push(Step { span, op: Op::Copy });
                 let mut no = vec![Step {
                     span,
@@ -364,7 +365,7 @@ impl<'a> Builder<'_, 'a, '_> {
                         select: true,
                     },
                 });
-                span = test.span();
+                span = place;
             }
             if covered && index + 1 == groups.len() {
                 block.push(Step {

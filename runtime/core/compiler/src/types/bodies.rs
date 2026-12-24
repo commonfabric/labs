@@ -589,7 +589,7 @@ impl<'a> Checker<'a, '_> {
             }
             self.comparable(&ty, &value, "===", test.span())?;
             left.retain(|t| *t != value);
-            unchanged &= self.changes_in(test.span()).is_none();
+            unchanged &= !self.changes_any(test.span());
             let before = self.flow.facts.clone();
             if unchanged {
                 self.refine(&sw.discriminant, &value, true)?;

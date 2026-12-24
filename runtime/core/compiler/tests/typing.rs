@@ -953,6 +953,15 @@ fn the_code_after_a_switch_runs_after_a_break() {
             "function f(x: string | undefined, m: Mode): string { let y = x; if (y === undefined) return ''; switch (m) { case 'first': y = undefined; break; case 'rest': break; } return use(y); }",
             false,
         ),
+        // The value of a case is that of the variable, until a test assigns it.
+        (
+            "function f(x: string | undefined, all: string[]): string { let y = x; switch (y) { case all.map((t) => t).join(''): return use(y); default: return ''; } }",
+            true,
+        ),
+        (
+            "function f(x: string | undefined, all: string[]): string { let y = x; switch (y) { case all.map((t) => { y = undefined; return t; }).join(''): return use(y); default: return ''; } }",
+            false,
+        ),
     ] {
         let result = check(&format!("{start} {body}"));
         assert_eq!(

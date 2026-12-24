@@ -952,7 +952,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if let Some(Expression::CallExpression(call)) =
-            body.returned().map(Expression::get_inner_expression)
+            body.last_returned().map(Expression::get_inner_expression)
             && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
         {
             self.plan.interface.opened_handlers.insert(id);
@@ -961,7 +961,7 @@ impl<'a> Lower<'a, '_> {
             Some(value) => value.ty,
             None => self.ty(TypeDef::Unit),
         };
-        let returned = if let Some(expr) = body.returned()
+        let returned = if let Some(expr) = body.last_returned()
             && self.plan.types[result.0 as usize] != TypeDef::Unit
         {
             self.graph.checked(file, expr.span())?.clone()
@@ -1593,19 +1593,7 @@ impl<'a> Lower<'a, '_> {
                     && matches!(b.right.get_inner_expression(),Expression::Identifier(id) if id.name=="undefined" && self.graph.symbol(&f.file,id).is_none()) =>
             {
                 let v = self.expr(f, &b.left)?;
-                let ty = self.ty(TypeDef::Bool);
-                // A helper is compiled for the types of its arguments, so a
-                // parameter that may be absent can hold a type that never is.
-                if !matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. }) {
-                    let value = b.operator.as_str() == "!==";
-                    return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value }));
-                }
-                let some = f.push(ty, Operation::OptionalIsSome { value: v.id }, v.trace);
-                if b.operator.as_str() == "===" {
-                    Ok(f.push(ty, Operation::Not { value: some.id }, some.trace))
-                } else {
-                    Ok(some)
-                }
+                Ok(self.is_undefined(f, v, b.operator.as_str() == "==="))
             }
             Expression::BinaryExpression(b) => {
                 let left = self.expr(f, &b.left)?;
@@ -2391,15 +2379,37 @@ impl<'a> Lower<'a, '_> {
             && let Expression::StringLiteral(l) = e.get_inner_expression()
         {
             let name = crate::frontend::literal(l);
-            let tag = cases
-                .iter()
-                .find(|(_, text)| **text == name)
-                .map(|(&tag, _)| tag)
-                .ok_or_else(|| f.fail("unknown enum literal"))?;
-            let constant = self.constant(left.ty, Literal::Enum { tag });
-            return Ok(f.push(left.ty, Operation::Constant { constant }, Trace::new()));
+            // An argument of a helper can have fewer cases than its parameter.
+            // It then differs from the text of any other case.
+            if let Some((&tag, _)) = cases.iter().find(|(_, text)| **text == name) {
+                let constant = self.constant(left.ty, Literal::Enum { tag });
+                return Ok(f.push(left.ty, Operation::Constant { constant }, Trace::new()));
+            }
         }
         self.expr(f, e)
+    }
+
+    /// Whether `value` is `undefined`, or is not where not `equal`.
+    fn is_undefined(&mut self, f: &mut Frame, value: Value, equal: bool) -> Value {
+        // A helper is compiled for the types of its arguments, so a parameter
+        // that may be absent can hold a type that never is.
+        if !matches!(
+            self.plan.types[value.ty.0 as usize],
+            TypeDef::Optional { .. }
+        ) {
+            return self.literal(f, TypeDef::Bool, Literal::Bool { value: !equal });
+        }
+        let ty = self.ty(TypeDef::Bool);
+        let some = f.push(
+            ty,
+            Operation::OptionalIsSome { value: value.id },
+            value.trace,
+        );
+        if equal {
+            f.push(ty, Operation::Not { value: some.id }, some.trace)
+        } else {
+            some
+        }
     }
 
     /// Whether `left` equals the value of `e`.
@@ -2410,9 +2420,7 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
     ) -> Result<Value> {
         if self.undefined(f, e) {
-            let ty = self.ty(TypeDef::Bool);
-            let some = f.push(ty, Operation::OptionalIsSome { value: left.id }, left.trace);
-            return Ok(f.push(ty, Operation::Not { value: some.id }, some.trace));
+            return Ok(self.is_undefined(f, left, true));
         }
         let right = self.compared(f, &left, e)?;
         self.binary(f, left, "===", right)
@@ -3113,15 +3121,7 @@ impl<'a> Lower<'a, '_> {
             Statement::EmptyStatement(_) => Ok(()),
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
-            Statement::BlockStatement(b) => {
-                for st in &b.body {
-                    if f.ended() {
-                        return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
-                    }
-                    self.statement(f, st)?
-                }
-                Ok(())
-            }
+            Statement::BlockStatement(b) => self.statements(f, &b.body),
             Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
                 f.block.exit = Exit::Return { value: None };
                 Ok(())

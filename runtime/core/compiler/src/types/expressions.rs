@@ -70,10 +70,16 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The changes to fields in `span`, and whether one is a call.
-    pub(super) fn changes_in(&self, span: Span) -> Option<bool> {
+    fn changes_in(&self, span: Span) -> Option<bool> {
         let place = |position| (self.file.clone(), position);
         let changes = self.changes.range(place(span.start)..place(span.end));
         changes.map(|(_, call)| *call).max()
+    }
+
+    /// Whether the code in `span` changes a field or assigns a variable.
+    pub(super) fn changes_any(&self, span: Span) -> bool {
+        let mut assigned = self.source().assigned.range(span.start..span.end);
+        assigned.next().is_some() || self.changes_in(span).is_some()
     }
 
     /// Ends the narrowing of what the code in `span` changes.

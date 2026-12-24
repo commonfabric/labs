@@ -138,6 +138,52 @@ fn a_value_that_a_case_returns_carries_what_decided_it() {
     assert!(d.message.contains("reads secret"), "{d:?}");
 }
 
+/// The write after the call runs only where no case refused the event.
+#[test]
+fn a_write_after_a_call_depends_on_what_a_case_throws_for() {
+    let throws = "if (s.secret > 0) throw new Error('no'); return 1;";
+    let helpers = |cases: &str| {
+        format!(
+            "{STEP} function pick(s: PatternState<Pick<State, 'secret' | 'out' | 'gate'>>): number {{ {cases} }}"
+        )
+    };
+    let body = "const n = pick(s);\ns.visible = 1;";
+    for (one, rest) in [(throws, "return 2;"), ("return 2;", throws)] {
+        for cases in switches(one, rest) {
+            undecided(&handler_with(&helpers(&cases), body));
+        }
+    }
+    for cases in switches(throws, throws) {
+        let d = refused(&handler_with(&helpers(&cases), body), "D18");
+        assert_eq!(d.line, 7, "{cases} {d:?}");
+        assert!(d.message.contains("reads secret"), "{cases} {d:?}");
+    }
+}
+
+#[test]
+fn a_case_can_depend_on_what_a_test_before_it_assigned() {
+    let test = "[true].some((x) => { n = s.secret; return x; })";
+    for cases in [
+        format!("case {test}: s.visible = n;"),
+        format!("case false: case {test}: s.visible = n;"),
+        format!("case {test}: break; default: s.visible = n;"),
+        format!("case {test}: break; case false: s.visible = n;"),
+        format!("default: s.visible = n; break; case {test}: break;"),
+    ] {
+        let body = format!("let n = 0; switch (s.gate) {{ {cases} }}");
+        let request = handler_with("", &body);
+        let decision = match compile_in_process(&request) {
+            CompileResponse::Accepted(compiled) => compiled.flows[0].decision,
+            CompileResponse::Rejected(errors) => {
+                assert_eq!(errors[0].rule, "D18", "{body}: {errors:?}");
+                continue;
+            }
+            response => panic!("{body}: {response:?}"),
+        };
+        assert_eq!(decision, flow::Decision::DecidedAtRunTime, "{body}");
+    }
+}
+
 /// The caller changes the array that the function returned, and reads it by
 /// its other name.
 #[test]

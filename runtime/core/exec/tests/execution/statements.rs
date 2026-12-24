@@ -213,6 +213,11 @@ fn a_case_can_return_before_the_end_of_the_function() {
             ["end", "b", "c"],
         ),
         (
+            "string",
+            "for (const c of ['a', 'b']) { for (const d of ['a', 'b', 'c']) { switch (d) { case text: if (c === 'b') return c + d; break; default: } } } return 'end';",
+            ["ba", "bb", "bc"],
+        ),
+        (
             "number[]",
             "const all = [1]; switch (text) { case 'a': all.push(2); return all; case 'b': break; default: return [7]; } all.push(3); return all;",
             ["", "", ""],
@@ -288,8 +293,64 @@ fn a_function_with_an_optional_result_returns_undefined_at_its_end() {
         "if (text !== 'a') return; return '1';",
         "switch (text) { case 'a': return '1'; default: return; }",
         "{ if (text === 'a') { return '1'; } return; }",
+        "const p = stepOf(text); switch (p.kind) { case 'add': return '1'; case 'skip': if (p.by === 4) break; return '2'; case 'stop': { if (text === 'c') { break; } return '3'; } }",
     ] {
         returns("string | undefined", body, ["1", "-", "-"]);
+    }
+    // These jumps leave the loop and the inner `switch`.
+    let body = "const p = stepOf(text); switch (p.kind) { case 'add': for (const c of ['x', 'y']) { if (c === 'x') break; } return '1'; case 'skip': switch (text) { case 'b': break; default: } return '2'; case 'stop': return '3'; }";
+    returns("string", body, ["1", "2", "3"]);
+}
+
+/// A helper is compiled for the types of its arguments, which can have fewer
+/// values than its parameters.
+#[test]
+fn a_case_can_name_a_value_that_the_argument_never_has() {
+    let helpers = "
+        function kind(k: Kind): string { switch (k) { case 'c': return '3'; case 'a': return '1'; case 'b': return '2'; } }
+        function step(p: Step): string { switch (p.kind) { case 'stop': return '3'; case 'add': return '1'; case 'skip': return '2'; } }
+        function named(p: Step): string { let r = ''; switch (p.kind) { case 'stop': r = '3'; break; case 'add': r = '1'; break; case 'skip': r = '2'; break; } return r; }
+        function maybe(x: string | undefined): string { switch (x) { case undefined: return '3'; case 'a': return '1'; default: return '2'; } }
+        function last(k: Kind): string { return k === 'c' ? '3' : k !== 'a' ? '2' : '1'; }";
+    for call in [
+        "kind(text === 'a' ? 'a' : 'b')",
+        "last(text === 'a' ? 'a' : 'b')",
+        "maybe(text)",
+    ] {
+        check_with(helpers, &format!("log += {call};"), ["1", "2", "2"]);
+    }
+    for call in [
+        "kind(kindOf(text))",
+        "last(kindOf(text))",
+        "maybe(text === 'c' ? undefined : text)",
+        "step(stepOf(text))",
+        "named(stepOf(text))",
+    ] {
+        check_with(helpers, &format!("log += {call};"), ["1", "2", "3"]);
+    }
+    for name in ["step", "named"] {
+        let body = format!(
+            "const p = stepOf(text); if (p.kind === 'stop') {{ log += '-'; }} else {{ log += {name}(p); }}"
+        );
+        check_with(helpers, &body, ["1", "2", "-"]);
+        let body = format!("const p: Step = {{ kind: 'add', by: 1 }}; log += {name}(p);");
+        check_with(helpers, &body, ["1"; 3]);
+    }
+}
+
+#[test]
+fn a_case_sees_what_the_tests_before_it_assigned() {
+    for (body, expected) in [
+        (
+            "let n = 0; switch (true) { case ['a', 'b'].some((c) => { n += 1; return c === text; }): log += digit(n); break; default: log += digit(n) + 'd'; } log += digit(n);",
+            ["11", "22", "2d2"],
+        ),
+        (
+            "let n = 0; switch (text) { case 'a': n = 5; break; case ['b'].map((c) => { n += 1; return c; }).join(''): n += 6; break; default: n += 7; } log += digit(n);",
+            ["5", "7", "8"],
+        ),
+    ] {
+        check(body, expected);
     }
 }
 

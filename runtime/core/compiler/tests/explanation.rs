@@ -468,6 +468,28 @@ fn calls_use_their_own_arguments_and_alias_writes_invalidate_guards() {
     }
 }
 
+/// A case that equals `true` says that its field is true. One that equals
+/// `false` says the opposite.
+#[test]
+fn a_case_remembers_a_field_only_in_a_switch_on_true() {
+    for (value, expected) in [("true", Outcome::Allowed), ("false", Outcome::Mixed)] {
+        for cases in [
+            "case s.gate: n=s.secret; break; default:",
+            "case s.gate: default: n=s.secret; break; case 1>2:",
+        ] {
+            let body =
+                format!("let n=0; switch({value}){{{cases}}} if(s.gate){{}}else{{s.visible=n;}}");
+            let r = report(&body);
+            let outcome = if cases.contains("1>2") {
+                Outcome::Refused
+            } else {
+                expected
+            };
+            assert_eq!(r.writes[0].outcome, outcome, "{body}");
+        }
+    }
+}
+
 #[test]
 fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
     let mut req = request("let count=0;const all=[count++];");

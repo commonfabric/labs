@@ -1559,7 +1559,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Lowers a `switch` that ends a function. Gives the result of the function
-    /// if each case ends in a `return` of its value.
+    /// if each case ends in a `return` of its value and none goes on after it.
     pub(super) fn returned_switch(
         &mut self,
         f: &mut Frame,
@@ -1572,8 +1572,23 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             }
         }
+        // A `break` in a loop or in another `switch` leaves only that one.
+        fn breaks(st: &Statement) -> bool {
+            match st {
+                Statement::BreakStatement(_) => true,
+                Statement::BlockStatement(b) => b.body.iter().any(breaks),
+                Statement::IfStatement(i) => {
+                    breaks(&i.consequent) || i.alternate.as_ref().is_some_and(breaks)
+                }
+                _ => false,
+            }
+        }
         if let Some(ty) = f.returns
             && sw.cases.iter().all(|case| returns(&case.consequent))
+            && !sw
+                .cases
+                .iter()
+                .any(|case| case.consequent.iter().any(breaks))
             && self.selects_variant(f, sw)?
         {
             let value = self.select_variant(f, sw, Some(ty))?;
@@ -1629,19 +1644,18 @@ impl<'a> Lower<'a, '_> {
             let Some(Expression::StringLiteral(s)) = &case.test else {
                 unreachable!("the caller checked the cases");
             };
-            let tag = Ty::tagged_case(
-                &variants,
-                m.property.name.as_str(),
-                &crate::frontend::literal(s),
-            )
-            .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
-                as u32;
+            let name = crate::frontend::literal(s);
+            // An argument of a helper can have fewer variants than its parameter.
+            let Some(tag) = Ty::tagged_case(&variants, m.property.name.as_str(), &name) else {
+                continue;
+            };
+            let tag = tag as u32;
             let mut arm = self.branch_frame(f, tag)?;
             arm.rows = rows.clone();
             arm.env = env.clone();
             arm.branch.extend(union.trace.clone());
             arm.exits.on_break = Some(arm.path.len());
-            self.case_body(&mut arm, &case.consequent)?;
+            self.statements(&mut arm, &case.consequent)?;
             if let Some(ty) = result
                 && let Exit::Return { value: Some(value) } = arm.block.exit
             {
@@ -1651,7 +1665,7 @@ impl<'a> Lower<'a, '_> {
                 arm.block.exit = Exit::Yield { value: None };
             }
             f.merge_bindings(&arm, self.graph.budget)?;
-            trace.extend(arm.branch.iter().cloned());
+            some_reads(&mut trace, &arm.branch);
             arms.insert(tag, arm.into_arm());
         }
         // The type of a narrowed value excludes the variants without a case.
@@ -1668,11 +1682,12 @@ impl<'a> Lower<'a, '_> {
             arms,
             default: None,
         };
+        // What follows runs only where no case left with a `throw`.
+        f.branch.extend(trace.iter().cloned());
         if let Some(ty) = result {
             let value = f.push(ty, op, trace);
             Ok(Some(value.with_allocations(f.return_allocations.clone())))
         } else {
-            f.branch.extend(trace);
             f.effect(op);
             Ok(None)
         }
@@ -1687,17 +1702,8 @@ impl<'a> Lower<'a, '_> {
         f.branch.extend(value.trace.iter().cloned());
         let mut tests = self.branch_frame(f, 0)?;
         let end = tests.path.len();
-        // No case sees what another one assigned.
-        let env = tests.env.clone();
         let mut after = f.branch.clone();
-        // Cases without statements belong to the next case that has some.
-        let groups: Vec<_> = sw
-            .cases
-            .split_inclusive(|case| !case.consequent.is_empty())
-            .collect();
-        let default = groups
-            .iter()
-            .position(|group| group.iter().any(|case| case.test.is_none()));
+        let (groups, default) = crate::frontend::cases(sw);
         let jumps = default.is_some_and(|at| at + 1 < groups.len() && groups[at].len() > 1);
         let around = if jumps {
             let inner = self.branch_frame(&tests, 0)?;
@@ -1705,6 +1711,9 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
+        // A case sees what the tests before it assigned, and not what another
+        // case did. This has what the cases assigned.
+        let mut cases: Option<Frame> = None;
         for (index, group) in groups.iter().enumerate() {
             let mut matched: Option<Value> = None;
             for test in group.iter().filter_map(|case| case.test.as_ref()) {
@@ -1718,14 +1727,15 @@ impl<'a> Lower<'a, '_> {
             };
             let arm = if default != Some(index) {
                 let statements = &group[group.len() - 1].consequent;
-                self.case_arm(&tests, &env, end, statements)?
+                let arm = self.case_arm(&tests, end, statements)?;
+                self.merge_case(&mut cases, &tests, &arm)?;
+                arm
             } else if jumps {
-                self.case_arm(&tests, &env, tests.path.len(), &[])?
+                self.case_arm(&tests, tests.path.len(), &[])?
             } else {
                 continue;
             };
             some_reads(&mut after, &arm.branch);
-            tests.merge_bindings(&arm, self.graph.budget)?;
             let no = self.forwarding_arm(&tests, None, Exit::Yield { value: None })?;
             tests.effect(Operation::If {
                 condition: matched.id,
@@ -1746,12 +1756,15 @@ impl<'a> Lower<'a, '_> {
         };
         if let Some(at) = default {
             let statements = &groups[at][groups[at].len() - 1].consequent;
-            let arm = self.case_arm(&block, &env, end, statements)?;
+            let arm = self.case_arm(&block, end, statements)?;
             some_reads(&mut after, &arm.branch);
-            block.merge_bindings(&arm, self.graph.budget)?;
+            self.merge_case(&mut cases, &block, &arm)?;
             block.effect(Operation::Block {
                 arm: Box::new(arm.into_arm()),
             });
+        }
+        if let Some(cases) = cases {
+            block.merge_bindings(&cases, self.graph.budget)?;
         }
         f.merge_bindings(&block, self.graph.budget)?;
         f.branch = after;
@@ -1761,19 +1774,28 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// Adds what a case of `block` assigned to what the cases before it did.
+    fn merge_case(&mut self, cases: &mut Option<Frame>, block: &Frame, arm: &Frame) -> Result<()> {
+        let mut all = match cases.take() {
+            Some(all) => all,
+            None => self.branch_frame(block, 0)?,
+        };
+        all.merge_bindings(arm, self.graph.budget)?;
+        *cases = Some(all);
+        Ok(())
+    }
+
     /// Lowers the statements of a case that ends by leaving the block whose
     /// path has `end` entries.
     fn case_arm(
         &mut self,
         block: &Frame,
-        env: &Map<Key, function::Binding>,
         end: usize,
         statements: &'a [Statement<'a>],
     ) -> Result<Frame> {
         let mut arm = self.branch_frame(block, 0)?;
-        arm.env.clone_from(env);
         arm.exits.on_break = Some(end);
-        self.case_body(&mut arm, statements)?;
+        self.statements(&mut arm, statements)?;
         if !arm.ended() {
             arm.block.exit = arm.leave(end);
         }
@@ -1812,7 +1834,12 @@ impl<'a> Lower<'a, '_> {
         Ok(f.push(earlier.ty, op, trace))
     }
 
-    fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<()> {
+    /// Lowers statements in their order.
+    pub(super) fn statements(
+        &mut self,
+        f: &mut Frame,
+        statements: &'a [Statement<'a>],
+    ) -> Result<()> {
         for st in statements {
             if f.ended() {
                 return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
