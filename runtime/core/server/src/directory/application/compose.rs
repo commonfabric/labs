@@ -2158,7 +2158,7 @@ impl Live {
 
 use commonfabric_core_exec::runtime::{Change, Staged};
 use commonfabric_core_store::{
-    binding::{self, Writer},
+    binding::{self, LayoutChange, Writer},
     events::PrincipalId,
     instances::{Instance, InstanceSource, Labeled},
     space::AdminChange,
@@ -2207,6 +2207,8 @@ pub struct Child {
     /// The first rows of the instance's own lists, by permanent column ID.
     /// Every value in them is public.
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
+    /// The path of each relation in the source, for the log.
+    paths: BTreeMap<RelationId, String>,
 }
 
 impl Effects {
@@ -2338,6 +2340,15 @@ pub(super) fn child(
     .map(|(child, _)| child)
 }
 
+fn paths(declaration: &Declaration) -> BTreeMap<RelationId, String> {
+    let paths = declaration.lock.relations.active.iter();
+    paths
+        .map(|(path, &id)| (RelationId(id), path))
+        .filter(|(id, _)| declaration.plan.relations.contains_key(id))
+        .map(|(id, path)| (id, path.clone()))
+        .collect()
+}
+
 impl Child {
     /// Checks a static creation and builds its durable bindings and initial state.
     #[allow(clippy::too_many_arguments)]
@@ -2461,6 +2472,7 @@ impl Child {
                 plan: provider.plan.executable().clone(),
                 bindings: inputs,
                 rows,
+                paths: paths(provider),
             },
             child,
         ))
@@ -2509,10 +2521,47 @@ impl Child {
         Ok(())
     }
 
+    /// Whether the space can hold the new instance. A save changes only the
+    /// tables of the pattern itself. Those of a pattern that it creates keep
+    /// the layout that the first instance brought.
+    pub(super) fn fits(
+        &self,
+        store: &Store,
+        reported: &mut std::collections::BTreeSet<PlanHash>,
+    ) -> binding::Result<bool> {
+        let changes = store.layout_changes(&self.plan)?;
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        if reported.insert(self.instance.plan) {
+            // An author names the modules and the lists.
+            const PATH: usize = 200;
+            let changes = changes.into_iter().map(|(relation, change)| {
+                let path = self.paths.get(&relation).map_or("", String::as_str);
+                let path = path.chars().take(PATH).collect::<String>();
+                let what = match change {
+                    LayoutChange::Fields => "fields",
+                    LayoutChange::Indexes => "indexes",
+                };
+                format!("the {what} of {path} (relation {})", relation.0)
+            });
+            crate::auth::log_error(
+                "Refused a new instance",
+                format!(
+                    "The space holds tables of an earlier version of its pattern, and this one \
+                     changed {}",
+                    changes.collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+        Ok(false)
+    }
+
     /// Registers the child’s tables and input labels before the sequencer
-    /// opens its transaction. If the commit is then refused, the tables stay
-    /// behind empty, and a later creation uses them. A label class that stays
-    /// behind has no row, and the next equal label takes its number.
+    /// opens its transaction. It fails for a child that does not fit. If the
+    /// commit is then refused, the tables stay behind empty, and a later
+    /// creation uses them. A label class that stays behind has no row, and the
+    /// next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
     /// so that the event's limits, history and indexes cover them.
     pub fn prepare(
@@ -2629,7 +2678,95 @@ pub(super) fn capture(
         instance: captured.instance,
         bindings: captured.inputs,
         rows: Default::default(),
+        paths: paths(&child),
     })
+}
+
+#[test]
+fn the_log_names_the_list_that_an_instance_cannot_store() -> HostResult<()> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+
+    let compile = |rows: &str, view: &str, lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{ type Default, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface State {{ title: Default<string, "">; lines: Default<{{ {rows} }}[], []>; }}
+export const Note = pattern((s: PatternState<State>) => ({{
+  [UI]: <p>{{s.title}}{{{view}.map((line) => <i>{{line.text}}</i>)}}</p>,
+}}));"#
+        );
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock_mode: match lock {
+                Some(_) => LockMode::Update,
+                None => LockMode::Init,
+            },
+            lock,
+            edits: Default::default(),
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("{:?}", request.modules)
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+        (plan, compiled.updated_lock)
+    };
+    let ranked = "text: string; rank: Default<number, 0>";
+    let (first, lock) = compile(ranked, "s.lines", None);
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("space"))?;
+    store.install_plan(&first)?;
+    let sorted = "s.lines.toSorted((a, b) => b.rank - a.rank)";
+    // Only the first rows of a sorted list need an index.
+    let top = format!("{sorted}.slice(0, 5)");
+    let wider = format!("{ranked}; done: Default<boolean, false>");
+    for (rows, view, what) in [
+        (ranked, "s.lines", None),
+        (wider.as_str(), "s.lines", Some("fields")),
+        (ranked, sorted, None),
+        (ranked, top.as_str(), Some("indexes")),
+    ] {
+        let (plan, lock) = compile(rows, view, Some(lock.clone()));
+        let hash = commonfabric_core_ir::plan::executable_hash(&plan)?;
+        let installed =
+            commonfabric_core_verify::InstalledPlan::from_executable(plan.clone(), hash).unwrap();
+        let child = Child {
+            label: 0,
+            instance: Instance {
+                id: Id::from_bytes([1; 32]),
+                owner: None,
+                lineage: plan.header.lineage,
+                plan: hash,
+            },
+            paths: paths(&Declaration {
+                plan: installed.verified(),
+                lock: &lock,
+                name: "entry#Note",
+            }),
+            plan,
+            bindings: Default::default(),
+            rows: Default::default(),
+        };
+        let mut reported = Default::default();
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        let fits = child.fits(&store, &mut reported)?;
+        assert_eq!(fits, what.is_none(), "{rows} {view}");
+        // A second press adds no line.
+        assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+        assert_eq!(lines.len(), usize::from(what.is_some()), "{lines:?}");
+        if let Some(what) = what {
+            let change = format!("changed the {what} of entry#Note.lines (relation ");
+            assert!(lines[0].contains(&change), "{lines:?}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2822,9 +2959,13 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>,{time})
     return {title:answer.result??answer.error??s.name};
 });
 "#;
-    // An attempt that starts late in a minute can miss its end.
+    // An attempt that starts late in a minute can miss its end. The next one
+    // needs more time, so it waits for the next minute.
+    let mut end = 0u64;
     for margin in [1000, 4000, 16_000] {
-        let end = (now() / 60_000 + 1) * 60_000;
+        let left = std::time::Duration::from_millis(end.saturating_sub(now()));
+        tokio::time::sleep(left).await;
+        end = (now() / 60_000 + 1) * 60_000;
         match foreign_windows(provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,

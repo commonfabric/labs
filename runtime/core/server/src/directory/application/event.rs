@@ -4977,12 +4977,20 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
+    let fits = match &effects.child {
+        Some(child) => child.fits(store, &mut sequencing.misfits)?,
+        None => true,
+    };
     // The sequencer checks the rows of the overlay. These values reach the
     // store beside it.
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
             .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if !fits {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Unavailable));
     } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
