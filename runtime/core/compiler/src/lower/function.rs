@@ -2734,7 +2734,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let mut inner = self.helper_frame(f, &key, c.span)?;
+        let mut inner = self.helper_frame(f, &key, c.span, &signature)?;
         inner.rows.arguments = places;
         self.invoke_helper(f, inner, key, body, values, &signature)
     }
@@ -2752,7 +2752,13 @@ impl<'a> Lower<'a, '_> {
         Ok(Binding::Local(v.into()))
     }
 
-    pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {
+    pub(super) fn helper_frame(
+        &mut self,
+        f: &Frame,
+        key: &Key,
+        span: Span,
+        signature: &Ty,
+    ) -> Result<Frame> {
         if self.active.len() >= 48 || !self.active.insert(key.clone()) {
             return Err(self.graph.error(
                 &f.file,
@@ -2760,6 +2766,9 @@ impl<'a> Lower<'a, '_> {
                 "PLAN-35",
                 "use a bounded, acyclic helper graph",
             ));
+        }
+        if let Ty::Function(parameters, ..) = signature {
+            self.graph.enter(key, parameters, &f.file, span)?;
         }
         let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
         let mut inner = self.frame(&key.0, f.pure);
@@ -3289,12 +3298,12 @@ impl<'a> Lower<'a, '_> {
                 f.initializer_writes.insert(e.span().start, f.write_count);
             }
             let binding = if v.kind == VariableDeclarationKind::Let {
-                let k = decl
+                let name = decl
                     .id
                     .get_binding_identifier()
-                    .and_then(|i| i.symbol_id.get())
                     .ok_or_else(|| f.fail("expected a mutable name"))?;
-                let ty = self.scalar(&self.graph.facts.bindings[&(f.file.clone(), k)].clone())?;
+                let place = (f.file.clone(), name.span.start);
+                let ty = self.scalar(&self.graph.facts.bindings[&place].clone())?;
                 let value = self.expected(f, e, ty)?;
                 let locals = &mut self.plan.functions[f.id.0 as usize].locals;
                 let local = LocalId(locals.len() as u32);
@@ -3319,11 +3328,12 @@ impl<'a> Lower<'a, '_> {
             {
                 Binding::Field(name)
             } else if decl.type_annotation.is_some()
-                && let Some(id) = decl
-                    .id
-                    .get_binding_identifier()
-                    .and_then(|i| i.symbol_id.get())
-                && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
+                && let Some(id) = decl.id.get_binding_identifier()
+                && let Some(declared) = self
+                    .graph
+                    .facts
+                    .bindings
+                    .get(&(f.file.clone(), id.span.start))
                 && match declared {
                     Ty::Record(fields) => {
                         matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
@@ -3350,12 +3360,11 @@ impl<'a> Lower<'a, '_> {
                 if decl.type_annotation.is_some()
                     && self.variants.contains_key(&value.ty)
                     && let Some(id) = decl.id.get_binding_identifier()
-                    && let Some(id) = id.symbol_id.get()
                     && let Some(declared) = self
                         .graph
                         .facts
                         .bindings
-                        .get(&(f.file.clone(), id))
+                        .get(&(f.file.clone(), id.span.start))
                         .cloned()
                 {
                     let ty = self.scalar(&declared)?;

@@ -350,6 +350,57 @@ const Card = pattern((s: PatternState<Counter>) => ({
     app.shutdown().await;
 }
 
+/// A part whose button sends the name that the part itself looks up.
+const SIGN: &str = r#"
+import {
+  type Default, handler, pattern, type PatternState, UI, type Verb, type Wish,
+} from "@commonfabric/pattern-language";
+type State = { notes: Default<{ text: string }[], []> };
+const sign = handler<{ name: string }, State>(({ name }, s) => {
+  s.notes.push({ text: name });
+});
+const Sign = pattern((
+  s: PatternState<{
+    sign: Verb<{ name: string }>;
+    name?: Wish<string, "home", "title">;
+  }>,
+) => ({
+  [UI]: (
+    <button type="button" onClick={() => s.sign({ name: s.name ?? "nobody" })}>
+      Sign
+    </button>
+  ),
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Sign sign={sign(s)} />{s.notes.map((n) => <p>{n.text}</p>)}</main>,
+}));"#;
+
+const HOME: &str = r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export default pattern((_s: PatternState<{}>) => ({ title: "Ada" }));"#;
+
+#[tokio::test]
+async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
+    let (page, home) = (compile(SIGN), compile(HOME));
+    let dir = Harness::seed(&page, &[1, 2]);
+    let home = commonfabric_core_ir::plan::decode_executable(&home.plan_bytes).unwrap();
+    installed::root(dir.path(), 1, &socket::key(1), &home);
+    // The second viewer has no home.
+    let mut app = Harness::start(dir, page, &[1, 2]).await;
+    for viewer in 0..2 {
+        let result = app.fire(viewer, click("Sign")).await;
+        assert!(
+            matches!(result.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            result.outcome
+        );
+    }
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["Ada", "nobody"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"

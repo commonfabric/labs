@@ -1222,12 +1222,7 @@ impl Live {
         }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
-            let class = if required == Role::Owner && role.is_some_and(Role::can_write) {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::NotFound
-            };
-            return Ok((self, Delivered::refused(class)));
+            return Ok((self, Delivered::refused(missing_role(required, role))));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
@@ -1301,7 +1296,6 @@ impl Live {
             self.application.homes.prepare_labels(
                 actor,
                 session.map(|peer| &peer.verified),
-                &installed.plan,
                 &mut store,
             )?;
             self.core = resume(store)?;

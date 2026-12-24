@@ -33,6 +33,7 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     /// The identity of the connection's session, which its deliveries name.
@@ -77,7 +78,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::Provider;
+pub(crate) use provider::{Handles, Provider, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -266,6 +267,9 @@ pub struct BrowserBindings {
         BTreeMap<commonfabric_core_store::events::IngressId, Vec<dispatch::SessionFields>>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
+    /// Exported verbs that need a reviewed press. A call from another instance
+    /// does not carry the evidence of one.
+    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -577,6 +581,7 @@ impl BrowserBindings {
             session_results: Default::default(),
             session_fields: Default::default(),
             guarded_outcomes: Default::default(),
+            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -837,7 +842,8 @@ impl BrowserBindings {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
-        self.roots.read_facts(actor, plan, &mut policy);
+        let parts = || self.assets.parts(plan).lookups;
+        self.roots.read_facts(actor, plan, parts, &mut policy);
         Ok(Some(policy))
     }
 }
@@ -1388,6 +1394,7 @@ impl BrowserBindings {
         home_inputs.extend(direct);
         let externals = provider::resolve_external_handles(
             &verified,
+            &home_inputs,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
@@ -4270,9 +4277,13 @@ impl ExecSpaceCore {
     }
 
     /// Returns an installed plan for the exact bytes read under this writer turn.
-    pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
+    pub(crate) fn matching_plan(
+        &self,
+        hash: PlanHash,
+        bytes: &[u8],
+    ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
-        (asset.bytes.as_ref() == bytes).then(|| asset.installed.verified().executable())
+        (asset.bytes.as_ref() == bytes).then_some(asset)
     }
 
     /// Binds additional delivery requirements to an invocation site. The host
@@ -4280,6 +4291,11 @@ impl ExecSpaceCore {
     pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
         self.bindings.guarded_outcomes.insert(target);
         self.receipts.policies.insert(target, policy);
+    }
+
+    /// Names the exported verbs that the deployment reviews (CLIENT-70).
+    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
+        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.

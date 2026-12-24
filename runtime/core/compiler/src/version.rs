@@ -37,6 +37,8 @@ const PLAN_CHANGES: &[&str] = &[
     "An editor can be bound to a private text.",
     "A request or an event on a page can read a whole list and a wished input.",
     "A `switch` takes a plain string or number, and any statement can return.",
+    "Each call of a generic function has the types of its own type arguments.",
+    "The lock names searches, required integrity and the instances of a handler.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

@@ -297,6 +297,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    if !assets
+        .entries
+        .get(&installed.hash)?
+        .parts
+        .composed()
+        .is_empty()
+    {
+        return Some(true);
+    }
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
@@ -1363,6 +1372,7 @@ impl Subscription {
                 })
                 .ok()?;
             windows.origins = projection.origins;
+            windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.

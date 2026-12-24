@@ -308,7 +308,7 @@ impl Engine {
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
         bytes: &[u8],
-    ) -> Option<std::cell::Ref<'_, commonfabric_core_ir::plan::ExecutablePlan>> {
+    ) -> Option<std::cell::Ref<'_, crate::plans::verified::PlanAsset>> {
         std::cell::Ref::filter_map(self.core.borrow(), |core| core.matching_plan(hash, bytes)).ok()
     }
 }
@@ -1156,7 +1156,7 @@ pub(super) fn any_provider(
     peer: &Peer,
     instance: SpaceId,
     plan: &ExecutablePlan,
-    matches: impl Fn(&ExecutablePlan) -> bool,
+    matches: impl Fn(&crate::plans::verified::PlanAsset) -> bool,
 ) -> bool {
     use commonfabric_core_ir::{
         identity::Id,
@@ -1924,6 +1924,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());

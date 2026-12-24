@@ -1061,6 +1061,20 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
+**Browser limitation for wishes in a part.**
+A part that a page applies can declare a
+[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+itself. The server resolves it and composes the page. A wish does not make the
+server compose a page that has, at any depth, a part with a field of its own.
+Such a field is `PerSession` or `PerUser` or has a default, and the page does
+not bind it. Unless something else on the page needs the server to compose it,
+the browser does. The browser cannot resolve a wish, so each wish that a part of
+this page declares is unavailable: `isUnavailable` returns `true` for it, and
+any other expression that uses it shows nothing. The rest of the page is shown.
+
+Declare the wish on the page and pass its value to the part to avoid this
+limitation.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -1102,7 +1116,7 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
 may make that change, as in a guest book or a poll.
 
-A reader can press a button in the browser in two cases:
+A reader can press a button in the browser in three cases:
 
 - The handler writes only `PerSession` state and stays local to the tab. For
   example, pass the recipe name from a dinner button and store it in a
@@ -1113,14 +1127,21 @@ A reader can press a button in the browser in two cases:
   For example, a reader can sign a guest book or vote in a poll. Bind the same
   application to the button and to the export: `const vote = add(s)`, then
   `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
+- The handler can only call verbs of other instances and change fields of the
+  pattern's own `PerSession` state, and does not require the owner. The called
+  instance checks whether the person may send its verb, in its own space. For
+  example, a reader of your page can add to a
+  [board in another space](#call-an-instance-in-another-space) where they are a
+  writer. A handler that writes anything else on some path needs a writer on
+  every path. `cf test` still requires a writer for these handlers.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for a handler that the pattern does not return,
-also if its event type is wrapped in `AdmitsSender<Event>`. If an exported verb
-must reject unknown recipes, keep its validation and use a separate handler for
-the button. Test the button in a browser as a reader and check that a second
-tab keeps its own selection.
+requires at least `writer` for any other handler that the pattern does not
+return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
+exported verb must reject unknown recipes, keep its validation and use a
+separate handler for the button. Test the button in a browser as a reader and
+check that a second tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
@@ -1454,20 +1475,26 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
-## Name requests and pattern references
+## Name requests, searches and pattern references
 
 A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
 update recognizes each one by the constants, properties, attributes and mapped
 lists around it, and by the operation and the handler that it calls. It
 recognizes a pattern reference in the same way, by the name that you apply, such
-as `room.editor`. Adding, removing or moving one leaves the others with their
-stored state. After a new name for one of these, the save asks whether it is
-still the same one.
+as `room.editor`. The same holds for a call of `searchText`, `nearest` or
+`requireIntegrity`, and for an instance that a handler makes through a
+reference. The name of such an instance also has the field that the handler sets
+or the list that it adds to. Adding, removing or moving one of these leaves the
+others with their stored state. After a new name for one, the save asks whether
+it is still the same one.
+
+A `fetch` in a handler is the exception. An update recognizes it by its order
+among the `fetch` calls of that handler.
 
 Give each request a constant that holds nothing else, such as
-`const summary = agent(...)`. A constant that takes fields out of a request, such
-as `const { result, pending } = agent(...)`, is named by all of its fields, so
-the save also asks after you add one. Two requests with the same name cannot be
+`const summary = agent(...)`. A constant that takes fields out of a request,
+such as `const { result, pending } = agent(...)`, is named by all of its fields,
+so the save also asks after you add one. Two calls with the same name cannot be
 told apart, and the compiler asks for a constant for each. To show a pattern
 reference twice in one view, give the reference two constants, such as
 `const First = s.editor` and `const Second = s.editor`, and write
@@ -1566,10 +1593,11 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board. The board's space
-checks it as for a call made there. If it refuses, the person sees the kind of
-refusal. The text of an error thrown by the board stays in its space, so check
-what you can in your own view.
+The person who presses needs their own access to the board. They need only to
+read your view's space if the handler can write nothing there except
+`PerSession` state. The board's space checks the access as for a call made
+there. If it refuses, the person sees the kind of refusal. The text of an error
+thrown by the board stays in its space, so check what you can in your own view.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes

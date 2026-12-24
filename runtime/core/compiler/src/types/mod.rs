@@ -489,8 +489,8 @@ pub(crate) struct Source<'a> {
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
 
-    /// The variable declarators, object properties and attributes of elements,
-    /// by their start.
+    /// The variable declarators, object properties, attributes of elements and
+    /// assignments, by their start.
     pub holders: Map<u32, AstKind<'a>>,
 
     pub origins: Map<SymbolId, Origin>,
@@ -538,7 +538,10 @@ impl<'a> Source<'a> {
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
         if matches!(
             node,
-            AstKind::VariableDeclarator(_) | AstKind::ObjectProperty(_) | AstKind::JSXAttribute(_)
+            AstKind::VariableDeclarator(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::JSXAttribute(_)
+                | AstKind::AssignmentExpression(_)
         ) {
             self.holders.insert(node.span().start, node);
         }
@@ -686,7 +689,8 @@ pub(crate) struct Facts<'a> {
     /// The `&&` and `||` of which only the truth matters. Their operands need
     /// no type in common.
     pub conditions: Set<(String, u32, u32)>,
-    pub bindings: Map<Key, Ty>,
+    /// The type of each variable and parameter, by the position of its name.
+    pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
     /// Calls and properties that `dates.ts` answers, by their place.
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
@@ -706,6 +710,126 @@ pub(crate) struct Facts<'a> {
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
+    /// The uses of each generic function. The fields above hold the types in
+    /// its body for one use at a time.
+    pub generic: Map<Key, Generic<'a>>,
+}
+
+/// What the checker found in a generic function, for each list of type
+/// arguments. The first use is the declaration, with its type parameters open.
+pub(crate) struct Generic<'a> {
+    span: Span,
+    /// The use whose types the fields of `Facts` hold.
+    selected: usize,
+    uses: Vec<Instantiation<'a>>,
+}
+
+struct Instantiation<'a> {
+    arguments: Vec<Ty>,
+    signature: Ty,
+    /// The types in the body. Empty while this use is selected.
+    body: Facts<'a>,
+}
+
+/// The work of moving one fact.
+const FACT_WORK: usize = 32;
+
+impl<'a> Facts<'a> {
+    /// Removes the facts about a part of a file that can depend on a type
+    /// argument, and returns them.
+    fn take(&mut self, file: &str, span: Span) -> Self {
+        let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
+        let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+        Self {
+            expressions: self
+                .expressions
+                .extract_if(sites.clone(), |_, _| true)
+                .collect(),
+            bindings: self
+                .bindings
+                .extract_if(names.clone(), |_, _| true)
+                .collect(),
+            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: self.dates.extract_if(sites, |_, _| true).collect(),
+            issue_attributes: self
+                .issue_attributes
+                .extract_if(names.clone(), |_, _| true)
+                .collect(),
+            writes: self.writes.extract_if(names, |_| true).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Adds facts that `take` removed. Returns the work.
+    fn put(&mut self, body: Self) -> usize {
+        let work = FACT_WORK
+            * (body.expressions.len()
+                + body.bindings.len()
+                + body.calls.len()
+                + body.dates.len()
+                + body.issue_attributes.len()
+                + body.writes.len());
+        self.expressions.extend(body.expressions);
+        self.bindings.extend(body.bindings);
+        self.calls.extend(body.calls);
+        self.dates.extend(body.dates);
+        self.issue_attributes.extend(body.issue_attributes);
+        self.writes.extend(body.writes);
+        work
+    }
+
+    /// Adds a use of a generic function whose body was just checked. `selected`
+    /// holds the types of the selected use. Returns the work.
+    fn record(
+        &mut self,
+        key: &Key,
+        span: Span,
+        selected: Self,
+        arguments: Vec<Ty>,
+        signature: Ty,
+    ) -> usize {
+        let mut body = Self::default();
+        let mut work = 0;
+        if self.generic.contains_key(key) {
+            body = self.take(&key.0, span);
+            work = self.put(selected);
+        }
+        let generic = self.generic.entry(key.clone()).or_insert(Generic {
+            span,
+            selected: 0,
+            uses: vec![],
+        });
+        generic.uses.push(Instantiation {
+            arguments,
+            signature,
+            body,
+        });
+        work
+    }
+
+    /// Selects the use of a generic function with these parameter types. The
+    /// checker makes one signature for each list of type arguments, so its
+    /// identity tells the uses apart. Returns the work, or nothing for a
+    /// signature that the checker did not make.
+    pub fn select(&mut self, key: &Key, parameters: &Rc<Vec<Ty>>) -> Option<usize> {
+        let Some(mut generic) = self.generic.remove(key) else {
+            return Some(0);
+        };
+        let mut work = generic.uses.len();
+        let found = generic.uses.iter().position(
+            |use_| matches!(&use_.signature, Ty::Function(own, ..) if Rc::ptr_eq(own, parameters)),
+        );
+        if let Some(found) = found
+            && found != generic.selected
+        {
+            let selected = &mut generic.uses[generic.selected];
+            selected.body = self.take(&key.0, generic.span);
+            work += self.put(std::mem::take(&mut generic.uses[found].body));
+            generic.selected = found;
+        }
+        self.generic.insert(key.clone(), generic);
+        found.map(|_| work)
+    }
 }
 
 struct Checker<'a, 'b> {
@@ -757,7 +881,6 @@ struct Checker<'a, 'b> {
     /// The function declarations and arrow constants being checked, with the
     /// innermost last.
     defining: Vec<Key>,
-    instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
 }
 pub(crate) fn check<'a>(
     sources: &Map<&'a str, Source<'a>>,
@@ -800,7 +923,6 @@ pub(crate) fn check<'a>(
         inline_reducer: None,
         functions: vec![],
         defining: vec![],
-        instantiations: Map::new(),
     };
     let mut errors = vec![];
     for (&file, s) in sources {
