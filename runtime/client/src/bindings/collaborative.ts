@@ -72,15 +72,32 @@ export function editorProperty(element: DomElement, property: string) {
  * the page's own plan, and could store the change in a field of the page.
  */
 export function embeddedEditor(element: HTMLElement) {
-  const { input, note, dispose } = surface(element);
+  const { input, note, paint, dispose } = surface(element);
   note.textContent =
     "This text cannot be edited here. If it has a page of its own, open that page to edit it.";
+  let marks: readonly Highlight[] = [];
   mounted.set(element, {
     property(key, value) {
       const text = typeof value === "string" ? value : "";
-      if (key === "value") input.value = text;
-      if (key === "title") element.title = text;
-      if (key === "placeholder") input.placeholder = text;
+      switch (key) {
+        case "value":
+          input.value = text;
+          paint(marks, []);
+          break;
+        case "highlights":
+          marks = highlights(value);
+          paint(marks, []);
+          break;
+        case "title":
+          element.title = text;
+          break;
+        case "placeholder":
+          input.placeholder = text;
+          break;
+        case "disabled":
+          input.disabled = value === true;
+          break;
+      }
     },
   });
   return () => {

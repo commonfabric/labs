@@ -9,7 +9,7 @@ const origin = "https://shop.example";
 
 describe("collaborative", { ignore: unitOnly }, () => {
   describe("embeddedEditor()", () => {
-    it("shows the text and why a person cannot change it", async () => {
+    it("shows the text, its highlights and why a person cannot change it", async () => {
       const { js } = await buildShell("src/bindings/collaborative.ts");
       const body = new TextDecoder().decode(js);
       await chrome(async (page) => {
@@ -32,8 +32,14 @@ describe("collaborative", { ignore: unitOnly }, () => {
             "editors",
           );
           const release = embeddedEditor(node);
+          editorProperty(node, "highlights")([
+            { range: { from: 6, to: 12 }, active: true },
+          ]);
           editorProperty(node, "value")("Bring plates");
           editorProperty(node, "title")("Picnic");
+          node.addEventListener("disable", () => {
+            editorProperty(node, "disabled")(true);
+          });
           node.addEventListener("release", () => {
             release();
             node.toggleAttribute("free", !editorProperty(node, "value"));
@@ -48,6 +54,11 @@ describe("collaborative", { ignore: unitOnly }, () => {
         expect(await element.getByRole("note").innerText()).toBe(
           "This text cannot be edited here. If it has a page of its own, open that page to edit it.",
         );
+        const mark = element.locator("mark.active");
+        expect(await mark.allTextContents()).toEqual(["plates"]);
+        expect(await input.isDisabled()).toBe(false);
+        await element.dispatchEvent("disable");
+        expect(await input.isDisabled()).toBe(true);
         await element.dispatchEvent("release");
         expect(await input.count()).toBe(0);
         expect(await element.getAttribute("free")).toBe("");
