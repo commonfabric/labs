@@ -678,10 +678,15 @@ to them.
   reference: the instance, the view, the row, and the column, with the
   session's token in a header. The server evaluates that value for the
   session's principal at that moment (DATA-11) and returns the bytes of
-  the reference it holds, whole or as a range. For a value the principal
-  may not read, a value that holds no reference, and bytes the store no
-  longer has, it returns the refusal of DATA-61 in equal bytes. No
-  request names a hash, and no location holds a token. The response
+  the reference it holds, whole or as a range. Where the value was read
+  from another space (XSPACE-56), the bytes come from the store of the
+  space the reference belongs to (EFFECT-56), and the principal needs a
+  role that reads in that space at that same moment. If the server
+  cannot evaluate the value because a space that the value reads is
+  unavailable, it asks the client to repeat the request. For a value the
+  principal may not read, a value that holds no reference, and bytes the
+  store no longer has, it returns the refusal of DATA-61 in equal bytes.
+  No request names a hash, and no location holds a token. The response
   states the stored media type and tells the browser to infer no other.
   This is how EFFECT-51 serves a large result too.
 - **EFFECT-60.** The space's store counts the fields that hold each blob
@@ -868,6 +873,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   is refused at commit. The server has no route that takes a hash. After
   the member's role is revoked, its fetch is refused in equal bytes with
   a fetch for a row that never existed.
+  A page that shows a file of another space gives its bytes to a reader
+  with a role in both spaces, and refuses a reader without one in the
+  other space.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
