@@ -156,7 +156,7 @@
         "before": 0,
         "rows": 2,
         "more": false,
-        "whole": true,
+        "whole": false,
         "label": {
           "confidentiality": [
             [

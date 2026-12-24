@@ -350,7 +350,7 @@ pub enum Source {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         input: Value,
         /// The position of the space's log that the rows were read at. Absent
-        /// where the tool does not know it.
+        /// where the tool does not know it, or read rows at several.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<u64>,
         /// The position of the reader's own log in that space, where the

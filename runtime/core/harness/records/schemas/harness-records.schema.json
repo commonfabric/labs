@@ -5496,7 +5496,7 @@
               "type": "boolean"
             },
             "position": {
-              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it.",
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -8098,7 +8098,7 @@
               "type": "boolean"
             },
             "position": {
-              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it.",
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
               "format": "uint64",
               "minimum": 0,
               "type": [

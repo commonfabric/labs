@@ -250,7 +250,13 @@ fn projection(
     let mut labels = Vec::from_iter(reading.label.take());
     let mut raw = vec![];
     let before = reading.shown.len() as u64;
-    let position = |name| pages.first().and_then(|p: &Delivery| p.json[name].as_u64());
+    // The client reads a long query in several steps, and the space can change
+    // between two of them.
+    let position = |name| {
+        let mut read = pages.iter().map(|p| p.json[name].as_u64());
+        let first = read.next()?;
+        first.filter(|_| read.all(|other| other == first))
+    };
     let (position, user_position) = (position("position"), position("user_position"));
     // A listing shows some of its rows, and three fields of each.
     let mut whole = delegate.is_none() && before == 0;
@@ -854,6 +860,36 @@ mod tests {
             json!({"at":{"shop":"cf://example.com/other"}}),
         ] {
             assert!(check(args.clone()).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn tool_6_a_query_read_at_two_positions_states_none_of_them() {
+        let mut empty = Writer::payload();
+        for word in [0, 1, 7, 0, 0] {
+            empty.u32(word).unwrap();
+        }
+        let empty = empty.finish();
+        let step = |position: u64| Delivery {
+            changes: decode_projection(&empty, false).unwrap(),
+            json: json!({"edits":[], "position":position, "user_position":3}),
+        };
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        for (steps, expected) in [(vec![], None), (vec![7, 7], Some(7)), (vec![7, 8], None)] {
+            let read = steps.iter().map(|position| step(*position)).collect();
+            let none = Label::default();
+            let out = projection(&space, read, None, None, &none, Reading::default()).unwrap();
+            let Source::Query {
+                position,
+                user_position,
+                ..
+            } = &out.sources[0].source
+            else {
+                panic!("{:?}", out.sources);
+            };
+            assert_eq!(*position, expected, "{steps:?}");
+            assert_eq!(*user_position, (!steps.is_empty()).then_some(3));
         }
     }
 

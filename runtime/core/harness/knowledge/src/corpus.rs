@@ -265,20 +265,25 @@ impl Search {
             return Ok(());
         }
         let before = self.passages.len();
+        let mut whole = true;
         for (line, passage) in text.lines().enumerate() {
             if self.canceled.is_canceled() || self.passages.len() == RESULTS {
+                whole = false;
                 break;
             }
-            if let Some(at) = passage.to_ascii_lowercase().find(&self.phrase) {
-                let start = passage.floor_char_boundary(at.saturating_sub(96));
-                let end = passage.floor_char_boundary((start + MAX_PASSAGE).min(passage.len()));
-                self.passages
-                    .push(json!({"document":path, "line":line+1, "quoted":&passage[start..end]}));
-            }
+            let Some(at) = passage.to_ascii_lowercase().find(&self.phrase) else {
+                whole = false;
+                continue;
+            };
+            let start = passage.floor_char_boundary(at.saturating_sub(96));
+            let end = passage.floor_char_boundary((start + MAX_PASSAGE).min(passage.len()));
+            whole &= end - start == passage.len();
+            self.passages
+                .push(json!({"document":path, "line":line+1, "quoted":&passage[start..end]}));
         }
         if self.passages.len() > before {
             self.sources.push(SourceRead {
-                whole: false,
+                whole,
                 ..SourceRead::file(path.to_string_lossy().into(), &bytes)
             });
         }
@@ -305,6 +310,24 @@ mod tests {
         symlink(dir.path(), &link).unwrap();
         assert!(directory(&link, &BTreeSet::new()).is_err());
         assert!(directory(&link.join("manual"), &BTreeSet::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn tool_6_a_document_is_a_whole_source_where_the_passages_hold_all_of_it() {
+        for (text, whole) in [
+            ("One loaf of rye\nTwo loaves of rye\n".into(), true),
+            ("One loaf of rye\nTwo loaves of spelt\n".into(), false),
+            ("rye ".repeat(MAX_PASSAGE), false),
+            ("One loaf of rye\n".repeat(RESULTS + 1), false),
+        ] {
+            let dir = TempDir::new("whole").unwrap();
+            let path = dir.path().join("docs");
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("orders.md"), &text).unwrap();
+            let docs = Corpus::open(std::slice::from_ref(&path), Label::default(), &[]).unwrap();
+            let found = docs.search("rye").await.unwrap();
+            assert_eq!(found.sources[0].whole, whole, "{text}");
+        }
     }
 
     #[tokio::test]
