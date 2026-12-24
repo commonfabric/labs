@@ -697,15 +697,14 @@ export const Work=pattern((s:PatternState<State>)=>{
     let acts = usize::from(change) + usize::from(composed);
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
+    let accepts = json!({"ceiling":Label {
+        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+    }});
     let mut world = if composed {
-        World::with_bakery(steps)
+        World::with_changed_bakery(steps, accepts)
     } else {
-        World::new(steps, json!({}))
+        World::new(steps, accepts)
     };
-    world.profile.ceiling = harness_records::Label(Label {
-        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]],
-        ..Default::default()
-    });
     let endpoint = std::mem::take(&mut world.profile.providers);
     if composed {
         world.profile.enforcement = if scenario == Scenario::Observed {

@@ -190,10 +190,10 @@ one before you start.
 
 1. [x] **Requests in the mode `observe`, and a count of the gaps.** A request run
    whose profile observes changes rows and calls tool endpoints, and
-   `cf-harness audit` counts what its checks would have refused, by check and
-   tool. So a person reads "12 runs, 3 mails sent without a command, 1 fetch
-   that carried private data". Change 8.7 replaces the two tests of the gate
-   with one. In an enforcing mode the new gate refuses, and in `observe` it
+   `cf-harness audit` counts what its checks would have refused, by check,
+   subject and tool. So a person reads "12 runs, 3 mails sent without a command,
+   1 fetch that carried private data". Change 8.7 replaces the two tests of the
+   gate with one. In an enforcing mode the new gate refuses, and in `observe` it
    records the same reason and lets the call go on. A result has one label
    today, that of its strictest part. So after a list with one private entry
    nearly every call counts as a gap. The count can decide about a check only

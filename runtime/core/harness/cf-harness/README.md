@@ -386,8 +386,9 @@ tool where that was a call. This run changed three things that
 "gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "count": 3 }]
 ```
 
-The list is empty under an enforcing mode. Under `disabled` it is empty too,
-because no check ran. To add up the gaps of many exports:
+A run under an enforcing mode has no gaps. A run under `disabled` has none
+either, because no check ran. The list also counts the gaps of child runs, and a
+child can observe where its parent does not. To add up the gaps of many exports:
 
 ```sh
 for directory in "$exports"/*; do cf-harness audit "$directory"; done |
