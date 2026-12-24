@@ -4591,6 +4591,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             let first = classes.next_class(0).map_err(invalid)?;
             // An event that stores a label for the first time runs again once
             // the batch has staged its class. Every other event runs once.
+            let mut runs = 1;
             let mut result = loop {
                 for shape in std::mem::take(&mut resources.worlds.new_classes) {
                     classes.stage_class(&shape).map_err(invalid)?;
@@ -4602,9 +4603,13 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                     classes,
                     resources.worlds,
                 );
-                if resources.worlds.new_classes.is_empty() {
+                // The class of a field decides the class of an index, so a second
+                // run can name another one. More runs would only repeat it.
+                if resources.worlds.new_classes.is_empty() || runs == 3 {
+                    resources.worlds.new_classes.clear();
                     break result?;
                 }
+                runs += 1;
             };
             let end = classes.next_class(0).map_err(invalid)?;
             if first < end {
