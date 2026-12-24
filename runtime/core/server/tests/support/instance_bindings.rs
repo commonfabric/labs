@@ -5647,14 +5647,12 @@ type State = {topic?:InstanceRef<Topic>;note:string;items:{title:string}[]};
 const connect = handler<{card:InstanceRef<Topic>},Pick<State,"topic">>(({card},s)=>{s.topic=card;});
 export const Page = pattern((s:PatternState<State>)=>{
     const heading = s.topic===undefined ? "" : s.topic.heading;
-    return {connect:connect(s), [UI]:<div><i>{s.note}</i>LIST</div>};
+    return {connect:connect(s), [UI]:<div><i>{s.note}</i>
+        <b>{isUnavailable(heading) ? "gone" : heading}</b>LIST</div>};
 });
 "#;
     let list = "<ul>{s.items.filter(i=>i.title===heading).map(i=><li>{i.title}</li>)}</ul>";
-    let source = source.replace(
-        "LIST",
-        &format!("{{isUnavailable(heading) ? <b>gone</b> : {list}}}"),
-    );
+    let source = source.replace("LIST", &format!("{{isUnavailable(heading) ? null : {list}}}"));
     let mut pages = vec![];
     for (n, space) in [(3, near), (5, far)] {
         let lock = pattern(&mut owner, space, &source, n).await;
