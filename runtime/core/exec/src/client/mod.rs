@@ -1210,7 +1210,7 @@ impl BrowserCore {
         let identity = prediction_identity(&browser);
         let mut policy = self.delivery_policy(id)?;
         policy.time = policy.time.max(time as u64);
-        let (session, _) = policy.session(&browser, time, &self.labels)?;
+        let (session, display) = policy.session(&browser, time, &self.labels)?;
         let mut world = if let Some(world) = child_world {
             policy.inputs = policy.children.get(&plan).cloned().unwrap_or_default();
             world
@@ -1389,28 +1389,35 @@ impl BrowserCore {
                 confirmed_mixed = (writes_session
                     && binding.prediction == Prediction::ConfirmedOnly)
                     .then_some(*id);
-                let run = if session_local {
-                    evaluator.run_handler(
-                        *id,
-                        std::mem::take(&mut args),
-                        ordinal,
-                        &mut self.labels,
-                        BUDGET,
-                    )
+                let supplied = if session_local {
+                    std::mem::take(&mut args)
                 } else {
-                    evaluator.predict_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)
+                    args.clone()
                 };
+                let run =
+                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, BUDGET);
+                let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
                     Ok(run)
                         if run.result.is_ok()
-                            || binding.prediction != Prediction::ConfirmedOnly =>
+                            || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
                     }
-                    Err(error) if binding.prediction != Prediction::ConfirmedOnly => {
-                        return Err(error);
+                    // The handler refused the gesture, so nothing is sent.
+                    Ok(run) if decides => {
+                        let refusal =
+                            prediction::thrown(&run, &session, &display, &mut self.labels)?;
+                        return publish(Submission {
+                            render: RenderBatch {
+                                changes: vec![refusal],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
                     }
+                    Err(error) if decides => return Err(error),
                     // A failed confirmed-only run contributes no edits or
                     // observations. Capture its declared inputs independently.
                     _ => {
@@ -2696,6 +2703,53 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throw_is_shown_only_to_a_person_who_may_read_its_cause() {
+        use crate::runtime::{FaultObservation, Run, RunFault};
+        use commonfabric_core_kernel::Label;
+
+        let browser = BrowserSession {
+            id: vec![1],
+            principal: "ada".into(),
+        };
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy::default();
+        // The session may read what is Bob's, and the page may not show it.
+        policy.access.facts.push(Atom::User("bob".into()));
+        let (session, display) = policy.session(&browser, 0, &labels).unwrap();
+        let mut private = |name: &str| {
+            let confidentiality = vec![vec![Atom::User(name.into())]];
+            let label = Label {
+                confidentiality,
+                ..Default::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let [own, unshown, unread] = ["ada", "bob", "carol"].map(&mut private);
+        let public = labels.public();
+        let mut shown = |branch: &TimedLabel, fault: &TimedLabel| {
+            let run = Run {
+                branch_label: branch.clone(),
+                result: Err(FaultObservation {
+                    fault: RunFault::FailedAssertion("Bob is away".into()),
+                    label: fault.clone(),
+                }),
+                changes: vec![],
+                observations: Default::default(),
+                fuel_used: 0,
+                fuel_label: public.clone(),
+                bound: None,
+            };
+            prediction::thrown(&run, &session, &display, &mut labels)
+        };
+        let text = "Bob is away".into();
+        assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
+        for other in [&unshown, &unread] {
+            assert_eq!(shown(other, &own), Err(Refusal::Refused));
+            assert_eq!(shown(&own, other), Err(Refusal::Refused));
+        }
+    }
 
     #[test]
     fn decoded_rows_follow_confirmed_edits_and_isolate_working_copies() {
