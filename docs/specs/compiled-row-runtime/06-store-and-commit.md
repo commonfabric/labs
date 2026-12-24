@@ -966,7 +966,10 @@ after the database is closed and reopened.
   takes (STORE-53) open on other connections throughout.
 - **T-STORE-9. Window reads.** A window of 50 through an index reads a
   number of rows and pages proportional to 50 at 100, 1,000, and 10,000
-  rows, and decodes no row it does not return.
+  rows, and decodes no row it does not return. The page after any row reads
+  in proportion to its size too and sorts nothing: ascending and
+  descending, with one key and two, where rows share a value across the end
+  of a page, and where no row, some rows, or every row lacks the key.
 - **T-STORE-10. Snapshots.** Readers on other threads read while the
   sequencer commits. Each reader's result equals the state at the position
   it names. No reader observes a position that is not durable. The
