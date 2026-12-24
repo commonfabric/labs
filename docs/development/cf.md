@@ -125,9 +125,10 @@ of its `url` with each of its methods.
 
 The lock names a `fetch` in a handler by its address as the source has it, and
 shows the start of that address. An operator can read a key there that stands in
-a constant path, as in the address of some webhooks. Keep the whole address in a
-field of the pattern instead, and send to that field, as in `url: s.hook`. The
-lock then shows only the field's name.
+a constant path, as in the address of some webhooks. If the lock does not show
+the whole address, it has a digest of it, and a short key can be guessed from
+that. Keep the whole address in a field of the pattern instead, and send to that
+field, as in `url: s.hook`. The lock then shows only the field's name.
 
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
