@@ -17,11 +17,11 @@ use harness_records::{
     BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Confidentiality,
     ConnectParams, ConnectionSecret, ContextReplacement, DescribedContextReplacement,
     DescribedLimits, DescribedNetwork, Digest, EffectClass, Ending, Event, INDEX_FILE, Label,
-    Limits, LoopClass, LoopTool, METHODS, Message, NetworkPosture, PartContent, Profile,
-    PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
-    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
-    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
-    label::KERNEL_FORMS, reencode, schema_revisions,
+    Limits, LoopClass, LoopTool, METHODS, Message, NetworkPosture, Owed, PartContent, Profile,
+    ProfileOwed, PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS,
+    Request, ResultSchema, RunOutcome, SchemaPlace, SecretDigest, SentEvent, SentReport,
+    SentRunOutcome, ShownEvent, Snapshot, TerminalReport, ToolEffect, ToolOutcome, WithheldEvent,
+    WorkerResult, bundle, index, label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -2475,4 +2475,78 @@ fn a_malformed_prompt_declaration_refuses_the_profile() {
         assert!(validator.check("Profile", &p).is_err(), "{invalid}");
         assert!(serde_json::from_value::<Profile>(p.clone()).is_err());
     }
+}
+
+#[test]
+fn agent_15_a_result_schema_keeps_the_text_its_author_wrote() {
+    let text = r#"{ "type": "object", "required": ["b", "a"], "minProperties": 2.0 }"#;
+    let schema: ResultSchema = serde_json::from_str(text).unwrap();
+
+    assert_eq!(schema.text(), text);
+    assert_eq!(serde_json::to_string(&schema).unwrap(), text);
+    let value: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(*schema.value(), value);
+    // Two schemas are one where their texts are, and not only their values.
+    assert_eq!(schema, schema.clone());
+    let encoded = ResultSchema::from(value.clone());
+    assert_eq!(encoded.value(), schema.value());
+    assert_eq!(encoded.text(), value.to_string());
+    assert_ne!(encoded, schema);
+    assert!(format!("{schema:?}").contains("minProperties"));
+    // A text that JSON admits and a value cannot hold is no schema.
+    assert!(serde_json::from_str::<ResultSchema>(r#"{ "maximum": 1e999 }"#).is_err());
+}
+
+#[test]
+fn agent_15_a_profile_says_where_its_schema_is_shown_or_does_not() {
+    for (written, place) in [
+        (json!({ "schema": true }), None),
+        (
+            json!({ "schema": true, "shown": "instructions" }),
+            Some(SchemaPlace::Instructions),
+        ),
+        (
+            json!({ "schema": true, "shown": "prompt" }),
+            Some(SchemaPlace::Prompt),
+        ),
+    ] {
+        let owed: ProfileOwed =
+            serde_json::from_value(json!({ "result": written.clone() })).unwrap();
+        let ProfileOwed::Result { schema, shown } = &owed else {
+            panic!("{owed:?} is no result");
+        };
+        assert_eq!((schema.value(), *shown), (&json!(true), place));
+        assert_eq!(
+            serde_json::to_value(&owed).unwrap(),
+            json!({ "result": written })
+        );
+        // What the run owes is the same wherever the schema is shown.
+        assert_eq!(
+            Owed::from(owed),
+            Owed::Result {
+                schema: json!(true)
+            }
+        );
+    }
+    let receipt = ProfileOwed::Receipt {
+        name: "sent".into(),
+    };
+    assert_eq!(
+        Owed::from(receipt),
+        Owed::Receipt {
+            name: "sent".into()
+        }
+    );
+    let elsewhere = json!({ "result": { "schema": true, "shown": "tool" } });
+    assert!(serde_json::from_value::<ProfileOwed>(elsewhere).is_err());
+}
+
+#[test]
+fn agent_16_submit_result_says_that_it_ends_the_run_where_nothing_else_does() {
+    let ends = "an accepted submission ends the run after this turn";
+    let alone = LoopTool::SubmitResult.descriptor(&[LoopTool::SubmitResult]);
+    assert!(alone.description.contains(ends));
+    let beside = LoopTool::SubmitResult.descriptor(&LoopTool::ALL);
+    assert!(!beside.description.contains(ends));
+    assert_eq!(alone.input_schema, beside.input_schema);
 }

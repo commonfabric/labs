@@ -247,8 +247,8 @@ and this section is built on its proposal.
      (AGENT-50). A part whose label names another person or an outside
      source is quoted material, and every other part is context. The schema
      of the result is the pattern's text. It is a part of the prompt with
-     the request's label, and none of its words are in a message with the
-     instructions' authority (AGENT-15).
+     the request's response label, and none of its words are in a message
+     with the instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
