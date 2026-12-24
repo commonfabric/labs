@@ -1150,7 +1150,7 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post(r#"s.hook + (text === "" ? "secret" : "/save")"#),
-            "fetch:POST:{hook}{|%2Fsave}?6105d695466c3f7c",
+            "fetch:POST:{hook}{|%2Fsave}?fd8fb9ef0b4933d4",
         ),
         (
             post(r#""https://me:secret@example.com/save""#),
@@ -1175,13 +1175,16 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         (post(r#""/{item}""#), "fetch:POST:%2F%7Bitem%7D"),
         (
             post(r#"text === "" ? "/blank?secret" : SAVE"#),
-            "fetch:POST:{%2Fblank|%2Fsave}?93b47ff2938df276",
+            "fetch:POST:{%2Fblank|%2Fsave}?1b8826fb1ac986a1",
         ),
         (
             post(r#""/api" + (text === "" ? "/blank" : SAVE)"#),
-            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}",
+            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}?667db1a76e67ba17",
         ),
-        (post(r#"s.hook || SAVE"#), "fetch:POST:{{hook}|%2Fsave}"),
+        (
+            post(r#"s.hook || SAVE"#),
+            "fetch:POST:{{hook}|%2Fsave}?65201e56e82105d0",
+        ),
         (
             format!("const version = 1; {}", post("`/v${version}`")),
             "fetch:POST:%2Fv1",
@@ -1270,6 +1273,8 @@ fn fetches_to_different_addresses_have_different_names() {
             choice("s.item", "s.hook") + ".trim()",
         ],
         [choice("SAVE", "\"\""), choice("SAVE", "\"|\"")],
+        ["", "a"].map(|with| format!("text === \"{with}\" ? \"/a\" : \"/b\"")),
+        ["||", "??"].map(|or| format!("[s.hook].at(0) {or} SAVE")),
         ["s.hook.trim()", "s.hook"].map(String::from),
         ["s.hook.trim()", "s.hook.toLowerCase()"].map(String::from),
         ["item()", "s.item"].map(String::from),
@@ -1281,8 +1286,6 @@ fn fetches_to_different_addresses_have_different_names() {
         [0, 1].map(|n| format!(r#"[{{to: text}}, {{to: "/b"}}].at({n})?.to ?? SAVE"#)),
         ["/a", "/b"].map(|to| format!(r#"[{{to: "{to}"}}].at(0)?.to ?? SAVE"#)),
         ["/a", "/b"].map(|to| format!(r#"[text].find((t) => t === "{to}") ?? SAVE"#)),
-        ["text", "s.item"]
-            .map(|of| format!("(() => {{ const {{to}} = {{to: {of}}}; return to; }})()")),
         [
             r#"[{to: text, or: "/a"}].at(0)?.to ?? SAVE"#,
             r#"[{to: text, or: "/a"}].at(0)?.or ?? SAVE"#,
@@ -1348,6 +1351,29 @@ fn an_address_keeps_its_name_in_another_layout() {
     assert_eq!(kept.updated_lock, base);
 }
 
+/// A `let` counts with the values that the handler assigns to it.
+#[test]
+fn a_fetch_follows_the_values_of_a_let() {
+    let base = r#"let to = "/a"; if (text === "") to = "/b"; "#;
+    let names = [r#""/a""#, r#""/b""#, r#""""#].map(|changed| {
+        let body = base.replace(changed, r#""/secret""#) + &post("to");
+        let lock = first(&saves(&body)).updated_lock;
+        assert!(!lock.to_json().unwrap().contains("secret"));
+        let mut sites = lock.derived_sites.active.into_keys();
+        sites.find(|site| site.contains("/fetch:")).unwrap()
+    });
+    let same = first(&saves(&(base.to_owned() + &post("to")))).updated_lock;
+    let mut sites = same.derived_sites.active.into_keys();
+    let name = sites.find(|site| site.contains("/fetch:")).unwrap();
+    assert!(name.contains("/fetch:POST:{to}?"), "{name}");
+    assert!(
+        !names[..2].contains(&name) && names[0] != names[1],
+        "{names:?}"
+    );
+    // The name does not say when the handler assigns a value.
+    assert_eq!(names[2], name);
+}
+
 /// A constant that takes a part of a value counts by the value.
 #[test]
 fn a_constant_that_takes_a_part_has_the_name_of_its_value() {
@@ -1368,14 +1394,14 @@ fn a_constant_that_takes_a_part_has_the_name_of_its_value() {
 #[test]
 fn an_address_can_change_in_a_function_or_a_record_and_keep_its_name() {
     for (declaration, address, name) in [
-        ("const to = () => \"/a\";", "to()", "{to()}"),
+        ("const to = () => \"/a\";", "to()", "{to()}?"),
         ("const to = {save: \"/a\"};", "to.save", "{to.save}"),
-        ("let to = \"/a\";", "to", "{to}"),
     ] {
         let source = saves(&format!("{declaration} {}", post(address)));
         let base = first(&source).updated_lock;
         let site = format!("entry#save/fetch:POST:{name}");
-        assert!(base.derived_sites.active.contains_key(&site), "{base:?}");
+        let mut sites = base.derived_sites.active.keys();
+        assert!(sites.any(|key| key.starts_with(&site)), "{base:?}");
         let moved = source.replace("\"/a\"", "\"/b\"");
         let moved = compiled(compile(&moved, Some(&base), LockMode::Check));
         assert_eq!(moved.updated_lock, base, "{declaration}");

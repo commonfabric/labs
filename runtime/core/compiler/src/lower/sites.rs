@@ -248,12 +248,12 @@ impl Address {
         }
     }
 
-    /// A value that is one of two.
-    fn choice(first: &Self, second: &Self) -> Self {
+    /// A value that is one of two. `rule` is what decides, as it is written.
+    fn choice(rule: &str, first: &Self, second: &Self) -> Self {
         Self {
             text: first.text && second.text,
             ..Self::value(
-                format!("{{{}|{}}}", first.whole(), second.whole()),
+                format!("{{{}|{}|{}}}", digest(rule), first.whole(), second.whole()),
                 format!("{{{}|{}}}", first.shown(), second.shown()),
             )
         }
@@ -323,7 +323,7 @@ struct Reader<'g, 'a, 'r> {
     graph: &'g mut Graph<'a, 'r>,
     owner: &'g Owner<'g>,
 
-    /// The constants so far.
+    /// The variables so far.
     known: Map<(String, SymbolId), Address>,
 }
 
@@ -341,9 +341,9 @@ impl<'a> Reader<'_, 'a, '_> {
     }
 
     /// Reads the address that `expr` gives. A constant counts by what it holds.
-    /// A parameter, a `let` and a field of one count by their name. Every
-    /// expression that this function does not know counts as it is written, so
-    /// two of them never look the same.
+    /// A parameter and a field count by their name. Every expression that this
+    /// function does not know counts as it is written, so two of them never look
+    /// the same.
     fn read(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
         use Expression as E;
         let expr = expr.get_inner_expression();
@@ -363,12 +363,14 @@ impl<'a> Reader<'_, 'a, '_> {
                 text: false,
                 ..Address::fixed(&boolean.value.to_string())
             },
-            E::ConditionalExpression(e) => Address::choice(
-                &self.read(file, &e.consequent)?,
-                &self.read(file, &e.alternate)?,
-            ),
+            E::ConditionalExpression(e) => {
+                let rule = self.written(file, e.test.span())?;
+                let first = self.read(file, &e.consequent)?;
+                Address::choice(&rule, &first, &self.read(file, &e.alternate)?)
+            }
             E::LogicalExpression(e) => {
-                Address::choice(&self.read(file, &e.left)?, &self.read(file, &e.right)?)
+                let first = self.read(file, &e.left)?;
+                Address::choice(e.operator.as_str(), &first, &self.read(file, &e.right)?)
             }
             E::TemplateLiteral(template) => {
                 let mut address = Address::fixed("");
@@ -391,7 +393,7 @@ impl<'a> Reader<'_, 'a, '_> {
                     self.written_address(file, expr)?
                 }
             }
-            E::Identifier(id) => match self.constant(file, id.span.start)? {
+            E::Identifier(id) => match self.variable(file, id.span.start)? {
                 Some(address) => address,
                 None => self.name(file, expr),
             },
@@ -423,16 +425,17 @@ impl<'a> Reader<'_, 'a, '_> {
         })
     }
 
-    /// What the constant holds whose name starts here. A function and a record
-    /// have only their name, and so has every other value.
-    fn constant(&mut self, file: &str, start: u32) -> Result<Option<Address>> {
+    /// What the source gives to the variable whose name starts here. A function,
+    /// a constant record, a parameter and the variable of a loop have only their
+    /// name.
+    fn variable(&mut self, file: &str, start: u32) -> Result<Option<Address>> {
         let Some(key) = self.graph.target_at(file, start) else {
             return Ok(None);
         };
         if let Some(address) = self.known.get(&key) {
             return Ok(Some(address.clone()));
         }
-        let sources = self.graph.sources;
+        let source = &self.graph.sources[key.0.as_str()];
         let value = self.graph.initializer(&key).filter(|value| {
             !matches!(
                 value,
@@ -441,8 +444,8 @@ impl<'a> Reader<'_, 'a, '_> {
                     | Expression::FunctionExpression(_)
             )
         });
-        let taken = sources[key.0.as_str()].taken.get(&key.1).copied();
-        // A constant that reads itself has no address.
+        let taken = source.taken.get(&key.1).copied();
+        // A variable that reads itself has no address.
         self.known.insert(key.clone(), Address::default());
         let address = if let Some(value) = value {
             Some(self.read(&key.0, value)?)
@@ -470,6 +473,23 @@ impl<'a> Reader<'_, 'a, '_> {
             let whole = self.written(&key.0, value.span())? + "." + &self.written(&key.0, part)?;
             Some(Address::value(
                 format!("{{#{}}}", digest(&format!("{name}={whole}"))),
+                format!("{{{name}}}"),
+            ))
+        } else if let Some(AstKind::VariableDeclarator(declared)) = source.decls.get(&key.1)
+            && !source.constant.contains(&key.1)
+        {
+            // A `let` counts with every value that the source assigns to it.
+            let mut whole = self.written(&key.0, declared.span)?;
+            for start in source.assignments(key.1) {
+                if let Some(assignment) = source.holders.get(&start) {
+                    whole += ";";
+                    whole += &self.written(&key.0, assignment.span())?;
+                }
+            }
+            let name = declared.id.get_binding_identifier();
+            let name = name.map(|id| id.name.to_string()).unwrap_or_default();
+            Some(Address::value(
+                format!("{{#{}}}", digest(&whole)),
                 format!("{{{name}}}"),
             ))
         } else {
@@ -511,28 +531,25 @@ impl<'a> Reader<'_, 'a, '_> {
         let sources = self.graph.sources;
         let source = &sources[file];
         let text = source.program.source_text;
-        let within = |start: &u32| (span.start..span.end).contains(start);
         // What stands for a part of the text, by where that part is.
         let mut parts = Map::new();
-        for comment in &source.program.comments {
-            if within(&comment.span.start) {
-                parts.insert(comment.span.start, (comment.span.end, None));
+        let comments = &source.program.comments;
+        let first = comments.partition_point(|comment| comment.span.start < span.start);
+        for comment in &comments[first..] {
+            if comment.span.start >= span.end {
+                break;
             }
+            parts.insert(comment.span.start, (comment.span.end, None));
         }
         for (&start, &end) in source.literals.range(span.start..span.end) {
             let literal = text[start as usize..end as usize].to_owned();
             parts.insert(start, (end, Some(literal)));
         }
-        let names: Vec<_> = source.refs.range(span.start..span.end).collect();
-        let names: Vec<_> = names
-            .into_iter()
-            .map(|(&at, &symbol)| (at, symbol))
-            .collect();
         let state = self.state(file);
-        for (start, symbol) in names {
-            let value = if Some(symbol) == state {
+        for (&start, symbol) in source.refs.range(span.start..span.end) {
+            let value = if Some(*symbol) == state {
                 "{}".to_owned()
-            } else if let Some(address) = self.constant(file, start)? {
+            } else if let Some(address) = self.variable(file, start)? {
                 let quote = if address.text { "\"" } else { "" };
                 format!("{{{quote}{}}}", address.whole())
             } else {

@@ -521,6 +521,12 @@ impl<'a> Source<'a> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
 
+    /// Where the assignments to a variable start.
+    pub fn assignments(&self, variable: SymbolId) -> impl Iterator<Item = u32> {
+        let written = self.assigned.iter();
+        written.filter_map(move |(&start, &symbol)| (symbol == variable).then_some(start))
+    }
+
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
