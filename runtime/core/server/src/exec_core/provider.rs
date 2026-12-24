@@ -708,12 +708,15 @@ impl BrowserBindings {
 
     /// Collection rows can carry instance handles without a declared input
     /// edge. Bind the local role only for live instances visible to this reader.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
+        classes: &LabelStore,
+        source: columns::Source,
         visible: impl Fn(Id) -> bool,
     ) -> HostResult<()> {
         let Some(live) = &self.directory_instances else {
@@ -746,10 +749,10 @@ impl BrowserBindings {
             }
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
-            world.instance_roles.insert(
-                id,
-                (reader.principal.as_str().into(), role, labels.public()),
-            );
+            let existence = instance_existence(source, classes, id, labels)?;
+            world
+                .instance_roles
+                .insert(id, (reader.principal.as_str().into(), role, existence));
         }
         Ok(())
     }

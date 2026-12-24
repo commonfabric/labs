@@ -1262,6 +1262,8 @@ impl BrowserBindings {
             &policy,
             &browser(&self.connections, actor),
             projection,
+            labels,
+            columns::Source::Overlay(overlay),
             |id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },

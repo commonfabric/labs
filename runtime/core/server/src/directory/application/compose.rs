@@ -1791,6 +1791,9 @@ impl Live {
                 }
                 continue;
             };
+            // A handle whose label does not tell of a protected instance can name
+            // it too, so what is read of it carries the label of its existence.
+            let existence = current.labels.intern(target.existence.clone()).ok()?;
             if installed.plan.reads_membership() {
                 // instance_plan checks live access. Same-space handles display
                 // the session's role and use its member snapshot at render time.
@@ -1799,7 +1802,7 @@ impl Live {
                     (
                         current.session.principal.as_str().into(),
                         current.policy.viewer_role?,
-                        current.labels.public(),
+                        existence.clone(),
                     ),
                 );
             }
@@ -1830,9 +1833,6 @@ impl Live {
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
-            // A handle whose label does not tell of a protected instance can name
-            // it too, so its values carry the label of its existence.
-            let existence = current.labels.intern(target.existence.clone()).ok()?;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
             for (row, field, interface) in edges {
