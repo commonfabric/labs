@@ -3,7 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
-import { type Entry, PendingEdits, reportsEntry } from "./editing.ts";
+import { PendingEdits, reportsEntry } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -157,21 +157,8 @@ interface List {
   readonly items: Map<ListKey, Mounted>;
 }
 
-/** A press on a control that asks for a review. */
-interface Press {
-  /** Position of the press among the gestures and edits. */
-  readonly order: number;
-
-  /** Values that the disclosed controls showed before the core did. */
-  readonly entries: Map<HoleId, Entry>;
-}
-
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
-
-  /** Position of the latest change of each shown value among the gestures. */
-  readonly changed: Map<HoleId, number>;
-
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -192,6 +179,9 @@ interface HoleWriter {
   readonly node: DomNode;
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
+
+  /** The latest value from the core for a control that a person can edit. */
+  latest?: unknown;
 
   /** Names that `write` restores before its component receives the value. */
   readonly shape?: ValueShape;
@@ -304,7 +294,9 @@ export interface ReviewTarget {
   /** Key of the owning row. The server's answer can replace one made here. */
   readonly owningRow: string | undefined;
 
+  /** What the page showed for each hole when it made this target. */
   disclosed: Record<string, string>;
+
   view: number;
   columns: ReadonlyMap<string, number>;
 
@@ -318,11 +310,11 @@ export interface ReviewTarget {
   form: boolean;
 
   /**
-   * Returns the control as the page shows it now, or nothing if it discloses
-   * something that the person had not seen. A value that they had entered
-   * counts as seen, also if the page shows it only now.
+   * Writes the core's value into each disclosed field that still shows what a
+   * person entered, although the core has made something else of it. A press
+   * that such a field had refused can then succeed.
    */
-  current: () => ReviewTarget | undefined;
+  showCurrent: () => void;
 }
 
 /** Browser callbacks for declared gestures and core-side refusals. */
@@ -938,13 +930,7 @@ export class Renderer {
       }
       this.#pendingEdits.bind(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const target = (
-        onFocus: boolean,
-        press: Press = {
-          order: this.#pendingEdits.press(),
-          entries: new Map(),
-        },
-      ): ReviewTarget | undefined => {
+      const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
@@ -955,9 +941,9 @@ export class Renderer {
           const hole = definition.holes.get(id)!;
           columns.set(String(id), hole.field);
           if (hole.cases) cases.set(String(id), hole.cases);
-          const value = this.#seen(mounted, id, press);
+          const value = this.#displayed(mounted, id);
           if (value === undefined) return;
-          disclosed[id] = value;
+          disclosed[id] = String(value);
         }
         return {
           ...review,
@@ -972,7 +958,7 @@ export class Renderer {
           view,
           columns,
           cases,
-          current: () => target(false, press),
+          showCurrent: () => this.#showCurrent(mounted, review.discloses),
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -981,10 +967,28 @@ export class Renderer {
         if (current) challenge = this.#options.onReview?.(current);
       };
       if (review) {
+        for (const id of review.discloses) {
+          for (const { node, editingValue } of holes.get(id) ?? []) {
+            if (editingValue) {
+              this.#pendingEdits.follow(node as DomElement, cleanups);
+            }
+          }
+        }
         if (this.#presses && element instanceof Element) {
           cleanups.push(this.#presses.bind(element, eventType, () => {
             const start = target(false);
-            return start ? this.#options.onReviewPress?.(start) : () => false;
+            if (!start) return () => false;
+            const sameDelivery = this.#options.onReviewPress?.(start);
+            if (!sameDelivery) return;
+            return () => {
+              const now = target(false);
+              return !!now && now.owningRow === start.owningRow &&
+                now.windowId === start.windowId &&
+                review.discloses.every((id) =>
+                  now.disclosed[id] === start.disclosed[id]
+                ) &&
+                sameDelivery();
+            };
           }));
         }
         if (eventType === "click") reviewedClicks.add(element);
@@ -1113,7 +1117,6 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
-      changed: new Map(),
       instance,
       templateKey,
       first,
@@ -1213,6 +1216,7 @@ export class Renderer {
     let declaration: string | undefined;
     for (const writer of writers) {
       const { node, editingValue, refused } = writer;
+      if (editingValue) writer.latest = value;
       // Other destinations of this hole still show the value.
       if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
         this.#deferredWrites.set(writer, {
@@ -1233,11 +1237,6 @@ export class Renderer {
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
     const shown = accepted && shape ? restoreNames(shape, value) : value;
-    if (!Object.is(shown, mounted.shown.get(hole))) {
-      const before = mounted.changed.get(hole) ?? 0;
-      const position = this.#pendingEdits.changed(gesture);
-      mounted.changed.set(hole, Math.max(before, position));
-    }
     if (
       accepted &&
       (typeof shown === "boolean" || typeof shown === "string" ||
@@ -1247,29 +1246,29 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /**
-   * Returns the disclosed value that a person had seen when they pressed the
-   * control, or nothing if the page has replaced it since. A field shows what
-   * they entered before the page does, so that value counts as seen.
-   */
-  #seen(mounted: Mounted, hole: HoleId, press: Press): string | undefined {
-    const field = mounted.holes.get(hole)?.find((writer) =>
-      writer.editingValue
+  /** Returns the value that the page shows for a hole. */
+  #displayed(mounted: Mounted, hole: HoleId): unknown {
+    const edited = mounted.holes.get(hole)?.find((writer) =>
+      writer.editingValue &&
+      (this.#pendingEdits.entered(writer.node) ||
+        this.#deferredWrites.has(writer))
     );
-    const latest = field && this.#pendingEdits.entry(field.node);
-    if (latest && latest.order < press.order) press.entries.set(hole, latest);
-    const entry = press.entries.get(hole);
-    const value = mounted.shown.get(hole);
-    const shown = value === undefined ? undefined : String(value);
-    const changed = mounted.changed.get(hole) ?? 0;
-    // The core's own result for the entry shows what became of it.
-    if (!entry || changed === entry.order) {
-      return changed < press.order ? shown : undefined;
+    if (!edited) return mounted.shown.get(hole);
+    const { node } = edited;
+    return this.#options.components?.readText?.(node as DomElement) ??
+      Reflect.get(node, "value");
+  }
+
+  /** Writes the core's value into each control that shows a superseded one. */
+  #showCurrent(mounted: Mounted, holes: readonly HoleId[]): void {
+    for (const writer of holes.flatMap((id) => mounted.holes.get(id) ?? [])) {
+      const { node, latest } = writer;
+      if (!this.#pendingEdits.superseded(node) || this.#isComposing(writer)) {
+        continue;
+      }
+      writer.write(latest);
+      this.#pendingEdits.written(node);
     }
-    // An answer to an earlier letter does not show while the field has more.
-    return changed < press.order || latest || entry.value === shown
-      ? entry.value
-      : undefined;
   }
 
   /** Returns whether a value could replace newer text of a control. */
@@ -1527,14 +1526,8 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = reportsEntry(element, event.type) ? element : undefined;
-    const entered = edited &&
-      payloadValue(this.#options.components, element, event, "value");
-    this.#pendingEdits.capture(
-      gesture,
-      edited,
-      entered === undefined ? undefined : String(entered),
-    );
+    const edited = reportsEntry(element, event.type);
+    this.#pendingEdits.capture(gesture, edited ? element : undefined);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

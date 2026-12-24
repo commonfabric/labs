@@ -147,9 +147,8 @@ export async function mountPattern(
   ) => Promise<void>,
   callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
 ) {
-  // When the person made each event that this view has issued, on any of its
-  // connections.
-  const issued = new Map<string, number>();
+  // The events that this view has issued, on any of its connections.
+  const issued = new Set<string>();
   let host: RowClientHost | undefined;
   // An outcome can arrive on a connection just before the view leaves it.
   const settleDetached = (outcome: EventOutcome) => {
@@ -210,6 +209,7 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const madeAt = new Map<string, number>();
     const guests = guestSession(
       server.base,
       sub.space,
@@ -305,7 +305,7 @@ export async function mountPattern(
             if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
-            issued.set(message.clientEventId, message.createdAtMs);
+            issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined
@@ -327,11 +327,15 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
+      onInvocation: madeAt.set.bind(madeAt),
       onOutcome(outcome) {
         if (closed) return;
-        const made = issued.get(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
-        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        const made = madeAt.get(outcome.clientEventId);
+        if (outcome.kind !== "busy") {
+          issued.delete(outcome.clientEventId);
+          madeAt.delete(outcome.clientEventId);
+        }
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );

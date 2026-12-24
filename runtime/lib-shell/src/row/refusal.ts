@@ -28,8 +28,8 @@ export class RefusalNotice<A extends Alert> {
    * appeared. The answer to something that they did before does not take it
    * away.
    */
-  committed(createdAtMs: number | undefined): void {
-    if (createdAtMs !== undefined && createdAtMs > this.#shownAt) this.remove();
+  committed(madeAtMs: number | undefined): void {
+    if (madeAtMs !== undefined && madeAtMs > this.#shownAt) this.remove();
   }
 
   /** Removes the message, for example when its view closes. */

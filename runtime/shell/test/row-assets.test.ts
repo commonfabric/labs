@@ -2847,7 +2847,12 @@ it("sends the text that a reviewed press showed and keeps a later letter", () =>
           await f.message.fill("See you at ten");
           await f.send.click();
         },
-        async () => expect(await f.alert.count()).toBe(0),
+        async () => {
+          // The page shows what the press does only once it has sent it.
+          expect(await f.sent.innerText()).toBe("");
+          expect(await f.message.inputValue()).toBe("See you at ten");
+          expect(await f.alert.count()).toBe(0);
+        },
       );
       expect(await f.alert.count()).toBe(0);
       expect(await f.sent.innerText()).toBe("See you at ten / Garden");

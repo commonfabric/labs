@@ -1106,16 +1106,21 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
-  What the person entered in a disclosed text field or native control is part
-  of the slice from that moment, also while the server has yet to confirm it.
-  An activation discloses the slice that the control showed at that
-  moment, whatever the person types next. If the newest delivery holds other
-  values, the activation stays in the browser, with the later events of its
-  space, for as long as an event before it is unanswered. As soon as a
-  delivery holds the disclosed values, the shell signs the evidence from
-  that delivery. If none does, or the connection breaks first, the activation
-  is refused and nothing is sent. The message of a refusal stays until
-  something that the person did after it commits.
+  A disclosed text field or native control shows what the person entered, so
+  that is part of the slice, also while the server has yet to confirm it.
+  An activation discloses the slice that the page showed at that moment,
+  whatever the person types next. If the newest delivery holds other values
+  and an earlier event is unanswered, the activation waits in the browser, and
+  the later gestures of the page wait behind it. The page shows no result of
+  an activation that waits, because closing the page would lose it. As soon as
+  a delivery holds the disclosed values, the shell signs the evidence from
+  that delivery. If none does once every earlier event has its answer, or if
+  the connection breaks first, the activation is refused and nothing is sent.
+  A disclosed field then shows what the core made of the person's entry, so
+  that another activation can succeed. The message of a refusal stays until
+  something that the person did after it commits. A second activation of the
+  control while the first one waits ends without a message if the first one
+  removed the control or changed what it discloses.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -2026,10 +2031,12 @@ run in a native application in place of a browser.
   cancels the press without signing or clearing the draft. A new press
   succeeds. A press right after typing, before the server has answered,
   commits the text that stood on the page at the press, and a letter typed
-  after it stays in its field. This holds for a field whose edits the page
-  predicts and for one whose edits it does not. When a disclosed value
-  changes elsewhere in that time, the press is refused, and its message stays
-  when the answer to a letter arrives and goes with the next press. When the
+  after it stays in its field. Until then the page shows nothing of what the
+  press does. This holds for a field whose edits the page predicts and for
+  one whose edits it does not. When a disclosed value changes elsewhere in
+  that time, or because the press makes a field report its text, the press is
+  refused. The message stays when the answer to a letter arrives and goes with
+  the next press. When the
   disclosed title changes after signing and before the gesture commits, the
   action is
   refused and the client is given the new title; when the title is changed

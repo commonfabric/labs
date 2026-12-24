@@ -5,7 +5,6 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   componentBindings,
   type EventArgument,
-  type Prediction,
   type RenderEvent,
 } from "../../src/mod.ts";
 import type { ReviewTarget } from "../../src/render/renderer.ts";
@@ -21,19 +20,8 @@ import {
   template,
 } from "../fixtures.ts";
 
-/** The core shows the effect of an edit before the server answers. */
-const predicted: Prediction = { kind: "Predict", holes: new Set([0]) };
-
-/** Only the server applies an edit. */
-const confirmed: Prediction = { kind: "ConfirmedOnly" };
-
 /** Mounts a field and a reviewed button that discloses the field's value. */
-function draft(
-  tag: string,
-  eventType: string,
-  prediction: Prediction,
-  inList = false,
-) {
+function draft(tag: string, eventType: string, inList = false) {
   const events: RenderEvent[] = [];
   const targets: ReviewTarget[] = [];
   const { root, renderer } = fixture({
@@ -49,7 +37,6 @@ function draft(
     arguments: new Map<number, EventArgument>([
       [0, { kind: "Payload", name: "value" }],
     ]),
-    prediction,
   };
   const value = new Map([["value", { kind: "Hole", hole: 0 } as const]]);
   const edits = new Map([[eventType, edit]]);
@@ -102,18 +89,40 @@ function draft(
   const pendingEdits = renderer.pendingEdits;
   const unanswered = new Set<string>();
 
+  /** What a component shows, which its own value does not follow. */
+  const editor = component ? { value: "" } : field;
+  if (component) {
+    Object.assign(field, { shadowRoot: { querySelector: () => editor } });
+  }
+
+  /** An event of the editor passes through the component that holds it. */
+  const entered = () => {
+    const event = new Event("input");
+    if (component) event.composedPath = () => [new EventTarget()];
+    field.dispatch(event);
+  };
+
   return {
     renderer,
-    field,
+    editor,
+
+    /** Changes what the field shows, without a report. */
+    enter(text: string) {
+      editor.value = text;
+      entered();
+    },
 
     /** Types into the field, and returns the gesture that reports it. */
     type(text: string) {
-      field.value = text;
-      field.dispatch(
-        component
-          ? new CustomEvent(eventType, { detail: { value: text } })
-          : new Event(eventType),
-      );
+      editor.value = text;
+      entered();
+      if (eventType !== "input") {
+        field.dispatch(
+          component
+            ? new CustomEvent(eventType, { detail: { value: text } })
+            : new Event(eventType),
+        );
+      }
       const event = events.at(-1)!;
       const id = String(events.length);
       pendingEdits.start(event);
@@ -138,83 +147,102 @@ function draft(
       root.elements("button")[0].dispatch(new Event("focusin"));
       return targets.at(-1)!;
     },
+
+    /** Repeats the native event, as a component does for composed text. */
+    repeat() {
+      const event = new Event("input");
+      Object.defineProperty(event, "composedPath", { value: () => [field] });
+      field.dispatch(event);
+    },
+
+    /** Starts a composition in the field. */
+    compose: () =>
+      field.dispatch(new Event("compositionstart", { bubbles: true })),
   };
 }
 
-/** The disclosed text that a person had seen at the press, if it still holds. */
-const seen = (target: ReviewTarget) => target.current()?.disclosed[0];
+const fields = [
+  ["cf-textarea", "cf-input"],
+  ["cf-input", "cf-change"],
+  ["input", "input"],
+  ["textarea", "change"],
+  ["select", "change"],
+] as const;
 
 describe("ReviewTarget", () => {
-  describe(".current()", () => {
-    it("returns what the control showed while nothing changes", () => {
-      const { show, press } = draft("cf-textarea", "cf-input", predicted);
-      show("Hello");
-      expect(seen(press())).toBe("Hello");
-    });
+  describe(".disclosed", () => {
+    for (const [tag, eventType] of fields) {
+      describe(`with a \`${tag}\` that reports \`${eventType}\``, () => {
+        it("is the core's value while nobody has typed", () => {
+          const { show, press, editor } = draft(tag, eventType);
+          show("a\r\nb");
+          // A control can change what it is given.
+          editor.value = "a\nb";
+          expect(press().disclosed).toEqual({ 0: "a\r\nb" });
+        });
 
-    it("counts typed text as seen when the core shows it only later", () => {
-      const f = draft("cf-textarea", "cf-input", predicted);
-      const { event } = f.type("Hello");
-      const target = f.press();
-      f.show("Hello", event);
-      expect(seen(target)).toBe("Hello");
-    });
+        it("is the text that a person has typed", () => {
+          const { type, press } = draft(tag, eventType);
+          type("Hello");
+          expect(press().disclosed).toEqual({ 0: "Hello" });
+        });
 
-    it("returns nothing once the page shows a text typed after the press", () => {
-      const f = draft("cf-textarea", "cf-input", predicted);
-      f.show("Hello", f.type("Hello").event);
-      const target = f.press();
-      f.show("Hello!", f.type("Hello!").event);
-      expect(target.current()).toBeUndefined();
-    });
+        it("is the text at the press when the person types more", () => {
+          const { type, press } = draft(tag, eventType);
+          type("Hello");
+          const { disclosed } = press();
+          type("Hello!");
+          expect(disclosed).toEqual({ 0: "Hello" });
+        });
 
-    it("shows what the core made of the typed text", () => {
-      const f = draft("cf-textarea", "cf-input", predicted);
-      const { event } = f.type("Hello");
-      const target = f.press();
-      f.type("Hello!");
-      f.show("HELLO", event);
-      expect(seen(target)).toBe("HELLO");
-    });
+        it("is the typed text while the answer to an earlier letter waits", () => {
+          const { type, show, press } = draft(tag, eventType);
+          type("H");
+          type("Hi");
+          show("H");
+          expect(press().disclosed).toEqual({ 0: "Hi" });
+        });
 
-    it("returns nothing once another person's value shows", () => {
-      const { show, press } = draft("cf-textarea", "cf-input", predicted);
-      show("Hello");
+        it("is the shown text while another person's value waits", () => {
+          const { type, show, answer, press, editor } = draft(tag, eventType);
+          const { event, id } = type("Hello");
+          show("HELLO", event);
+          show("Goodbye");
+          expect(press().disclosed).toEqual({ 0: editor.value });
+          expect(editor.value).not.toBe("Goodbye");
+          answer(id);
+          expect(editor.value).toBe("Goodbye");
+          expect(press().disclosed).toEqual({ 0: "Goodbye" });
+        });
+
+        it("is the core's value once that replaces the typed text", () => {
+          const { type, show, press, editor } = draft(tag, eventType);
+          show("a\r\nb", type("a").event);
+          editor.value = "a\nb";
+          expect(press().disclosed).toEqual({ 0: "a\r\nb" });
+        });
+
+        it("stays the typed text when the core does not take it", () => {
+          const { type, answer, press } = draft(tag, eventType);
+          answer(type("Hello").id);
+          expect(press().disclosed).toEqual({ 0: "Hello" });
+        });
+      });
+    }
+
+    it("is the text that a field shows without having reported it", () => {
+      const { enter, press } = draft("input", "change");
+      enter("Do not pay");
+      expect(press().disclosed).toEqual({ 0: "Do not pay" });
+    });
+  });
+
+  describe(".owningRow", () => {
+    it("follows the row to the key that replaces its own", () => {
+      const { press, renderer } = draft("cf-textarea", "cf-input", true);
       const target = press();
-      show("Goodbye");
-      expect(target.current()).toBeUndefined();
-    });
-
-    it("returns nothing when the value changed and changed back", () => {
-      const { show, press } = draft("cf-textarea", "cf-input", predicted);
-      show("Hello");
-      const target = press();
-      show("Goodbye");
-      show("Hello");
-      expect(target.current()).toBeUndefined();
-    });
-
-    it("counts text as typed before the press if the press made the field report it", () => {
-      const f = draft("input", "change", predicted);
-      f.field.value = "Hello";
-      f.field.dispatch(new Event("input"));
-      const target = f.press();
-      f.show("Hello", f.type("Hello").event);
-      expect(seen(target)).toBe("Hello");
-    });
-
-    it("returns nothing for a text that a field reports without an earlier edit", () => {
-      const f = draft("input", "change", predicted);
-      const target = f.press();
-      f.show("Hello", f.type("Hello").event);
-      expect(target.current()).toBeUndefined();
-    });
-
-    it("follows the owning row to the key that replaces its own", () => {
-      const f = draft("cf-textarea", "cf-input", predicted, true);
-      const target = f.press();
       expect(target.owningRow).toBe("draft");
-      f.renderer.apply([
+      renderer.apply([
         {
           kind: "Rekey",
           list: { instance: 1, list: 0 },
@@ -223,85 +251,74 @@ describe("ReviewTarget", () => {
         },
       ]);
       expect(target.owningRow).toBe("stored");
-      expect(target.current()?.owningRow).toBe("stored");
     });
+  });
 
-    for (
-      const [tag, eventType] of [
-        ["cf-textarea", "cf-input"],
-        ["input", "input"],
-        ["select", "change"],
-      ]
-    ) {
-      describe(`with a \`${tag}\` whose edits only the server applies`, () => {
-        it("discloses the text that the field shows", () => {
-          const f = draft(tag, eventType, confirmed);
-          f.type("Hello");
-          expect(f.press().disclosed).toEqual({ 0: "Hello" });
+  describe(".showCurrent()", () => {
+    for (const [tag, eventType] of fields) {
+      describe(`with a \`${tag}\` that reports \`${eventType}\``, () => {
+        it("shows what the core made of the typed text", () => {
+          const { type, show, answer, press, editor } = draft(tag, eventType);
+          show("a\r\nb");
+          answer(type("a\nb ").id);
+          press().showCurrent();
+          expect(editor.value).toBe("a\r\nb");
+          editor.value = "a\nb";
+          expect(press().disclosed).toEqual({ 0: "a\r\nb" });
         });
 
-        it("keeps the text of the press while the person types more", () => {
-          const f = draft(tag, eventType, confirmed);
-          f.type("Hello");
-          const target = f.press();
-          f.type("Hello!");
-          expect(seen(target)).toBe("Hello");
+        it("keeps a text whose answer is outstanding", () => {
+          const { type, press, editor } = draft(tag, eventType);
+          type("Hello");
+          press().showCurrent();
+          expect(editor.value).toBe("Hello");
         });
 
-        it("keeps the text of the press when its own answer comes", () => {
-          const f = draft(tag, eventType, confirmed);
-          const { id } = f.type("Hello");
-          const target = f.press();
-          f.show("Hello");
-          f.answer(id);
-          expect(seen(target)).toBe("Hello");
+        it("keeps a text whose event took no effect", () => {
+          const { type, answer, press, editor, renderer } = draft(
+            tag,
+            eventType,
+          );
+          const { id } = type("Hello");
+          renderer.pendingEdits.failed(id);
+          answer(id);
+          press().showCurrent();
+          expect(editor.value).toBe("Hello");
         });
 
-        it("returns nothing once another person's value replaces the text", () => {
-          const f = draft(tag, eventType, confirmed);
-          const { id } = f.type("Hello");
-          const target = f.press();
-          f.show("Goodbye");
-          f.answer(id);
-          expect(target.current()).toBeUndefined();
-        });
-
-        it("discloses the value that replaced the text", () => {
-          const f = draft(tag, eventType, confirmed);
-          const { id } = f.type("Hello");
-          f.show("Goodbye");
-          f.answer(id);
-          expect(f.press().disclosed).toEqual({ 0: "Goodbye" });
-        });
-
-        it("discloses the core's value once every letter has its answer", () => {
-          const f = draft(tag, eventType, confirmed);
-          f.show("Hello");
-          const { id } = f.type("Hello ");
-          expect(f.press().disclosed).toEqual({ 0: "Hello " });
-          f.answer(id);
-          expect(f.press().disclosed).toEqual({ 0: "Hello" });
-        });
-
-        it("keeps the text of the press while an earlier letter's answer waits", () => {
-          const f = draft(tag, eventType, confirmed);
-          const { id } = f.type("H");
-          f.type("Hi");
-          const target = f.press();
-          f.show("H");
-          f.answer(id);
-          expect(f.field.value).toBe("Hi");
-          expect(seen(target)).toBe("Hi");
-        });
-
-        it("returns nothing for a change that follows a text typed after the press", () => {
-          const f = draft(tag, eventType, confirmed);
-          const target = f.press();
-          f.type("Hello");
-          f.show("Goodbye");
-          expect(target.current()).toBeUndefined();
+        it("keeps a text that a person composes", () => {
+          const { type, answer, press, editor, compose } = draft(
+            tag,
+            eventType,
+          );
+          answer(type("Hello").id);
+          const target = press();
+          compose();
+          target.showCurrent();
+          expect(editor.value).toBe("Hello");
         });
       });
     }
+
+    it("shows what the core made of a composed text", () => {
+      const { type, show, answer, press, editor, repeat } = draft(
+        "cf-textarea",
+        "cf-input",
+      );
+      show("Hello");
+      const { id } = type("Hello ");
+      repeat();
+      answer(id);
+      press().showCurrent();
+      expect(editor.value).toBe("Hello");
+    });
+
+    it("keeps a text that the field has not reported", () => {
+      const { type, enter, answer, press, editor } = draft("input", "change");
+      answer(type("Hello").id);
+      enter("Hello!");
+      press().showCurrent();
+      expect(editor.value).toBe("Hello!");
+    });
   });
 });

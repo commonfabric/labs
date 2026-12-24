@@ -145,30 +145,6 @@ export class PendingEvents {
     this.#add(subId, event, encodeMessage(event), label, generation);
   }
 
-  /**
-   * Retains a reviewed event that has no evidence yet. It keeps the later
-   * events of its space here until `sign` supplies the evidence.
-   */
-  addUnsigned(subId: number, event: EventMessage, generation?: bigint): void {
-    this.#add(subId, event, encodeMessage(event), undefined, generation, true);
-    this.hold(event.clientEventId, true);
-  }
-
-  /** Makes an event of `addUnsigned` ready to send with its evidence. */
-  sign(event: EventMessage): void {
-    const pending = this.#events.get(event.clientEventId);
-    if (!pending?.transmission || !pending.reviewed) {
-      throw new TypeError("Unknown reviewed event");
-    }
-    pending.transmission = { bytes: encodeMessage(event), sent: false };
-  }
-
-  /** Whether an event waits for an answer, among those before `id` if named. */
-  unanswered(id?: string): boolean {
-    const [first] = this.#events.keys();
-    return first !== undefined && first !== id;
-  }
-
   /** Preserves sends made while storage was opening, after the saved prefix. */
   append(live: PendingEvents) {
     for (const [id, pending] of live.#events) {
@@ -516,14 +492,13 @@ export class PendingEvents {
     bytes: Bytes,
     label?: string,
     generation?: bigint,
-    reviewed = event.evidence !== undefined,
   ): void {
     const id = event.clientEventId;
     if (this.#events.has(id) || event.dependencies.includes(id)) {
       throw new TypeError("Invalid pending event identity");
     }
     this.#events.set(id, {
-      reviewed,
+      reviewed: event.evidence !== undefined,
       sentGeneration: generation,
       subId,
       space: event.space,

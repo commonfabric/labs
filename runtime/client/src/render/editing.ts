@@ -22,9 +22,6 @@ interface Gesture {
   /** Position among the gestures and native edits of this renderer. */
   readonly order: number;
 
-  /** Position of the edit whose value this gesture reports, if any. */
-  readonly entered?: number;
-
   /** The control that this gesture edited. */
   readonly control?: Control;
 
@@ -33,6 +30,9 @@ interface Gesture {
 
   /** Whether the gesture made no event. */
   finished?: boolean;
+
+  /** Whether the event did not take effect. */
+  failed?: boolean;
 }
 
 /** One mounted control whose edits a handler receives. */
@@ -43,22 +43,8 @@ interface Control {
   /** Whether the component has yet to report its latest edit. */
   buffered: boolean;
 
-  /** Position of the latest edit of a native control that reports it late. */
-  entered?: number;
-
   /** Unanswered gestures whose answers can bring an older text. */
   readonly open: Set<Gesture>;
-
-  /** The value of the latest gesture, until one from the core follows. */
-  entry?: Entry;
-}
-
-/** Value that a person entered in a control. */
-export interface Entry {
-  readonly value: string;
-
-  /** Position of the edit among the gestures and edits of the renderer. */
-  readonly order: number;
 }
 
 /**
@@ -69,6 +55,12 @@ export interface Entry {
 export class PendingEdits {
   readonly #controls = new Map<DomNode, Control>();
   readonly #gestures = new WeakMap<RenderEvent, Gesture>();
+
+  /**
+   * Followed controls whose value a person changed after the core last wrote
+   * it, each with the latest gesture that reported the value.
+   */
+  readonly #entered = new Map<DomNode, Gesture | undefined>();
   readonly #release: () => void;
   #order = 0;
 
@@ -82,6 +74,37 @@ export class PendingEdits {
     return [...this.#controls.values()].some(({ open }) => open.size > 0);
   }
 
+  /** Notes from now on when a person changes the value of a control. */
+  follow(element: DomElement, cleanups: (() => void)[]): void {
+    const component = element.localName.includes("-");
+    // The listener has to run before one that reports the edit.
+    const edited = (event: Event) => {
+      // The binding repeats the event for composed text that it reported.
+      if (component && Object.is(event.composedPath()[0], element)) return;
+      this.#entered.set(element, undefined);
+    };
+    element.addEventListener("input", edited, true);
+    cleanups.push(() => {
+      element.removeEventListener("input", edited, true);
+      this.#entered.delete(element);
+    });
+  }
+
+  /** Whether a followed control shows what a person entered. */
+  entered(node: DomNode): boolean {
+    return this.#entered.has(node);
+  }
+
+  /**
+   * Whether a followed control still shows what a person entered, although the
+   * core has made something else of it.
+   */
+  superseded(node: DomNode): boolean {
+    const gesture = this.#entered.get(node);
+    return gesture?.id !== undefined && !gesture.failed &&
+      !this.#controls.get(node)?.open.size;
+  }
+
   /** Follows a control that reports its edits as `eventType`. */
   bind(
     element: DomElement,
@@ -93,13 +116,7 @@ export class PendingEdits {
       { edited: 0, buffered: false, open: new Set() };
     this.#controls.set(element, control);
     cleanups.push(() => this.#controls.delete(element));
-    if (eventType === "cf-input" || eventType === "input") return;
-    if (eventType === "change") {
-      const entered = () => control.entered = ++this.#order;
-      element.addEventListener("input", entered);
-      cleanups.push(() => element.removeEventListener("input", entered));
-      return;
-    }
+    if (eventType !== "cf-change") return;
     // The component can report a change later than it shows it, or never
     // when the person restores the text. Leaving the control ends the wait.
     const edited = (event: Event) => {
@@ -128,46 +145,16 @@ export class PendingEdits {
     }
   }
 
-  /**
-   * Returns the value that a person entered in a control, while none from the
-   * core has replaced it and an answer is outstanding.
-   */
-  entry(node: DomNode): Entry | undefined {
-    return this.#controls.get(node)?.entry;
-  }
-
-  /** Records a gesture, with the control and the value it reports, if any. */
-  capture(event: RenderEvent, edited?: DomNode, value?: string): void {
+  /** Records a gesture and the control whose value it reports, if any. */
+  capture(event: RenderEvent, edited?: DomNode): void {
     const control = edited && this.#controls.get(edited);
     const order = ++this.#order;
-    if (!control) {
-      this.#gestures.set(event, { order });
-      return;
-    }
-    // A field can report its text only when the person presses a button.
-    const entered = control.buffered
-      ? control.edited
-      : event.eventType === "change"
-      ? control.entered ?? order
-      : order;
-    this.#gestures.set(event, { order, entered, control });
-    control.entry = value === undefined ? undefined : { value, order: entered };
+    const gesture = { order, control };
+    this.#gestures.set(event, gesture);
+    if (!control) return;
+    if (this.#entered.has(edited)) this.#entered.set(edited, gesture);
     control.edited = order;
     control.buffered = false;
-  }
-
-  /** Gives a press its position among the gestures and edits. */
-  press(): number {
-    return ++this.#order;
-  }
-
-  /**
-   * Returns the position of a change that the page shows now. The core's
-   * result for a value that a person entered counts as made when they did.
-   */
-  changed(event?: RenderEvent): number {
-    const gesture = event && this.#gestures.get(event);
-    return gesture?.entered ?? ++this.#order;
   }
 
   /** Expects an answer to a gesture that the host submits. */
@@ -182,6 +169,13 @@ export class PendingEdits {
     if (gesture) gesture.id = id;
   }
 
+  /** Records that an event did not take effect. */
+  failed(id: string): void {
+    for (const gesture of this.#entered.values()) {
+      if (gesture?.id === id) gesture.failed = true;
+    }
+  }
+
   /** Ends the wait for a gesture for which the core made no event. */
   finish(event: RenderEvent): void {
     const gesture = this.#gestures.get(event);
@@ -193,13 +187,11 @@ export class PendingEdits {
   /** Ends the wait for each event that `unanswered` no longer reports. */
   settle(unanswered: (id: string) => boolean): void {
     const clear = () => {
-      for (const control of this.#controls.values()) {
-        const { open } = control;
+      for (const { open } of this.#controls.values()) {
         for (const gesture of open) {
           const answered = gesture.id !== undefined && !unanswered(gesture.id);
           if (gesture.finished || answered) open.delete(gesture);
         }
-        if (!open.size) control.entry = undefined;
       }
     };
     clear();
@@ -227,11 +219,11 @@ export class PendingEdits {
 
   /** Records that a value replaced the text of a control. */
   written(node: DomNode, event?: RenderEvent): void {
+    this.#entered.delete(node);
     const control = this.#controls.get(node);
     if (!control) return;
     // The component drops an edit that it has yet to report.
     control.buffered = false;
-    control.entry = undefined;
     // The answer to this gesture can bring a text older than the next edit.
     const gesture = event && this.#gestures.get(event);
     if (gesture?.id !== undefined) control.open.add(gesture);
