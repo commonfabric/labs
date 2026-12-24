@@ -787,10 +787,18 @@ impl<'a> Lower<'a, '_> {
             f.slots.insert("$issueOwner".into(), row.clone());
         }
         for (param, value) in body.params.items.iter().zip(args) {
-            if param.initializer.is_some() || param.optional {
+            if param.optional {
                 return Err(f.fail("use fixed callback parameters"));
             }
-            self.bind_value(f, &param.pattern, value.clone())?;
+            let mut value = value.clone();
+            if let Some(default) = &param.initializer
+                && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
+            {
+                value = self.value_or(f, value, (ty, None), param.span, |this, inner| {
+                    this.expected(inner, default, ty)
+                })?;
+            }
+            self.bind_value(f, &param.pattern, value)?;
         }
         Ok(())
     }
@@ -834,6 +842,11 @@ impl<'a> Lower<'a, '_> {
                     .error(file, cb.span(), "PLAN-4", "expected a comparator"));
             }
         };
+        if let Some(param) = body.params.items.iter().find(|p| p.initializer.is_some()) {
+            let message = "A comparator cannot give a default. Test for `undefined` in its body, \
+                           as in `(a ?? 0) - (b ?? 0)`.";
+            return Err(self.graph.error(&module, param.span, "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         f.in_turn = true;
         let mut elements = function::Allocations::default();
@@ -992,7 +1005,7 @@ impl<'a> Lower<'a, '_> {
         } {
             return false;
         }
-        let span = body.body.span;
+        let span = body.span();
         self.graph.sources[file]
             .refs
             .range(span.start..span.end)
@@ -2272,7 +2285,7 @@ impl<'a> Lower<'a, '_> {
             && !writes
             && let Expression::ArrowFunctionExpression(cb) = arg.get_inner_expression()
         {
-            let span = cb.body.span;
+            let span = Body::arrow(cb).span();
             let mut reads = Map::new();
             for (_, m) in self.graph.sources[f.file.as_str()]
                 .accesses

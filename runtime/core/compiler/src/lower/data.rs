@@ -411,27 +411,17 @@ impl<'a> Lower<'a, '_> {
         ty: TypeId,
         checked: Option<&Ty>,
     ) -> Result<Option<Value>> {
-        if let (TypeDef::Union { cases }, Some(variants)) =
-            (&self.plan.types[ty.0 as usize], self.variants.get(&ty))
-        {
-            let tag = checked.and_then(Ty::fields).and_then(|fields| {
-                fields.iter().find_map(|(name, field)| match &field.ty {
-                    Ty::Literal(tag) => Ty::tagged_case(variants, name, tag),
-                    _ => None,
-                })
-            });
-            let Some(tag) = tag.map(|tag| tag as u32) else {
+        if self.variants.contains_key(&ty) {
+            let Some((tag, case)) = self.tagged_case(ty, checked) else {
                 return Ok(None);
             };
-            let case = cases[&tag];
             let value = self.convert_checked_value(f, v.clone(), case, checked)?;
             return Ok(Some(f.union(ty, tag, value)));
         }
         let TypeDef::Record { fields } = self.plan.types[ty.0 as usize].clone() else {
             return Ok(None);
         };
-        let special = |id: TypeId| self.matches.contains_key(&id) || self.is_instance(id);
-        if special(ty) || special(v.ty) {
+        if self.built_in(ty) || self.built_in(v.ty) {
             return Ok(None);
         }
         let (wanted, held) = match (self.names.get(&ty), self.names.get(&v.ty)) {
@@ -458,7 +448,30 @@ impl<'a> Lower<'a, '_> {
                 self.convert_checked_value(f, value, want, checked.as_ref())?,
             ));
         }
-        self.record_of(f, ty, values).map(Some)
+        // What decided that `v` exists also decides that its copy does, which
+        // can have no field of `v`.
+        let mut record = self.record_of(f, ty, values)?;
+        record.trace.extend(v.trace.iter().cloned());
+        Ok(Some(record))
+    }
+
+    /// The case of the tagged union `ty` that a record of type `checked` is.
+    fn tagged_case(&self, ty: TypeId, checked: Option<&Ty>) -> Option<(u32, TypeId)> {
+        let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize] else {
+            return None;
+        };
+        let variants = self.variants.get(&ty)?;
+        let mut fields = checked?.fields()?.iter();
+        let tag = fields.find_map(|(name, field)| match &field.ty {
+            Ty::Literal(tag) => Ty::tagged_case(variants, name, tag),
+            _ => None,
+        })? as u32;
+        Some((tag, cases[&tag]))
+    }
+
+    /// Whether the runtime gives the record type its fields.
+    fn built_in(&self, ty: TypeId) -> bool {
+        self.matches.contains_key(&ty) || self.is_instance(ty)
     }
 
     fn convert_tuple(
@@ -518,19 +531,119 @@ impl<'a> Lower<'a, '_> {
         let Ok(ty) = self.scalar(declared) else {
             return Ok(v);
         };
-        if ty == v.ty || self.has_fields(source, ty) {
+        if self.has_fields(source, ty) {
             return Ok(v);
         }
-        let mut trial = f.clone_with_budget(self.graph.budget)?;
-        Ok(
-            match self.convert_checked_value(&mut trial, v.clone(), ty, checked) {
-                Ok(value) => {
-                    *f = trial;
-                    value
+        let ty = self.read_as(&f.file, v.ty, ty, checked)?;
+        self.convert_checked_value(f, v, ty, checked)
+    }
+
+    /// The type at which a parameter of type `declared` reads an argument of
+    /// type `given`. A record gets the optional fields that it lacks. A part that
+    /// has no conversion keeps its own type, since each call compiles the helper
+    /// for the types of its arguments.
+    fn read_as(
+        &mut self,
+        file: &str,
+        given: TypeId,
+        declared: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<TypeId> {
+        if given == declared {
+            return Ok(given);
+        }
+        let present = |ty: TypeId| match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        let (held, wanted) = (present(given), present(declared));
+        if (held, wanted) != (given, declared) {
+            let checked = checked.map(Ty::without_absence);
+            let read = self.read_as(file, held, wanted, checked.as_ref())?;
+            return Ok(if read == held && held != wanted {
+                given
+            } else if wanted == declared {
+                read
+            } else {
+                self.optional(read)
+            });
+        }
+        if let Some(payload) = self.nullable_payload(declared) {
+            let checked = checked.map(Ty::present);
+            let converts = self.is_null(given)
+                || self.read_as(file, given, payload, checked.as_ref())? == payload;
+            return Ok(if converts { declared } else { given });
+        }
+        if self.variants.contains_key(&declared) {
+            let Some((_, case)) = self.tagged_case(declared, checked) else {
+                return Ok(given);
+            };
+            let converts = self.read_as(file, given, case, checked)? == case;
+            return Ok(if converts { declared } else { given });
+        }
+        let literal = checked.is_some_and(|ty| matches!(ty, Ty::Literal(_)) || ty.string_enum());
+        let types = &self.plan.types;
+        let (fields, wanted) = match (&types[given.0 as usize], &types[declared.0 as usize]) {
+            (TypeDef::Record { fields }, TypeDef::Record { fields: wanted }) => {
+                (fields.clone(), wanted.clone())
+            }
+            (TypeDef::Enum { .. }, TypeDef::String) => return Ok(declared),
+            (TypeDef::String | TypeDef::Enum { .. }, TypeDef::Enum { .. }) if literal => {
+                return Ok(declared);
+            }
+            (_, TypeDef::Union { cases }) if cases.values().any(|&case| case == given) => {
+                return Ok(declared);
+            }
+            _ => return Ok(given),
+        };
+        if self.built_in(given) || self.built_in(declared) {
+            return Ok(given);
+        }
+        self.graph
+            .budget
+            .charge(file, wanted.len() * (64 + fields.len()))?;
+        let names = match (self.names.get(&given), self.names.get(&declared)) {
+            (Some(held), Some(wanted)) => Some((held.clone(), wanted.clone())),
+            (None, None) if fields.len() == wanted.len() => None,
+            _ => return Ok(given),
+        };
+        let mut read = wanted.clone();
+        let mut same = true;
+        for (index, field) in &wanted {
+            let want = self.read_type(field);
+            let place = match &names {
+                Some((held, wanted)) => {
+                    let name = &wanted[*index as usize];
+                    held.iter().position(|held| held == name)
                 }
-                Err(_) => v,
-            },
-        )
+                None => Some(*index as usize),
+            };
+            let Some(place) = place else {
+                if !matches!(self.plan.types[want.0 as usize], TypeDef::Optional { .. }) {
+                    return Ok(given);
+                }
+                continue;
+            };
+            let checked = match (checked, &names) {
+                (Some(Ty::Tuple(items)), None) => items.get(place),
+                (Some(ty), Some((held, _))) => {
+                    let fields = ty.fields();
+                    fields.and_then(|fields| fields.get(&held[place]).map(|field| &field.ty))
+                }
+                _ => None,
+            };
+            let held = self.read_type(&fields[&(place as u32)]);
+            let part = self.read_as(file, held, want, checked)?;
+            if part != want {
+                same = false;
+                read.insert(*index, field_type(part));
+            }
+        }
+        Ok(match names {
+            _ if same => declared,
+            Some((_, wanted)) => self.record_type(wanted, read),
+            None => given,
+        })
     }
 
     /// Whether a record of type `source` has each field of the record `ty`,

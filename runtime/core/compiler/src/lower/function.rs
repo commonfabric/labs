@@ -2865,7 +2865,7 @@ impl<'a> Lower<'a, '_> {
         inner.take_call_heap(f);
         let call = inner.rows.call;
         let mut arguments = vec![];
-        let captures = self.graph.captures(&key, body.body.span)?;
+        let captures = self.graph.captures(&key, body.span())?;
         let mut links = vec![];
         let mut capture = |inner: &mut Frame, v: &Value| {
             let mut param = inner.param(v.ty);
@@ -2972,7 +2972,15 @@ impl<'a> Lower<'a, '_> {
                 (None, Some(value)) => value,
                 (Some(default), value) => {
                     let declared = declared.ok_or_else(|| f.fail("helper argument count"))?;
-                    let ty = self.scalar(&declared.without_absence())?;
+                    let mut ty = self.scalar(&declared.without_absence())?;
+                    // A text that the checker knows to be one of a few keeps its type.
+                    let given = value.as_ref().map(|v| &self.plan.types[v.ty.0 as usize]);
+                    if let Some(&TypeDef::Optional { value }) = given
+                        && matches!(self.plan.types[value.0 as usize], TypeDef::String)
+                        && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
+                    {
+                        ty = value;
+                    }
                     match value {
                         None => self.expected(&mut inner, default, ty)?,
                         Some(value) => {

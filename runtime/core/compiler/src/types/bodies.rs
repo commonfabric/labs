@@ -226,12 +226,12 @@ impl<'a> Checker<'a, '_> {
         if let (Some(k), Some(Expression::ArrowFunctionExpression(f))) = (&key, &v.init)
             && let Some(ret) = &f.return_type
         {
-            let args = self.parameters(&f.params, &[])?;
-            let result = self.annotation(&ret.type_annotation)?;
-            self.values.insert(
-                k.clone(),
-                T::Function(args.into(), result.into(), Effect::STATE),
-            );
+            let ty = self.once(|c| {
+                let args = c.parameters(&f.params, &[])?;
+                let result = c.annotation(&ret.type_annotation)?;
+                Ok(T::Function(args.into(), result.into(), Effect::STATE))
+            })?;
+            self.values.insert(k.clone(), ty);
         }
         let reads = self.session_reads;
         let arrow = matches!(v.init, Some(Expression::ArrowFunctionExpression(_)));
@@ -319,7 +319,11 @@ impl<'a> Checker<'a, '_> {
             let mut t = if let Some(a) = &param.type_annotation {
                 let ty = self.annotation(&a.type_annotation)?;
                 if let Some(expected) = context.get(i) {
-                    self.require(expected, &ty, param.span)?
+                    let expected = match &param.initializer {
+                        Some(_) => expected.without_absence(),
+                        None => expected.clone(),
+                    };
+                    self.require(&expected, &ty, param.span)?
                 }
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
@@ -388,6 +392,7 @@ impl<'a> Checker<'a, '_> {
             self.active.insert(k.clone());
         }
         let reads = self.session_reads;
+        let prior = self.enter();
         let args = self.parameters(&f.params, context)?;
         let result = f
             .return_type
@@ -404,7 +409,8 @@ impl<'a> Checker<'a, '_> {
             self.functions.push((k.clone(), result.is_some()));
             self.defining.push(k.clone());
         }
-        let (mut ty, mut write) = self.body(body, args, result, false)?;
+        let whole = Span::new(f.params.span.start, body.span.end);
+        let (mut ty, mut write) = self.body(prior, whole, body, args, result, false)?;
         // A caller cannot see the local values of a function at module scope.
         if key
             .as_ref()
@@ -441,26 +447,23 @@ impl<'a> Checker<'a, '_> {
         if f.params.items.len() > ctx.len() && !ctx.is_empty() {
             return Err(self.error(f.span, "too many callback parameters"));
         }
+        let prior = self.enter();
         let args = self.parameters(&f.params, ctx)?;
         let expected = if let Some(a) = &f.return_type {
             Some(self.annotation(&a.type_annotation)?)
         } else {
             result.clone()
         };
-        let (t, write) = self.body(&f.body, args, expected, f.expression)?;
+        let (t, write) = self.body(prior, f.span, &f.body, args, expected, f.expression)?;
         if let (Some(want), T::Function(_, actual, _)) = (result, &t) {
             self.require(actual, &want, f.span)?
         }
         Ok((t, write))
     }
-    fn body(
-        &mut self,
-        body: &'a FunctionBody<'a>,
-        args: Vec<Ty>,
-        expected: Option<Ty>,
-        expression: bool,
-    ) -> Result<(Ty, Option<(Effect, Span)>)> {
-        self.bodies.push(body.span);
+    /// Starts the checks of a function, which has its own flow, and returns that
+    /// of the code around it. A default of a parameter runs in each call that
+    /// needs it, so what it writes and calls belongs to the function.
+    fn enter(&mut self) -> Flow {
         let prior = std::mem::take(&mut self.flow);
         for (path, ty) in prior.facts.iter() {
             let (root, fields) = path;
@@ -470,6 +473,21 @@ impl<'a> Checker<'a, '_> {
                 self.flow.facts.insert(path.clone(), ty.clone());
             }
         }
+        prior
+    }
+
+    /// Checks the statements of a function that `enter` started. The function
+    /// covers `whole`, with its parameters.
+    fn body(
+        &mut self,
+        prior: Flow,
+        whole: Span,
+        body: &'a FunctionBody<'a>,
+        args: Vec<Ty>,
+        expected: Option<Ty>,
+        expression: bool,
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
+        self.bodies.push(body.span);
         let mut results = vec![];
         let ends = if expression
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
@@ -482,7 +500,7 @@ impl<'a> Checker<'a, '_> {
         self.bodies.pop();
         let write = std::mem::replace(&mut self.flow, prior).effect;
         // A callback can assign the variables of the code around it.
-        self.forget_assigned(body.span);
+        self.forget_assigned(whole);
         if !ends {
             results.push(T::Undefined)
         }
