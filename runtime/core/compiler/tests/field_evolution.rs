@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, PolicyClause, RelationId, TemplateNode, atom_kind, decode_executable,
-    executable_hash,
+    ExecutablePlan, FieldId, LabelExpr, PolicyClause, RelationId, TemplateNode, atom_kind,
+    decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -585,4 +585,186 @@ fn changing_writers_preserves_independent_conditions_and_stored_floors() {
             "{previous}"
         );
     }
+}
+
+// DATA-34, LIFE-12. A tuple has no field names. A record of the same types
+// that the pattern gains elsewhere does not change it.
+#[test]
+fn a_stored_tuple_is_unchanged_when_the_pattern_gains_a_record_of_the_same_types() {
+    let source = |state: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{{state}pair:[number,string]}};
+export const Page = pattern((s:PatternState<State>)=>({{pair:s.pair}}));
+"#
+        )
+    };
+    let named = "card?:{load:number,name:string};";
+    for (old, new) in [
+        ("", named),
+        (
+            named,
+            "aaa?:{a:number,b:string};card?:{load:number,name:string};",
+        ),
+    ] {
+        let before = version(&source(old), LockMode::Init, None);
+        let after = version(&source(new), LockMode::Update, Some(&before.lock));
+        for plan in [&before.plan, &after.plan] {
+            let field = plan.interface.outputs.values().next().unwrap();
+            let pair = field.fields.values().next().unwrap().ty.ty;
+            assert!(
+                !plan.interface.record_names.contains_key(&pair),
+                "{old} {new}"
+            );
+        }
+        upgrade(&before, &after);
+    }
+}
+
+/// A private field in the output, under another name.
+const HEADING: &str = r#"
+import {pattern,type PatternState,type Confidential,type Default} from '@commonfabric/pattern-language';
+type Owner = readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type Both = readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'},{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+type State = {title:Confidential<Default<string,''>,Owner>};
+export const Page = pattern((s:PatternState<State>):{heading:Confidential<string,Owner>}=>({heading:s.title}));
+"#;
+
+/// The lock that version 1 of the compiler made for `HEADING`.
+const HEADING_LOCK: &str = r#"{
+    "version": 1,
+    "lineage": "bcd7fd9d2b4ddc5617503f4d22bf489c6b7520ec3ce05247ec4864efb9b9f507",
+    "relations": {"active": {"entry#Page/PerSpace": 3102225286}, "retired": []},
+    "fields": {"3102225286": {"active": {"title": 378690614}, "retired": []}},
+    "derivedSites": {"active": {"entry#Page.heading/apply": 1406355058}, "retired": []},
+    "handlers": {"active": {}, "retired": []},
+    "views": {"active": {"entry#Page.heading": 835759431}, "retired": []},
+    "templates": {"active": {}, "retired": []},
+    "exports": {"active": {
+        "input:entry#Page.title": 589641944,
+        "output:entry#Page.heading": 2357819107,
+        "state:entry#Page.title": 3823565236
+    }, "retired": []},
+    "policies": {"active": {
+        "entry#Page.heading:floor": 1807118748,
+        "entry#Page.title:floor": 3489982822
+    }, "retired": []}
+}"#;
+
+/// Returns the number of clauses in the read floors of the stored field and of
+/// the output with this name.
+fn reader_clauses(version: &Version, name: &str) -> (Option<usize>, usize) {
+    let clauses = |id| version.plan.policies[&id].confidentiality.clauses.len();
+    let field = version.lock.fields.iter().find_map(|(&relation, fields)| {
+        let id = FieldId(*fields.active.get(name)?);
+        version.plan.relations[&RelationId(relation)].fields[&id].floor
+    });
+    let output = version
+        .plan
+        .interface
+        .outputs
+        .values()
+        .find(|o| o.name.current.index_key() == name.as_bytes())
+        .unwrap();
+    let LabelExpr::Declared { policy } = output.label else {
+        panic!("{:?}", output.label);
+    };
+    (field.map(clauses), clauses(policy))
+}
+
+#[test]
+fn a_new_export_under_the_name_of_a_private_field_extends_an_earlier_lock() {
+    let lock = PlanLock::parse(HEADING_LOCK).unwrap();
+    let v1 = version(HEADING, LockMode::Check, Some(&lock));
+    assert_eq!(v1.lock, lock);
+
+    let source = HEADING
+        .replace("Owner>}=>", "Owner>;title:Confidential<string,Both>}=>")
+        .replace("{heading:s.title}", "{heading:s.title,title:s.title}");
+    let v2 = version(&source, LockMode::Update, Some(&lock));
+    let mut policies = v2.lock.policies.active.clone();
+    assert!(policies.remove("output:entry#Page.title:floor").is_some());
+    assert_eq!(policies, lock.policies.active);
+    assert_eq!(reader_clauses(&v2, "title"), (Some(1), 2));
+    assert_eq!(reader_clauses(&v2, "heading"), (None, 1));
+    assert_eq!(upgrade(&v1, &v2).changes, []);
+
+    // The output keeps its name in the lock when the field goes.
+    let source = source
+        .replace("State = {title:", "State = {text:")
+        .replace("s.title", "s.text");
+    let mut edited = v2.lock.clone();
+    let fields = &mut edited.fields.values_mut().next().unwrap().active;
+    let id = fields.remove("title").unwrap();
+    fields.insert("text".into(), id);
+    for scope in [&mut edited.exports, &mut edited.policies] {
+        for (name, id) in std::mem::take(&mut scope.active) {
+            let name = match name.as_str() {
+                "input:entry#Page.title" => "input:entry#Page.text".into(),
+                "state:entry#Page.title" => "state:entry#Page.text".into(),
+                "entry#Page.title:floor" => "entry#Page.text:floor".into(),
+                _ => name,
+            };
+            scope.active.insert(name, id);
+        }
+    }
+    let v3 = version(&source, LockMode::Check, Some(&edited));
+    assert_eq!(v3.lock, edited);
+    assert_eq!(reader_clauses(&v3, "title"), (None, 2));
+}
+
+#[test]
+fn a_new_private_field_cannot_take_the_name_of_an_earlier_private_output() {
+    let source = HEADING
+        .replace("title:Confidential<Default", "text:Confidential<Default")
+        .replace(
+            "heading:Confidential<string,Owner>",
+            "title:Confidential<string,Both>",
+        )
+        .replace("heading:s.title", "title:s.text");
+    let v1 = version(&source, LockMode::Init, None);
+    assert_eq!(
+        v1.lock.policies.active.keys().collect::<Vec<_>>(),
+        ["entry#Page.text:floor", "entry#Page.title:floor"]
+    );
+    let both = source.replace(
+        "State = {",
+        "State = {title:Confidential<Default<string,''>,Owner>;",
+    );
+    let CompileResponse::Rejected(errors) = compile(&both, LockMode::Update, Some(&v1.lock)) else {
+        panic!("the lock cannot name both policies");
+    };
+    assert_eq!(errors[0].rule, "PLAN-10");
+    assert_eq!(errors[0].line, 6);
+    assert!(errors[0].message.contains("stored field `title`"));
+
+    // Without an earlier lock, each policy gets its own name.
+    let fresh = version(&both, LockMode::Init, None);
+    assert_eq!(reader_clauses(&fresh, "title"), (Some(1), 2));
+    let renamed = both.replace("State = {title:", "State = {name:");
+    let v2 = version(&renamed, LockMode::Update, Some(&v1.lock));
+    assert_eq!(upgrade(&v1, &v2).changes.len(), 1);
+}
+
+#[test]
+fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
+    let source = HEADING
+        .replace(
+            "Confidential<Default<string,''>,Owner>",
+            "Default<string,''>",
+        )
+        .replace("heading", "title");
+    let current = version(&source, LockMode::Init, None);
+    assert_eq!(
+        current.lock.policies.active.keys().collect::<Vec<_>>(),
+        ["output:entry#Page.title:floor"]
+    );
+    let mut lock = current.lock.clone();
+    let id = lock.policies.active.remove("output:entry#Page.title:floor");
+    let name = "entry#Page.title:floor".to_owned();
+    lock.policies.active.insert(name, id.unwrap());
+    let replayed = version(&source, LockMode::Check, Some(&lock));
+    assert_eq!(replayed.lock, lock);
+    assert_eq!(replayed.plan, current.plan);
 }

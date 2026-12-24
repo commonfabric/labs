@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, RefusalReason},
     schema::{
         Value,
-        outcome::{Outcome, ReasonClass},
+        outcome::{Disposition, Outcome, ReasonClass},
     },
     sequencer::{BatchOptions, EventOverlay, Sequencer},
     space::{Provenance, SpaceEvent, SpaceResult, SpaceTransaction, VerifiedReview},
@@ -106,6 +106,20 @@ impl Invocation {
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
         self.submit_in(store, review, refusal, None, run)
+    }
+
+    /// Commits a change that the caller then applies to its own state. The
+    /// sequencer records a commit above the page bound as refused (STORE-83),
+    /// and the caller must not apply that one.
+    pub(super) fn commit(
+        &self,
+        store: &mut Store,
+        run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
+    ) -> binding::Result<()> {
+        match self.submit(store, None, None, run)?.disposition {
+            Disposition::Committed { .. } => Ok(()),
+            _ => Err(Error::WalBudgetExceeded),
+        }
     }
 
     pub(super) fn submit_in(
@@ -322,9 +336,11 @@ impl SpaceInstance {
 
 impl SpaceInstance {
     /// Advances a bounded amount of history on a writer turn. A branch pins
-    /// its base and clock skew extends the lifetime of every retry key.
+    /// its base, a request pins the batch that sent it until its answer is
+    /// applied or it expires, and clock skew extends the lifetime of every
+    /// retry key.
     pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<()> {
-        use commonfabric_core_store::{binding::Retention, history::Branch, log};
+        use commonfabric_core_store::{binding::Retention, history::Branch, log, outbox};
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
@@ -349,6 +365,9 @@ impl SpaceInstance {
                     keep_from = keep_from.min(branch.base_batch());
                 }
             }
+        }
+        if let Some(batch) = self.store.read(|s| outbox::oldest_unanswered(s, now_ms))? {
+            keep_from = keep_from.min(batch);
         }
         for _ in 0..2 {
             let progress = self.store.retain_and_reclaim(Retention {

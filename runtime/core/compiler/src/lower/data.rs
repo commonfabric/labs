@@ -49,6 +49,9 @@ impl<'a> Lower<'a, '_> {
         let reason_is = |f: &mut Frame, reason| {
             f.push(boolean, Operation::ReasonIs { value, reason }, Trace::new())
         };
+        if name == "isSyncing" {
+            return Ok(reason_is(f, UnavailableReason::Syncing));
+        }
         let mut missing = reason_is(f, UnavailableReason::Refused);
         if name == "isRefused" {
             return Ok(missing);
@@ -401,6 +404,7 @@ impl<'a> Lower<'a, '_> {
         target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        let checked = &checked.undated();
         let ty = match self.plan.types[target.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => target,
@@ -524,6 +528,20 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let v = self.present(f, v)?;
+        if let Some(value) = self.date_property(f, &v, span)? {
+            return Ok(value);
+        }
+        self.held_member(f, v, name, span)
+    }
+
+    /// Reads a member that the value itself holds.
+    pub(super) fn held_member(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<Value> {
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
                 let (ty, operation) = match name {

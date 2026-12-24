@@ -1834,6 +1834,54 @@ async fn a_refused_creation_leaves_no_rows_behind() {
     }
 }
 
+// LANG-35. A handler often looks for a match and creates an instance for it.
+#[tokio::test]
+async fn a_loop_creates_an_instance_with_rows_for_the_first_match() {
+    use commonfabric_core_store::schema::Value;
+    for head in [
+        r#"for (const text of ["one", "two", "two"]) {"#,
+        "for (const { mark: text } of s.marks) {",
+        r#"for (let i = 1; ; i++) { const text = i === 2 ? "two" : "one";"#,
+    ] {
+        let source = notes_with_lines(&format!(
+            r#"  for (const mark of ["one", "two"]) s.marks.push({{ mark }});
+  {head}
+    if (text === "two") {{
+      const piece: InstanceRef<Shown> = Note({{ title: "New", lines: [{{ text }}] }});
+      s.topics.push({{ name: "New", piece }});
+      break;
+    }}
+  }}
+"#
+        ));
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let made = settle(&mut author, &make).await;
+        assert!(
+            matches!(made, Outcome::Committed { .. }),
+            "{head}: {made:?}"
+        );
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let [Value::Ref(piece)] = stored(dir.path(), &lock, "piece")[..] else {
+            panic!("{head}: expected one instance");
+        };
+        let (columns, lines) = stored_rows(dir.path(), &lock, "text");
+        let [line] = lines.as_slice() else {
+            panic!("{head}: {lines:?}");
+        };
+        assert_eq!(line.owner, piece, "{head}");
+        let column = |name: &str| line.fields.get(&columns[name]).cloned();
+        assert_eq!(column("text"), Some(Value::Text("two".into())), "{head}");
+        assert_eq!(column("done"), Some(Value::Bool(false)), "{head}");
+    }
+}
+
 // A new instance has no label of its own, so a private value has no place in
 // it. The refusal leaves neither the instance nor a row behind.
 #[tokio::test]

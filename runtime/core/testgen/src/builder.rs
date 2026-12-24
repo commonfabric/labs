@@ -201,6 +201,11 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
         "Only a writer rule's pure projection can hold it, and the reference \
          interpreter returns a fixed record instead of evaluating it.",
     ),
+    (
+        "Request",
+        "Only a pure function can ask for the reply that a demand rule stores, \
+         and the reference interpreter stores none, so each request is pending.",
+    ),
 ];
 
 /// Operations that only a handler can run.

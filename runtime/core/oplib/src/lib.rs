@@ -17,6 +17,7 @@ macro_rules! select_build {
     (browser { $($browser:item)* } full { $($full:item)* }) => { $($full)* };
 }
 
+mod bytes;
 pub mod collections;
 #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 mod compact;
@@ -61,6 +62,7 @@ pub mod search {
 }
 
 pub mod text;
+pub mod time_zone;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 pub mod tokenize;
 pub mod value;
