@@ -119,7 +119,7 @@ impl Basis {
 
 /// Gives a worker the reading state of one outside read, and restores the
 /// worker's own afterwards.
-struct Isolated<'a> {
+pub(in crate::directory) struct Isolated<'a> {
     worker: &'a Worker,
     state: ReadingState,
 }
@@ -153,7 +153,7 @@ impl ReadingState {
 }
 
 impl<'a> Isolated<'a> {
-    fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
+    pub(in crate::directory) fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
         let mut state = ReadingState {
             held: path.to_vec(),
             ..Default::default()
@@ -464,7 +464,8 @@ impl SourceRead<'_> {
     }
 }
 
-fn export_name(name: &str) -> ExportName {
+/// A name as a reader requires it.
+pub(crate) fn export_name(name: &str) -> ExportName {
     ExportName {
         current: name.into(),
         former: Default::default(),

@@ -14,7 +14,7 @@ pub(super) fn truthy(data: &Data) -> bool {
             let number = f64::from_bits(*bits);
             number != 0.0 && !number.is_nan()
         }
-        Data::Array(_) | Data::Record(_) => true,
+        Data::Bytes(_) | Data::Array(_) | Data::Record(_) => true,
     }
 }
 

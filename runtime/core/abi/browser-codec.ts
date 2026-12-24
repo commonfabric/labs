@@ -297,6 +297,12 @@ function change(read: FrameReader): Change {
         slot: read.u32(),
         reason: "error",
       };
+    case 11:
+      return {
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "handler", detail: read.text() },
+      };
     default:
       throw new TypeError("Invalid render command tag");
   }

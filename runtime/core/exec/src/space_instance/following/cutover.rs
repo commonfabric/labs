@@ -17,6 +17,8 @@ use commonfabric_core_verify::VerifiedPlan;
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
 const RELEASE_LINKS: u32 = 8;
+/// For a release's plan, a compiler that gave it and the bundle it came from.
+const COMPILERS: u32 = 10;
 const INTERNAL: u32 = 28;
 const INVALID: Error = Error::Format("Invalid release generation");
 
@@ -84,6 +86,26 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
         Some(Value::Bytes(lock)) => Ok(Some(lock)),
         _ => Err(INVALID),
     }
+}
+
+/// Returns the version of a compiler that gave `plan` from `bundle` (LIFE-97).
+fn release_compiler(
+    store: &Store,
+    plan: PlanHash,
+    bundle: Hash,
+) -> binding::Result<Option<String>> {
+    let Some(mut row) = projection::get(store, COMPILERS, plan.0)? else {
+        return Ok(None);
+    };
+    let (Some(Value::Text(version)), Some(Value::Bytes(source))) =
+        (row.fields.remove(&1), row.fields.remove(&2))
+    else {
+        return Err(INVALID);
+    };
+    if source != bundle {
+        return Ok(None);
+    }
+    String::from_utf8(version).map(Some).map_err(|_| INVALID)
 }
 
 /// The admin install and its audit digest are committed in the same batch.
@@ -205,6 +227,11 @@ impl SpaceInstance {
         self.admin.current(lineage)
     }
 
+    /// The running plan of each lineage whose source the space holds.
+    pub fn running_with_source(&self) -> impl Iterator<Item = Saved> + '_ {
+        self.admin.running().filter(|s| s.bundle_id.is_some())
+    }
+
     pub fn executable_bytes(&self, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
         match self.store.read(|s| s.plan_bytes(hash))? {
             Some(bytes) => Ok(Some(bytes)),
@@ -269,6 +296,8 @@ impl SpaceInstance {
         self.store.source_lock(saved.plan_hash)
     }
 
+    /// The source record of an installed plan. The record of a release names a
+    /// compiler only after [`Self::record_compiler`], and "release" before.
     pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {
         let Some(Value::Bytes(bytes)) =
             generation(&self.store, hash)?.and_then(|mut r| r.fields.remove(&4))
@@ -286,15 +315,58 @@ impl SpaceInstance {
             lock: bundle.lock.ok_or(INVALID)?,
         };
         let record = files.record("release")?;
+        let compiler = release_compiler(&self.store, hash, record.bundle_hash)?;
         Ok(Some(StoredSourceBundle {
             bundle_hash: record.bundle_hash,
             entry: record.entry,
-            compiler_version: record.compiler_version,
+            compiler_version: compiler.unwrap_or(record.compiler_version),
             bytes: record.bytes,
             export: "default".into(),
             debug: None,
             files: Some(files),
         }))
+    }
+
+    /// Returns true if `running` is an installed release whose bundle was kept,
+    /// and no compiler is recorded that gives its plan from it (LIFE-97).
+    pub fn uncompared_release(&self, running: &Saved) -> binding::Result<bool> {
+        let Some(bundle) = running.bundle_id else {
+            return Ok(false);
+        };
+        Ok(
+            release_compiler(&self.store, running.plan_hash, bundle)?.is_none()
+                && generation(&self.store, running.plan_hash)?
+                    .is_some_and(|row| row.position == running.position),
+        )
+    }
+
+    /// Returns true if a compiler is recorded that gives the plan of this
+    /// version from its bundle (LIFE-97).
+    pub(in crate::space_instance) fn compared_release(
+        &self,
+        saved: &Saved,
+    ) -> binding::Result<bool> {
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(false);
+        };
+        Ok(release_compiler(&self.store, saved.plan_hash, bundle)?.is_some())
+    }
+
+    /// Records that compiler `version` gave `plan` from `bundle` (LIFE-97).
+    /// Only a server that compiled the bundle itself can know this. It stays
+    /// true for every release with this plan and bundle, and no other.
+    pub fn record_compiler(
+        &mut self,
+        plan: PlanHash,
+        bundle: Hash,
+        version: &str,
+    ) -> binding::Result<()> {
+        let mut rows = projection::load(&self.store, COMPILERS)?;
+        let mut row = projection::row(plan.0, 0, Value::Text(version.as_bytes().to_vec()));
+        row.fields.insert(2, Value::Bytes(bundle.to_vec()));
+        rows.insert(plan.0, row);
+        self.store
+            .write(|writer| projection::publish(writer, COMPILERS, rows))
     }
 
     /// The owner uses a distinct ingress and receipt even if the automatic
@@ -489,5 +561,74 @@ impl SpaceInstance {
                 .applied_release(actor, lineage, hash, bundle, batch)?;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_names_a_compiler_only_for_the_bundle_it_was_compiled_from() {
+        let owner = PrincipalId([1; 32]);
+        let genesis = crate::space_instance::Genesis {
+            space_id: [2; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 1,
+        };
+        let store = Store::open_in_memory().unwrap();
+        let mut space = SpaceInstance::create(store, genesis, false).unwrap();
+        let (lineage, plan) = (LineageId([3; 32]), PlanHash([4; 32]));
+        let source = |text: &str| SourceBundle {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), text.into())].into(),
+            lock: Some(b"lock".to_vec()),
+            debug_hash: None,
+        };
+        let install = |space: &mut SpaceInstance, batch, source: Option<SourceBundle>| {
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            let bundle = source.as_ref().map(|source| source.hash().unwrap().0);
+            if let Some(source) = source {
+                row.fields.insert(4, Value::Bytes(source.encode().unwrap()));
+            }
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, [(plan.0, row)].into()))
+                .unwrap();
+            space
+                .admin
+                .applied_release(owner, lineage, plan, bundle, batch)
+                .unwrap();
+            space.running(lineage).unwrap()
+        };
+        let version = |space: &SpaceInstance| {
+            let source = space.installed_source(plan).unwrap().unwrap();
+            source.compiler_version
+        };
+
+        let release = install(&mut space, 1, None);
+        assert!(!space.uncompared_release(&release).unwrap());
+        assert_eq!(space.running_with_source().count(), 0);
+
+        let release = install(&mut space, 2, Some(source("first")));
+        assert!(space.running_with_source().eq([release]));
+        assert!(space.uncompared_release(&release).unwrap());
+        assert_eq!(version(&space), "release");
+        let first = release.bundle_id.unwrap();
+        space.record_compiler(plan, first, "7").unwrap();
+        assert!(!space.uncompared_release(&release).unwrap());
+        assert_eq!(version(&space), "7");
+
+        // Another source can come with the same plan. Nobody has compiled it.
+        let release = install(&mut space, 3, Some(source("second")));
+        assert!(space.uncompared_release(&release).unwrap());
+        assert_eq!(version(&space), "release");
+        space.record_compiler(plan, first, "7").unwrap();
+        assert_eq!(version(&space), "release");
+
+        let release = install(&mut space, 4, Some(source("first")));
+        assert!(!space.uncompared_release(&release).unwrap());
+        assert_eq!(version(&space), "7");
     }
 }

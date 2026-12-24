@@ -19,9 +19,11 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityPattern, Label, LabelDictionary, MemoPosition, make_principal,
 };
 use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+use std::collections::BTreeSet;
 
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
+mod dates;
 mod shared_rows;
 
 #[test]
@@ -236,6 +238,7 @@ struct Survey {
     labels: LabelDictionary,
     root: String,
     ingress: u64,
+    viewer: &'static str,
 }
 
 fn text(s: &str) -> Value {
@@ -450,15 +453,16 @@ impl Survey {
             labels,
             root,
             ingress: 0,
+            viewer: "alice",
         }
     }
 
     fn session(&self) -> Session {
         Session::authenticated(
-            "alice".into(),
+            self.viewer.into(),
             self.labels.public(),
             Clearance::new(
-                &make_principal(0, &[Atom::User("alice".into())]),
+                &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
             ),
@@ -2017,10 +2021,10 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
         })
         .collect::<Vec<_>>();
     assert_eq!(members.len(), 3);
-    for (name, title, expected) in [
-        ("Note", "Heading", text("North entrance")),
-        ("Poll", "Which entrance?", number(4.)),
-        ("LinkCard", "Map", text("https://example.org/")),
+    for (name, expected) in [
+        ("Note", text("North entrance")),
+        ("Poll", number(4.)),
+        ("LinkCard", text("https://example.org/")),
     ] {
         assert!(!before.iter().any(|c| matches!(c,
             render::Command::Render(render::Change::SetHole{value,..}) if *value.value==expected
@@ -2053,11 +2057,7 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             },
         );
         let sender = HandlerId(app.lock.handlers.active["entry#reveal"]);
-        let args = vec![
-            app.value(app.record(vec![])),
-            handle,
-            rendered(&before, text(title)).clone(),
-        ];
+        let args = vec![app.value(app.record(vec![])), handle];
         let staged = Evaluator::new(
             &reader,
             &app.world,
@@ -3640,11 +3640,36 @@ fn system_utc_iso_and_string_helpers_execute_in_the_bootstrap_profile() {
         assert_eq!(app.output("formatted"), text(iso));
         assert_eq!(app.output("parsed"), number(ms));
     }
-    app.set_input("iso", text("1970-01-01T01:00:00+01:00"));
-    assert_eq!(app.output("parsed"), number(0.));
-    for invalid in ["1900-02-29T00:00:00Z", "1970-01-01T00:00:00", "not a date"] {
+    for (written, ms) in [
+        ("1970-01-01T01:00:00+01:00", 0.),
+        ("1970-01-01 01:00+0100", 0.),
+        ("1969-12-31T24:00Z", 0.),
+        ("1970", 0.),
+        ("1970-02", 2678400000.),
+        ("2026-12-22", 1797897600000.),
+        ("Tue, 22 Dec 2026 10:00:00 +0100", 1797930000000.),
+        ("22 Dec 26 10:00 GMT", 1797933600000.),
+        ("Tue,  1 Dec 1998 02:00:00 -0800 (PST)", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 PST", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 EDT", 912492000000.),
+    ] {
+        app.set_input("iso", text(written));
+        assert_eq!(app.output("parsed"), number(ms), "{written}");
+    }
+    for invalid in [
+        "1900-02-29T00:00:00Z",
+        "1970-01-01T00:00:00",
+        "1970-01-01T24:01Z",
+        "1970-01-01T00:00+24:00",
+        "Mon, 31 Nov 2026 10:00:00 +0100",
+        "Tue, 22 Anf 2026 10:00:00 +0100",
+        "Tue, 22 Dec 2026 10:00:00",
+        "Tue, 22 Dec 2026 10:00:00 XST",
+        "",
+        "not a date",
+    ] {
         app.set_input("iso", text(invalid));
-        assert_eq!(app.output("parsed"), number(f64::NAN));
+        assert_eq!(app.output("parsed"), number(f64::NAN), "{invalid}");
     }
     app.set_input("iso", text("😀:end"));
     assert_eq!(app.output("colon"), number(2.));
@@ -4378,7 +4403,9 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
         type Input={editor:PatternRef<{},{title:string}>};
         export const Composer=pattern((s:PatternState<Input>)=>{
             const current=s.editor({});
-            return {[UI]:<div>before{current.title}<s.editor/><s.editor/>after</div>};
+            const First=s.editor;
+            const Second=s.editor;
+            return {[UI]:<div>before{current.title}<First/><Second/>after</div>};
         });"#,
     );
     let mut plans = vec![];
@@ -4556,6 +4583,90 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
 }
 
 #[test]
+fn t_view_20_the_browser_repaints_a_page_and_its_child_at_the_end_of_the_day() {
+    use commonfabric_core_exec::{
+        client::{BrowserBatch, BrowserCore, BrowserPolicy},
+        render::{Change, Command},
+    };
+    let page = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        import {Day} from "./day.tsx";
+        export const Page=pattern((_:PatternState<{}>,{utcDay})=>({[UI]:<p><i>{utcDay}</i><Day/></p>}));"#;
+    let day = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        export const Day=pattern((_:PatternState<{}>,{utcDay})=>({[UI]:<b>{utcDay}</b>}));"#;
+    let host = Survey::compile(CompileRequest {
+        entry: "entry.tsx".into(),
+        modules: [
+            ("entry.tsx".into(), page.into()),
+            ("day.tsx".into(), day.into()),
+        ]
+        .into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let child = &host.library[0].0;
+    let mut policy = BrowserPolicy::default();
+    policy
+        .children
+        .insert(child.verified().hash(), Default::default());
+    let plans = [&host.plan, child.verified().executable()];
+    let mut core = BrowserCore::default();
+    core.first(First {
+        request_id: 1,
+        sequence: 1,
+        policy,
+        session: BrowserSession {
+            id: vec![1],
+            principal: "alice".into(),
+        },
+        subscription: BrowserSubscription {
+            id: 1,
+            space: vec![1],
+            instance: vec![2; 32],
+            plan: executable_hash(&host.plan).unwrap(),
+            view: ViewId(host.lock.views.active[&format!("{}.[UI]", host.root)]),
+            params: vec![],
+            window: Default::default(),
+        },
+        space_position: 1,
+        user_position: None,
+        rows: vec![],
+        plans: plans
+            .map(|plan| PlanBytes {
+                hash: executable_hash(plan).unwrap(),
+                bytes: encode_executable(plan).unwrap(),
+            })
+            .into(),
+    })
+    .unwrap();
+    // The page's values come before those of its child.
+    let shown = |batch: BrowserBatch| {
+        let children = batch.children.iter().filter_map(|command| match command {
+            Command::Render(change) => Some(change),
+            _ => None,
+        });
+        batch
+            .roots
+            .changes
+            .iter()
+            .chain(children)
+            .filter_map(|change| match change {
+                Change::SetHole { value, .. } => Some((*value.value).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let day = |n: f64| vec![number(n); 2];
+    assert_eq!(shown(core.tick_composed(0.).unwrap()), day(0.));
+    // The host wakes the browser at the time that it returns.
+    assert_eq!(core.next_deadline(0.), Some(86400));
+    let next_day = 86_400_000.;
+    assert_eq!(shown(core.tick_composed(next_day).unwrap()), day(1.));
+    assert_eq!(core.next_deadline(next_day), Some(2 * 86400));
+}
+
+#[test]
 fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     let mut room = Survey::source(
         r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type WritePolicyAnyOf} from "@commonfabric/pattern-language";
@@ -4577,8 +4688,221 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     }
 }
 
+/// Who may read a text that an event holds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Readers {
+    Everyone,
+    /// Only Carol, by the label of the event that holds the text.
+    CarolByEvent,
+    /// Only Carol, by the text's own label.
+    Carol,
+}
+
+/// Returns the texts that the events of a rule hold, each with its authors and
+/// with who may read it. `form` writes the text to send as
+/// `<<text>>`. Alice wrote the first task's text, Bob the second one's, and
+/// Carol what the conditions read, which is private to Carol.
+fn sent_texts(helper: &str, form: &str) -> BTreeSet<(String, String, Readers)> {
+    use commonfabric_core_exec::issues::Candidates;
+    let form = form
+        .replace("<<", "once(send,{text:")
+        .replace(">>", "}).pending");
+    let mut app = Survey::source(&format!(
+        r#"import {{pattern,once,handler,type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ text:string; note?:string; kind:"a"|"b"; ready:boolean }}
+interface State {{ tasks:Task[]; log:{{text:string}}[] }}
+const keep=handler<{{text:string}},State>(({{text}},s)=>{{s.log.push({{text}});}});
+{helper}
+export const Work=pattern((s:PatternState<State>)=>{{
+ const send=keep(s);
+ return {{send,out:{form}}};
+}});"#
+    ));
+    let (&id, rule) = app.plan.rules.iter().next().unwrap();
+    let query = rule.query;
+    let candidates = Candidates::new(id);
+    app.world.issues = Some(candidates.clone());
+    app.viewer = "carol";
+    let private = vec![vec![Atom::User("carol".into())]];
+    for (row, body, author) in [(1, "go", "alice"), (2, "stop", "bob")] {
+        let fields = [
+            ("text", text(body), author),
+            ("kind", Value::Enum(0), "carol"),
+            ("ready", Value::Bool(true), "carol"),
+        ]
+        .map(|(name, value, author)| {
+            let label = Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: author.into(),
+                    message_id: None,
+                }],
+                confidentiality: match author {
+                    "carol" => private.clone(),
+                    _ => vec![],
+                },
+            };
+            (name, Datum::new(value, app.labels.intern(label).unwrap()))
+        });
+        app.supply("tasks", row, &fields);
+    }
+    app.query(query);
+    let events = candidates.events.take();
+    let mut pending: Vec<_> = events.values().map(|(_, event)| (event, false)).collect();
+    let mut found = BTreeSet::new();
+    while let Some((datum, private_outside)) = pending.pop() {
+        let label = app.labels.resolve(&datum.label).unwrap();
+        let own = label.confidentiality() == private;
+        if let Value::Text(body) = &*datum.value {
+            let readers = match (own, private_outside) {
+                (true, _) => Readers::Carol,
+                (false, true) => Readers::CarolByEvent,
+                (false, false) => Readers::Everyone,
+            };
+            let authors: Vec<_> = label
+                .integrity()
+                .iter()
+                .filter_map(|atom| match atom {
+                    IntegrityAtom::AuthoredBy { sender, .. } => Some(sender.as_str()),
+                    _ => None,
+                })
+                .collect();
+            found.insert((
+                String::from_utf16(&body.to_utf16()).unwrap(),
+                authors.join(","),
+                readers,
+            ));
+        }
+        let inner = match &*datum.value {
+            Value::Record(fields) => fields.values().collect::<Vec<_>>(),
+            Value::Array(items) => items.iter().collect(),
+            Value::Some(inner) | Value::Union { payload: inner, .. } => vec![inner],
+            _ => vec![],
+        };
+        pending.extend(
+            inner
+                .into_iter()
+                .map(|datum| (datum, own || private_outside)),
+        );
+    }
+    found
+}
+
 #[test]
-#[ignore = "a prompt built from a row of a list loses its author, against T-EFFECT-21"]
+fn a_text_that_a_rule_passes_on_keeps_its_author() {
+    let (first, last) = (("go", "alice"), ("stop", "bob"));
+    let both = [first, last];
+    let (first, last, both) = (&[first][..], &[last][..], &both[..]);
+    use Readers::{Carol, Everyone};
+    let mut wrong = vec![];
+    for (helper, form, expected, readers) in [
+        ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
+        ("", "<<s.tasks.at(0)?.text??'none'>>", first, Everyone),
+        (
+            "",
+            "<<s.tasks.at(s.tasks.filter(t=>t.ready).length-1)?.text??'none'>>",
+            last,
+            Carol,
+        ),
+        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
+        (
+            "",
+            "s.tasks.map(t=><<!t.ready?'none':t.text>>)",
+            both,
+            Carol,
+        ),
+        ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.note||t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.text&&t.text>>)", both, Everyone),
+        (
+            "",
+            "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)",
+            both,
+            Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.find(t=>t.ready)?.text??'none'>>",
+            first,
+            Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.reduce((a,t)=>t.ready?t.text:a,'none')>>",
+            last,
+            Carol,
+        ),
+        (
+            "const pick=(t:Task)=>t.text;",
+            "s.tasks.map(t=><<pick(t)>>)",
+            both,
+            Everyone,
+        ),
+        (
+            "const pick=(t:Task)=>{if(t.kind==='a')return t.text;return 'none';};",
+            "s.tasks.map(t=><<pick(t)>>)",
+            both,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{let last='none';for(const t of ts){if(t.ready)last=t.text;}return last;};",
+            "<<pick(s.tasks)>>",
+            last,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{for(const t of ts){if(t.ready)return t.text;}return 'none';};",
+            "<<pick(s.tasks)>>",
+            first,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);return m.get('go')??'none';};",
+            "<<pick(s.tasks)>>",
+            first,
+            Everyone,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);const n=ts.filter(t=>t.ready).length;return m.get(n>1?'stop':'go')??'none';};",
+            "<<pick(s.tasks)>>",
+            last,
+            Carol,
+        ),
+    ] {
+        let mut found = sent_texts(helper, form);
+        found.retain(|(_, authors, _)| !authors.is_empty());
+        let expected = expected.iter();
+        let expected = expected.map(|&(text, author)| (text.into(), author.into(), readers));
+        let expected: BTreeSet<_> = expected.collect();
+        if found != expected {
+            wrong.push(format!("{helper} {form}: {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_text_that_a_rule_composes_has_no_author() {
+    use Readers::{Carol, Everyone};
+    for (form, expected, readers) in [
+        ("s.tasks.map(t=><<t.text+'!'>>)", "go!", Everyone),
+        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on", Everyone),
+        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO", Everyone),
+        // Carol decided it and did not write it.
+        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", Carol),
+    ] {
+        let found = sent_texts("", form);
+        assert!(
+            found.contains(&(expected.into(), String::new(), readers)),
+            "{form} {found:?}"
+        );
+        assert!(
+            found.iter().all(|(_, authors, _)| authors.is_empty()),
+            "{form} {found:?}"
+        );
+    }
+}
+
+#[test]
 fn guarded_agent_preserves_only_unchanged_authored_prompt_parts() {
     use commonfabric_core_exec::issues::Candidates;
     let mut app = Survey::source(

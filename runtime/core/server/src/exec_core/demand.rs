@@ -6,7 +6,7 @@ pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
     pub join_responses: bool,
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
@@ -39,6 +39,9 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// The last second for which the time inputs and the rows of the last
+    /// projection are current.
+    pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
@@ -48,6 +51,27 @@ pub(super) struct Demand {
 pub(super) struct ProjectedEditor {
     field: FieldUse,
     copies: BTreeSet<(ViewId, FieldId)>,
+}
+
+impl Demand {
+    /// Forgets what the previous projection read. Its cached results do not
+    /// outlive its expiry, because a row expires with no change of position.
+    pub(super) fn begin(&mut self, time: u64) {
+        self.targets_read.clear();
+        if std::mem::take(&mut self.expiry).passed(time as i64) {
+            self.cache.park();
+        }
+    }
+
+    /// The end of the period that the views of the page read at `time`. Every
+    /// view counts if the server evaluates one of them, because the branch
+    /// that shows a list can depend on a view that the browser evaluates.
+    pub(super) fn period_end(&self, plan: &ExecutablePlan, time: u64) -> ProviderExpiry {
+        if self.remote.is_empty() {
+            return Default::default();
+        }
+        ProviderExpiry::views(plan, &self.mounted, time)
+    }
 }
 
 impl ProjectedEditor {
@@ -78,8 +102,59 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
-/// The directory resolves membership, checked destinations and the
-/// endpoints of captured verbs in the mounted plan's own namespace.
+/// Returns whether a page that mounts `plans` needs the server to compose its
+/// children, because one of them receives a stored collection. The browser
+/// composes a child from values in its parent's rows, and a collection is not
+/// one of them.
+///
+/// A projection has no values for the fields that a child keeps for itself, so
+/// a page with such a child stays with the browser.
+pub(crate) fn passes_collection<'a>(
+    assets: &PlanAssets,
+    plans: impl IntoIterator<Item = &'a ExecutablePlan>,
+) -> bool {
+    let mut passes = false;
+    for plan in plans {
+        for template in plan.templates.values() {
+            for node in client::projected::sites(&template.root) {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    continue;
+                };
+                let site = &plan.sub_plans[sub_plan];
+                passes |= site
+                    .bindings
+                    .values()
+                    .chain(bindings.values())
+                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                if let SubPlanTarget::Plan { hash } = site.target
+                    && let Some(child) = assets.entries.get(&hash)
+                    && child
+                        .installed
+                        .verified()
+                        .executable()
+                        .inputs
+                        .iter()
+                        .any(|(id, input)| {
+                            !site.bindings.contains_key(id)
+                                && !bindings.contains_key(id)
+                                && (input.default.is_some()
+                                    || input.wish.is_some()
+                                    || matches!(
+                                        input.scope,
+                                        Some(Scope::PerUser | Scope::PerSession)
+                                    ))
+                        })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    passes
+}
+
+/// The directory resolves membership, checked destinations and the endpoints of
+/// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
     child.reads_membership()
         || checked_destinations(child)
@@ -99,9 +174,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if matches!(rule.trigger, RuleTrigger::Demand { .. })
-                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                {
+                if plan.reply(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -132,8 +205,9 @@ impl Demand {
         &self,
         plan: &ExecutablePlan,
         root: &image::Root,
-        reader: &Reader,
+        viewer: &columns::Viewer,
         policy: &BrowserPolicy,
+        labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.projected_editors.is_empty() || policy.inputs.is_empty() {
@@ -144,8 +218,12 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
-        if let Some(directory) = &reader.selection.directory {
+        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
+        if let Some(directory) = &viewer.reader.selection.directory {
             directory.bind(plan, policy, &mut rows)?;
         }
         rows.retain_mut(|entry| {
@@ -175,16 +253,16 @@ impl Demand {
         &self,
         release: Release,
         root: &image::Root,
-        reader: Reader,
+        viewer: &columns::Viewer,
         labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         let plan = release.plan.executable();
-        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        let mut confirmed = self.editor_rows(plan, root, viewer, release.policy, labels, image)?;
         if self.prediction.is_empty() {
             return Ok(confirmed);
         }
-        let (viewer, display) = checked(release.policy.session(
+        let (session, display) = checked(release.policy.session(
             release.session,
             0,
             labels.dictionary(),
@@ -202,14 +280,14 @@ impl Demand {
                     continue;
                 };
                 if row.partition == 0
-                    && reader.visible(plan, relation, &row)
+                    && viewer.reader.visible(plan, relation, &row)
                     && row.labels.declared == 0
                     && row.labels.integrity == 0
                     && row.labels.link == 0
                     && row.reference_labels.is_empty()
                     && row_classes(&row).all(|id| {
                         labels.class_shape(id).is_some_and(|shape| {
-                            viewer.clearance().allows(shape) && display.allows(shape)
+                            session.clearance().allows(shape) && display.allows(shape)
                         })
                     })
                     && !row.fields.is_empty()
@@ -462,7 +540,15 @@ impl Demand {
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
-            });
+            })
+            || passes_collection(
+                assets,
+                std::iter::once(plan).chain(
+                    children_plans
+                        .iter()
+                        .map(|hash| assets.entries[hash].installed.verified().executable()),
+                ),
+            );
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
@@ -553,6 +639,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             caller_digest: None,

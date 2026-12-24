@@ -390,13 +390,24 @@ pub(super) async fn subscription(
         positions: None,
         include_changes: paint,
     });
-    socket
-        .send(Message::Binary(request.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let reply = receive(&mut socket).await;
-    let ServerMessage::First(first) = reply else {
-        panic!("Expected first, got {reply:?}")
+    let mut attempts = 0..100;
+    let first = loop {
+        socket
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+        match receive(&mut socket).await {
+            ServerMessage::First(first) => break first,
+            // A space that the view reads is in use. The server asks for the
+            // same request after this time.
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { retry_after_ms },
+                ..
+            }) if attempts.next().is_some() => {
+                tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+            }
+            reply => panic!("Expected first, got {reply:?}"),
+        }
     };
     assert_eq!(first.request_id, 42);
     assert!(!first.dictionaries.plans.is_empty());
@@ -492,4 +503,45 @@ pub(super) fn open_files(root: &Path) -> Vec<String> {
     files.sort();
     files.dedup();
     files
+}
+
+/// Saves an installed pattern's source as principal 1, and returns the new
+/// revision of the source. A handler can create instances of a pattern only
+/// from saved source.
+#[allow(dead_code)]
+pub async fn save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> u64 {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        session::ClientKind,
+        source::{LockMode, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = SourceMessage::SavePattern {
+        request_id: 1,
+        space: space.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::ExpectedRevision(revision)),
+        client_event_id: Some(vec![revision as u8; 32]),
+        ..Default::default()
+    })
+    .unwrap();
+    owner.send(Message::Binary(save.into())).await.unwrap();
+    let reply = owner.next().await.unwrap().unwrap().into_data();
+    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
+    options.revision.unwrap_or_else(|| panic!("{message:?}"))
 }

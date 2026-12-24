@@ -12,10 +12,11 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
-        SiteId, SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
+        SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
+        executable_hash,
     },
 };
-use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
 use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
@@ -34,7 +35,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    InstalledPlan, PlanSchema,
+    InstalledPlan, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
         RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
@@ -113,7 +114,7 @@ pub struct CompiledSave<'a> {
 
     /// The hash of the installed version's bundle, and the plan that this
     /// compiler makes of that bundle (LIFE-96).
-    pub recompiled: Option<(Hash, &'a PlanSchema<'a>)>,
+    pub recompiled: Option<(Hash, &'a VerifiedPlan<'a>)>,
 
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
@@ -124,16 +125,23 @@ pub struct CompiledSave<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SaveRefusal {
     Compile,
-    Claim { actual: PlanHash },
-    Condition { present_revision: Option<u64> },
+    Claim {
+        actual: PlanHash,
+    },
+    Condition {
+        present_revision: Option<u64>,
+    },
     Upgrade(UpgradeRejection),
     MigrationRequired,
+    /// The installation did not fit in one commit (STORE-83).
+    TooLarge,
 }
 
 impl SaveRefusal {
     pub fn class(self) -> ReasonClass {
         match self {
             Self::Condition { .. } => ReasonClass::Guard,
+            Self::TooLarge => ReasonClass::Budget,
             _ => ReasonClass::Invalid,
         }
     }
@@ -295,6 +303,12 @@ impl Administration {
 
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
+    }
+
+    pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
+        self.versions
+            .values()
+            .filter_map(|versions| versions.last()?.1)
     }
 
     fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
@@ -750,6 +764,17 @@ impl SpaceInstance {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
     }
 
+    /// Whether an event removed this top-level instance. An instance that is
+    /// neither live nor removed has a record that this space could not adopt.
+    pub fn removed_instance(&self, id: Id) -> bool {
+        self.admin.removed.contains_key(&id)
+    }
+
+    /// Enumerates the top-level instances that events have removed.
+    pub fn removed_instances(&self) -> impl Iterator<Item = Id> + '_ {
+        self.admin.removed.keys().copied()
+    }
+
     /// Checks top-level membership at a main-line batch. Callers still check
     /// current authority and any branch-local removals.
     pub fn instance_at(&self, id: Id, batch: u64) -> bool {
@@ -986,7 +1011,7 @@ impl SpaceInstance {
             Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
             _ => return Err(INVALID.into()),
         };
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             write(tx.writer)?;
             tx.record_admin(record)?;
             Ok(result)
@@ -1071,17 +1096,24 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        // A release and a later save can run one plan from different sources.
-        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
-        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
-            Some(source) => source,
-            None => self
-                .store
-                .source_bundle(saved.plan_hash)?
-                .filter(current)
-                .ok_or(INVALID)?,
-        };
+        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
+    }
+
+    /// The source from which `plan` was saved as the bundle `id`, if the space
+    /// still has it. A release and a later save can run one plan from different
+    /// sources. The caller checks who may read it.
+    pub fn saved_source(
+        &self,
+        plan: PlanHash,
+        id: Hash,
+    ) -> binding::Result<Option<StoredSourceBundle>> {
+        let saved = |b: &StoredSourceBundle| b.bundle_hash == id;
+        Ok(match self.installed_source(plan)?.filter(saved) {
+            Some(source) => Some(source),
+            None => self.store.source_bundle(plan)?.filter(saved),
+        })
     }
 
     /// Enumerates handler destinations for a host-triggered change.
@@ -1203,12 +1235,8 @@ impl SpaceInstance {
     }
 
     /// The plan and source of the version of `lineage` that was current at
-    /// batch `base`, where a save installed it.
-    ///
-    /// Only then did a server compile the plan from the source. A release
-    /// brings the two separately, and nothing shows that one came from the
-    /// other.
-    pub fn saved_version(
+    /// batch `base`, where the plan is known to come from the source.
+    pub fn compiled_version(
         &self,
         lineage: LineageId,
         base: u64,
@@ -1216,22 +1244,25 @@ impl SpaceInstance {
         let Some(saved) = self.admin.version_at(lineage, base) else {
             return Ok(None);
         };
-        if !self.was_saved(saved)? {
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(None);
+        };
+        if !self.compiled_from_bundle(saved)? {
             return Ok(None);
         }
-        let Some(source) = self
-            .store
-            .source_bundle(saved.plan_hash)?
-            .filter(|source| Some(source.bundle_hash) == saved.bundle_id)
-        else {
+        let Some(source) = self.saved_source(saved.plan_hash, bundle)? else {
             return Ok(None);
         };
         Ok(Some((self.plan(saved.plan_hash)?, source)))
     }
 
-    /// Returns true if a save installed this version. A save leaves a receipt
-    /// that names the plan and the bundle it was compiled from.
-    fn was_saved(&self, saved: Saved) -> binding::Result<bool> {
+    /// Returns true if a server compiled this version's plan from its bundle.
+    /// A save did, and leaves a receipt that names both. A release brings the
+    /// two separately, so a server has to compile its bundle first (LIFE-97).
+    fn compiled_from_bundle(&self, saved: Saved) -> binding::Result<bool> {
+        if self.compared_release(&saved)? {
+            return Ok(true);
+        }
         let id = content_hash(&saved.position.to_le_bytes());
         let Some(row) = projection::get(&self.store, projection::SAVES, id)? else {
             return Ok(false);
@@ -1361,11 +1392,16 @@ impl SpaceInstance {
             || compiled.plans.iter().any(|item| {
                 item.export.is_empty() || !compiled.files.modules.contains_key(item.entry)
             })
-            || imports.iter().any(|item| verify_plan(item.plan).is_err())
+            || imports.iter().any(|item| {
+                verify_plan(item.plan)
+                    .and_then(|plan| plan.admit_new())
+                    .is_err()
+            })
         {
             return Err(ReasonClass::Invalid.into());
         }
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
+        candidate.admit_new().map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
         if !request.check && self.store.is_lineage_followed(lineage.0)? {
             return Err(ReasonClass::Guard.into());
@@ -1480,13 +1516,25 @@ impl SpaceInstance {
                 .filter(|(bundle, _)| *bundle == saved.bundle_id)
                 .map(|(_, lock)| lock),
         };
-        // A label that only the compiler loosened is no refusal (LIFE-96).
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/162
+        let broken_binding = |plan: &VerifiedPlan<'_>| {
+            if branch.is_none() {
+                return crate::upgrade::broken_binding(&self.store, verified, plan);
+            }
+            crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
+                peers
+                    .get(&peer)
+                    .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                    .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
+            })
+        };
+        // A label that only the compiler loosened is no refusal, where the
+        // recompiled plan could itself be installed (LIFE-96, §8.15.12.1).
         let labels = match (compiled.recompiled, previous) {
             (Some((bundle, plan)), Some(saved))
                 if saved.bundle_id == Some(bundle)
                     && !peers.contains_key(&lineage)
-                    && self.was_saved(saved)? =>
+                    && self.compiled_from_bundle(saved)?
+                    && broken_binding(plan)?.is_none() =>
             {
                 LabelBasis::Recompiled(plan)
             }
@@ -1509,22 +1557,8 @@ impl SpaceInstance {
             });
         let broken = if comparison.is_err() || prior.is_none() {
             None
-        } else if branch.is_some() {
-            crate::upgrade::broken_branch_binding(
-                self,
-                base,
-                &removed,
-                verified,
-                &candidate,
-                |peer| {
-                    peers
-                        .get(&peer)
-                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
-                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
-                },
-            )?
         } else {
-            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+            broken_binding(&candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
         let (changes, by_runtime, mut refusal) = match comparison {
@@ -1718,7 +1752,16 @@ impl SpaceInstance {
                 compiled.files,
                 Some(receipt),
             )?;
-            sequencer.save_source_with_provenance(install.with_signer(signer), None, provenance)?;
+            let report = sequencer.save_source_with_provenance(
+                install.with_signer(signer),
+                None,
+                provenance,
+            )?;
+            // The sequencer records an oversized commit as refused and rolls
+            // its installation back.
+            if !matches!(report.outcomes.as_slice(), [(_, outcome)] if outcome.applied()) {
+                return Err(AdminError::Save(SaveRefusal::TooLarge));
+            }
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
@@ -1963,15 +2006,15 @@ pub fn binding_principal(value: &Value) -> Option<MlDsa65Did> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-fn compatible_value(
-    types: &[TypeDef],
-    ty: commonfabric_core_ir::plan::TypeId,
-    value: &Value,
-) -> bool {
+fn compatible_value(types: &[TypeDef], ty: TypeId, value: &Value) -> bool {
     let mut ty = &types[ty.0 as usize];
     if let TypeDef::Optional { value } = ty {
         ty = &types[value.0 as usize];
     }
+    let member = |ty: TypeId, value: Option<&Value>| match value {
+        Some(value) => compatible_value(types, ty, value),
+        None => matches!(types[ty.0 as usize], TypeDef::Optional { .. }),
+    };
     match (ty, value) {
         (TypeDef::Principal, value) => binding_principal(value).is_some(),
         (TypeDef::Unit | TypeDef::Null, Value::Unit)
@@ -1981,18 +2024,46 @@ fn compatible_value(
         | (TypeDef::String, Value::Text(_))
         | (TypeDef::Opaque, Value::Opaque(_))
         | (TypeDef::Blob, Value::Blob(_))
-        | (TypeDef::Bytes, Value::Bytes(_))
-        | (TypeDef::Record { .. }, Value::Record(_))
-        | (TypeDef::Union { .. }, Value::Union(..))
-        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
-        (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
-            Some(item) => compatible_value(types, *element, item),
-            None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
-        }),
+        | (TypeDef::Bytes, Value::Bytes(_)) => true,
+        (TypeDef::Record { fields }, Value::Record(values)) => {
+            values.keys().all(|id| fields.contains_key(id))
+                && fields.iter().all(|(id, field)| match values.get(id) {
+                    None if field.optional => true,
+                    value => member(field.ty, value),
+                })
+        }
+        (TypeDef::Union { cases }, Value::Union(tag, payload)) => cases
+            .get(tag)
+            .is_some_and(|&ty| member(ty, payload.as_deref())),
+        // A caller supplies numbers. Another origin needs the effect that
+        // produced the vector.
+        (
+            TypeDef::Vector {
+                source: VectorSource::Numbers,
+            },
+            Value::Vector(components),
+        ) => components
+            .iter()
+            .all(|&bits| f32::from_bits(bits).is_finite()),
+        (TypeDef::Array { element }, Value::Array(items)) => {
+            items.iter().all(|item| member(*element, item.as_ref()))
+        }
         (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
         (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
         _ => false,
     }
+}
+
+/// Returns the form in which a row keeps a value that a caller supplies, or
+/// nothing when the type does not accept the value. An identity arrives as
+/// text or as bytes and is kept as bytes.
+pub fn stored_value(plan: &ExecutablePlan, ty: TypeId, value: &Value) -> Option<Value> {
+    if !compatible_value(&plan.types, ty, value) {
+        return None;
+    }
+    let public = LabelDictionary::new().public();
+    let value = crate::client::decode_field(plan, ty, value.clone(), &public).ok()?;
+    crate::client::encode_field(plan, ty, &value).ok()
 }
 
 /// Resolve the interface of a required or optional instance slot.
@@ -2027,7 +2098,7 @@ fn instance_binding(
 pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {
-            compatible_value(&plan.types, slot.ty, &value.value)
+            stored_value(plan, slot.ty, &value.value).is_some()
         }
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)
@@ -2396,13 +2467,18 @@ impl SpaceInstance {
         let plan = self.plan(current.plan)?;
         let slot = plan.inputs.get(&input).ok_or(ReasonClass::Invalid)?;
         let handle = instance_binding(&plan, current.plan, input, slot, binding);
-        if !handle && !compatible(&plan, slot, binding) {
+        if !handle && !compatible(&plan, slot, binding)
+            || matches!(&binding.source, Source::Instance(edge) if edge.instance == *id.as_bytes())
+        {
             return Err(ReasonClass::Invalid.into());
         }
         let prior = self.store.read(|s| Ok(s.bindings(id)?.remove(&input)))?;
-        if prior.is_none()
-            && !(handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }))
-        {
+        // An input keeps the kind of source that it was created with.
+        let replaceable = match &prior {
+            Some(prior) => handle == matches!(prior.source, Source::Instance(_) | Source::Verb(_)),
+            None => handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }),
+        };
+        if !replaceable {
             return Err(ReasonClass::Invalid.into());
         }
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
@@ -2643,7 +2719,7 @@ impl SpaceInstance {
         let mut rows = projection::load(&self.store, projection::BRANCHES)?;
         let key = content_hash(&id.to_le_bytes());
         rows.insert(key, projection::row(key, base, Value::Bytes(image)));
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             tx.writer.fork_branch(id, base)?;
             projection::publish(tx.writer, projection::BRANCHES, rows)?;
             tx.record_admin(AdminChange::Branch { id, base })?;
@@ -2826,6 +2902,10 @@ impl SpaceInstance {
                     Err(AdminError::Save(reason)) => {
                         EventOutcome::Refused(RefusalReason::class(reason.class()))
                     }
+                    // Nothing of the step remains (STORE-83).
+                    Err(AdminError::Store(Error::WalBudgetExceeded)) => {
+                        EventOutcome::Refused(RefusalReason::CommitPages)
+                    }
                     Err(other) => {
                         self.fenced = true;
                         return Err(other);
@@ -2944,7 +3024,7 @@ impl SpaceInstance {
         let call = self.invocation(actor, verb, None, [0; 32], time)?;
         let mut rows = projection::load(&self.store, projection::BRANCHES)?;
         rows.remove(&content_hash(&id.to_le_bytes()));
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             tx.writer.discard_branch(id)?;
             projection::publish(tx.writer, projection::BRANCHES, rows)?;
             tx.record_admin(if verb == SpaceVerbId::Merge {
@@ -3205,7 +3285,6 @@ impl ReplaySave<'_> {
 
 #[test]
 fn principal_rosters_validate_each_text_and_opaque_binding() {
-    use commonfabric_core_ir::plan::TypeId;
     let types = [TypeDef::Principal, TypeDef::Array { element: TypeId(0) }];
     let accepts = |items: Vec<Value>| {
         compatible_value(

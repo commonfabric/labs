@@ -13,10 +13,9 @@ pub fn artifacts() -> &'static std::collections::HashMap<String, PathBuf> {
             "--message-format=json",
             "--locked",
             "--offline",
+            "--workspace",
             "--bin",
             "commonfabric-compiler",
-            "-p",
-            "commonfabric-core-compiler",
         ]);
         if !cfg!(debug_assertions) {
             cargo.arg("--release");

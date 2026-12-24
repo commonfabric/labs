@@ -139,7 +139,7 @@ fn retained_authorship(
     if field.write_requirement(&relation.policies) != field.write_ceiling {
         return false;
     }
-    atom.kind == atom_kind::AUTHORED_BY
+    matches!(atom.kind, atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR)
         && matches!(
             atom.parameters.as_slice(),
             [AtomParameter::Context {

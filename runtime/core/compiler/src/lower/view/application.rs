@@ -320,6 +320,7 @@ impl<'a> Lower<'a, '_> {
                     query: QueryId(sub_plan.0),
                 },
                 bindings,
+                element: None,
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -599,6 +600,14 @@ impl<'a> Lower<'a, '_> {
                 bindings.insert(input, Capture::Verb { handler, state });
                 continue;
             }
+            if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
+                && let ArgumentValue::Expression(e) = arg
+                && let Some(Binding::Field(source)) = self.binding(f, e)
+                && self.state[&source].field.is_none()
+                && let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source)
+            {
+                return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+            }
             if let Ty::Array(element, _) = &field.ty
                 && element.fields().is_some()
             {
@@ -606,10 +615,16 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
-                let slot = &self.state[&source];
-                let relation = slot.relation;
+                if let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source) {
+                    return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+                }
+                let relation = self.state[&source].relation;
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -717,6 +732,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
+                element: Some((f.file.clone(), span)),
             },
         );
         p.nodes += 1;

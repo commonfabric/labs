@@ -461,17 +461,10 @@ impl Service {
         if snapshot.parent.is_none() {
             return Ok((sent.profile, sent.child_profiles));
         }
-        let digests = |profile: &Profile| {
-            profile
-                .clone()
-                .map_secrets(|secret| harness_records::SecretDigest {
-                    digest: Digest::of(secret.value.as_bytes()),
-                })
-        };
         let own = sent
             .child_profiles
             .values()
-            .find(|profile| digests(profile) == snapshot.profile)
+            .find(|profile| harness_loop::made_from(&snapshot.profile, profile))
             .cloned();
         Ok((own, sent.child_profiles))
     }

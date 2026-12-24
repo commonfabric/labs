@@ -9,7 +9,7 @@ use crate::{
 };
 use oxc_ast::{AstKind, ast::*};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::symbol::SymbolId;
+pub(crate) use oxc_syntax::symbol::SymbolId;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     rc::Rc,
@@ -24,8 +24,11 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) mod matches;
+mod temporal;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
+pub(crate) use temporal::{DateUse, Temporal};
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
@@ -33,6 +36,9 @@ type Attributes = Vec<(String, Option<Ty>)>;
 /// What to write instead of an operation that does not take `unknown`.
 pub(crate) const UNKNOWN: &str =
     "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
+/// What to write instead of the `time` of a pattern's context as a value.
+pub(crate) const TIME: &str = "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
@@ -97,7 +103,9 @@ pub(crate) enum Ty {
     Bytes,
     Blob,
     View,
-    Regex,
+    Regex(Rc<matches::Regex>),
+    /// What a regular expression with these groups found in a text.
+    Match(Rc<[matches::Group]>),
     Record(Rc<Fields>),
     /// The requested headers of a response, under the names of the request.
     Headers(Rc<Fields>),
@@ -132,6 +140,9 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+    /// A value of the standard `Temporal` object, and the constructor of one.
+    Temporal(Temporal),
+    Constructor(Temporal),
 }
 /// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,6 +186,11 @@ pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
 }
 
 impl Ty {
+    /// Whether this is the `time` of a pattern's context.
+    pub(crate) fn is_time(&self) -> bool {
+        matches!(self, Self::Author(name) if name == "time")
+    }
+
     /// Finds the case selected by a literal on a discriminating field.
     pub(crate) fn tagged_case(
         cases: &[Ty],
@@ -233,6 +249,38 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Whether every value of the type is true in a condition.
+    pub(crate) fn always_true(&self) -> bool {
+        matches!(
+            self,
+            Self::Row(..)
+                | Self::Ref(_)
+                | Self::Record(_)
+                | Self::Match(_)
+                | Self::Tuple(_)
+                | Self::Array(..)
+                | Self::Map(..)
+                | Self::Set(_)
+                | Self::Bytes
+                | Self::Vector(_)
+                | Self::Headers(_)
+        ) || matches!(self, Self::Union(parts) if parts.iter().all(Self::always_true))
+    }
+    /// Reports whether the type says that a value is there. A type parameter
+    /// can stand for a type whose values can be absent.
+    pub(crate) fn excludes_absence(&self) -> bool {
+        !matches!(
+            self,
+            Self::Optional(_)
+                | Self::Undefined
+                | Self::Void
+                | Self::Opaque
+                | Self::View
+                | Self::Available(_)
+                | Self::Generic(_)
+                | Self::Parameter(..)
+        )
+    }
     /// Reports whether `null` is one of the type's values.
     pub(crate) fn admits_null(&self) -> bool {
         match self {
@@ -250,7 +298,7 @@ impl Ty {
             _ => self.clone(),
         }
     }
-    fn string_enum(&self) -> bool {
+    pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
     pub(crate) fn nullable_view(&self) -> bool {
@@ -424,10 +472,13 @@ impl Ty {
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
-            Self::Regex => "RegExp",
+            Self::Regex(_) => "RegExp",
+            Self::Match(_) => "RegExp match",
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+            Self::Temporal(kind) => kind.name(),
+            Self::Constructor(_) => "Binding",
         }
     }
 }
@@ -436,6 +487,11 @@ pub(crate) struct Source<'a> {
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
+
+    /// The variable declarators, object properties and attributes of elements,
+    /// by their start.
+    pub holders: Map<u32, AstKind<'a>>,
+
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
@@ -463,6 +519,7 @@ impl<'a> Source<'a> {
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
+            holders: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
             value_exports: Map::new(),
@@ -478,6 +535,12 @@ impl<'a> Source<'a> {
         }
     }
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
+        if matches!(
+            node,
+            AstKind::VariableDeclarator(_) | AstKind::ObjectProperty(_) | AstKind::JSXAttribute(_)
+        ) {
+            self.holders.insert(node.span().start, node);
+        }
         let name = match node {
             AstKind::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -619,9 +682,13 @@ pub(crate) struct Facts<'a> {
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,
+    /// The `&&` and `||` of which only the truth matters. Their operands need
+    /// no type in common.
+    pub conditions: Set<(String, u32, u32)>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    /// Calls and properties that `dates.ts` answers, by their place.
+    pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
@@ -658,6 +725,8 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// Whether the checker reads a test again to narrow what it tested.
+    narrows: bool,
     /// The number of loops around the code being checked.
     loops: usize,
     /// What holds at every `continue` of the innermost loop.
@@ -713,6 +782,7 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        narrows: false,
         loops: 0,
         continues: None,
         breaks: None,

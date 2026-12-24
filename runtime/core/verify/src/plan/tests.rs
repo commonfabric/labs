@@ -4,6 +4,7 @@ use super::{reasons::*, *};
 
 mod charges;
 mod members;
+mod requests;
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
@@ -1795,6 +1796,41 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
         };
         spec.order.clear();
     });
+}
+
+#[test]
+fn a_time_bucket_has_at_least_one_minute() {
+    let read = |plan: &mut ExecutablePlan, seconds| {
+        let bucket = ViewInput::TimeBucket { seconds };
+        plan.views
+            .get_mut(&VIEW)
+            .unwrap()
+            .inputs
+            .insert(bucket.clone());
+        plan.queries.get_mut(&QUERY).unwrap().inputs.insert(bucket);
+    };
+    let bind = |plan: &mut ExecutablePlan, seconds| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: TIME,
+                source: ParameterSource::TimeBucket { seconds },
+            });
+    };
+    let mut plan = query_fixture();
+    read(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidParameter, |plan| bind(plan, 59));
+    bind(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    for seconds in [0, 59] {
+        mutation(&query_fixture(), InvalidParameter, |plan| {
+            read(plan, seconds)
+        });
+    }
 }
 
 #[test]
@@ -4699,6 +4735,283 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     );
 }
 
+/// A plan whose handler creates an instance of the second plan and writes one
+/// row into its collection.
+fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {
+    let interface = InterfaceId(0);
+    let contract = MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        verbs: Default::default(),
+        queries: Default::default(),
+        allow_skip: false,
+    };
+    let mut remote = fixture();
+    let rows = TypeId(remote.types.len() as u32);
+    remote.types.push(TypeDef::Reference {
+        kind: RefKind::Collection { row_type: ROW },
+    });
+    remote.inputs.insert(
+        InputId(3),
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: rows,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    first_column(&mut remote).storage = StorageClass::Column;
+    remote
+        .interface
+        .provides
+        .insert(interface, contract.clone());
+
+    let mut plan = fixture();
+    plan.interface.requires.insert(interface, contract);
+    let row = TypeId(plan.types.len() as u32);
+    let (list, argument, instance) = (TypeId(row.0 + 1), TypeId(row.0 + 2), TypeId(row.0 + 3));
+    plan.types.extend([
+        TypeDef::Record {
+            fields: PlanTable::from([(FIELD.0, field(INT))]),
+        },
+        TypeDef::Array { element: row },
+        TypeDef::Record {
+            fields: PlanTable::from([(RELATION.0, field(list))]),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        },
+    ]);
+    let site = SubPlanUseId(0);
+    plan.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Plan {
+                hash: executable_hash(&remote).unwrap(),
+            },
+            mode: SubPlanMode::Once,
+            bindings: PlanTable::new(),
+        },
+    );
+    let handler = &mut plan.functions[1];
+    handler.effects.creates_instances.insert(site);
+    handler.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(Some(row), record(FIELD.0, ValueId(1))),
+        instruction(
+            Some(list),
+            Operation::ArrayNew {
+                elements: vec![ValueId(2)],
+            },
+        ),
+        instruction(Some(argument), record(RELATION.0, ValueId(3))),
+        instruction(
+            Some(instance),
+            Operation::InstanceCreate {
+                sub_plan: site,
+                bindings: PlanTable::from([(InputId(3), ValueId(4))]),
+            },
+        ),
+    ];
+    let receive = plan.handlers.get_mut(&RECEIVE).unwrap();
+    receive.effects.creates_instances.insert(site);
+    (plan, remote)
+}
+
+fn record(field: u32, value: ValueId) -> Operation {
+    Operation::RecordNew {
+        fields: vec![RecordEntry { field, value }],
+    }
+}
+
+fn first_column(plan: &mut ExecutablePlan) -> &mut FieldDef {
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap()
+}
+
+// DATA-32. The argument names a collection of the installed plan and gives
+// every column its stored type. A collection that restricts its rows takes
+// none from a creator.
+#[test]
+fn first_rows_match_an_open_collection_of_the_new_instance() {
+    type Change = fn(&mut ExecutablePlan);
+    let check = |change: Change, change_remote: Change| {
+        let (mut plan, mut remote) = creation_with_a_first_row();
+        change(&mut plan);
+        change_remote(&mut remote);
+        let hash = executable_hash(&remote).unwrap();
+        let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+        plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().target = SubPlanTarget::Plan { hash };
+        verify_plan_with_imports(&plan, &[&remote]).map(|_| ())
+    };
+    let same: Change = |_| {};
+    check(same, same).unwrap();
+
+    fn fields(plan: &mut ExecutablePlan, back: usize) -> &mut PlanTable<u32, FieldType> {
+        let index = plan.types.len() - back;
+        let TypeDef::Record { fields } = &mut plan.types[index] else {
+            panic!("expected a record")
+        };
+        fields
+    }
+    /// Renames the only key of a record and the instruction that writes it.
+    fn rename(plan: &mut ExecutablePlan, back: usize, at: usize, to: u32) {
+        let fields = fields(plan, back);
+        let (_, field) = std::mem::take(fields).into_iter().next().unwrap();
+        fields.insert(to, field);
+        let instructions = &mut plan.functions[1].body.instructions;
+        let Operation::RecordNew { fields } = &mut instructions[at].operation else {
+            panic!("expected a record")
+        };
+        fields[0].field = to;
+    }
+    let changes: [(&str, Change, Change, PlanRejection); 13] = [
+        (
+            "an unknown collection",
+            |plan| rename(plan, 2, 3, 7),
+            same,
+            UnknownRelation(RelationId(7)),
+        ),
+        (
+            "two collections",
+            |plan| {
+                let list = fields(plan, 2)[&RELATION.0].clone();
+                let optional = FieldType {
+                    optional: true,
+                    ..list
+                };
+                fields(plan, 2).insert(7, optional);
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an optional list",
+            |plan| fields(plan, 2).get_mut(&RELATION.0).unwrap().optional = true,
+            same,
+            InvalidBinding,
+        ),
+        (
+            "a value in place of the list",
+            |plan| {
+                fields(plan, 2).get_mut(&RELATION.0).unwrap().ty = INT;
+                plan.functions[1].body.instructions[3].operation = record(RELATION.0, ValueId(1));
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "a list of values",
+            |plan| {
+                let list = plan.types.len() - 3;
+                plan.types[list] = TypeDef::Array { element: INT };
+                plan.functions[1].body.instructions[2].operation = Operation::ArrayNew {
+                    elements: vec![ValueId(1)],
+                };
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an unknown column",
+            |plan| rename(plan, 4, 1, 7),
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an optional column",
+            |plan| fields(plan, 4).get_mut(&FIELD.0).unwrap().optional = true,
+            same,
+            InvalidBinding,
+        ),
+        (
+            "rows of a person",
+            same,
+            |remote| {
+                remote.relations.get_mut(&RELATION).unwrap().scope = Scope::PerUser;
+            },
+            InvalidBinding,
+        ),
+        (
+            "a policy on the rows",
+            same,
+            |remote| {
+                let relation = remote.relations.get_mut(&RELATION).unwrap();
+                relation.policies.declared_floor = Some(POLICY);
+            },
+            InvalidBinding,
+        ),
+        (
+            "a policy on a column",
+            same,
+            |remote| first_column(remote).floor = Some(POLICY),
+            InvalidBinding,
+        ),
+        (
+            "a limit on the writers of a column",
+            same,
+            |remote| first_column(remote).write_ceiling = Some(POLICY),
+            InvalidBinding,
+        ),
+        (
+            "a packed column",
+            same,
+            |remote| first_column(remote).storage = StorageClass::Packed,
+            InvalidBinding,
+        ),
+        (
+            "a column that the row leaves out",
+            same,
+            |remote| {
+                let column = first_column(remote).clone();
+                let relation = remote.relations.get_mut(&RELATION).unwrap();
+                relation.fields.insert(FieldId(1), column);
+                let TypeDef::Row { fields } = &mut remote.types[ROW.0 as usize] else {
+                    panic!("expected a row")
+                };
+                fields.insert(FieldId(1), field(INT));
+            },
+            InvalidBinding,
+        ),
+    ];
+    for (name, change, change_remote, expected) in changes {
+        assert_eq!(
+            check(change, change_remote).unwrap_err(),
+            expected,
+            "{name}"
+        );
+    }
+
+    // Two inputs cannot fill one collection.
+    let (mut plan, mut remote) = creation_with_a_first_row();
+    let input = remote.inputs[&InputId(3)].clone();
+    remote.inputs.insert(InputId(4), input);
+    let hash = executable_hash(&remote).unwrap();
+    let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+    plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().target = SubPlanTarget::Plan { hash };
+    verify_plan_with_imports(&plan, &[&remote]).unwrap();
+    let create = plan.functions[1].body.instructions.last_mut().unwrap();
+    let Operation::InstanceCreate { bindings, .. } = &mut create.operation else {
+        panic!("expected a creation")
+    };
+    bindings.insert(InputId(4), ValueId(4));
+    assert_eq!(
+        verify_plan_with_imports(&plan, &[&remote]).unwrap_err(),
+        InvalidBinding
+    );
+}
+
 #[test]
 fn scalar_distinct_requires_a_key_of_its_output_type() {
     let mut plan = query_fixture();
@@ -4790,7 +5103,11 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
 
 #[test]
 fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         let mut plan = fixture();
         let claim = PolicyAtom {
             kind,
@@ -4822,10 +5139,10 @@ fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot(
         }
         mutation(&plan, InvalidPolicy, |plan| {
             let policy = plan.policies.get_mut(&POLICY).unwrap();
-            if kind == atom_kind::AUTHORED_BY {
-                policy.represented_principal = Some(claim);
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.authorship = Some(claim);
+            } else {
+                policy.represented_principal = Some(claim);
             }
         });
     }
@@ -5258,11 +5575,13 @@ fn sinks_match_every_template_use_site() {
     let id = HoleId(0);
     for (name, sink, component, valid) in [
         ("title", SinkClass::Attribute, false, true),
-        ("href", SinkClass::Url, false, true),
+        ("href", SinkClass::Url, false, false),
         ("href", SinkClass::InsideLink, false, false),
         ("href", SinkClass::OutsideLink, false, false),
         ("HREF", SinkClass::Text, false, false),
         ("src", SinkClass::Text, false, false),
+        ("src", SinkClass::Url, false, false),
+        ("src", SinkClass::Url, true, false),
         ("style", SinkClass::Text, false, false),
         ("innerHTML", SinkClass::Text, false, false),
         ("aria-label", SinkClass::Attribute, true, true),
@@ -5351,7 +5670,7 @@ fn sinks_match_every_template_use_site() {
                 events: PlanTable::new(),
             }
         };
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
     plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
     assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
@@ -6341,6 +6660,207 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
             attributes: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+/// Whether a space takes this plan as a new one.
+fn admits_new(plan: &ExecutablePlan) -> bool {
+    verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
+}
+
+/// Replaces the root template with one node whose attributes are string constants.
+fn plan_with_constants(
+    names: &[&str],
+    node: impl FnOnce(PlanTable<Text, Attribute>) -> TemplateNode,
+) -> ExecutablePlan {
+    let mut plan = query_fixture();
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "x".into() },
+    });
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let attributes = names
+        .iter()
+        .map(|name| (Text::from(*name), Attribute::Constant { value }))
+        .collect::<Vec<_>>();
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = node(PlanTable::from_iter(attributes));
+    plan
+}
+
+#[test]
+fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
+    for (tag, name, valid) in [
+        ("button", "popover", false),
+        ("button", "popovertarget", false),
+        ("button", "popoverTargetAction", false),
+        ("button", "command", false),
+        ("button", "commandfor", false),
+        ("button", "interestfor", false),
+        ("button", "formtarget", false),
+        ("button", "autofocus", false),
+        ("div", "popover", false),
+        ("div", "inert", false),
+        ("div", "contenteditable", false),
+        ("div", "accesskey", false),
+        ("div", "nonce", false),
+        ("div", "value", false),
+        ("area", "href", false),
+        ("area", "target", false),
+        ("img", "referrerpolicy", false),
+        ("img", "usemap", false),
+        ("img", "crossorigin", false),
+        ("video", "poster", false),
+        ("video", "autoplay", false),
+        ("source", "src", false),
+        ("input", "src", false),
+        ("img", "src", false),
+        ("audio", "src", false),
+        ("video", "src", false),
+        ("template", "shadowrootmode", false),
+        ("div", "class", true),
+        ("div", "CLASS", true),
+        ("div", "id", true),
+        ("div", "slot", true),
+        ("div", "aria-label", true),
+        ("div", "aria-owns", false),
+        ("div", "data-from", true),
+        ("div", "lang", true),
+        ("input", "dir", true),
+        ("button", "type", true),
+        ("button", "disabled", true),
+        ("input", "placeholder", true),
+        ("select", "name", true),
+        ("textarea", "rows", true),
+        ("progress", "max", true),
+        ("time", "dateTime", true),
+        ("video", "controls", true),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        assert_eq!(admits_new(&plan), valid, "{tag} {name}");
+    }
+}
+
+/// A space verifies its stored plans whenever it opens, so a plan from an
+/// earlier compiler must verify even where a new one is refused.
+#[test]
+fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
+    for (tag, name) in [
+        ("button", "popover"),
+        ("div", "contenteditable"),
+        ("img", "loading"),
+        ("ol", "start"),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidTemplate), "{tag} {name}");
+    }
+
+    let hole = HoleId(0);
+    let source = [(Text::from("src"), Attribute::Hole { hole })];
+    for component in [false, true] {
+        for (file, sink, stored, new) in [
+            (false, SinkClass::Url, true, false),
+            (true, SinkClass::Url, true, false),
+            (true, SinkClass::BlobSource, !component, !component),
+            (false, SinkClass::BlobSource, false, false),
+        ] {
+            let mut plan = plan_with_constants(&[], |_| {
+                let attributes = PlanTable::from_iter(source.clone());
+                if component {
+                    TemplateNode::Component {
+                        component: "cf-avatar".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        properties: attributes,
+                    }
+                } else {
+                    TemplateNode::Element {
+                        tag: "img".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        attributes,
+                    }
+                }
+            });
+            let (field, ty) = if file {
+                optional_file(&mut plan)
+            } else {
+                (FIELD, INT)
+            };
+            let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+            holes.insert(hole, Hole { field, ty, sink });
+            let case = format!("component {component}, file {file}");
+            assert_eq!(verify_plan(&plan).is_ok(), stored, "{case}");
+            assert_eq!(admits_new(&plan), new, "{case}");
+        }
+    }
+}
+
+/// Adds an optional file to the fixture's row, as the Profile page stores its picture.
+fn optional_file(plan: &mut ExecutablePlan) -> (FieldId, TypeId) {
+    let id = FieldId(1);
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(id, field(ty));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let mut definition = relation.fields[&FIELD].clone();
+    definition.ty = field(ty);
+    definition.default = None;
+    relation.fields.insert(id, definition);
+    (id, ty)
+}
+
+#[test]
+fn attribute_holes_on_components_take_only_the_common_attributes() {
+    for (name, valid) in [
+        ("popover", false),
+        ("commandfor", false),
+        ("color", false),
+        ("href", false),
+        ("background", false),
+        ("src", false),
+        ("lang", false),
+        ("aria-owns", false),
+        ("class", true),
+        ("aria-label", true),
+        ("data-from", true),
+    ] {
+        let hole = HoleId(0);
+        let sink = match name {
+            "src" | "href" | "background" => SinkClass::Url,
+            _ => SinkClass::Attribute,
+        };
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: "cf-button".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: [(name.into(), Attribute::Hole { hole })].into(),
+        });
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FIELD,
+                ty: INT,
+                sink,
+            },
+        );
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
 }
 

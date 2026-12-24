@@ -7,6 +7,8 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  isSyncing,
+  isUnavailable,
   type MaxConfidentiality,
   type PerSession,
   type PerSpace,
@@ -59,6 +61,21 @@ export interface ProfileEntry {
   address: string;
   retired: boolean;
   lastUsed: number;
+}
+
+/**
+ * Reads the profile space's live display name. The space can be on another
+ * server, so the name can still be loading. A space that is gone, or that the
+ * viewer can no longer read, has no name to show.
+ */
+export function profileLabel(entry: ProfileEntry): string {
+  if (isSyncing(entry.target.profile)) return "Loading…";
+  if (isUnavailable(entry.target.profile)) return "Profile unavailable";
+  const record = entry.target.profile;
+  if (record === undefined || record.displayName.trim() === "") {
+    return "Unnamed profile";
+  }
+  return record.displayName;
 }
 
 /** Private delegation credentials for an `IDENT-11` persona controlled by the owner. */

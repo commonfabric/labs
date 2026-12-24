@@ -2510,6 +2510,44 @@ async fn check_role_link(source: &str, mounted: bool) {
 }
 
 #[tokio::test]
+async fn a_view_that_makes_a_request_can_be_read_on_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {generateText, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+type State = {title:Default<string,"orchid">};
+export const Page = pattern((s: PatternState<State>) => {
+    const answer = generateText({prompt:s.title});
+    return {[UI]:<p>{s.title}: {answer.error ?? "waiting"}</p>};
+});
+"#;
+    let modules = [("main.tsx", source)];
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default()).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let position = subscribe(&mut owner, target, 9).await.positions.space;
+    let position = one(position.to_le_bytes());
+    let fork = event(target, 5, SpaceVerbId::Branch, position, None);
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    for scope in [None, Some(branch)] {
+        let mut reader = server.connect(1).await;
+        let rows = rows(&mut reader, app, view, scope).await;
+        // No payer is configured for the model.
+        assert_value(&rows, Value::Text("MissingPayer".into()));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -2633,15 +2671,26 @@ export const Page = pattern((s: PatternState<{title:Default<string,"Page">}>) =>
 }
 
 #[tokio::test]
-async fn rootless_browser_event_updates_the_addressed_instance() {
+async fn an_event_reads_an_optional_wish_as_absent_without_a_root() {
+    absent_wish_in_a_handler(false).await;
+}
+
+#[tokio::test]
+async fn an_event_reads_an_optional_wish_as_absent_when_the_root_lacks_the_export() {
+    absent_wish_in_a_handler(true).await;
+}
+
+async fn absent_wish_in_a_handler(rooted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
-import {handler, pattern, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
+import {handler, pattern, type AdmitsSender, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
 type State = {title?: Wish<string,"space","missing">, status: Default<string,"waiting">};
-const update = handler<{},State>((_,s) => {s.status = "done";});
+const update = handler<void,State>((_,s) => {s.status = `${s.status}, ${s.title ?? "no title"}`;});
+const reset = handler<AdmitsSender<{}>,Pick<State,"status">>((_,s) => {s.status = "reset";});
+const note = handler<AdmitsSender<{}>,State>((_,s) => {s.status = s.title ?? "no title";});
 export const Page = pattern((s: PatternState<State>) => ({
-    status: s.status,
+    status: s.status, update: update(s), reset: reset(s), note: note(s),
     [UI]: <button onClick={update(s)}>{s.title ?? s.status}</button>
 }));
 "#;
@@ -2651,7 +2700,7 @@ export const Page = pattern((s: PatternState<State>) => ({
         "main.tsx",
         &[("main.tsx", source)],
         |_| Default::default(),
-        false,
+        rooted,
     )
     .await;
     let Value::Bytes(instance) = result(&frame) else {
@@ -2659,14 +2708,19 @@ export const Page = pattern((s: PatternState<State>) => ({
     };
     let app = (target.0, instance.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    let request = Describe {
-        space: app.0,
-        instance: app.1,
-        request_id: 1,
-    }
-    .encode()
-    .unwrap();
-    let desc = Described::decode(&exchange(&mut owner, request).await).unwrap();
+    let status = lock.views.active["entry#Page.status"];
+    assert_value(
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting".into()),
+    );
+    invoke_unit(&mut owner, app, "update", 8).await;
+    assert_value(
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting, no title".into()),
+    );
+
+    let mut action = unit_event(&mut owner, app, "update", 9).await;
+    action.handler = lock.handlers.active["entry#update"];
     let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     let (mut browser, _) = socket::subscription(
         browser,
@@ -2676,23 +2730,28 @@ export const Page = pattern((s: PatternState<State>) => ({
         lock.views.active["entry#Page.[UI]"],
     )
     .await;
-    let mut action = event(app, 8, SpaceVerbId::Leave, vec![0; 4], None);
-    action.plan = Some(desc.plan_hash.0);
-    assert_eq!(lock.handlers.active.len(), 1);
-    action.handler = *lock.handlers.active.values().next().unwrap();
     let reply = invoke(&mut browser, action).await;
     assert_eq!(result(&reply), &Value::Unit);
     assert_eq!(reply.deltas.len(), 1);
     assert_value(
-        &rows(
-            &mut owner,
-            app,
-            lock.views.active["entry#Page.status"],
-            None,
-        )
-        .await,
-        Value::text(&"done".into()),
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting, no title, no title".into()),
     );
+
+    if rooted {
+        // Someone who may not read the space may not learn what its root offers.
+        let grant = SpaceVerb::Grant(person(2), Role::Sender);
+        commit(&mut owner, target, 11, grant).await;
+        let mut sender = server.connect(2).await;
+        invoke_unit(&mut sender, app, "reset", 12).await;
+        let call = unit_event(&mut sender, app, "note", 13).await;
+        let reply = invoke(&mut sender, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{reply:?}"
+        );
+    }
     server.stop().await;
 }
 
@@ -3037,6 +3096,106 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
         .assert_items(&mut owner, None, &["delivered", "recorded"])
         .await;
     server.stop().await;
+}
+
+/// Sends one event as the principal and one through a session that acts for
+/// them, and compares the claims the stored values hold.
+#[tokio::test]
+async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
+    let source = r#"
+import {pattern, handler, principalOf, type PatternState, type Default,
+    type AuthoredByCurrentUser, type AuthoredForCurrentUser,
+    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type Text = Default<string, "">;
+type State = {
+    direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+};
+const write = handler<{text:string},State>(({text},s)=>{
+    s.direct = text;
+    s.either = text;
+});
+export const Page = pattern((s: PatternState<State>, {viewer}) => ({
+    write: write(s),
+    claims: "claims"
+        + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
+        + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
+        + (principalOf(s.either, "authored-by") === viewer ? " either-by" : "")
+        + (principalOf(s.either, "authored-for") === viewer ? " either-for" : "")
+}));
+"#;
+    for (record, by_delegate) in [(false, "claims"), (true, "claims direct-for either-for")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("creation.json"),
+            serde_json::json!({
+                "creators": {key(1).did().as_str(): 2},
+                "record_delegate_authors": record,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+        let start = now() / 1000 * 1000;
+        let link = Delegation::issue(
+            &key(1),
+            key(3).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let mut owner = server.connect(1).await;
+        let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        let describe = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 1,
+        }
+        .encode()
+        .unwrap();
+        let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+        let write = described
+            .exports
+            .iter()
+            .find(|e| e.name == "write")
+            .unwrap();
+        let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
+            panic!("{write:?}")
+        };
+        let text = fields[0].id;
+        let view = lock.views.active["entry#Page.claims"];
+        let by_person = "claims direct-by direct-for either-by either-for";
+        // The person can replace what a delegate wrote, and the reverse.
+        for (nonce, delegated, expected) in [
+            (20, false, by_person),
+            (21, true, by_delegate),
+            (22, false, by_person),
+        ] {
+            let socket = if delegated { &mut delegate } else { &mut owner };
+            let mut message = unit_event(socket, app, "write", nonce).await;
+            message.arguments = arguments(&[(text, Value::text(&"words".into()))].into()).unwrap();
+            let frame = invoke(socket, message).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            assert_value(
+                &rows(&mut owner, app, view, None).await,
+                Value::text(&expected.into()),
+            );
+        }
+        drop((owner, delegate));
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -5912,6 +6071,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/removed_instances.rs"]
+mod removed_instances;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
@@ -6127,7 +6288,7 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
         )
     };
     let start = follow(&s, space, source, lineage);
-    s.call(1, &["wake-followers", source, lineage]);
+    s.wake(source, lineage, &serde_json::json!({"staged":1}));
     let branch = |s: &Server<'_>, space: &str, start: &serde_json::Value| {
         let id =
             s.call(1, &["branch", space, &start["position"].to_string()])["branch"].to_string();
@@ -6232,7 +6393,11 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
 
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.call(1, &["wake-followers", &s.address(&source), consumer]);
+    s.wake(
+        &s.address(&source),
+        consumer,
+        &serde_json::json!({"staged":1}),
+    );
     s.call(
         1,
         &["apply", &space, consumer, "1", "--branch", &apply_branch],

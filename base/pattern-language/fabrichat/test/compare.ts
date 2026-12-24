@@ -48,8 +48,6 @@ async function readFacts(path: string): Promise<Facts> {
       "--quiet",
       "--locked",
       "--offline",
-      "-p",
-      "commonfabric-core-compiler",
       "--example",
       "plan_facts",
       "--",

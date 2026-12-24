@@ -205,22 +205,26 @@ once, and every page that reads it reads it the same way.
   trusted link domain would collect the phrase. A carrier that refuses a
   link sends the person nowhere.
 - **SHARE-29.** A _space link_ designates a space, or a row in it, and
-  grants nothing ([ADDR-18](18-addresses.md)). Its path is `/` followed by
-  the canonical address as one percent-encoded component
-  ([ADDR-21](18-addresses.md)), and its query holds at most `panel`, one
-  of `members`, `history`, and `inspector`. Its fragment holds at most the
-  parameters that the pattern at the address shares with the URL
+  grants nothing ([ADDR-18](18-addresses.md)). Its path is `/`, or
+  `/.embed/` for a page inside a host's, followed by the address in a form
+  of [ADDR-21](18-addresses.md). A shell writes the form without the
+  authority for an address of the deployment that serves it. When it opens
+  a link that names that deployment, it replaces the path in the address
+  bar with the short one and leaves the query and the fragment as they
+  are. Its query holds at most `panel`, one of `members`, `history`, and
+  `inspector`. Its fragment holds at most the parameters that the pattern
+  at the address shares with the URL
   ([CLIENT-132](09-client-and-rendering.md#what-a-client-is-sent)), which
   no browser sends to a server. A page that reads it accepts only a path
-  and a query that writing the same address and panel produces again,
-  compared after percent-decoding, so `~` and `%7E` are the same, and a
-  carrier writes it again the same way. It refuses a repeated parameter, a
-  name CLIENT-132 does not allow, and a fragment over 2,048 characters. The
-  shell cannot tell which parameters the pattern reads until it has drawn
-  it. It ignores the others and drops them the next time it changes the
-  URL. It opens the space
-  only for a principal that has a role there. A web client's counterpart
-  is `/space?address=<address>`, whose one parameter is the canonical
+  in one of the two forms, and a query that writing the same panel
+  produces again, both compared after percent-decoding, so `~` and `%7E`
+  are the same, and a carrier writes it again the same way. It refuses a
+  repeated parameter, a name CLIENT-132 does not allow, and a fragment
+  over 2,048 characters. The shell cannot tell which parameters the
+  pattern reads until it has drawn it. It ignores the others and drops
+  them the next time it changes the URL. It opens the space only for a
+  principal that has a role there. A web client's counterpart is
+  `/space?address=<address>`, whose one parameter is the canonical
   address, and which it reads by the same rule.
 
 ### Redemption
@@ -353,7 +357,11 @@ mail.
   ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
-  changes who may call a verb.
+  changes who may call a verb. A person who can read a page can send the verb
+  from the page if the page binds the handler application that the pattern
+  exports. A handler that is bound in a page and not exported needs a `writer`
+  when its event reaches the server, whatever its event type declares, and a
+  `sender` still sees no page.
 
   ```text
   const leaveNote = handler<
@@ -465,7 +473,11 @@ from, and what the engine does not hold for it.
   6. An offer to each subject, as the table above builds one, with a
      reference to the root.
   7. The control's event, with a reference to the root and the subjects
-     that were granted.
+     that were granted. The new space can be on another server than the
+     instance that receives the event. An answer that leaves the event
+     unsettled ([XSPACE-66](12-across-spaces-and-servers.md)) has the client
+     send the same event again under the same identifier, for a bounded
+     time. After that the run stays in the home space to be resumed.
 
   Each step has a read that shows whether it took effect (SHARE-20). A
   client that resumes a run holds evidence for no grant, because evidence

@@ -210,6 +210,7 @@ impl Lookup {
         let issuer = oracle_value(&Datum::new(issuer, self.labels.public()));
         world.context.insert(ContextValue::Principal, issuer);
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: alice.clearance(),
@@ -436,6 +437,45 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "Person",
             "({ key }, s) => s.tasks.filter((t) => t.back === key).length",
             "person",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (const id of [key]) {
+                    if (!s.tasks.some((t) => t.name === id)) continue;
+                    n++;
+                }
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (let i = 0; i < 1; i += s.tasks.filter((t) => t.name === key).length) n++;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                while (n < 1) n += s.tasks.filter((t) => t.name === key).length;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                do { if (s.tasks.some((t) => t.name === key)) n++; } while (n < 1);
+                return n;
+            }",
+            "name",
         ),
     ]
 }

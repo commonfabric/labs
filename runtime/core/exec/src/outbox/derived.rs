@@ -12,8 +12,8 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     identity::{Cause, Derivation, IdentityKey, SiteId, SpaceIdentity, mint},
     plan::{
-        Bytes, Constant, EffectId, FieldId, Literal, Operation, Operator, QueryArgument, QueryId,
-        RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
+        Bytes, Constant, EffectId, FieldId, Literal, MIN_PERIOD_SECONDS, Operation, Operator,
+        QueryArgument, QueryId, RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
     },
 };
 use commonfabric_core_kernel::{
@@ -150,6 +150,8 @@ pub struct Site {
     query: QueryId,
     budget: RuleBudget,
     sink: String,
+    /// The freshness interval that the plan states. An installed plan can state
+    /// less than a minute. [`Self::freshness_period_ms`] applies the minimum.
     pub freshness_interval_ms: Option<NonZeroU64>,
 }
 
@@ -160,6 +162,19 @@ impl Site {
             handler: self.handler,
             owning_row: None,
         }
+    }
+
+    /// Returns the length of a freshness bucket in milliseconds, or nothing for
+    /// a request without a freshness interval (EFFECT-27).
+    pub fn freshness_period_ms(&self) -> Option<u64> {
+        let interval = self.freshness_interval_ms?;
+        Some(interval.get().max(MIN_PERIOD_SECONDS * 1000))
+    }
+
+    /// Returns the freshness bucket of a request key at `time_ms`.
+    pub fn freshness_bucket(&self, time_ms: u64) -> u64 {
+        self.freshness_period_ms()
+            .map_or(0, |period| time_ms / period)
     }
 
     /// Resolves the compiler's linked rule, effect and stored input. Demand
@@ -191,9 +206,8 @@ impl Site {
         {
             return Err(invalid());
         }
-        let [node] = p.queries[&rule.query].nodes.as_slice() else {
-            return Err(invalid());
-        };
+        // The payload is computed after the scans of the lists that it reads.
+        let node = p.queries[&rule.query].nodes.last().ok_or_else(invalid)?;
         let Operator::ApplyWithArguments {
             site, arguments, ..
         } = &node.operator
@@ -464,16 +478,23 @@ impl DerivedRequests {
         self.inputs.remove(&demand);
     }
 
+    /// Releases the demands of `consumer` for every row outside `rows`. The
+    /// result says whether there was one. The next firing cancels a request
+    /// that nothing demands anymore.
+    pub fn retain(&mut self, consumer: Consumer, rows: &BTreeSet<[u8; 32]>) -> bool {
+        let demands = self.inputs.len();
+        self.inputs
+            .retain(|demand, _| demand.consumer != consumer || rows.contains(&demand.row));
+        self.inputs.len() < demands
+    }
+
     fn key(&self, input: &Input, now: u64) -> DerivedRequestKey {
         DerivedRequestKey {
             instance: self.site.instance,
             call_site: self.site.call_site,
             digest: input.digest,
             label_class: input.class,
-            freshness_bucket: self
-                .site
-                .freshness_interval_ms
-                .map_or(0, |interval| now / interval.get()),
+            freshness_bucket: self.site.freshness_bucket(now),
         }
     }
 
@@ -535,7 +556,8 @@ impl DerivedRequests {
                 {
                     OutboxResponse::Error(f) => DerivedFailure::Sink(f),
                     OutboxResponse::Unknown => DerivedFailure::Unknown,
-                    _ => return Err(invalid_row()),
+                    // The answer was lost before it could run.
+                    OutboxResponse::Ok(_) => DerivedFailure::Sink(Failure::Expired),
                 };
                 DerivedState::Failed {
                     failure,
@@ -553,7 +575,7 @@ impl DerivedRequests {
         &mut self,
         outbox: &mut Outbox,
         check: &OutboxCheck<'_>,
-        event: QueuedEvent,
+        mut event: QueuedEvent,
     ) -> Result<BatchReport> {
         if event.plan_hash != self.site.plan_hash || event.target != self.site.target().encode() {
             return Err(Error::Format("Invalid derived rule event"));
@@ -589,10 +611,7 @@ impl DerivedRequests {
         let sink = check.sinks.get(&binding.sink_id).filter(|s| {
             s.repeatable
                 && binding.allow_demand
-                && !s
-                    .integrity
-                    .iter()
-                    .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                && !s.integrity.iter().any(IntegrityAtom::is_authorship)
         });
         let dictionary = current_labels(outbox.store())?;
         let mut errors = BTreeMap::new();
@@ -635,11 +654,13 @@ impl DerivedRequests {
             partitions.insert(class, (partition, Some(issuer)));
         }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         let report = check.submit(
             &mut seq,
             vec![event],
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 partition_principals,
                 ..Default::default()
             },
@@ -761,16 +782,19 @@ impl DerivedRequests {
     /// Consumes the dispatcher's logged response by ingress. A late response
     /// can settle only the row that still names its request ID.
     pub fn receive(&self, outbox: &mut Outbox, event: QueuedEvent) -> Result<BatchReport> {
-        self.receive_with_firings(outbox, event, &[])
+        self.receive_with_firings(outbox, event, &[], false)
     }
 
     /// Queue dependent rules in the response batch only when the request
-    /// still owns the pending row.
+    /// still owns the pending row. A `lost` answer has no plan left to run
+    /// in, so its row shows the error of an expired request in place of a
+    /// value. A failure stays the failure it is.
     pub fn receive_with_firings(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
+        lost: bool,
     ) -> Result<BatchReport> {
         let response = outbox
             .response_for_ingress(event.ingress)?
@@ -794,9 +818,16 @@ impl DerivedRequests {
             return Err(invalid_row());
         }
         event.arguments = vec![response.argument()?];
+        let expired = OutboxResponse::Error(Failure::Expired);
+        let answer = match &response.response {
+            OutboxResponse::Ok(_) if lost => &expired,
+            answer => answer,
+        };
         let time = event.admitted_at_ms;
         let relation = self.site.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         seq.submit(
             vec![event],
             &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
@@ -809,9 +840,7 @@ impl DerivedRequests {
                     // Cancellation is logged before the demand turn deletes
                     // the pending row. Finish the deletion after a restart
                     // or a refusal of the replacement request.
-                    if request.attempt == 0
-                        && response.response == OutboxResponse::Error(Failure::Canceled)
-                    {
+                    if request.attempt == 0 && *answer == OutboxResponse::Error(Failure::Canceled) {
                         overlay.deletes.push((relation, id));
                         return Ok(overlay);
                     }
@@ -819,11 +848,11 @@ impl DerivedRequests {
                     for class in row.visibility.values_mut() {
                         *class = response.label;
                     }
-                    let state = if let OutboxResponse::Ok(payload) = &response.response {
+                    let state = if let OutboxResponse::Ok(payload) = answer {
                         row.fields.insert(10, Value::Bytes(payload.clone()));
                         1
                     } else {
-                        let error = match &response.response {
+                        let error = match answer {
                             OutboxResponse::Error(f) => format!("{f:?}"),
                             OutboxResponse::Unknown => "Unknown".into(),
                             _ => return Err(invalid_row()),
@@ -838,7 +867,7 @@ impl DerivedRequests {
                 Ok(overlay)
             },
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 ..Default::default()
             },
         )

@@ -1,6 +1,5 @@
 //! Adapts a verified text search over stored columns to the native posting index.
 
-mod rank;
 mod scan;
 use super::*;
 use commonfabric_core_oplib::search::Options;
@@ -71,125 +70,17 @@ impl Site {
     }
 
     pub fn new(plan: &ExecutablePlan, query: &QueryDef, id: u32) -> Option<Self> {
-        let [scan, search, ..] = query.nodes.as_slice() else {
-            return None;
-        };
-        let Operator::Scan { relation } = scan.operator else {
-            return None;
-        };
-        let def = &plan.relations[&relation];
-        if def.scope != Scope::PerSpace
-            || query.row_set_mode != RowSetMode::Strict
-            || !query.guards.is_empty()
-            || query
-                .nodes
-                .iter()
-                .skip(2)
-                .flat_map(|n| inputs(&n.operator))
-                .any(|e| e.node.0 == 0)
-        {
-            return None;
-        }
-        let (fields, spec, target, ranked) = match &search.operator {
-            Operator::TextSearch {
-                index,
-                text,
-                mode,
-                prefix,
-                ..
-            } => {
-                let IndexDef::Text {
-                    fields,
-                    filter: None,
-                    ..
-                } = &def.indexes[index]
-                else {
-                    return None;
-                };
-                (
-                    fields.iter().map(|f| f.column).collect(),
-                    SearchSpec::Text {
-                        weights: Some(fields.iter().map(|f| f.weight).collect()),
-                        any: *mode == TextMatch::Any,
-                        prefix: *prefix,
-                    },
-                    text,
-                    false,
-                )
-            }
-            Operator::IndexedSearch {
-                sources,
-                target,
-                function,
-                ..
-            } => {
-                let [source] = sources.as_slice() else {
-                    return None;
-                };
-                let IndexDef::Search {
-                    key,
-                    filter: None,
-                    parts,
-                    spec,
-                    ..
-                } = &def.indexes[&source.index]
-                else {
-                    return None;
-                };
-                if !parts.is_empty()
-                    || source.project.is_some()
-                    || rank::canonical(plan, *function, None)? != spec
-                {
-                    return None;
-                }
-                (
-                    plan.text_columns(*key, relation)?,
-                    spec.clone(),
-                    target,
-                    true,
-                )
-            }
-            Operator::RecomputedSearch {
-                target,
-                function,
-                direction: Direction::Descending,
-                ..
-            } => {
-                // Row-reference keys can lower to a rank loop. Accept only the
-                // direct column extractor over the original scan.
-                let f = &plan.functions[function.0 as usize];
-                let [key] = f.calls.iter().copied().collect::<Vec<_>>()[..] else {
-                    return None;
-                };
-                let spec = rank::canonical(plan, *function, Some((relation, key)))?;
-                let columns = plan.text_columns(key, relation)?;
-                let SearchSpec::Text { weights, .. } = spec else {
-                    return None;
-                };
-                if !def.indexes.values().any(|index| matches!(index,
-                    IndexDef::Text {fields,filter:None,..} if fields.len() == columns.len()
-                        && fields.iter().enumerate().all(|(i,field)| field.column == columns[i]
-                        && Some(&field.weight) == weights.as_ref().map_or(Some(&Number::new(1.0)), |w| w.get(i))))) {
-                    return None;
-                }
-                (columns, spec.clone(), target, true)
-            }
-            _ => return None,
-        };
-        if !matches!(spec, SearchSpec::Text { .. }) || !plan.can_index_text(relation, &fields) {
-            return None;
-        }
-        let index = fts::Index {
-            id,
-            fields: fields.len(),
-        };
+        let search = plan.stored_text_search(query)?;
         Some(Self {
-            relation,
-            fields,
-            index,
-            spec,
-            target: target.clone(),
-            ranked,
+            relation: search.relation,
+            index: fts::Index {
+                id,
+                fields: search.fields.len(),
+            },
+            fields: search.fields,
+            spec: search.spec.clone(),
+            target: search.target.clone(),
+            ranked: search.ranked,
             scan_only: false,
             owners: BTreeSet::new(),
         })
@@ -302,12 +193,11 @@ pub fn slice(query: &QueryDef) -> Option<&Window> {
             .order
             .iter()
             .all(|k| !matches!(k.column, OrderColumn::Field { .. }))
-        && query
+        && !query
             .nodes
             .iter()
             .skip(3)
-            .flat_map(|n| inputs(&n.operator))
-            .all(|e| e.node.0 != 1)
+            .any(|n| n.operator.reads(NodeId(1)))
         && query.output.node.0 >= 2)
         .then_some(spec)
 }
@@ -661,12 +551,6 @@ impl Read<'_, '_> {
                 )?
             };
             if site.ranked {
-                // The canonical ranker selects the source row with ArrayGet.
-                // A posting hit must carry that selection through later field reads.
-                output
-                    .record
-                    .strip_authorship(self.labels)
-                    .map_err(|_| Refusal::Refused)?;
                 let label = self.observation.clone();
                 let number = |n| Datum::new(Value::Number(Number::new(n)), label.clone());
                 let spans = hit

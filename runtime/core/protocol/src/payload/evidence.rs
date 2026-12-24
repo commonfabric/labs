@@ -130,7 +130,8 @@ variants!(IntegrityPattern{
     2=>ExternalIngest{channel,audience,kind,pinned_source,received_at,value_digest},
     3=>RuntimeImage{image_hash},
     4=>Concept{uri},
-    5=>RepresentsPrincipal{subject}
+    5=>RepresentsPrincipal{subject},
+    6=>AuthoredFor{principal}
 });
 
 impl Binary for IngestKind {
@@ -219,6 +220,10 @@ impl Binary for IntegrityAtom {
             3 => Self::RuntimeImage {
                 image_hash: Binary::read(input)?,
             },
+            5 => Self::AuthoredFor {
+                principal: Binary::read(input)?,
+                delegate: Binary::read(input)?,
+            },
             _ => return Err(Error::Encoding),
         })
     }
@@ -252,6 +257,14 @@ impl Binary for IntegrityAtom {
             Self::RuntimeImage { image_hash } => {
                 out.byte(3)?;
                 image_hash.write(out)
+            }
+            Self::AuthoredFor {
+                principal,
+                delegate,
+            } => {
+                out.byte(5)?;
+                principal.write(out)?;
+                delegate.write(out)
             }
         }
     }

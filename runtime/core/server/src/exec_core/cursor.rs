@@ -208,6 +208,18 @@ pub(crate) fn mounted(
     inspect(plan, root, resolve_relations, &mut BrowserInputs::default())
 }
 
+/// Whether a page of `view` reads the call of `rule`: in its own query, or in
+/// that of a list that its template holds.
+pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
+    let lists = mounted(plan, view, false);
+    lists
+        .into_iter()
+        .flat_map(|(views, _)| views)
+        .chain([view])
+        .filter_map(|id| plan.views.get(&id))
+        .any(|view| plan.queries[&view.query].issues(plan, rule))
+}
+
 /// Browser state that a collection window alone cannot supply.
 #[derive(Default)]
 pub(super) struct BrowserInputs {
@@ -1026,7 +1038,7 @@ pub(crate) fn prefix(
 
 /// The relations a projection scans for a request that names `named`. A
 /// projection joins the responses of demand rules, so it needs what their
-/// queries read. A rule that runs as its writer has its own projection.
+/// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,

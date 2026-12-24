@@ -9,6 +9,8 @@ use commonfabric_core_kernel as kernel;
 
 use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod compare;
 mod writers;
 use UpgradeRejection::*;
 pub use writers::{WriterBinding, writer_changes};
@@ -305,6 +307,9 @@ pub struct ConsumerContract<'a> {
     pub bound: &'a PlanSchema<'a>,
     pub verbs: BTreeSet<VerbId>,
     pub views: BTreeMap<ViewId, BTreeSet<ExportFieldId>>,
+    /// The columns whose offered type the consumer's own declaration accepts.
+    /// The provider can then add and remove fields the consumer does not name.
+    pub read: BTreeSet<(ViewId, ExportFieldId)>,
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
 }
 
@@ -319,12 +324,13 @@ pub enum LabelBasis<'a> {
     /// The installed plan's own source, compiled by the candidate's compiler
     /// (LIFE-96). A relation whose labels are looser than in the installed plan
     /// is accepted where none is looser than in this one, because then the
-    /// compiler loosened them and not the new source.
+    /// compiler loosened them and not the new source. This applies only where
+    /// an upgrade to this plan would itself be accepted (§8.15.12.1).
     ///
     /// The caller must know that the installed plan is a compile of that
     /// source. Whoever supplies the two separately could otherwise pair a
     /// strict plan with source that declares looser labels.
-    Recompiled(&'a PlanSchema<'a>),
+    Recompiled(&'a VerifiedPlan<'a>),
 }
 
 /// Inputs captured together for one upgrade event. A same-type change of
@@ -473,6 +479,30 @@ pub enum UpgradeRejection {
 /// The resulting changes can be previewed without authority. Installing them
 /// requires admission of this exact transition at the writer (§8.15.12).
 pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, UpgradeRejection> {
+    let recompiled = match input.labels {
+        LabelBasis::Installed => None,
+        LabelBasis::Recompiled(plan) => {
+            // The stored lock gives an identifier the same meaning in both.
+            let locks = input.locks.ok_or(InvalidLock)?;
+            let locks = LockUpgradeInput {
+                current: locks.current,
+                candidate: locks.current,
+            };
+            let mut update = UpgradeCheckInput::new(input.current, plan, locks);
+            update.consumers = input.consumers;
+            update.max_supported_fn_version = input.max_supported_fn_version;
+            compare_plans(&update, Some(plan)).is_ok().then_some(plan)
+        }
+    };
+    compare_plans(input, recompiled)
+}
+
+/// Compares the plans of `input`. `recompiled` decides which loosened labels
+/// are refused.
+fn compare_plans(
+    input: &UpgradeCheckInput<'_>,
+    recompiled: Option<&VerifiedPlan<'_>>,
+) -> Result<UpgradePlan, UpgradeRejection> {
     let (old, new) = (input.current, input.candidate);
     if old.header.lineage != new.header.lineage {
         return Err(LineageMismatch);
@@ -480,10 +510,6 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
     let locks = input.locks.ok_or(InvalidLock)?;
     locks.candidate.check_extends(locks.current)?;
     locks.current.covers(old)?;
-    if let LabelBasis::Recompiled(recompiled) = input.labels {
-        // The stored lock gives an identifier the same meaning in both plans.
-        locks.current.covers(recompiled)?;
-    }
     locks.candidate.covers(new)?;
     if new.header.format_version > input.max_supported_fn_version {
         return Err(UnsupportedFunctionVersion(new.header.format_version));
@@ -524,7 +550,7 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
         }
     }
     for &id in new.relations.keys() {
-        report.relation(input, locks, id, transformed.contains(&id))?;
+        report.relation(input, recompiled, locks, id, transformed.contains(&id))?;
     }
     Ok(report)
 }
@@ -533,6 +559,7 @@ impl UpgradePlan {
     fn relation(
         &mut self,
         input: &UpgradeCheckInput<'_>,
+        recompiled: Option<&VerifiedPlan<'_>>,
         locks: LockUpgradeInput<'_>,
         id: RelationId,
         transformed: bool,
@@ -546,9 +573,9 @@ impl UpgradePlan {
                 return Err(InvalidLock);
             }
             self.rename(locks, Target::Relation(id), LockScope::Relation, id.0)?;
-            judge_labels(input, id)?;
-            self.labels(input, Target::Existence(id));
-            self.labels(input, Target::Relation(id));
+            judge_labels(input, recompiled, id)?;
+            self.labels(input, recompiled, Target::Existence(id));
+            self.labels(input, recompiled, Target::Relation(id));
             for field in base.fields.keys() {
                 if !relation.fields.contains_key(field) {
                     locks.candidate.retired(field.0)?;
@@ -585,7 +612,7 @@ impl UpgradePlan {
                 if !fixed {
                     self.rename(locks, target, LockScope::Fields(id), field.0)?;
                 }
-                self.labels(input, target);
+                self.labels(input, recompiled, target);
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
@@ -650,14 +677,16 @@ impl UpgradePlan {
 
     /// Records the changes to the labels of a target that both the installed
     /// plan and the candidate have.
-    fn labels(&mut self, input: &UpgradeCheckInput<'_>, target: Target) {
+    fn labels(
+        &mut self,
+        input: &UpgradeCheckInput<'_>,
+        recompiled: Option<&VerifiedPlan<'_>>,
+        target: Target,
+    ) {
         let total = label_changes(input.current, input.candidate, target);
-        let source = match input.labels {
-            LabelBasis::Installed => None,
-            LabelBasis::Recompiled(plan) => Declared::of(plan, target)
-                .is_some()
-                .then(|| label_changes(plan, input.candidate, target)),
-        };
+        let source = recompiled
+            .filter(|plan| Declared::of(plan, target).is_some())
+            .map(|plan| label_changes(plan, input.candidate, target));
         for change in total {
             let kind = std::mem::discriminant(&change);
             if source
@@ -679,7 +708,11 @@ impl UpgradePlan {
 /// restriction from a field to its relation, or replace one kind by another,
 /// so a judgment that mixed two plans could accept labels that are weaker than
 /// in both.
-fn judge_labels(input: &UpgradeCheckInput<'_>, id: RelationId) -> Result<(), UpgradeRejection> {
+fn judge_labels(
+    input: &UpgradeCheckInput<'_>,
+    recompiled: Option<&VerifiedPlan<'_>>,
+    id: RelationId,
+) -> Result<(), UpgradeRejection> {
     let (Some(old), Some(new)) = (
         input.current.relations.get(&id),
         input.candidate.relations.get(&id),
@@ -709,7 +742,7 @@ fn judge_labels(input: &UpgradeCheckInput<'_>, id: RelationId) -> Result<(), Upg
     let Some(refusal) = loosened(input.current) else {
         return Ok(());
     };
-    if let LabelBasis::Recompiled(plan) = input.labels
+    if let Some(plan) = recompiled
         && let Some(relation) = plan.relations.get(&id)
         && kept.iter().all(|field| relation.fields.contains_key(field))
     {
@@ -877,6 +910,7 @@ fn implies(proposed: &IntegrityExpr, required: &IntegrityExpr) -> bool {
     }
     match (proposed, required) {
         (_, None) => true,
+        (Atom { atom: proposed }, Atom { atom: required }) => proposed.implies(required),
         (_, All { terms }) => terms.iter().all(|term| implies(proposed, term)),
         (Any { terms }, _) => terms.iter().all(|term| implies(term, required)),
         // Descend one side at a time. Trying both decompositions at
@@ -1197,7 +1231,9 @@ impl ConsumerContract<'_> {
                     let (Some(x), Some(y)) = (a.fields.get(column), b.fields.get(column)) else {
                         return false;
                     };
-                    accepts_field(old, &x.ty, next, &y.ty)
+                    presence_and_evidence(old, &x.ty, next, &y.ty)
+                        && (self.read.contains(&(*id, *column))
+                            || old.accepts_export(x.ty.ty, next, y.ty.ty))
                         && same_column_label(
                             old,
                             old.views[id].query,
@@ -1257,8 +1293,17 @@ pub fn accepts_field(
     writer: &PlanSchema<'_>,
     actual: &FieldType,
 ) -> bool {
-    (wanted.optional || !actual.optional)
+    presence_and_evidence(reader, wanted, writer, actual)
         && reader.accepts_export(wanted.ty, writer, actual.ty)
+}
+
+fn presence_and_evidence(
+    reader: &PlanSchema<'_>,
+    wanted: &FieldType,
+    writer: &PlanSchema<'_>,
+    actual: &FieldType,
+) -> bool {
+    (wanted.optional || !actual.optional)
         && requires(
             policy(writer, actual.requires_integrity),
             policy(reader, wanted.requires_integrity),
