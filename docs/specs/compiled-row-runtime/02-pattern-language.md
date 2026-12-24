@@ -1320,8 +1320,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   is a compile error. The outer pattern makes the request and passes the
   answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
-  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
-  an expression over the pattern's values. This is how something that is true
+  `verb` at most once. `verb` is a reference to a verb that the pattern
+  returns (LANG-111), and `event` is an expression over the pattern's values.
+  This is how something that is true
   of the data, and not a person's gesture, causes a change: the change is the
   verb's handler's (D14), and the derived value still writes nothing
   (LANG-46). The event is sent once for each instance and call site, for each
