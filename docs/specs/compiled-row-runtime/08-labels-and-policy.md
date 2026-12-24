@@ -1305,10 +1305,12 @@ identifier that no parked or open row cites, or when a parked or open
 row's requirement that has been built has no marker. It runs at every
 milestone's gate, and its list is what the owner reads at the revisit.
 
-A marked site refuses where the proposal is in doubt: it never admits a flow or
-a write that the proposed requirement would refuse, and where the proposal is
-itself a relaxation, the site is behind a setting that is off unless a
-deployment turns it on. [Settings for proposed
+Where the proposal is in doubt, a marked site does what the ruled requirements
+already decide. It refuses nothing that they admit, and admits nothing that they
+refuse. Refusing more is not the safe choice
+([Runtime layers](../../development/runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
+Where the proposal is itself a relaxation, the site is behind a setting that is
+off unless a deployment turns it on. [Settings for proposed
 relaxations](#settings-for-proposed-relaxations) lists them. After the build
 the owner goes through every parked and open row with what was learned, rules
 on it, and the ruling is filed with the CFC specification under the

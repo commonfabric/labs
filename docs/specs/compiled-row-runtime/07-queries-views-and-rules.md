@@ -758,12 +758,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal, or that of an _issue_ (LANG-136), which only the rule of an issue
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
-  that caused it. A commit in the space by somebody who may not write to it
-  causes no event of an issue. The next evaluation of the instance with another
-  cause sends what such a commit made due: a commit of a person who may write,
-  an answer, or a change in another space that is read here. The server
-  evaluates and runs an event of the creator in a session of its own, which has
-  the rights of the creator acting with no delegation, belongs to no
+  that caused it. That includes a person who may only send events to the space.
+  What such a person causes is limited by the rate of their events (SHARE-17),
+  by the bound of their own rows (SHARE-25) and by the budget of the rule
+  (VIEW-69), which all people share. The rows that an event of the creator
+  writes have the creator as their author and do not count as the person's. The
+  server evaluates and runs an event of the creator in a session of its own,
+  which has the rights of the creator acting with no delegation, belongs to no
   connection, and serves only this. That holds as well for an instance that a
   delegate made, whose creator is the person it acted for, and after the
   delegation has ended. The event's record then holds no signer and no
@@ -774,25 +775,29 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   session's read caused it, in which case the firing is recorded with that
   session's principal as an event of that session is. No such event is due for
   a user whose session may not write to the space, so none is refused or
-  recorded when they read. An event of an `agent` call (LANG-137) has the principal of the person whose event began the chain
-  that made it due, because a run works for one person. For this the chain
-  goes on through the events and the answers that an event leads to, also
-  through those of the creator, while VIEW-70 counts from each answer anew.
-  Where a rule or one of its events waits for a request, the host records who
-  began the chain, so the answer makes `agent` calls due for that person and
-  not for the creator. An evaluation starts every `agent` call that is due in
-  the instance for one person, also a call that somebody else's event made due
-  and that has not started. Where several people's chains wait for one answer,
-  that person is the first of them who may write. The answer to a request that
-  only a view reads begins a chain of its own, for the principal of the
-  request. A chain that was begun by someone who may not write to the space
-  sends no event of an `agent` call in it. Where a time began the chain
-  (VIEW-71), no person did. An event of an `agent` call that the chain makes
-  due, also through an answer, has the principal of the event at that time.
-  Every other `agent` call that is due then waits for a person's change. So
-  does one that the chain makes due in another space. An evaluation that the
-  creation or another change of an instance started (VIEW-63) sends the events
-  of the creator, and those of a person wait for a commit or a read of theirs.
+  recorded when they read. An event of an `agent` call (LANG-137) has the
+  principal of the person whose event began the chain that made it due, because
+  a run works for one person. For this the chain goes on through the events and
+  the answers that an event leads to, also through those of the creator, while
+  VIEW-70 counts from each answer anew. Where a rule or one of its events waits
+  for a request, the host records who began the chain, so the answer makes
+  `agent` calls due for that person and not for the creator. An evaluation
+  starts every `agent` call that is due in the instance for one person, also a
+  call that somebody else's event made due and that has not started. Where
+  several people's chains wait for one answer, that person is the first of them
+  who may write. The answer to a request that only a view reads begins a chain
+  of its own, for the principal of the request. A harness takes a run, and
+  records its result, in a session of the person whom the run works for and with
+  verbs that need the role `writer`. A chain that was begun by someone who may
+  not write to the space therefore sends no event of an `agent` call in it. The
+  next evaluation that a person who may write causes sends it for that person.
+  Where a time began the chain (VIEW-71), no person did. An event of an `agent`
+  call that the chain makes due, also through an answer, has the principal of
+  the event at that time. Every other `agent` call that is due then waits for a
+  person's change. So does one that the chain makes due in another space. An
+  evaluation that the creation or another change of an instance started
+  (VIEW-63) sends the events of the creator, and those of a person wait for a
+  commit or a read of theirs.
   The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
@@ -1157,12 +1162,17 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-27. The principal of an issue.** A pattern issues an event once for
   each row of a list in the space scope. Its creator and another writer each
   add a row, with no subscription open: each event has the creator as its
-  acting principal and no signer. A row that a sender adds sends no event until
-  a writer adds the next one, and then both rows send theirs. A row that only
-  its writer may read sends nothing, and one that only the creator may read
-  sends an event whose result no other member reads. The creator's role is
-  revoked: the next row gives a refusal that is recorded, and its call reads as
-  `creator-lost-access` for every reader, one who joined later included. The
+  acting principal and no signer. So does the event of a row that a sender adds,
+  also where the budget holds it and the sender has left the space before it is
+  sent. An `agent` call for that row, and a call in the user scope, starts
+  nothing for the sender. The `agent` call starts when a writer adds the next
+  row, and works for the writer.
+  A row that only its writer may read sends nothing, and one that only the
+  creator may read sends an event whose result no other member reads. The
+  creator's role is revoked: a row that a sender adds sends nothing, and the
+  next row of a writer gives a refusal for both that is recorded. Their calls
+  read as `creator-lost-access` for every reader, one who joined later
+  included. The
   role is granted again: the row after that sends its event. Two people each
   make an instance, and each instance's events have its own creator. A member
   who may not read an instance changes a row in another space that the instance

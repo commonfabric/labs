@@ -27,8 +27,7 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
-    /// What the last run leaves in the tab of its event, if the browser
-    /// cannot compute it (CLIENT-54).
+    /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<Vec<(FieldUse, views::Field)>>>,
 }
 

@@ -221,19 +221,18 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   first owner that the test names. A call in the user scope runs as each person
   for themselves: after a step of that person, or when that person first reads
   its value or a view that shows it. A step of another person does not start
-  it, and no call runs as a person who may only read. After a step of a person
-  who may not write, no call runs. The calls that it made due run after the
-  next step of a person who may write.
+  it, and no call runs as a person who may not write.
 - An `agent` call stays pending until a `wait`. The reply is the result as
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step
   starts for the rows of a list get their replies in row order. There is one run
   for a call, for the person whose step started it, and any person in the test
-  who may write can start it. With `agent<PerUser<Result>>` each of them has a
-  run. An event that a `wait` sends at its time starts the runs that it makes due
-  itself, and no earlier ones. A test cannot show the label that a run's own
-  reading would add to its result, or that a deployment refuses to send a labeled
-  prompt to its harness.
+  who may write can start it. What the step of somebody else makes due starts
+  after the next step of a person who may write. With `agent<PerUser<Result>>`
+  each of them has a run. An event that a `wait` sends at its time starts the
+  runs that it makes due itself, and no earlier ones. A test cannot show the
+  label that a run's own reading would add to its result, or that a deployment
+  refuses to send a labeled prompt to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

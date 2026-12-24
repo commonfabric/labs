@@ -4463,3 +4463,102 @@ async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
     assert_eq!(app.view(0).one("p").text, "spring: written*");
     app.shutdown().await;
 }
+
+const COPIED_DRAFT: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface State {
+  saved: Default<string, "">;
+  draft: PerSession<Default<string, "">>;
+  open: PerSession<Default<boolean, false>>;
+}
+const start = handler<void, State>((_, s) => {
+  s.open = true;
+  s.draft = s.saved;
+});
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft" | "open">>(({ detail }, s) => {
+  if (!s.open) throw new Error("Start first.");
+  s.draft = detail.value;
+});
+const save = handler<void, State>((_, s) => {
+  s.saved = s.draft;
+  if (s.open) {
+    s.open = false;
+    s.draft = "";
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={start(s)}>Start</button>
+    <cf-input value={s.draft} oncf-input={edit(s)} />
+    <button onClick={save(s)}>Save</button>
+  </div>,
+}));
+"#;
+
+/// CLIENT-54: a browser that held the saved text could predict these handlers.
+/// The page does not show it, so the values of the tab come from the server.
+#[tokio::test]
+async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler() {
+    // The engine delivers the first page. The directory delivers the second,
+    // which can show an answer.
+    let answers = COPIED_DRAFT
+        .replace("import { handler,", "import { generateText, handler,")
+        .replace(
+            "  </div>",
+            r#"    <b>{generateText({ prompt: "" }).result ?? "idle"}</b>
+  </div>"#,
+        );
+    assert_ne!(answers, COPIED_DRAFT);
+    // The third page lists two instances, and one of them is the draft.
+    let (_, draft) = COPIED_DRAFT.split_once("interface State").unwrap();
+    let (state, view) = draft.split_once("export default pattern(").unwrap();
+    let view = view.replacen("({", "({ title: \"Note\", toggle: save(s),", 1);
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("type PerUser,", "type PerUser, type PerSession,");
+    let listed = format!(
+        "{before}interface State{state}export const Note = pattern({view}export const Poll{after}"
+    );
+    let apps = [
+        Harness::install(compile(COPIED_DRAFT), &[1]).await,
+        Harness::install(compile(&answers), &[1]).await,
+        Harness::members(compile(&listed), &[1, 2], None).await,
+    ];
+    for mut app in apps {
+        let mut saved = "";
+        for text in ["Bread", "Rolls"] {
+            let started = app.fire(0, click("Start")).await;
+            assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, saved);
+            app.fire(0, edit(text)).await;
+            assert!(!app.view(0).refused, "{text}");
+            let stored = app.fire(0, click("Save")).await;
+            assert!(matches!(stored.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, "", "{text}");
+            saved = text;
+        }
+        app.fire(0, click("Start")).await;
+        assert_eq!(app.view(0).one("cf-input").value, saved);
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-54: an answer to an earlier event does not replace what the person
+/// typed while it was on its way.
+#[tokio::test]
+async fn a_returned_tab_value_preserves_newer_typing() {
+    let source = COPIED_DRAFT.replace("if (!s.open) throw new Error(\"Start first.\");", "");
+    assert_ne!(source, COPIED_DRAFT);
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    app.fire(0, click("Save")).await;
+    let start = app.submit(0, click("Start"));
+    app.fire(0, edit("Rolls")).await;
+    let started = app.settle(start).await;
+    assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.fire(0, click("Save")).await;
+    app.fire(0, click("Start")).await;
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
