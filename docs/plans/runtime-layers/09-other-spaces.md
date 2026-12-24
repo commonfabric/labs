@@ -160,7 +160,7 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 | --- | --- | --- | --- | --- |
 | 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
-| 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; its delegation is revoked or ends in between, or the person unlinks the device, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
+| 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
 | 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
@@ -189,11 +189,10 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
    instance in that session. What the session may do depends on who acted:
    - _A tab on the person's own device_ has no limits (`Peer::has_limits` in
      labs#11154). `RuleWriter::new` counts it as limited, because it has a
-     chain. The event needs the person's access when it runs, as a call into
-     another space does (XSPACE-70). It also keeps the key of the device and the
-     identifier of its delegation. If the person has unlinked the device, for
-     example because it was stolen, what still waits is refused with the reason
-     `session`. That the delegation has reached its end refuses nothing.
+     chain. The work belongs to the person and not to the device. So nothing
+     about the device is stored, and the event needs only the person's access
+     when it runs, as a call into another space does (XSPACE-70). It also runs
+     if the person has unlinked the device since.
    - _A session with limits,_ for example that of an agent, or one that also
      reads for somebody else (`has_read_grant`): the server stores its signed
      `open` with the event, and the public keys that the connection had

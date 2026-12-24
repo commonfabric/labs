@@ -284,7 +284,6 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | How `agent()` knows that the words ask for the act | A second, small model call compares them, and Home asks if it is unclear | Any command of the run covers every act of the run | 8 |
 | A person's own agent runs in the mode `observe` and sends out what only somebody else may release | The harness records it, and it goes out | This case is refused in that mode too | 8 |
 | How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there. A rule then also reaches a space that is new to it | 9 |
-| What a device began, after the person unlinked it | What still waits stops | It goes on, as labs#11154 has it for answers | 9 |
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
