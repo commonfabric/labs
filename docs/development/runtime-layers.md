@@ -78,14 +78,17 @@ These checks protect people. The list is complete.
    label when a value is delivered to a person or an agent, and when it leaves
    for an address outside. A service that the deployment provides, such as a
    model, may receive a value unless the value's label asks for a guarantee that
-   the service does not state. Every other outside address counts as everyone,
-   and so does a log or an error report that an operator reads. A label's own
+   the service does not state. A service whose data others can see, for example
+   an API that publishes posts, counts as everyone. So does every other outside
+   address, and a log or an error report that an operator reads. A label's own
    rule or a release can still admit such an address (statement 5).
 3. **May this value be written here.** The kernel decides from the value's label
    and from the readers, writers and evidence that the field declares. A field
    that declares no writers can be written by the writers of its space. The
-   check belongs to each stored write, not to a handler as a whole. Writing a
-   `PerSession` value needs no role.
+   check belongs to each stored write, not to a handler as a whole. Anybody who
+   was shown a page may run its handlers, unless the author declares a role for
+   the handler. Writing a `PerSession` value needs no role, and writing one's
+   own `PerUser` value needs only the role `reader`.
 4. **Did a person do this.** The record of a press names the instance and the
    version of the plan, and matches what the control displayed. A press on a
    control that was covered or invisible gives no record. The record authorizes
@@ -123,25 +126,37 @@ servers. If a format has no place for the label, add the place.
 
 - *Passing on* keeps the value's whole label, including who wrote it, and adds
   the limits of what chose the value: `map`, `filter`, sorting, a condition that
-  yields one of its branches, a field access, a reference, a copy.
+  yields one of its branches, `min`, `max` and `distinct`, a field access, a
+  reference, a copy.
 - *Computing* joins the limits of everything that the result depends on. This
-  includes what decided whether and where something is written, and which rows a
-  list has, how many and in which order (CFC §8.9.2, §8.17.6). The engine takes
-  this from the plan, so it is the same on every branch. The result keeps only
-  the evidence that every input has, as CFC defines, and never gains an author.
+  includes which rows a list has, how many and in which order (CFC §8.9.2,
+  §8.17.6). The result keeps only the evidence that every input has, as CFC
+  defines. It does not gain the name of somebody who did not act.
+- *What decides whether or where something is written* has to be readable by
+  everybody who may read that place. Otherwise the engine refuses the write, and
+  does so on every branch alike, because it knows this from the plan. A label
+  added to the place would not help: that the label changed shows that the write
+  happened (CFC §14.3.5). A handler that assigns on every branch, `x = condition
+  ? next : x`, stores a value instead, and the value keeps the limits of the
+  condition.
 - *Only the runtime attaches a label or evidence.* JSON that a pattern wrote is
-  data, even if it describes a label. The server takes the label of an event
-  argument from the view that it delivered, not from the browser. What a guest
+  data, even if it describes a label. The session of a person states the limits
+  of an event argument, as they were delivered to it. The server decides who
+  wrote the argument and whether a person pressed. A session that states fewer
+  limits gains only what its person could do by typing the value again. The
+  session of an agent states the limits of the whole conversation. What a guest
   frame or a tool returns has the limits of everything that it was given, no
   author and no press.
 - *Text that a person types* is written by that person and has no limit of its
-  own. It takes the limit of the field that stores it.
+  own. It takes the limit of the field that stores it. A text that a click
+  passes along keeps its author, and so does a copy.
 
 **3. A value is withheld by itself, and nothing else is.** When a person may not
 read one value, or one value is unavailable, the page says so in its place. The
 rest of the page, the list and the event continue. A row that a person may not
 know about is a different case: the pattern declares whether such rows are left
-out (CFC §8.17.2).
+out (CFC §8.17.2). Without that declaration, the place of the list says that it
+is not shown, and the rest of the page stays.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
@@ -171,9 +186,10 @@ may not read, unless a declared release covers it.
 
 - *An act of the person.* The pattern declares which values a control releases
   and which field receives them. The press releases those values, as they were
-  displayed, to the readers of that field, once. No second question follows.
-  Other evidence that statement 9 accepts releases what it names in the same
-  way.
+  displayed, to the readers of that field, once. If the control appears only
+  when such a value is there, the press also releases that it appeared. No
+  second question follows. Other evidence that statement 9 accepts releases what
+  it names in the same way.
 - *A rule in the value's own label* releases the limit that carries the rule to
   the recipient that the rule names, for example a token to the service that
   issued it. A limit that the value has from another source stays.
@@ -190,10 +206,11 @@ nobody has reviewed can release with one press.
 **6. Patterns declare trusted UI, and no pattern is special.** The runtime
 verifies what a control displayed and that a person pressed it. It does not
 matter which pattern drew the control, or whether that pattern is embedded in
-another one. Such a press can release data, start an agent, invite a member or
-send a message, if the person has the role that the act needs. The act is
-exactly what the control displayed: the person and the role invited, the text of
-the command, the message and its recipient.
+another one: the evidence names the instance that drew it. Such a press can
+release data, start an agent, invite a member or send a message, if the person
+has the role that the act needs. The act is exactly what the control displayed:
+the person and the role invited, the text of the command, the message and its
+recipient.
 
 The runtime and the shell do not recognize a pattern by its name, hash, lineage
 or fields. Data may name code: a field names the handlers that may write it, a
@@ -243,7 +260,7 @@ guarantees. They do not list readers, plan hashes or trusted patterns. They
 cannot see people's data, so nothing waits for an operator to review it.
 
 **11. A refusal gives its true reason, and refusing is not the safe default.**
-"Not allowed" comes only from checks 2 and 3. Everything else says what it is. A
+"Not allowed" comes only from checks 1 to 4. Everything else says what it is. A
 reason is a value too. It has the label of what decided it, and a person who may
 not read it gets "not found".
 
@@ -264,8 +281,9 @@ implementation that is to remain.
 
 | Reason | When | What the person reads, for example |
 | --- | --- | --- |
-| Label | Check 2 or 3 failed because of readers, writers or membership | "Only members of Family can add to this list." In a page, in place of one value: "Not shown to you." |
+| Label | Check 2 or 3 failed because of readers or declared writers | "This list shows prices to Family, and only you may read this one." In a page, in place of one value: "Not shown to you." |
 | Evidence | Check 3 or 4 failed because of evidence | "The page changed while you pressed. Look again and press once more." |
+| Role | The person lacks the role that the act needs | "Only an owner can do this." |
 | Session | The session or the delegation ended | "You were signed out. Sign in to continue." |
 | Not found | Nothing is there, or the person may not know that something is | "This page does not exist, or you cannot open it." |
 | Unavailable | A server cannot be reached, or data is on its way | "Waiting for the bakery's server." |
@@ -273,6 +291,7 @@ implementation that is to remain.
 | Limit | A stated number was reached | "Lists can hold 10,000 items." |
 | Not supported yet | The infrastructure for the act is not built | "Calls to a pattern on another server do not work yet." |
 | Pattern | The pattern refused or failed | The pattern's own words: "Enter a title." |
+| Fault | The server failed | "Something went wrong on this server." |
 
 Choose in this order. If the person may not know that the thing exists, say "not
 found". If its label keeps it from them, say that. If waiting can change the
@@ -292,15 +311,16 @@ These thoughts usually come before a restriction that has to be removed later.
   whole server. A check on one operation does not settle it.
 - **"The field that receives it declares no readers."** The value keeps its own
   limits in that field.
-- **"That it happened reveals something."** What decided about a write adds its
-  limits to the write.
+- **"That it happened reveals something."** The engine already refuses a write
+  if its readers may not read what decided about it. A private value elsewhere
+  in the same event does not matter.
 - **"An agent is asking, not the person."** The agent has the access that the
   person gave it, and what it writes says so. Only a press is missing.
 - **"The text could be an instruction to an agent."** The harness gives text its
   role from the label. Text without the evidence for a command is data.
 - **"Nobody reviewed this pattern, and it declares its own trusted control."**
-  The person sees what the control shows. The press releases that and nothing
-  else, and only from the limits that this person may lift.
+  The person sees what the control shows. The press releases that, and only from
+  the limits that this person may lift.
 - **"The component or the frame could pass the value on."** What comes out has
   the limits of what went in.
 - **"The person could press without thinking."** They press a second question
@@ -402,7 +422,7 @@ choice between mechanisms.
 | Limit cost or load | A stated limit in infrastructure | Anything that says "policy" |
 | Make something work on another server | Infrastructure that passes it along | A rule about what may cross |
 | Show another pattern inside yours | A reference in the template | A separate mount with rules of its own |
-| Ask a person to approve something | A pattern with a trusted control that shows the finished act | The shell, a permission prompt |
+| Ask a person to approve something | The pattern that the act belongs to, with a trusted control that shows the finished act. An agent prepares the act there and gives its person a reference | The shell, a permission prompt, a list of proposals |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |
