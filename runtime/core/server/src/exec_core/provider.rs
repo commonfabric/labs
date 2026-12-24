@@ -1045,7 +1045,7 @@ impl BrowserBindings {
                     self.field_provider(edge, "[UI]", visible, reads(), labels)?
                     && let Some(p) = self.programs.get(&PlanHash(owner.provider))
                 {
-                    known = checked(passed_on(&mut parent.dictionary, &audience, path))?;
+                    known = passed_on(&mut parent.dictionary, &audience, path)?;
                     view = Some(crate::http::web_view(&p.declaration().plan).is_some());
                 }
                 composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
@@ -1185,7 +1185,7 @@ impl BrowserBindings {
                     handle: id,
                     interface,
                     selected,
-                    audience: checked(passed_on(&mut parent.dictionary, &audience, path))?,
+                    audience: passed_on(&mut parent.dictionary, &audience, path)?,
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
                 // A query may run after this projection returns. Its dictionary

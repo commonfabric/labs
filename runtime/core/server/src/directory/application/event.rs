@@ -3343,7 +3343,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::NotFound)?;
             // Without a label, what the receiver stores would tell everyone which
             // instance a private input names.
-            if path != Label::default() {
+            if path != Default::default() {
                 return Err(ReasonClass::Policy);
             }
             let forwarded = forwarded.insert(owner);
