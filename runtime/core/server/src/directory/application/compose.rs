@@ -1826,7 +1826,9 @@ impl Live {
         remote.absence(&directory, &target, &busy)
     }
 
-    /// Withholds an instance from a request to a service if its space is in use.
+    /// Withholds an instance that could not be loaded from a request to a service
+    /// if that can be because a space is in use. For an instance of this space it
+    /// is one that the instance reads.
     fn withhold_busy(
         &self,
         world: &mut World,
@@ -1834,11 +1836,16 @@ impl Live {
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) {
         let worker = &self.application;
-        if let Some(address) = external
-            && worker.remote.borrow().request
-            && worker.busy_sources.borrow().contains(&address.space)
-        {
-            world.withheld.instance(id, address.space);
+        if !worker.remote.borrow().request {
+            return;
+        }
+        let busy = worker.busy_sources.borrow();
+        let space = match external {
+            Some(address) => busy.get(&address.space),
+            None => busy.first(),
+        };
+        if let Some(&space) = space {
+            world.withheld.instance(id, space);
         }
     }
 
@@ -2023,6 +2030,7 @@ impl Live {
                 for (_, _, interface, mark) in edges {
                     let reason = UnavailableReason::Error;
                     unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                    self.withhold_busy(&mut host.world, id, None);
                     program
                         .external_arguments(id, interface, &mut host.world)
                         .ok()?;
@@ -2111,6 +2119,7 @@ impl Live {
                                 let reason = UnavailableReason::Error;
                                 let world = &mut host.world;
                                 unavailable_instance(world, &d.plan, id, interface, mark, reason);
+                                self.withhold_busy(world, id, None);
                                 program.external_arguments(id, interface, world).ok()?;
                                 continue 'edges;
                             };
@@ -3954,17 +3963,15 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         {
             use commonfabric_core_store::{members::Subject, schema::Role};
             let mut code = r#"
-import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern, generateText, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
     const answer=generateText({prompt:s.card.title});
-    return {title:answer.result??answer.error??"Waiting"};
+    return {title:isUnavailable(s.card.title)?"No access":answer.result??answer.error??"Waiting"};
 });
 "#
             .to_string();
             if !reads {
-                code = code
-                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
-                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
+                code = code.replace("prompt:s.card.title", "prompt:\"Note alone\"");
             }
             let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
@@ -4020,7 +4027,10 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             });
             let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
             let first = exchange(&mut other, subscribe.encode()?).await;
-            assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+            let ServerMessage::First(first) = first else {
+                panic!("{first:?}")
+            };
+            assert!(has_text(&first.rows, false, "No access"));
             shared.turn(space(&page)?).await?.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert_eq!(requests(&mut live)?, 0);

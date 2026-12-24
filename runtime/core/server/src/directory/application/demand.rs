@@ -338,10 +338,13 @@ impl Activation {
         let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
             let mut work = Default::default();
+            viewer.world.withheld.take_read();
             let result = eval.query(rule.query, params, labels, *fuel, &mut work);
-            let withheld = viewer.world.withheld.take_read().is_some();
             let result = match result {
-                _ if busy && withheld => return Err(ReasonClass::Budget),
+                // The query can go on without a value that was not loaded.
+                _ if viewer.world.withheld.take_read().is_some() => {
+                    return Err(refusal(ReasonClass::Policy));
+                }
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
