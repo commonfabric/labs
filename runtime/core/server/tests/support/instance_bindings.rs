@@ -1352,7 +1352,9 @@ import {
 type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
-export const Page = pattern((s: PatternState<State>) => ({write: write(s), [UI]: <p>{s.items.length}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({
+    write: write(s), items: s.items.map(i => ({title: i.title})), [UI]: <p>{s.items.length}</p>
+}));
 "#;
 
 const COPY: &str = r#"
@@ -1510,6 +1512,38 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
         }
         test.server.stop().await;
     }
+}
+
+/// A session that reads for another person reads a linked field with the access of
+/// that person, within the limit of the grant.
+#[tokio::test]
+async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
+    let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
+    let mut test = linked_page(items, false).await;
+    let view = test.reader.views.active["entry#Page.[UI]"];
+    let list = test.page.views.active["entry#Page.items"];
+    let grants = [
+        (None, false),
+        (Some(super::observations::read_grant(10, true)), false),
+        (Some(super::observations::read_grant(10, false)), true),
+    ];
+    for member in [true, false] {
+        if !member {
+            let revoke = SpaceVerb::Revoke(person(2));
+            commit(&mut test.owner, test.target, 30, revoke).await;
+        }
+        for (grant, reads) in &grants {
+            let case = format!("member {member}, grant {}, reads {reads}", grant.is_some());
+            for (app, view) in [(test.linked, view), (test.app, list)] {
+                let url = format!("ws://{}/ws", test.server.addr);
+                let (mut tab, _) =
+                    socket::open_with_reader(url, 2, socket::browser(), grant.as_deref()).await;
+                let answer = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                assert_eq!(gives(&answer, "item"), *reads, "{case}: {answer:?}");
+            }
+        }
+    }
+    test.server.stop().await;
 }
 
 /// The role is an input of the page that has the list. A page that only links to
