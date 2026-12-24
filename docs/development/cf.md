@@ -902,7 +902,7 @@ that lasts longer than its limit. To accommodate clock skew, the command sets
 margin counts toward the lifetime limit. Expiry must follow issuance.
 `--no-expiry` excludes `--expires`, `--acts-for` and `--grant-scope`.
 
-`delegation list HOME` reads the first 100 recorded links, and `more` says
+`delegation list HOME` reads up to 100 recorded links, and `more` says
 whether there are others: `read HOME/~space/delegations` takes `--count` and
 `--after`. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate. The server then closes the
