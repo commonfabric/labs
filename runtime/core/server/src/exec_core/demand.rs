@@ -883,7 +883,7 @@ pub(crate) fn collections(
 
 /// A nested view carries its own wish and clock dependencies. Its consumer
 /// must advance on changes to those inputs even without a local batch.
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<ViewInput> {
