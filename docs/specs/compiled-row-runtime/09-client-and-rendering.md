@@ -103,7 +103,7 @@ dedicated worker.
   still stands for the same row and view. It uses the values that the page
   showed. New baselines of other views do not matter. Otherwise, for example
   because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the action
+  the gesture for lack of evidence and tells the person that the page
   changed. It also refuses a gesture that two new baselines of its
   view overtook, because it keeps only one earlier page, and a gesture that
   carries evidence, because the evidence names a delivery that the page no
@@ -269,7 +269,7 @@ that a reader can skip
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
-| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
+| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20), or that the server cannot run the plan of an instance the session may see (LIFE-98) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
 | `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
@@ -377,7 +377,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   after the stated time.
 - **CLIENT-88.** A shell that is given a space's address and nothing
   more shows the view of `~root` (ADDR-9, READ-2), which designates
-  nothing where the space has no root. The shell draws no profile, no
+  nothing where the space has no root. Where the instance it opens is
+  unavailable (LIFE-98), the shell says so and that its data has not changed,
+  and offers no other root. The shell draws no profile, no
   chooser, and no list of what a home offers. Each of those is a view
   of a pattern, shown where a pattern's view places it.
 
@@ -490,6 +492,18 @@ A template holds:
   `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
   on an `area`. A component takes its remaining values as properties, and
   the renderer lists those for each component.
+- **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
+  `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
+  list of attributes: geometry, paint, opacity, `role`, `aria-label` and
+  `aria-hidden`. It has no event, link, style, text or reference to another
+  resource. A region and a list inside a drawing hold shapes only, and no
+  template is used both inside and outside a drawing. Every attribute except
+  `role` can have a computed value.
+  - The compiler and the verifier check a literal, and the renderer checks every
+    value with the same rules. One list of examples tests both.
+  - A computed value passes the clearance check of CLIENT-62 like any other
+    attribute. If the renderer then refuses the value, it leaves out that one
+    attribute and names it. The rest of the drawing stays.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -599,16 +613,25 @@ the only source of confirmed state.
   computes for a view, such as a group or a join. These rows keep their
   identifiers when a reconnection starts a new session, so their elements
   stay on the page. When another person signs in, the page starts with new
-  identifiers. A later event names a predicted row by its cause
-  within client event _e_: the allocation site and the ordinal at that
-  site (DATA-17). The outcome of _e_ lists the identifiers the server
-  minted, each with its site and ordinal, and the core rekeys the rows
-  whose causes match. The server's run can allocate differently from the
-  prediction, because another commit changed what the handler read. A
-  later event that names a predicted allocation the outcome does not hold
-  is refused, with a reason that says so, and is never applied to another
-  row. A row the server created and the client did not predict arrives in
-  the frame.
+  identifiers. The outcome of the client event _e_ that created a row lists
+  the identifiers the server minted, each with its allocation site and the
+  ordinal at that site (DATA-17), and the core rekeys the rows whose sites
+  and ordinals match. The server's run can allocate differently from the
+  prediction, because another commit changed what the handler read. A later
+  event therefore names a predicted row by its cause within _e_: the
+  allocation site and the _place_ of the creation. The place is a digest of
+  the plan, and of the calls and the arms that led to the instruction. The
+  server keeps the place of each row it minted with the outcome in its log.
+  A later event that names a place in which the server's run created no row
+  is refused with `evidence`, and is never applied to another row. The same
+  holds for a place that two rows of _e_ share. Every pass of a loop reaches
+  the same instructions, so a row that a loop creates has no place. An event
+  can name it once the outcome of _e_ has arrived, and is refused before.
+  No outcome that is sent states a place, because a place tells what the
+  handler branched on. The core therefore cannot tell whether a named row
+  exists where no site and ordinal match, and keeps the later event pending
+  until its own outcome arrives. A row the server created and the client did
+  not predict arrives in the frame.
 - **CLIENT-47.** The server runs one session's events for one space in the
   order the client sent them. A dependency that names a client event the
   server has no record of is refused at once. When an event is refused, each
@@ -1141,7 +1164,12 @@ collaboration were compared against the real-time targets:
   ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
   principals were idle or active before or after delivery (CALL-13,
   T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture.
+  new `render_seq` and asks for a fresh gesture. Both times are the
+  server's. The `created_at_ms` that the evidence signs is the device's. It
+  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
+  every event, and is compared with neither of them. The shell that signs the
+  evidence names only a delivery that it has received, so the gesture came
+  after that delivery.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -1796,6 +1824,7 @@ presence.
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
 | One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
+| A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
 
@@ -1838,7 +1867,9 @@ run in a native application in place of a browser.
   second and queues an edit of it, and another commit makes the condition
   true before the server runs the handler. The edit applies to the row of
   the second site. With a prediction of a row the server does not create,
-  the edit is refused and changes no row.
+  the edit is refused and changes no row. The same holds for a handler that
+  creates a row in one of two places, where another row has the ordinal of
+  the predicted one, and for a row that a loop creates.
 - **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
   adds another to a new room. The second person's open screen shows the room
   without a refresh. Every action in a workload's acceptance test names what
@@ -1996,7 +2027,10 @@ run in a native application in place of a browser.
   (both gestures commit) and after `render_validity_ms` (both gestures
   settle as `Refused` with class `stale-render`, after which refreshing the
   subscription at a new `render_seq` and confirming with a fresh gesture
-  commits).
+  commits). A gesture commits on a device whose clock is five minutes behind
+  the server's and on one whose clock is ahead by less than the bound of
+  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
+  event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a
@@ -2248,6 +2282,12 @@ run in a native application in place of a browser.
   other, and one that shows itself, are drawn once on each way down. All of
   this holds for a page with a text editor too. Text typed into the editor of
   a shown instance is never saved in the instance around it.
+- **T-CLIENT-41. Drawings.** The verifier and the renderer accept and refuse the
+  same literals, and the renderer the same computed values. A refused value
+  removes its attribute, and the other attributes and shapes keep theirs. A
+  value that the viewer may not read is refused in a drawing as it is in a
+  style. A region or a list in a drawing that holds an HTML element, a text or a
+  child pattern is refused, and so is a shape outside a drawing.
 
 ## Interfaces to other modules
 
