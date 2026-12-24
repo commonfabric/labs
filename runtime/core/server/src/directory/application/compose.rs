@@ -4216,6 +4216,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         }
         if matches!(check, Check::Fenced { .. }) {
             assert!(!has_text(&first.rows, false, "Before here"));
+            // Without a watcher the test would wait for a frame that never comes.
+            drop(shared.turn(space(&page)?).await.unwrap());
+            assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
             shared.reopen_fenced(shared.turn(leaf).await.unwrap());
             loop {
                 let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
