@@ -589,7 +589,7 @@ impl Pair {
 }
 
 /// One routed session.
-struct Session {
+pub(super) struct Session {
     _endpoint: quinn::Endpoint,
     _connection: quinn::Connection,
     send: quinn::SendStream,
