@@ -914,6 +914,9 @@ async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
     let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
     let app = instance(&mut owner, space, &page, 13, &[]).await;
     let branch = fork_now(&mut owner, space, 14).await;
+    // The branch has the instance, so only its wish can refuse the page.
+    let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
+    assert!(instances.contains(&app.1));
     let wishing = Wishing {
         space,
         root,
@@ -935,9 +938,12 @@ impl Wishing {
     }
 }
 
-/// Makes a branch at the last batch.
+/// Makes a branch at the last batch, which the history of the space lists. A
+/// reported position can be lower, because not every batch advances it.
 async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
-    let batch = subscribe(owner, space, 9).await.positions.space;
+    let history = ids(&rows(owner, space, 10, None).await);
+    let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
+    let batch = (1..).take_while(listed).last().unwrap();
     fork(owner, space, batch, n).await
 }
 
