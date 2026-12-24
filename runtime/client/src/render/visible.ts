@@ -117,7 +117,7 @@ function imageOpacity(image: string) {
   if (image === "none") return 0;
   if (image.includes("url(")) return 1;
   const colors = image.match(/[a-z]+\([^()]*\)/g) ?? [];
-  return Math.min(1, ...colors.map(colorOpacity));
+  return colors.reduce((least, one) => Math.min(least, colorOpacity(one)), 1);
 }
 
 /** The opacity that an element has together with everything around it. */
@@ -436,8 +436,12 @@ function drawControl({ control, pressed }: Confirmed): Drawn[] | undefined {
 /** The part of the boxes in the window, if they do not fit into it. */
 function fitting(boxes: readonly Box[]): readonly Box[] {
   const height = globalThis.innerHeight;
-  const top = Math.min(...boxes.map((box) => box.top));
-  const bottom = Math.max(...boxes.map((box) => box.bottom));
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const box of boxes) {
+    top = Math.min(top, box.top);
+    bottom = Math.max(bottom, box.bottom);
+  }
   if (bottom - top <= height) return boxes;
   return boxes.filter((box) => box.top >= 0 && box.bottom <= height);
 }

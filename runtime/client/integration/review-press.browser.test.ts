@@ -20,7 +20,7 @@ const list = { instance: 1, list: 0 };
 
 describe("review-press", { ignore: unitOnly }, () => {
   it("counts a press only on what a person could see", async () => {
-    // One Chrome serves all cases. Each has a page and a clock of its own.
+    // One page serves all cases. It is loaded again for each.
     const script = await run(Deno.execPath(), [
       "bundle",
       "--platform",
@@ -33,15 +33,13 @@ describe("review-press", { ignore: unitOnly }, () => {
           headers: { "content-type": "text/html" },
         }),
       (origin) =>
-        chrome(async (first) => {
+        chrome(async (page) => {
           const failures: Error[] = [];
+          await page.clock.install({ time: 0 });
+          await page.goto(origin);
+          await page.clock.pauseAt(3_600_000);
           for (const [name, check] of Object.entries(cases)) {
-            // The clock belongs to the context.
-            const context = await first.context().browser()!.newContext();
-            const page = await context.newPage();
-            await page.clock.install({ time: 0 });
-            await page.goto(origin);
-            await page.clock.pauseAt(3_600_000);
+            await page.reload();
             await page.addScriptTag({ type: "module", content: script });
             await page.locator("body[data-ready]").waitFor({
               state: "attached",
@@ -58,7 +56,6 @@ describe("review-press", { ignore: unitOnly }, () => {
             } catch (error) {
               failures.push(new Error(name, { cause: error }));
             }
-            await context.close();
           }
           if (failures.length) throw new AggregateError(failures);
         }),

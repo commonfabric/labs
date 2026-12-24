@@ -991,10 +991,10 @@ export class Renderer {
               // Only a real document has controls that a person can press.
               mounted.holes.get(id)!.map(({ node }) => node as unknown as Node)
             ),
-            changedAt: Math.max(
-              ...review.discloses.map((id) =>
-                mounted.changedAt.get(id) ?? -Infinity
-              ),
+            changedAt: review.discloses.reduce(
+              (last, id) =>
+                Math.max(last, mounted.changedAt.get(id) ?? -Infinity),
+              -Infinity,
             ),
           })));
           describe.push(
