@@ -661,8 +661,9 @@ pub struct FollowHandle {
 }
 
 impl FollowHandle {
-    /// The description of the export, once it has arrived.
-    pub(crate) fn export(&self) -> Option<&Export> {
+    /// The description of the export, once it has arrived. It has the names and
+    /// numbers of the fields. A delivery under another plan is an error.
+    pub fn export(&self) -> Option<&Export> {
         self.export.as_ref()
     }
 

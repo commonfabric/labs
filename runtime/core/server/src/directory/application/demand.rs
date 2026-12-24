@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
 };
 
@@ -50,6 +50,8 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
+    /// The person whose event began the chain in which a rule reads them.
+    pub cause: Option<PrincipalId>,
 }
 
 impl<'a> Reader<'a> {
@@ -61,6 +63,7 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
+            cause: None,
         })
     }
 
@@ -438,7 +441,7 @@ impl Activation {
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
         if fields.len() != 3
             || payload.label != labels.public()
-            || fields.values().any(|v| v.label != labels.public())
+            || fields.values().any(|v| !labels.is_public(&v.label))
             || !matches!(field(1)?, Value::Bytes(v) if v.0 == digest)
             || !matches!(field(2)?, Value::Int(v) if *v >= 0 && *v as u64 == interval)
         {
@@ -629,7 +632,7 @@ impl Live {
             && reader.reads()
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
-            let mut unanswered = false;
+            let mut unanswered = BTreeSet::new();
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -648,7 +651,7 @@ impl Live {
                 {
                     continue;
                 }
-                unanswered = true;
+                unanswered.insert(row);
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -660,8 +663,9 @@ impl Live {
                     time as u64,
                 );
             }
-            if unanswered {
+            if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
+                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
@@ -731,6 +735,8 @@ pub(crate) struct Requests {
     classes: Classes,
     sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
+    /// The stored responses without an answer that the projection reads.
+    waiting: RefCell<BTreeSet<[u8; 32]>>,
     /// Whether a request over the rate reads as pending and not as an error.
     waits: Cell<bool>,
 }
@@ -778,6 +784,7 @@ impl Requests {
             classes: Classes::new(classes),
             sent: Default::default(),
             missing: Default::default(),
+            waiting: Default::default(),
             waits: Cell::new(false),
         }
     }
@@ -808,6 +815,10 @@ impl Requests {
             }
         }
         expiry
+    }
+
+    pub(super) fn take_waiting(&self) -> BTreeSet<[u8; 32]> {
+        self.waiting.take()
     }
 
     pub(crate) fn take_missing(&self) -> Vec<Missing> {
@@ -896,8 +907,12 @@ impl Host for Requests {
         admitted.or(over_rate)
     }
 
-    // The connector publishes a response, and a view reads a failure as is.
-    fn unsettled(&self, _asked: Asked) {}
+    // A failed response gets no other answer.
+    fn unsettled(&self, asked: Asked, pending: bool) {
+        if pending {
+            self.waiting.borrow_mut().insert(*asked.response.as_bytes());
+        }
+    }
 }
 
 #[test]

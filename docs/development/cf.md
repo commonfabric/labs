@@ -502,10 +502,17 @@ which principal reads it.
 - `wake-followers SOURCE_SPACE LINEAGE` uses a direct operator key to
   request a wake on the selected deployment. It sends a signed HTTP
   POST to `/operator/wake-followers` without opening a space session.
-  After discovery the client waits up to five minutes for the destinations
-  to finish their turns, including any migrations.
-  The wake itself grants no upgrade
-  authority. Each space uses its own follow.
+  The command waits up to four minutes for the destinations to finish,
+  including any migrations. `woken` counts the spaces that looked for a
+  release, and `states` counts the followers on this server in each state.
+  The status is `committed`, with exit status 0, only if every follower is
+  `current`. Otherwise it is `incomplete`, with exit status 15. Beside the
+  states that `follows` shows, a follower can be `unfinished`, because its
+  refresh failed or the wait ended first, or `closed`, because the server
+  could not open the space. A migration that has started continues after
+  the command returns. Run the command again to wake the followers that it
+  did not reach and to learn how the others ended. The wake itself grants
+  no upgrade authority. Each space uses its own follow.
 
 ## Share through the pattern index
 
@@ -812,8 +819,12 @@ exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
-rejects duplicate entries at startup. A handler and an exported verb can
-share a number. A review nonce is valid only for the kind that issued it.
+rejects duplicate entries at startup. It has a rule of its own for the
+decisions of the `Proposals` pattern. It rejects an entry for one of them if
+the entry names the plan that this server compiles. An entry for a decision of
+an earlier release that it published has no effect. A handler and an exported
+verb can share a number. A review nonce is valid only for the kind that issued
+it.
 
 ### Surveying trust decisions
 
@@ -973,4 +984,7 @@ succeeds.
 | 10 | Plan changed |
 | 11 | Target or export not found |
 | 12 | No source |
+| 13 | Unknowable |
+| 14 | Fresh gesture required |
+| 15 | Incomplete: `wake-followers` left a follower that is not `current` |
 | 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |

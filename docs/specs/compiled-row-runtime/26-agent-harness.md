@@ -203,6 +203,20 @@ of a session of its own (AGENT-39).
   holds no reminder for a named tool. A receipt a provider supplies is in the
   record of the call that supplied it, so a run resumed from the log owes only
   what it owed when the process ended.
+
+  Each model request of a run that owes a result says so in a message of its
+  own, which follows the profile's instructions and has their authority. The
+  message holds the schema as its author wrote it. A schema holds words that a
+  model reads: descriptions, the names of members, the values of an
+  enumeration. So a profile whose author did not write the schema, as in a run
+  that serves a pattern's request ([RUN-15](28-harness-runs-and-records.md)),
+  states that the schema is in the prompt. The message then says that the run
+  owes a result and where its schema is, and holds none of the schema's words.
+  The caller sends the schema as a part of the prompt with its own label, and
+  that part is context (AGENT-50). Where a profile does not state the place, the
+  session shows the schema after the instructions, and its snapshot states that.
+  A snapshot that states no place says nothing of who wrote the schema, so the
+  message of its runs says that a result is owed and holds none of the schema.
 - **AGENT-16.** The loop implements four tools: `finish`, which ends the turn;
   `submit_result`, which supplies a result checked against the profile's schema;
   `report_progress`, which sends a message to the caller; and `delegate`, which
@@ -210,9 +224,15 @@ of a session of its own (AGENT-39).
   `finish` takes a message for the caller and how the turn ended: `completed`,
   `question`, or `gave-up`. Each of the three completes the run, and the report
   says which: a model that gives up has not failed the harness. `submit_result`
-  takes the result. When a profile offers `submit_result` without `finish`, an
-  accepted submission completes the run once the step ends, the run owes
-  nothing else, and no caller message is waiting (AGENT-11).
+  takes any value as the result, and the loop checks it against the schema of
+  each result that the profile or a called tool declared (AGENT-15). A result
+  that does not match is a failure the model can correct (AGENT-14). The failure
+  begins with `invalid_result`, names each place that does not match and what
+  the schema wants there, and holds nothing of the submitted value. When a
+  profile offers `submit_result` without `finish`, an accepted submission
+  completes the run once the step ends, the run owes nothing else, and no caller
+  message is waiting (AGENT-11). The description of `submit_result` then says so
+  to the model.
   `report_progress` takes a message. `delegate` takes a goal, the name of a
   child profile, and the handles the child is to hold (AGENT-40).
   The schema of each input is in the records crate. `finish`, `submit_result`,
@@ -369,6 +389,10 @@ word _provider_ alone always means a tool provider.
   ([CALL-2](20-invocation-and-outcomes.md#one-invocation)). Its mediator
   is the server, under the rule the first row of
   [What this asks of the engine](#what-this-asks-of-the-engine) proposes.
+  Under any mode, a tool is not offered when the loop does not apply a keyword
+  of its input schema or of the schema of a result it declares (AGENT-15). The
+  snapshot names each tool that the profile allows and the model is not
+  offered, with the reason.
 - **AGENT-56.** A provider's entry in the profile says whether a tool's input
   leaves the deployment, and to which destination: the open internet, a tool
   endpoint, a site. Such a call is sent only when the kernel finds that the
@@ -689,7 +713,9 @@ tool endpoint (TOOL-39).
   that two remain, and fails after the fifth with the limit's name. In a run
   that owes a result, a response with no text and no tool call is followed by
   one notice, also when the process ends between the two, and a second such
-  response fails the run. A result larger than its tool's bound is cut in what
+  response fails the run. Every request of that run holds the result's schema
+  after the instructions, and a submitted result that does not match it is
+  refused with the place that does not match and nothing of the value. A result larger than its tool's bound is cut in what
   the model is shown, says so, and is whole in the export (AGENT-53).
 - **T-AGENT-17. Failures and the record of a call.** A call of a tool the
   session does not have, and a call whose arguments do not match the
@@ -787,6 +813,6 @@ for pending rulings.
   reads (AGENT-13). Which other tools benefit from concurrent execution?
 - **Schema reduction for structured results.** The
   [loop's schema checker](../../../runtime/core/harness/loop/src/schema_check.rs)
-  embeds result schemas in `submit_result` and validates results. Which
+  validates results. The model reads the whole schema as text (AGENT-15). Which
   reductions preserve those checks for models with narrower schema support?
   G-052 identifies the validation and reduction used by the control.

@@ -210,7 +210,7 @@ a browser gets the new build when it reloads.
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
-| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference does not fail the pull request. A comparison that cannot run does. Generated patterns are not compared |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version. A comparison that cannot run fails it too. Generated patterns are not compared |
 | The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
@@ -224,9 +224,12 @@ they exist:
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. `deno task compare-row-plans` lists them for the
   patterns in this repository.
-- Add a line to the list in `runtime/core/compiler/src/version.rs` in every
-  change after which the compiler can give another plan for the same source.
-  No automatic check does this yet.
+- Add a line at the end of the list in `runtime/core/compiler/src/version.rs` in
+  every change after which the compiler can give another plan for the same source
+  or refuse it, or the verifier can refuse an installed plan. Never remove,
+  change or move a line. `deno task compare-row-plans` fails where a pattern in
+  this repository shows such a change and no line was added, and where an earlier
+  line is not in its place.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

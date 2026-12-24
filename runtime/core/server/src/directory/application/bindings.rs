@@ -1972,7 +1972,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             panic!("the response is stored")
         }
 
-        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked) {}
+        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked, _: bool) {}
     }
 
     #[test]
@@ -2653,6 +2653,22 @@ export const Page = pattern((s:PatternState<State>)=>({
             false,
             LinkOutcome::Direct,
         );
+    }
+
+    #[test]
+    fn t_label_42_a_view_can_choose_between_typed_links() {
+        for (write, destination) in [
+            (
+                "s.bookmark=e.value;",
+                r#"<a href={s.flag ? "" : s.bookmark}>Bookmark</a>"#,
+            ),
+            (
+                r#"s.bookmarks.push({url:e.value,label:"Saved"});"#,
+                r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
+            ),
+        ] {
+            check_link_copy(write, destination, false, LinkOutcome::Direct);
+        }
     }
 
     #[test]

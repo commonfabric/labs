@@ -953,7 +953,7 @@ pub(super) fn invocation(
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
-        || super::system::standalone(installed.hash)
+        || live.application.supplied.contains(installed.hash)
     {
         return Some(export);
     }
@@ -1006,7 +1006,7 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests and fires the rules that run as their writer.
+    // stages requests and evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
@@ -1828,7 +1828,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core

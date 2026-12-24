@@ -4148,6 +4148,17 @@ async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
 
 #[tokio::test]
 async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
+    check_rule_over_an_instance_in_a_row(1).await;
+}
+
+#[tokio::test]
+async fn a_rule_reads_an_instance_in_a_row_as_a_creator_who_is_not_connected() {
+    check_rule_over_an_instance_in_a_row(2).await;
+}
+
+/// Person 1 creates both instances. `member` makes the changes that cause the
+/// event, after the sessions of person 1 have ended.
+async fn check_rule_over_an_instance_in_a_row(member: u8) {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -4177,10 +4188,15 @@ export const List = pattern((s:PatternState<State>)=>{
     let task = instance(&mut owner, space, &installed, 2, &[]).await;
     let installed = pattern(&mut owner, space, list, 3).await;
     let list = instance(&mut owner, space, &installed, 4, &[]).await;
+    if member != 1 {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 5, grant).await;
+    }
+    drop(owner);
     let mut client = Client::connect(
         &format!("ws://{}", server.addr),
         Arc::new(Credentials {
-            signer: key(1),
+            signer: key(member),
             chain: vec![],
             scope: None,
             deployment: Some(key(99).did().clone()),
