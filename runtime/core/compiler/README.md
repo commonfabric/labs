@@ -31,8 +31,8 @@ to its executable to decode it with `decode_plan`.
 
 A change after which the compiler can give another plan for the same source or
 refuse it, or the verifier can refuse an installed plan, adds a line to the list
-in `src/version.rs`. The length of that list is the compiler's version, which each
-plan's source record names.
+in `src/version.rs`. The length of that list is the compiler's version, which
+each plan's source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
