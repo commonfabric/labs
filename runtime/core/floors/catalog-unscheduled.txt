@@ -26,7 +26,7 @@ T-CLIENT-37
 
 # Client and rendering: a long burst of events (CLIENT-136). Written in
 # runtime/client/src/host/pending-events.test.ts and
-# runtime/lib-shell/test/row-shell.test.ts, outside any package.
+# runtime/lib-shell/test/shell.test.ts, outside any package.
 T-CLIENT-38
 
 # Client and rendering: attribute lists. Its tests are in
