@@ -1236,6 +1236,9 @@ impl BrowserCore {
                 }
                 self.subscriptions
                     .rekey(subscription, old, new, &mut self.staged);
+                if let Some(earlier) = self.earlier.get_mut(&subscription) {
+                    earlier.mounts.rekey(subscription, old, new, &mut vec![]);
+                }
             }
         }
         for event in rejected {

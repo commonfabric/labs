@@ -101,9 +101,10 @@ dedicated worker.
   baseline after a person made a gesture on it, or before the page has
   painted that baseline, the gesture takes effect as long as its element
   still stands for the same row and view. It uses the values that the page
-  showed. New baselines of other views do not matter. Otherwise the client
-  refuses the gesture for lack of evidence and tells the person that the
-  action changed. It also refuses a gesture that two new baselines of its
+  showed. New baselines of other views do not matter. Otherwise, for example
+  because the conditional part around the element closed, the client refuses
+  the gesture for lack of evidence and tells the person that the action
+  changed. It also refuses a gesture that two new baselines of its
   view overtook, because it keeps only one earlier page, and a gesture that
   carries evidence, because the evidence names a delivery that the page no
   longer shows (CLIENT-65).

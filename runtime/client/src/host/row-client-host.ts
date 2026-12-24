@@ -640,10 +640,10 @@ export class RowClientHost {
           !globalThis.navigator.userActivation.isActive
         )
       ) return;
+      // A person who left the view needs no message about its button.
+      const left = () =>
+        this.#closing || !this.#subscriptions.has(sub.view.subId);
       void reply.promise.then(async (challenge) => {
-        // A person who left the view needs no message about its button.
-        const left = () =>
-          this.#closing || !this.#subscriptions.has(sub.view.subId);
         const replaced = () =>
           epoch !== this.#recoveryEpoch ||
           this.#subscriptions.get(sub.view.subId) !== sub;
@@ -737,13 +737,14 @@ export class RowClientHost {
           prepared,
           baselines,
         );
-      }).catch(() =>
+      }).catch(() => {
+        if (left()) return;
         this.#options.renderer?.onRefused?.({
           kind: "Refused",
           event: undefined,
           reason: { class: "evidence" },
-        })
-      );
+        });
+      });
     };
   }
 

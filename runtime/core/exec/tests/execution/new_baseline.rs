@@ -263,6 +263,139 @@ fn new_baselines_of_other_views_do_not_refuse_a_press() {
     }
 }
 
+/// A card shows its button only while it is open.
+#[test]
+fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
+    let mut plan = cards(false);
+    // The column of a card is a truth value here.
+    plan.queries.remove(&QUERY);
+    plan.functions.truncate(2);
+    plan.types[INT.0 as usize] = TypeDef::Bool;
+    plan.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Bool { value: true },
+    };
+    let [button, closed] = [1, 2].map(TemplateId);
+    let card = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let open = card.clone();
+    card.root = TemplateNode::Region {
+        selector: HoleId(0),
+        arms: [(1, button)].into(),
+        default: Some(closed),
+    };
+    let mut empty = open.clone();
+    empty.holes.clear();
+    empty.root = TemplateNode::Fragment { children: vec![] };
+    plan.templates.extend([(button, open), (closed, empty)]);
+    verify_plan(&plan).unwrap();
+
+    let card = |sequence, id, open| {
+        let mut first = view(&plan, sequence, &[(id, 0)]);
+        first.rows[0].row.fields = [(KEY.0, Stored::Bool(open))].into();
+        first
+    };
+    for (id, open, accepted) in [(1, true, true), (1, false, false), (2, true, false)] {
+        for painted in [false, true] {
+            let mut core = BrowserCore::default();
+            core.first(card(1, 1, true)).unwrap();
+            let paint = core.tick(0.).unwrap();
+            let button = paint.changes.iter().find_map(|change| match change {
+                Change::SetRegion {
+                    instance,
+                    region,
+                    arm: Some(_),
+                } => Some(InstanceRef::Region(Box::new(instance.clone()), *region)),
+                _ => None,
+            });
+            core.first(card(2, id, open)).unwrap();
+            if painted {
+                core.tick(0.).unwrap();
+            }
+            let mode = GestureMode::Commit {
+                behind: painted.into(),
+            };
+            let press = click_on(button.unwrap());
+            let submission = core.gesture_with(press, 0., mode, Ok).unwrap();
+            let case = format!("{id} {open} {painted}");
+            assert_eq!(submission.event.is_some(), accepted, "{case}");
+            if !accepted {
+                assert_eq!(submission.render.changes, [Change::Outdated], "{case}");
+            }
+        }
+    }
+}
+
+/// A press makes the first card. The connection ends before the server answers,
+/// and the answer changes the identifier of the card.
+#[test]
+fn a_new_card_stays_the_same_card_when_the_answer_comes_on_a_new_connection() {
+    let mut plan = cards(false);
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    let button = events.get_mut(&"click".into()).unwrap();
+    button.prediction = Prediction::Predict {
+        holes: [HoleId(0)].into(),
+    };
+    let number = EventArgument::Constant {
+        value: ConstantId(0),
+    };
+    button.arguments = [(KEY, number)].into();
+    verify_plan(&plan).unwrap();
+
+    let saved = [(8, 7)];
+    // The new baseline can already contain the card.
+    for (stored, painted, behind) in [false, true]
+        .into_iter()
+        .flat_map(|stored| [false, true].map(|painted| (stored, painted)))
+        .flat_map(|(stored, painted)| [0, 1].map(|behind| (stored, painted, behind)))
+    {
+        let case = format!("{stored} {painted} {behind}");
+        let mut core = BrowserCore::default();
+        core.first(view(&plan, 1, &[])).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!("the page shows a button without a card")
+        };
+        let submission = press(&mut core, instance, 0);
+        assert_eq!(hole(&submission.render, 7), instance, "{case}");
+
+        core.reconnect();
+        let first = reconnected(&plan, if stored { &saved } else { &[] });
+        core.first(first).unwrap();
+        if painted {
+            let paint = core.tick(0.).unwrap();
+            assert_eq!(paint.changes, [Change::Baseline], "{case}");
+        }
+        let card = view(&plan, 1, &saved).rows.remove(0);
+        let put = (!stored).then(|| RowEdit::Put(Box::new(card)));
+        let mut answer = delta(3, put.into_iter().collect());
+        answer.settlements = vec![Settlement {
+            id: submission.event.unwrap().id,
+            outcome: Outcome::Committed,
+            allocations: vec![Allocation {
+                site: SiteId([3; 32]),
+                ordinal: 0,
+                confirmed: [8; 32],
+            }],
+        }];
+        core.frame(answer).unwrap();
+        // The element and its number stay.
+        let paint = core.tick(0.).unwrap();
+        let expected = if painted {
+            &[][..]
+        } else {
+            &[Change::Baseline]
+        };
+        assert_eq!(paint.changes, expected, "{case}");
+
+        let event = press(&mut core, instance, behind).event;
+        let row = event.map(|event| event.owning_row);
+        assert_eq!(row, Some(Some([8; 32])), "{case}");
+    }
+}
+
 #[test]
 fn two_presses_in_a_row_each_send_one_event() {
     let plan = cards(true);
