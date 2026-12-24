@@ -1243,6 +1243,26 @@ impl BrowserBindings {
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
+            // Whether the page opens must not depend on where a reference leads
+            // that its reader may not read.
+            if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
+                crate::directory::application::withhold_instance(
+                    &mut parent.world,
+                    &consumer,
+                    id,
+                    interface,
+                    audience,
+                );
+                reader.declaration().input_arguments(
+                    name,
+                    id,
+                    interface,
+                    &mark,
+                    &mut parent.dictionary,
+                    &mut parent.world,
+                )?;
+                continue;
+            }
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));
             }
