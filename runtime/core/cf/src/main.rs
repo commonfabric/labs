@@ -96,6 +96,7 @@ fn code(reply: &Value) -> u8 {
         Some("no-source") => 12,
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
+        Some("incomplete") => 15,
         _ => 1,
     }
 }
@@ -468,6 +469,7 @@ mod tests {
             "plan-changed",
             "not-found",
             "no-source",
+            "incomplete",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }
