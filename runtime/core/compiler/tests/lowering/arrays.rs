@@ -79,8 +79,15 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
     };
     let topics = "[...new Set(rows.map((row) => row.topic))]";
     let first = |test: &str| format!("rows.filter((row) => {test}).toSorted(newest)[0]");
-    for test in ["row.topic === topic", "topic === row.topic"] {
-        let response = compile(topics, &first(test));
+    for (groups, test) in [
+        (topics, "row.topic === topic"),
+        (topics, "topic === row.topic"),
+        (
+            "[...new Set(rows.map((row) => row.at))]",
+            "row.at === topic",
+        ),
+    ] {
+        let response = compile(groups, &first(test));
         assert!(
             matches!(
                 &response,
@@ -96,11 +103,6 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
         (
             "[...new Set(others.map((row) => row.topic))]",
             first("row.topic === topic"),
-        ),
-        // A row whose number is `NaN` passes no test for its own group.
-        (
-            "[...new Set(rows.map((row) => row.at))]",
-            first("row.at === topic"),
         ),
         (topics, first("row.topic !== topic")),
         (topics, first("row.topic === topic").replace("[0]", "[1]")),
