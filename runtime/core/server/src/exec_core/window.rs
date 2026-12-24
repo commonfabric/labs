@@ -647,9 +647,8 @@ impl DeliveryKind {
 
 /// Run one verified template slot. A cursor can supply either a materialized
 /// page in the world or a direct index access. Both use the same parameter
-/// binding, authored window, and packing rules as resident projections.
-/// Reads and packs one output of a page. A list that fails has a reason instead
-/// of rows, and any other failure ends the page.
+/// binding, authored window, and packing rules as resident projections. A list
+/// that fails has a reason instead of rows, and any other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_view(
     eval: &Evaluator,

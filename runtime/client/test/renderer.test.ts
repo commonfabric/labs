@@ -893,6 +893,30 @@ describe("Renderer", () => {
       }
     });
 
+    it("shows a failed list of a drawing or a selection in an element", () => {
+      for (
+        const [parent, child] of [["svg", "text"], ["select", "option"]]
+      ) {
+        const { root, renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template(element(parent, [listNode])),
+        );
+        const change = (reason?: "failed"): Change => ({
+          kind: "ListReason",
+          list: { instance: 1, list: 0 },
+          reason,
+        });
+        expect(renderer.apply([mount(1, 1), change("failed")])).toEqual([]);
+        const [shown] = root.elements(parent);
+        const [notice] = shown.elements(child);
+        expect(notice.textContent).toBe("This list is not available.");
+        expect(notice.namespaceURI).toBe(shown.namespaceURI);
+        expect(renderer.apply([change()])).toEqual([]);
+        expect(shown.elements(child)).toEqual([]);
+      }
+    });
+
     it("tells an editor of an instance inside the page from the page's own", () => {
       const bound: [number, boolean][] = [];
       const { renderer } = fixture({

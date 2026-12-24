@@ -32,6 +32,7 @@ import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import { svgNamespace } from "./svg.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
@@ -147,8 +148,25 @@ interface Region extends MountSlot {
   selection?: { readonly arm: number | undefined };
 }
 
-/** Stands in the place of a list that could not be computed (VIEW-79). */
-const failedList = "This list is not available.";
+/**
+ * Stands in the place of a list that could not be computed (VIEW-79). A drawing
+ * and a selection show text only in an element of their own.
+ */
+function failedList(host: DomHost, parent: DomNode, drawing: boolean): DomNode {
+  const text = host.createTextNode("This list is not available.");
+  const { localName } = parent as Partial<DomElement>;
+  const choices = localName === "select" || localName === "optgroup";
+  if (!choices && (!drawing || localName === "text" || localName === "tspan")) {
+    return text;
+  }
+  const element = choices
+    ? host.createElement("option")
+    : host.createElementNS(svgNamespace, "text");
+  if (choices) element.setAttribute("disabled", "");
+  else element.setAttribute("y", "1em");
+  element.insertBefore(text, null);
+  return element;
+}
 
 interface List {
   readonly windowId: number;
@@ -576,7 +594,7 @@ export class Renderer {
         list.notice?.parentNode?.removeChild(list.notice);
         list.notice = undefined;
         if (change.reason === "failed") {
-          list.notice = this.#document.createTextNode(failedList);
+          list.notice = failedList(this.#document, parent, list.drawing);
           parent.insertBefore(list.notice, list.anchor);
         }
         return;

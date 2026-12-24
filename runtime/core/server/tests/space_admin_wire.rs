@@ -2331,17 +2331,21 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
-    // The list of the person whose home does not fit says that it failed.
-    for (person, reasons) in [(1, 1), (2, 0)] {
+    // The list of the person whose home does not fit has a reason, which only a
+    // page that can show it receives.
+    for (person, understands, shown) in [
+        (1, vec!["base", "list-reason"], true),
+        (1, vec!["base"], false),
+        (2, vec!["base"], true),
+    ] {
         let url = format!("ws://{}/ws", server.addr);
-        let browser = socket::authenticate_url(url, person).await;
-        let (space, page) = (id(10).to_vec(), instance.clone());
-        let (_, first) = socket::subscription(browser, space, page, false, view("[UI]")).await;
-        use commonfabric_core_protocol::payload::{Edit, decode_projection};
-        let edits = decode_projection(&first.rows, false).unwrap();
-        let failed = Edit::Reason(Some(commonfabric_core_ir::plan::UnavailableReason::Error));
-        let found = edits.values().flatten().filter(|edit| **edit == failed);
-        assert_eq!(found.count(), reasons, "{person}");
+        let features = understands.iter().map(|name| name.to_string()).collect();
+        let browser = socket::browser();
+        let (mut page, _) = socket::open_with_features(url, person, browser, None, features).await;
+        let request = subscription(app.0, app.1, view("[UI]"));
+        let reply = instance_bindings::open_view(&mut page, request).await;
+        let first = matches!(reply, ServerMessage::First(_));
+        assert_eq!(first, shown, "{person} {understands:?} {reply:?}");
     }
     server.stop().await;
 }

@@ -3718,7 +3718,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     [UI]:<div><i>{s.note}</i><ul>{s.items.filter(i=>differs(s.secret, i.title)).map(i=><li>{i.title}</li>)}</ul></div>,
 }));
 "#
-    .replace("OWNER", &socket::key(1).did().to_string());
+    .replace("OWNER", socket::key(1).did().as_ref());
     let lock = pattern(&mut owner, space, &source, 1).await;
     commit(
         &mut owner,
@@ -3769,6 +3769,53 @@ export const Page = pattern((s:PatternState<State>)=>({
         );
     }
     assert_eq!(refusals[0], refusals[1]);
+    server.stop().await;
+}
+
+// CONN-5. Tabs of one person share what the server computes. A tab that cannot
+// show the reason of a list is ended, whichever tab the server serves first.
+#[tokio::test]
+async fn a_tab_that_cannot_show_a_reason_receives_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = {items:{title:string}[]; least:Default<number,0>};
+const priced = (n:number):number => { if (n<0) throw new Error("negative"); return n; };
+const lower = handler<void,Pick<State,"least">>((_,s)=>{s.least=-1;});
+export const Page = pattern((s:PatternState<State>)=>({
+    lower:lower(s),
+    [UI]:<ul>{s.items.filter(i=>i.title.length>priced(s.least)).map(i=><li>{i.title}</li>)}</ul>,
+}));
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let inputs = [("items", items(&lock, "Tea"))];
+    let page = instance(&mut owner, space, &lock, 2, &inputs).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut tabs = vec![];
+    for features in [vec!["base", "list-reason"], vec!["base"]].repeat(2) {
+        let url = format!("ws://{}/ws", server.addr);
+        let understands = features.iter().map(|name| name.to_string()).collect();
+        let (mut tab, _) =
+            socket::open_with_features(url, 1, socket::browser(), None, understands).await;
+        let reply = open_view(&mut tab, subscription(page.0, page.1, view)).await;
+        shows(reply, "Tea");
+        tabs.push((tab, features.len() == 1));
+    }
+    let argument = serde_json::json!({});
+    let target = (space, page.1);
+    let reply = call_verb(&server, dir.path(), target, "lower", argument, [9; 32]).await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for (tab, older) in &mut tabs {
+        until(tab, |frame, ended| {
+            let changed = !frame.deltas.is_empty();
+            assert!(!(changed && *older), "{frame:?}");
+            assert!(ended == 0 || *older);
+            changed || ended > 0
+        })
+        .await;
+    }
     server.stop().await;
 }
 
@@ -5726,9 +5773,8 @@ const save = handler<{note:string},Pick<State,"saved">>(({note},s)=>{s.saved.pus
 export const Page = pattern((s:PatternState<State>)=>{
     const send = save(s);
     const one = once(send, s.stamp===1 ? {note:"one"} : undefined);
-    const none = s.items.filter(i=>i.title.length>priced(s.least)).length===0;
-    const empty = once(send, none ? {note:"empty"} : undefined);
-    return {raise:raise(s), touch:touch(s), count:count(s), send, one:one.pending, empty:empty.pending,
+    return {raise:raise(s), touch:touch(s), count:count(s), send, one:one.pending,
+        empty:once(send, s.items.filter(i=>i.title.length>priced(s.least)).length===0 ? {note:"empty"} : undefined).pending,
         [UI]:<ul>{s.saved.map(row=><li>{row.note}</li>)}</ul>};
 });
 "#;
