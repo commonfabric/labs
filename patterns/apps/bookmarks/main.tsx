@@ -25,23 +25,19 @@ export type BookmarksInput = {
   search: PerSession<Default<string, "">>;
 };
 
-// The address is stored as it was typed. A link opens an address that a person
-// typed, and code did not change.
 const add = handler<{ message: string }, BookmarksInput>(({ message }, s) => {
-  if (message.trim() === "") return;
-  s.bookmarks.push({ url: message, title: "", description: "" });
+  const url = message.trim();
+  if (url !== "") s.bookmarks.push({ url, title: "", description: "" });
 });
 
 const save = handler<
   { url: string; title: string; description: string },
   BookmarksInput
 >((e, s) => {
-  if (e.url.trim() === "") return;
-  s.bookmarks.push({
-    url: e.url,
-    title: e.title,
-    description: e.description,
-  });
+  const url = e.url.trim();
+  if (url !== "") {
+    s.bookmarks.push({ url, title: e.title, description: e.description });
+  }
 });
 
 const search = handler<{ value: string }, BookmarksInput>(({ value }, s) => {
@@ -63,7 +59,7 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
     name: `🔖 Bookmarks (${s.bookmarks.length})`,
     count: s.bookmarks.length,
     bookmarks: s.bookmarks.map((b) => ({
-      url: b.url.trim(),
+      url: b.url,
       title: b.title ?? "",
       description: b.description ?? "",
     })),
@@ -91,15 +87,15 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
             (b.description ?? "").toLowerCase().includes(needle)
           ).map((b) => (
             <div style="position:relative;border:1px solid #d7dce2;border-radius:8px;padding:12px 36px 12px 12px;overflow-wrap:anywhere">
-              <a href={b.url}>{b.title || b.url.trim()}</a>
+              <a href={b.url}>{b.title || b.url}</a>
               {b.title && (
-                <p style="margin:4px 0 0;font-size:12px">{b.url.trim()}</p>
+                <p style="margin:4px 0 0;font-size:12px">{b.url}</p>
               )}
               {b.description && <p style="margin:4px 0 0">{b.description}</p>}
               <button
                 type="button"
                 title="Remove bookmark"
-                aria-label={`Remove ${b.url.trim()}`}
+                aria-label={`Remove ${b.url}`}
                 onClick={() => discard({ bookmark: b })}
                 style="position:absolute;top:4px;right:4px;background-color:rgba(0,0,0,0.5);color:white;border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;font-size:12px"
               >

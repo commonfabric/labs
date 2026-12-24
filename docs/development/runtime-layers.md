@@ -137,7 +137,8 @@ servers. If a format has no place for the label, add the place.
 - *Computing* joins the limits of everything that the result depends on. This
   includes which rows a list has, how many and in which order (CFC §8.9.2,
   §8.17.6). The result keeps only the evidence that every input has, as CFC
-  defines. It does not gain the name of somebody who did not act.
+  defines. It does not gain the name of somebody who did not act. Removing white
+  space at the ends of a text is the exception: the text still names who wrote it.
 - *What decides whether or where something is written* has to be readable by
   everybody who may read that place. Otherwise the engine refuses the write, and
   does so on every branch alike, because it knows this from the plan. A label

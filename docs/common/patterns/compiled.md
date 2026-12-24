@@ -1834,11 +1834,10 @@ confirmed result separate.
   everyone who sees the link. A URL that a person typed opens for each person
   whom its limits name. It counts as typed if the text of an input reaches the
   link unchanged. A check, a loop, a helper or a choice between two typed URLs
-  does not change it. Check the trimmed text, and store the text as entered:
-  the link ignores spaces around the address. If the pattern also exports the
-  handler, an address that a caller passes to it does not count as typed. Any
-  other URL is composed by code, and its link does not open. That includes a
-  trimmed one, a template, and a literal that code chooses.
+  does not change it, and neither do `trim`, `trimStart` and `trimEnd`. If the
+  pattern also exports the handler, an address that a caller passes to it does
+  not count as typed. Any other URL is composed by code, and its link does not
+  open. That includes a slice, a template, and a literal that code chooses.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

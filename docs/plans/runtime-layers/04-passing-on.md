@@ -109,9 +109,9 @@ pub enum LedBy<'a> { Data(&'a Observed), Declared(&'a TimedLabel) }
 
 **Two claims.** `AuthoredBy` in a field that declares `AuthoredByCurrentUser`
 says that this person's own event wrote the value, also if the handler computed
-it, as with `text.trim()` or a composed message. The mark `cf:direct-event` says
-that the person entered exactly this text, and only the mark opens a link or can
-support a command. A page that says that a person wrote exact words goes by the
+it, as with `text + "!"` or a composed message. The mark `cf:direct-event` says
+that the person entered this text, apart from white space at its ends, and only
+the mark opens a link or can support a command. A page that says that a person wrote exact words goes by the
 mark. `may_follow` (`kernel/src/links.rs`) asks for the mark. The harness
 worker uses authors only to call a text a quotation (`role` in
 `harness/cf-harness/src/worker.rs`), and a command needs a captured
@@ -122,9 +122,9 @@ Change 3 lets it read and pass on the mark.
 
 What does not inherit the author of its inputs:
 
-- a value that an operation computes, also from one input: `trim`, `+`, a
-  template, `-0` that `distinct` turns into `0`. Only the field that stores it
-  can add a claim, as above;
+- a value that an operation computes, also from one input: `+`, `slice`,
+  `toLowerCase`, a template, `-0` that `distinct` turns into `0`. Only the field
+  that stores it can add a claim, as above;
 - a constant that a condition chose, whoever wrote the condition;
 - a new list or record. While a function runs, its parts keep theirs. Stored in
   one field, they have the label of the whole (CFC §8.3), which names no author
@@ -135,6 +135,11 @@ What does not inherit the author of its inputs:
 - equal values of two authors in `distinct`, `min`, `max` or a group key;
 - a copy into another row, for `RepresentsPrincipal`. It says whom that row is
   about. Otherwise a person could join another person's name to their own text.
+
+`trim`, `trimStart` and `trimEnd` keep `AuthoredBy`, `AuthoredFor` and the mark
+of their text (LABEL-120, CFC §8.7.2). Another operation joins them only if no
+other value decides its result and a person reads the same characters in the same
+order. The operation decides this, and not whether the text changed.
 
 These no longer exist: `copied_integrity`, `passed_authorship`, `join_write`,
 `overwrite_label`, `without_authorship`, `direct_author`, the repair of a direct
@@ -175,12 +180,12 @@ four functions for nested values.
    which arguments and tab fields are typed. The server puts the mark of change
    6 on these too, and `passed_on` carries it. Tests, each with `if`, a loop and
    a helper: Bea pins Ada's text and the row names Ada; Bea cannot store it as
-   Bea's, alone or in a record; `text.trim()` and a template are Bea's in such a
-   field and have no mark, so a link made of them stays closed; a text that the
+   Bea's, alone or in a record; `text + "!"` and a template are Bea's in such a
+   field and have no mark, so a link made of them stays closed; Ada's text that
+   Bea's event trims still names Ada, and Bea cannot store it as Bea's; a text that the
    pattern put into the input has no mark; an agent's copy names Ada and not the
    agent; Ada's private text pinned by Ada stays unreadable for Bea. Topics then
-   checks the trimmed address of a link, stores it as entered, and draws it as a
-   link. *A person notices:* a pinned message says who wrote it, and a link that
+   stores the trimmed address of a link and draws it as a link. *A person notices:* a pinned message says who wrote it, and a link that
    somebody typed into a topic opens in a private space. About +350, −420.
    Depends on 1; on change 5 of plan 3, because a click would otherwise store
    Ada's text as Bea's in every field; and on the change of plan 2 that gives

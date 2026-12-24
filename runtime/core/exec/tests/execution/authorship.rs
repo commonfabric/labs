@@ -7,7 +7,7 @@ use commonfabric_core_exec::{
     eval::EventOrigin,
     runtime::{Change, apply_rows},
 };
-use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, IntegrityPattern};
 
 const RECORDS: RelationId = RelationId(1);
 const POLICY: PolicyId = PolicyId(0);
@@ -790,6 +790,52 @@ fn an_equal_literal_does_not_copy_event_authorship() {
         create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap(),
         [authors.to_vec(), vec![]]
     );
+}
+
+/// LABEL-120. The operation decides, so the text here has no white space.
+#[test]
+fn only_a_trimmed_text_keeps_its_writers_when_code_computes_it() {
+    use commonfabric_core_verify::BootstrapLibraryOp as Op;
+    let mut writers = vec![author("other"), written_for("third")];
+    writers.sort();
+    // The digest of a receipt no longer fits a computed text.
+    let receipt = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel: "mail".into(),
+        audience: "requester".into(),
+        received_at: "1".into(),
+        value_digest: "abc".into(),
+    });
+    for (op, kept) in [
+        (Op::StringTrim, true),
+        (Op::StringTrimStart, true),
+        (Op::StringTrimEnd, true),
+        (Op::StringLowerCase, false),
+    ] {
+        let mut plan = attested_plan();
+        let edit = plan.handlers[&EDIT].function.0 as usize;
+        let body = &mut plan.functions[edit].body;
+        let string = body.instructions[0].result;
+        body.instructions.insert(
+            1,
+            instruction(
+                string,
+                Operation::Library {
+                    op: LibraryOpId(op as u32),
+                    arguments: vec![ValueId(2)],
+                    regex: None,
+                },
+            ),
+        );
+        body.instructions[2].operation = Operation::RowSet {
+            row: ValueId(1),
+            field: KEY,
+            value: ValueId(3),
+        };
+        let text = [writers.as_slice(), std::slice::from_ref(&receipt)].concat();
+        let [_, stored] = create_and_edit(&plan, EventOrigin::Engine, &text).unwrap();
+        let expected = if kept { writers.clone() } else { vec![] };
+        assert_eq!(stored, expected, "{}", op as u32);
+    }
 }
 
 #[test]

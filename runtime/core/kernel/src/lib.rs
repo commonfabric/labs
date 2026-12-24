@@ -202,6 +202,12 @@ impl IntegrityAtom {
     pub fn is_authorship(&self) -> bool {
         matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
     }
+
+    /// Whether the claim says who wrote or entered a text. An operation that
+    /// leaves the text as its writer wrote it keeps such a claim (§8.7.2).
+    pub fn names_writer(&self) -> bool {
+        self.is_authorship() || links::is_direct_event(self)
+    }
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.

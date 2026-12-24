@@ -2842,7 +2842,8 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         let link = "<a href={s.bookmark}>Bookmark</a>";
         for write in [
             "if(s.flag) return; s.bookmark=e.value;",
-            r#"const url=e.value.trim(); if(url!=="") s.bookmark=e.value;"#,
+            r#"const url=e.value.trim(); if(url!=="") s.bookmark=url;"#,
+            "s.bookmark=e.value.trimStart().trimEnd();",
             r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
             r#"for(const url of ["https://example.org/first",e.value]) s.bookmark=url;"#,
             "s.bookmark=either(s.flag,s.composed,e.value);",
@@ -2850,8 +2851,10 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Direct);
         }
         for write in [
-            "s.bookmark=e.value.trim();",
             r#"s.bookmark=e.value+"";"#,
+            "s.bookmark=e.value.slice(0);",
+            "s.bookmark=e.value.toLowerCase();",
+            r#"s.bookmark=e.value.trim()+"";"#,
             "s.bookmark=`${e.value}`;",
             r#"s.bookmark=either(s.flag,s.composed,e.value.replace("a","b"));"#,
         ] {
@@ -2871,12 +2874,12 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 reader: Some(reader),
                 ..LinkSource::CONTROL
             };
-            check_link_copy(
+            for write in [
                 r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
-                "<a href={s.bookmark}>Bookmark</a>",
-                source,
-                outcome,
-            );
+                r#"s.bookmark=(s.secret==="secret"?e.value:s.composed).trim();"#,
+            ] {
+                check_link_copy(write, "<a href={s.bookmark}>Bookmark</a>", source, outcome);
+            }
         }
     }
 
@@ -2896,6 +2899,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         );
     }
 
+    #[derive(Clone, Copy)]
     enum LinkOutcome {
         Direct,
         Withheld,
@@ -3057,7 +3061,8 @@ export const Links=pattern((s:PatternState<State>)=>({
             };
             let label = labels.intern(source).unwrap();
             let url = format!("https://example.org/{channel}");
-            let input = Datum::new(V::Text(url.as_str().into()), label.clone());
+            // Spaces around an address do not belong to it.
+            let input = Datum::new(V::Text(format!(" {url} ").as_str().into()), label.clone());
             let root = if channel == "forwarded" {
                 labels.public()
             } else {
