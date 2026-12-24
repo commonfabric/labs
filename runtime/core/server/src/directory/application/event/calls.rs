@@ -11,6 +11,7 @@ use crate::{
         create::Shared,
         engine::{BrowserFrames, Engine},
         follow,
+        restore::Journal,
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
@@ -165,6 +166,8 @@ pub(in crate::directory::application) struct Outgoing {
 pub(in crate::directory::application) struct Settled {
     pub sequence: u64,
     pub signed: Option<SignedBy>,
+    /// Whether the outcome leaves open if the called verb ran.
+    pub unknown: bool,
 }
 
 /// A field of a call's argument, with the label of each value in it.
@@ -214,6 +217,12 @@ struct Call {
     /// The receipt to record if the called space commits.
     #[serde(with = "serde_bytes")]
     receipt: Vec<u8>,
+    /// What the person confirmed, if the event needed a reviewed press.
+    #[serde(default)]
+    evidence: Option<Vec<u8>>,
+    /// The review that the event used. It is consumed if the call commits.
+    #[serde(default)]
+    review: Option<[u8; 32]>,
 
     // The verb to call, in terms of the caller's own contract.
     #[serde(with = "serde_bytes")]
@@ -417,8 +426,8 @@ impl Execution<'_> {
     }
 
     /// Checks a handler's only change as a call into another space. Returns
-    /// `None` if it is not one. `plain` is false for an event that also
-    /// carries a review or a paired edit.
+    /// `None` if it is not one. `paired` is true for an event that also
+    /// carries an edit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
@@ -430,7 +439,7 @@ impl Execution<'_> {
         world: &World,
         home_inputs: &BTreeMap<InputId, Datum>,
         known: &BTreeMap<Id, ExternalInstance>,
-        plain: bool,
+        paired: bool,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Outgoing>, ReasonClass> {
         let [entry] = run.changes.as_slice() else {
@@ -448,12 +457,12 @@ impl Execution<'_> {
         if self.core.is_some_and(|core| core.space_id() == to.space) {
             return Ok(None);
         }
-        // A branch, a rule, a review and an edit in the same event do not
-        // have a way to wait for another space yet.
+        // A branch, a rule and an edit in the same event do not have a way to
+        // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Policy);
         };
-        if !plain || installed.branch.is_some() || self.request.is_some() {
+        if paired || installed.branch.is_some() || self.request.is_some() {
             return Err(ReasonClass::Policy);
         }
         live.application
@@ -983,7 +992,7 @@ impl Live {
         message: &EventMessage,
         (queued, admitted_at_ms): (QueuedEvent, i64),
         signed: Option<SignedBy>,
-        call: Outgoing,
+        (call, review): (Outgoing, Option<[u8; 32]>),
         (receipt, effects): (EventOutcome, Effects),
         mut edits: Option<Edits>,
     ) -> HostResult<(Self, Option<Outcome>)> {
@@ -1031,6 +1040,8 @@ impl Live {
             signature,
             basis: effects.basis,
             receipt: receipt.encode()?,
+            evidence: queued.evidence,
+            review,
             instance: *call.to.instance.as_bytes(),
             interface: call.interface.0,
             verb: call.verb.0,
@@ -1045,7 +1056,8 @@ impl Live {
         };
         let space = call.to.space;
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes))?;
+        let sequence =
+            store.write(|w| table::insert(w, cause, &space, &bytes, record.review.as_ref()))?;
         self.core = resume(store)?;
         if let Some(edits) = &mut edits {
             edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
@@ -1384,16 +1396,14 @@ impl Live {
             marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
         let person = (actor, maker.as_deref());
-        let mut issues = false;
-        if role.is_some_and(Role::can_write) {
-            issues = self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-            if let Some((target, plan)) = &effects.destination
-                && *target != call.instance
-            {
-                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
-            }
-            issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        let mut issues =
+            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        if let Some((target, plan)) = &effects.destination
+            && *target != call.instance
+        {
+            issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
+        issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),
@@ -1527,18 +1537,48 @@ impl Live {
                 if !matches!(receipt.disposition, Disposition::Committed { .. }) {
                     author = None;
                 }
+                // The called space can lose the plan of the call after the verb
+                // has run, so a changed plan does not say that it did not run.
+                let unknown = !*applied
+                    && match &receipt.disposition {
+                        Disposition::Refused { reason } => reason.class() == ReasonClass::Expired,
+                        Disposition::Committed { .. } | Disposition::Fault => false,
+                        Disposition::PlanChanged | Disposition::Undisclosed => true,
+                    };
+                if *applied && let Some(review) = call.review {
+                    for (peer, _) in &callers {
+                        if let Ok(mut reviews) = peer.reviews.lock() {
+                            reviews.remove(&crate::auth::hex(&review));
+                        }
+                    }
+                }
                 let made = receipt.observation.take().map(|o| o.label);
                 outcome.record_observation(join(made, answer.observation)?);
-                let queued = entry.queue(call.plan, call.arguments, None, time, call.seed);
+                let queued = entry.queue(call.plan, call.arguments, call.evidence, time, call.seed);
                 let mut effects = Effects::default();
                 effects.basis = call.basis;
-                effects.settles = Some(Settled { sequence, signed });
+                effects.settles = Some(Settled {
+                    sequence,
+                    signed,
+                    unknown,
+                });
                 effects.writer = call.provenance;
+                let mut overlay = EventOverlay::new(outcome);
+                // A space that was restored can have the review of a call that
+                // committed before, and settle the call again.
+                if overlay.commit_decision.applied()
+                    && let Some(claim) = call.review
+                    && !consumed(self.core.store(), claim)?
+                {
+                    overlay
+                        .plane_records
+                        .push(PlaneRecord::ConsumedClaim { claim });
+                }
                 let report;
                 (self, report, frames) = self.commit_alone(
                     None,
                     queued,
-                    (EventOverlay::new(outcome), vec![], effects),
+                    (overlay, vec![], effects),
                     settings,
                     author.as_mut(),
                 )?;
@@ -1547,7 +1587,7 @@ impl Live {
             Admission::Redelivery { outcome, .. } => {
                 author = None;
                 let (mut store, resume) = self.core.pause_rows()?;
-                store.write(|w| table::remove(w, sequence))?;
+                store.write(|w| table::remove(w, sequence, false))?;
                 self.core = resume(store)?;
                 Some(EventOutcome::decode(&outcome)?)
             }
@@ -1616,7 +1656,12 @@ impl Live {
         let settles = effects.settles.as_ref().map(|settled| settled.sequence);
         let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();
+        // The restore journal keeps a used review used in an older backup.
+        let consumes = !overlay.plane_records.is_empty();
         let (mut store, resume) = self.core.pause_rows()?;
+        let guard = consumes
+            .then(|| Journal::begin(&mut self.application.journal, &store))
+            .transpose()?;
         let sequencing = &mut self.application.sequencing;
         let report = match commit(
             &mut store,
@@ -1636,6 +1681,10 @@ impl Live {
             }
             report => report?,
         };
+        if consumes {
+            let batch = report.durable.batch;
+            Journal::append(&mut self.application.journal, &store, batch)?;
+        }
         let mut combine = BTreeSet::new();
         let mut origin = DeliveryOrigin::Other;
         if let Some(Author {
@@ -1679,8 +1728,17 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
+        if let Some(previous) = guard {
+            Journal::complete(&mut self.application.journal, previous);
+        }
         Ok((self, report, frames))
     }
+}
+
+/// Whether an event that committed in this space used a review.
+fn consumed(store: &Store, id: [u8; 32]) -> HostResult<bool> {
+    let labels = LabelStore::open(store).map_err(|_| "Cannot load claims")?;
+    Ok(labels.is_consumed(&ConsumedClaim { class: 0, id }))
 }
 
 /// Labels an outcome that depends on what both handlers read.

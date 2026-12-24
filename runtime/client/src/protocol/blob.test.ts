@@ -34,7 +34,7 @@ describe("file references", () => {
       eventType: "cf-files",
       handles: {},
       payload: { files: [entry] },
-    }));
+    }, 3));
     expect([reader.u8(), reader.u32(), reader.u32(), reader.text()]).toEqual([
       0,
       1,
@@ -57,6 +57,8 @@ describe("file references", () => {
     expect(readBlobRef(reader)).toEqual(file);
     expect(reader.blob()).toEqual(receipt);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a.png"]);
+    // The baselines that the page painted after the person chose the file.
+    expect(reader.u32()).toBe(3);
     reader.end();
   });
 });

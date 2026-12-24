@@ -851,7 +851,8 @@ impl Text {
                 ascii: true,
             });
         }
-        // The pinned Rust Unicode tables expand one scalar to at most three.
+        // The pinned casing tables expand one scalar to at most three, as the
+        // build checks.
         // Reserve three times the input bytes before materializing any expansion.
         let bound = self.bytes.len().checked_mul(3).ok_or(Fault::Range)?;
         if bound > MAX_OUTPUT {
@@ -871,17 +872,7 @@ impl Text {
                     )
                 }
             };
-            #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
-            crate::compact::case(prefix, upper, &mut bytes);
-            #[cfg(any(not(feature = "text"), feature = "unicode-normalization"))]
-            {
-                let converted = if upper {
-                    prefix.to_uppercase()
-                } else {
-                    prefix.to_lowercase()
-                };
-                bytes.extend_from_slice(converted.as_bytes());
-            }
+            crate::casing::case(prefix, upper, &mut bytes);
             if suffix.is_empty() {
                 break;
             }
