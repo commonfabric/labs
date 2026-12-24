@@ -133,6 +133,17 @@ impl FailedRead {
         });
         Self::after(self.refusal, read)
     }
+
+    /// The same for a source that shares the reader's dictionary.
+    fn beside(self, labels: &mut LabelDictionary, audience: &TimedLabel) -> Self {
+        let read = self.label.and_then(|label| {
+            let label = label.unwrap_or_else(|| labels.public());
+            labels
+                .join_ids(&label, audience)
+                .map_err(|_| Refusal::Refused)
+        });
+        Self::after(self.refusal, read)
+    }
 }
 
 /// Reads a window of an array the reader already holds whole. A mounted child
@@ -762,7 +773,11 @@ impl QuerySource {
                 })
                 .map_err(|failed| failed.across(&dictionary, labels, &self.audience))?
         } else {
-            let (value, bytes) = evaluate(argument, labels)?;
+            let (mut value, bytes) = evaluate(argument, labels)
+                .map_err(|failed| failed.beside(labels, &self.audience))?;
+            value.label = labels
+                .observe(&value.label, &self.audience)
+                .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
             (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
@@ -784,9 +799,32 @@ mod tests {
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
     use commonfabric_core_ir::identity::Id;
-    use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+    use commonfabric_core_kernel::{Atom, Clearance, Label, MemoPosition, make_principal};
     use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
     use commonfabric_core_verify::MemberColumn;
+
+    #[test]
+    fn a_failed_read_has_the_audience_of_its_source() {
+        let mut labels = LabelDictionary::new();
+        let audience = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let public = labels.public();
+        for failed in [
+            FailedRead::unread(Refusal::Limit),
+            FailedRead::after(Refusal::Limit, Ok(public)),
+        ] {
+            let failed = failed.beside(&mut labels, &audience);
+            assert_eq!(failed.refusal, Refusal::Limit);
+            assert_eq!(failed.label, Ok(Some(audience.clone())));
+        }
+        let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
+        let unknown = unknown.beside(&mut labels, &audience);
+        assert_eq!(unknown.label, Err(Refusal::Refused));
+    }
 
     #[test]
     fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {

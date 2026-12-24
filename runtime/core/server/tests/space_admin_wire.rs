@@ -6384,6 +6384,19 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     let s = Server::start(root, &cli);
     let space = s.address(space);
     let source = s.address(source);
+
+    // The page of the branch uses a plan that only the branch has.
+    let list_lock = PlanLock::parse(next["lock"].as_str().unwrap()).unwrap();
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let view = list_lock.views.active["entry#List.[UI]"];
+    let on = Some(save_branch.parse().unwrap());
+    let page = read(&mut socket, row(&app["instance"]), view, vec![], on).await;
+    let ServerMessage::First(page) = page else {
+        panic!("{page:?}")
+    };
+    assert_eq!(page.dictionaries.plans[..4], 2u32.to_le_bytes());
+    drop(socket);
+
     let reader = reader
         .replace("count:number", "count:number;total:number")
         .replace("size:s.list.count", "size:s.list.total");

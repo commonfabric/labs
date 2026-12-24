@@ -58,7 +58,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _labels: &mut commonfabric_core_kernel::LabelDictionary,
         _handle: Id,
         _interface: InterfaceId,
-        _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Becomes the readers of the instance's space, also for a reader who
+        // gets no value of it.
+        _audience: &mut commonfabric_core_kernel::TimedLabel,
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
@@ -1270,9 +1272,17 @@ impl BrowserBindings {
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
-        self.bind_local_roles(plan, &policy, &self.browser(actor), projection, |id| {
-            crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
-        })?;
+        self.bind_local_roles(
+            plan,
+            &policy,
+            &self.browser(actor),
+            projection,
+            labels,
+            columns::Source::Overlay(overlay),
+            |id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+        )?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
