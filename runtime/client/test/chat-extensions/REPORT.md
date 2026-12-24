@@ -23,11 +23,12 @@ deno task shell-assets
 deno test -A --frozen runtime/client/test/chat-extensions/
 ```
 
-`CF_RELEASE_DIR` can select another binary directory with sibling `shell-assets`.
-The harness starts a fresh signed deployment on 8381 per profile and four
-loopback relays on 8382–8385. Ada owns the space. Bea, Cy and Dan are writers.
-Garden includes all four. Lunch excludes Dan. Bea's relay applies 30, 60, 90 or
-120 ms of transport delay during the editor control and subsequent steps.
+`CF_RELEASE_DIR` can select another binary directory with sibling
+`shell-assets`. The harness starts a fresh signed deployment on 8381 per profile
+and four loopback relays on 8382–8385. Ada owns the space. Bea, Cy and Dan are
+writers. Garden includes all four. Lunch excludes Dan. Bea's relay applies 30,
+60, 90 or 120 ms of transport delay during the editor control and subsequent
+steps.
 
 Each Chrome context authenticates directory and engine connections. Signed saves
 grow the catalog from one lineage to 22 while preserving Chat's hash. The test
