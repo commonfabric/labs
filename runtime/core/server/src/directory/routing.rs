@@ -14855,10 +14855,16 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
         let shared = &directory.shared;
         let mut turn = shared.turn(relay.id).await.unwrap();
         turn.slot.wake(shared, relay.id)?;
+        // A session can only name an instance that it has received.
+        person.ids.lock().unwrap().sent(board.id, board.instance);
         let handle = Some(Argument::Handle(board.instance));
         relay.submit_with(shared, &mut turn, (1, &person), "connect", handle)?;
 
-        let by = || Some(Argument::Number(commonfabric_core_ir::plan::Number::new(1.0)));
+        let by = || {
+            Some(Argument::Number(commonfabric_core_ir::plan::Number::new(
+                1.0,
+            )))
+        };
         let (sender, receiver) = (relay.plan.header.lineage.0, board.plan.header.lineage.0);
         let covered = vec![(sender, "addTwo"), (sender, "pass"), (receiver, "add")].leak();
         let (own, all) = (&covered[..2], &covered[..]);
