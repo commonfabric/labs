@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
-    plan::*,
-};
+use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
