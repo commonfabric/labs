@@ -34,7 +34,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | #11165 | | ☐ | ☐ | building change 1.5 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), with SHOW-51; then 1.6 after #11056, with SHOW-46 and item 31 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
-| 32 | A page that got too large says so, and can be repaired | | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 4; owner and id to be named by the review session |
+| 32 | A page that got too large says so, and can be repaired | SIDE-167 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 4; owner to be named by the review session |
 
 ### Items that already have an owner
 
@@ -697,6 +697,8 @@ in Chrome:
 - Find out why 2,800 rows of 57 characters need 32 MB. If memory is counted that is free again after each row, count what is in
   use at one time.
 - An open page never keeps an old state without a message.
+- A page already names a limit that the browser reaches ("reached the limit “fuel”"). The same is missing for a limit that the
+  server reaches.
 - Not part of this item: showing the rest of a page when one part is too large. VIEW-79 says that a used-up budget makes the
   whole view unavailable. If that should change, it is a question for the specification.
 
