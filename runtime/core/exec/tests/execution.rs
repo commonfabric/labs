@@ -4823,6 +4823,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         BytesSha256,
     ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
@@ -4831,6 +4832,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringSlice, LibraryOp::String("slice")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6499,6 +6501,10 @@ mod bytes;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/statements.rs"]
