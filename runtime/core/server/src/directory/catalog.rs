@@ -871,6 +871,18 @@ impl Catalog {
         Self::enqueue_intents(&mut db, Some(source))
     }
 
+    /// Whether a later change of the same source also waits to run the rules of
+    /// the same consumer.
+    pub(super) fn superseded(&self, cause: &PendingRule) -> HostResult<bool> {
+        let cut = cause.cut;
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM rule_queue
+             WHERE consumer=? AND source=? AND (generation,position)>(?,?))",
+            params![cause.consumer, cut.source, cut.generation, cut.position],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn recover_intents(&self) -> HostResult<()> {
         Self::enqueue_intents(&mut self.db(), None)
     }

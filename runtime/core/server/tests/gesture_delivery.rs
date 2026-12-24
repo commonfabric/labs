@@ -698,6 +698,28 @@ async fn session_edit_is_immediate_local_and_ephemeral() {
     app.shutdown().await;
 }
 
+/// The browser cannot run this handler, because the server computes the text
+/// that it replaces. The event has to carry the draft (CLIENT-53).
+#[tokio::test]
+async fn a_button_saves_the_optional_draft_that_a_person_typed() {
+    let source = include_str!("../../../shell/test/optional-draft.fixture.tsx");
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (draft, stored) in [(Some("Milk"), "Milk"), (None, "No draft")] {
+        if let Some(text) = draft {
+            app.fire(0, edit(text)).await;
+        }
+        let saved = app.fire(0, click("Save draft")).await;
+        assert!(
+            matches!(saved.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            saved.outcome
+        );
+        assert_eq!(app.view(0).one("p").text, stored);
+        assert_eq!(app.view(0).one("cf-input").value, "");
+    }
+    app.shutdown().await;
+}
+
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }

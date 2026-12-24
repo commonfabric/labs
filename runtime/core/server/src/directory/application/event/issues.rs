@@ -391,16 +391,32 @@ pub(in crate::directory) enum RuleRetry {
     },
 }
 
+/// A change of another space, for which rules run here.
+struct Remote<'a> {
+    cause: i64,
+    /// The space that has changed.
+    source: SpaceId,
+    /// The spaces whose turns this evaluation has.
+    held: &'a BTreeSet<SpaceId>,
+    /// The other spaces that the rules have to read and that had no turn to
+    /// give. The rules that need them have not run.
+    busy: &'a mut BTreeSet<SpaceId>,
+}
+
 impl Live {
     /// Sends the events in the space scope that a change in another space
-    /// causes. They run as the creators of their instances (VIEW-90).
+    /// causes. They run as the creators of their instances (VIEW-90). The caller
+    /// has the turns of `held`. If a rule or its handler has to read another
+    /// space that has no turn to give, the rule waits, and the result names the
+    /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &crate::directory::catalog::PendingRule,
         peer: Option<&Peer>,
         current: bool,
+        held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<RuleRetry>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         // The rows can hold a later change, which is not this person's.
@@ -413,6 +429,7 @@ impl Live {
         let mut retry = None;
         let mut unrun = !current;
         let mut waiting = BTreeSet::new();
+        let mut busy = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -448,7 +465,15 @@ impl Live {
                 (actor, person),
                 (target, &installed),
                 None,
-                (None, Some(cause.id)),
+                (
+                    None,
+                    Some(Remote {
+                        cause: cause.id,
+                        source: cause.cut.source,
+                        held,
+                        busy: &mut busy,
+                    }),
+                ),
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
@@ -457,7 +482,10 @@ impl Live {
             }
         }
         if let Some(at) = retry {
-            return Ok((self, Some(RuleRetry::At(at))));
+            return Ok((self, Some(RuleRetry::At(at)), busy));
+        }
+        if !busy.is_empty() {
+            return Ok((self, None, busy));
         }
         if !self.core.store().queued_issues(cause.id)?.is_empty() {
             let holder = Holder::Cause(cause.id);
@@ -479,7 +507,24 @@ impl Live {
         let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened {
             pinned: !kept.is_empty(),
         });
-        Ok((self, retry))
+        Ok((self, retry, busy))
+    }
+
+    /// Whether an evaluation has to wait for one of the `busy` spaces. If the
+    /// gate refuses the space that has changed, the evaluation waits until the
+    /// gate admits it. Any other space that the gate refuses is unavailable.
+    fn waits(&self, remote: &mut Remote<'_>, busy: &BTreeSet<SpaceId>) -> bool {
+        let Some(directory) = self.application.directory.upgrade() else {
+            return false;
+        };
+        let mut waits = busy.clone();
+        waits.retain(|space| {
+            !remote.held.contains(space)
+                && (*space == remote.source || directory.admit_local(*space).is_ok())
+        });
+        let waiting = !waits.is_empty();
+        remote.busy.append(&mut waits);
+        waiting
     }
 
     fn refuse_issues(
@@ -672,7 +717,7 @@ impl Live {
         (began, person): (PrincipalId, Option<Person<'_>>),
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
-        (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
+        (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
@@ -750,6 +795,7 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
+                let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -764,6 +810,13 @@ impl Live {
                     }
                     rows
                 })?;
+                let busy = self.application.busy_sources.replace(before);
+                if let Some(remote) = &mut remote
+                    && self.waits(remote, &busy)
+                {
+                    continue;
+                }
+                self.application.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the principal it runs as"
@@ -908,7 +961,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    cause,
+                    remote.as_ref().map(|remote| remote.cause),
                     (&writer, passes.depth(), !firing::personal(&rule.principal)),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
@@ -973,6 +1026,7 @@ impl Live {
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
+                        let before = self.application.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -997,6 +1051,17 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
+                        let busy = self.application.busy_sources.replace(before);
+                        if let Some(remote) = &mut remote
+                            && self.waits(remote, &busy)
+                        {
+                            self.application.reserved()?.release(&entry);
+                            let store = self.core.store();
+                            restore::unpin_issue(store.path(), remote.cause, target)?;
+                            *used -= 1;
+                            break;
+                        }
+                        self.application.busy_sources.get_mut().extend(busy);
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;

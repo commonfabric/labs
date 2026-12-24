@@ -56,7 +56,11 @@ import {
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
-import { describeRunnable, registrationStatus } from "../src/row/panels.ts";
+import {
+  describeRunnable,
+  empty,
+  registrationStatus,
+} from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
@@ -576,15 +580,56 @@ describe("previewExport()", () => {
 });
 
 describe("describeRunnable()", () => {
-  it("returns nothing only for an instance that the server cannot run", async () => {
-    const refused = (error: Error) => ({
-      describe: () => Promise.reject(error),
-    });
+  it("says so only for an instance that the server cannot run", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const describe = (error: Error) =>
+      describeRunnable(
+        panel as unknown as HTMLElement,
+        { describe: () => Promise.reject(error) },
+        "page",
+      );
+    await expect(describe(new RowUnavailable("Request refused"))).rejects
+      .toThrow("Request refused");
+    expect(panel.children).toEqual([]);
     const stopped = new RowUnavailable("Request refused", "unavailable");
-    expect(await describeRunnable(refused(stopped), "page")).toBeUndefined();
-    await expect(
-      describeRunnable(refused(new RowUnavailable("Request refused")), "page"),
-    ).rejects.toThrow("Request refused");
+    expect(await describe(stopped)).toBeUndefined();
+    expect(panel.children.map((line) => line.textContent)).toEqual([
+      "This page is not available right now",
+      "The server cannot run it. Its data has not changed.",
+    ]);
+  });
+});
+
+describe("empty()", () => {
+  it("offers to set the root only where the space lists its patterns", async () => {
+    using _browser = browser();
+    const row = (field: number, id: number) => {
+      const value = { kind: "bytes", value: new Uint8Array(32).fill(id) };
+      return { kind: "update", fields: new Map([[field, { value }]]) };
+    };
+    const offered = async (exports: { name: string }[]) => {
+      const panel = new Control();
+      // The space's root pattern is 7. It also has the pattern 8.
+      const driver = {
+        describe: () => Promise.resolve({ exports }),
+        read: (view: number) =>
+          Promise.resolve({
+            edits: view === 2 ? [row(2, 7)] : [row(1, 8), row(1, 7)],
+          }),
+      };
+      await empty(
+        panel as unknown as HTMLElement,
+        driver as unknown as Parameters<typeof empty>[1],
+        "space",
+      );
+      return panel.children.map((line) => line.textContent)
+        .filter((text) => text.startsWith("Set root"));
+    };
+    expect(await offered([])).toEqual([]);
+    expect(await offered([{ name: "lineages" }])).toEqual([
+      "Set root " + "07".repeat(32),
+    ]);
   });
 });
 

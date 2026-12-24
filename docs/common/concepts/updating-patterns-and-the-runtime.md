@@ -140,9 +140,10 @@ releases. The equivalents here are:
    patterns in this repository with the old and the new compiler, and lists by
    kind how the plans differ. Generated patterns can be compared the same way,
    which is not built.
-2. **State what should change.** A compiler change names the kinds of
-   difference it is expected to cause, such as "label relaxed". Any other kind
-   is a bug until someone explains it.
+2. **State what should change.** A compiler change names the effects it is
+   expected to have, such as `confidentiality relaxed` or `writers`, in its line
+   of the compiler's version list. Continuous integration fails where an
+   unchanged pattern shows such an effect and the line does not name it.
 3. **Do a blind run.** This is our canary release. The new build compiles the
    patterns installed in a deployment without installing the results. Nobody
    sees the patterns. It reports only from a fixed list: the kind of
@@ -210,7 +211,7 @@ a browser gets the new build when it reloads.
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
-| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version. A comparison that cannot run fails it too. Generated patterns are not compared |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the line of the new version does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
 | The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
@@ -229,7 +230,7 @@ they exist:
   or refuse it, or the verifier can refuse an installed plan. Never remove,
   change or move a line. `deno task compare-row-plans` fails where a pattern in
   this repository shows such a change and no line was added, and where an earlier
-  line is not in its place.
+  line is not in its place. It prints the effects that the line has to name.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

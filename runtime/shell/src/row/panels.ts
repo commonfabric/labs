@@ -97,7 +97,11 @@ function inspect(
 }
 
 /** Offers to instantiate an installed lineage only to owners of an empty space. */
-async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
+export async function empty(
+  panel: HTMLElement,
+  driver: Pick<RowDriver, "call" | "describe" | "read">,
+  instance: string,
+) {
   panel.append(
     element("h2", "This space has no root instance"),
     element(
@@ -307,18 +311,25 @@ export async function registrationStatus(recording: Promise<boolean>) {
   }
 }
 
-/** Describes an instance, or returns nothing if the server cannot run its plan. */
+/**
+ * Describes an instance. If the server cannot run its plan, this says so in
+ * `panel` and returns nothing.
+ */
 export async function describeRunnable(
+  panel: HTMLElement,
   driver: Pick<RowDriver, "describe">,
   instance: string,
 ) {
   try {
     return await driver.describe(instance);
   } catch (error) {
-    if (error instanceof RowUnavailable && error.code === "unavailable") {
-      return undefined;
+    if (!(error instanceof RowUnavailable && error.code === "unavailable")) {
+      throw error;
     }
-    throw error;
+    panel.append(
+      element("h2", "This page is not available right now"),
+      element("p", "The server cannot run it. Its data has not changed."),
+    );
   }
 }
 
@@ -611,14 +622,8 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    const description = await describeRunnable(driver, instance);
-    if (!description) {
-      app.append(
-        element("h2", "This page is not available right now"),
-        element("p", "The server cannot run it. Its data has not changed."),
-      );
-      return;
-    }
+    const description = await describeRunnable(app, driver, instance);
+    if (!description) return;
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;
