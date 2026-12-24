@@ -1444,8 +1444,12 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        let plans = Some(&self.application.plans);
-                        inputs::reference(snapshot, &mut store, binding, plans, |id| {
+                        let plan = |hash| {
+                            let bytes = snapshot.plan_bytes(hash)?;
+                            let plans = &self.application.plans;
+                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                        };
+                        inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
                     })
