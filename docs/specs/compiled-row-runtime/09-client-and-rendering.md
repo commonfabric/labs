@@ -740,7 +740,11 @@ server's durable store (DATA-24).
   carries those of every instance whose values the browser holds, also when
   a value is the default. If the browser draws an instance and the message
   lacks a value that a called verb of that instance reads, the server
-  refuses the event as invalid: it does not read the default instead. A
+  refuses the event as invalid: it does not read the default instead. If
+  the browser holds a value that it may not send, because the server could
+  not restore its confidentiality from the declaration of the field, the
+  message names the field without the value. The server refuses the event as
+  invalid if a called verb reads that field, and reads no other value for it. A
   call with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a

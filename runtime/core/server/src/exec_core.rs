@@ -1686,69 +1686,69 @@ impl BrowserBindings {
             .iter()
             .any(|e| matches!(e.change, Change::SendMember(..)));
         let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
-        let staged =
-            match edits.apply(world, policy.partition, &run, None) {
-                Err(error) => {
-                    drop(guard);
-                    Err(error)
-                }
-                Ok(()) if sends => {
-                    // An uncommitted provider write must never survive a refusal in the
-                    // writer's projection cache. Isolate every participant until commit.
-                    let mut parent = std::mem::take(projection);
-                    drop(guard);
-                    // A member can call back into this instance, in the same tab.
-                    let mut supplied = values.keys().cloned().collect::<BTreeSet<_>>();
-                    supplied.extend(session_changes.iter().filter_map(
-                        |entry| match &entry.change {
-                            Change::Set(key, field, _) => Some((key.clone(), *field)),
-                            _ => None,
-                        },
-                    ));
-                    let own = columns::carry(
-                        &carried,
-                        None,
-                        plan,
-                        &policy,
-                        &mut parent.world,
-                        &mut parent.dictionary,
-                    );
-                    let Some(own) = own else {
-                        worlds.invalidate_instance(request.target.instance);
-                        return decline(ReasonClass::Invalid);
-                    };
-                    supplied.extend(own);
-                    for ((key, field), value) in values {
-                        if let Some(row) = parent.world.rows.get_mut(&key) {
-                            row.fields.insert(field, value);
-                        }
+        let staged = match edits.apply(world, policy.partition, &run, None) {
+            Err(error) => {
+                drop(guard);
+                Err(error)
+            }
+            Ok(()) if sends => {
+                // An uncommitted provider write must never survive a refusal in the
+                // writer's projection cache. Isolate every participant until commit.
+                let mut parent = std::mem::take(projection);
+                drop(guard);
+                // A member can call back into this instance, in the same tab.
+                let mut supplied = columns::Supplied::default();
+                supplied.fields.extend(values.keys().cloned());
+                supplied.fields.extend(session_changes.iter().filter_map(
+                    |entry| match &entry.change {
+                        Change::Set(key, field, _) => Some((key.clone(), *field)),
+                        _ => None,
+                    },
+                ));
+                let own = columns::carry(
+                    &carried,
+                    None,
+                    plan,
+                    &policy,
+                    &mut parent.world,
+                    &mut parent.dictionary,
+                );
+                let Some(own) = own else {
+                    worlds.invalidate_instance(request.target.instance);
+                    return decline(ReasonClass::Invalid);
+                };
+                supplied.extend(own);
+                for ((key, field), value) in values {
+                    if let Some(row) = parent.world.rows.get_mut(&key) {
+                        row.fields.insert(field, value);
                     }
-                    let partition = policy.partition.to_le_bytes();
-                    commonfabric_core_exec::runtime::apply_rows(
-                        &mut parent.world,
-                        &session_changes,
-                        &partition,
-                    );
-                    tx.deliver(
-                        worlds,
-                        verified.hash(),
-                        dispatch::Participant {
-                            projection: parent,
-                            edits,
-                        },
-                        run,
-                        supplied,
-                        &carried,
-                        fuel,
-                        &mut result,
-                    )
                 }
-                Ok(()) => {
-                    let persisted = edits.persist(&tx, plan, projection, &mut result);
-                    drop(guard);
-                    persisted.map(|()| Ok(vec![]))
-                }
-            };
+                let partition = policy.partition.to_le_bytes();
+                commonfabric_core_exec::runtime::apply_rows(
+                    &mut parent.world,
+                    &session_changes,
+                    &partition,
+                );
+                tx.deliver(
+                    worlds,
+                    verified.hash(),
+                    dispatch::Participant {
+                        projection: parent,
+                        edits,
+                    },
+                    run,
+                    supplied,
+                    &carried,
+                    fuel,
+                    &mut result,
+                )
+            }
+            Ok(()) => {
+                let persisted = edits.persist(&tx, plan, projection, &mut result);
+                drop(guard);
+                persisted.map(|()| Ok(vec![]))
+            }
+        };
         let refusal = match staged {
             Ok(Ok(called)) => {
                 session_fields.extend(called);

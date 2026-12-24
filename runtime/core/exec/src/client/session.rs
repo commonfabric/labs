@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    Reference, RowKey, cfc,
+    Reference, RowKey, VerifiedPlan, cfc,
     runtime::{Destination, Run},
 };
 
@@ -242,13 +242,15 @@ impl BrowserCore {
             instance: result.instance.to_vec(),
             plan: result.plan,
             edits: edits.ok()?,
+            returned: true,
         })
     }
 
     /// The session fields that a handler can read through the verbs of other
     /// instances whose values this browser holds. The server runs those verbs,
-    /// and the event carries the values, defaults included (CLIENT-53). It
-    /// leaves out a value whose confidentiality the server could not add again.
+    /// and the event carries the values, defaults included (CLIENT-53). A value
+    /// whose confidentiality the server could not add again stays here, and the
+    /// event says so if the server may hold an older one.
     pub(super) fn called_fields(
         &mut self,
         space: &[u8],
@@ -273,8 +275,7 @@ impl BrowserCore {
                 holders.insert((instance, request.plan), Some(id));
             }
         }
-        let called =
-            self.called_reads(policy, plan, handler, holders.keys().map(|h| h.1).collect());
+        let called = self.called_reads(plan, handler, holders.keys().map(|h| h.1).collect());
         let mut carried = PlanTable::new();
         for ((instance, hash), page) in holders {
             let Some(reads) = called.get(&hash).filter(|reads| !reads.is_empty()) else {
@@ -293,30 +294,32 @@ impl BrowserCore {
             let settled = self
                 .session_local
                 .iter()
-                .map(|s| (&s.space, &s.instance, s.plan, &s.edits));
+                .map(|s| (&s.space, &s.instance, s.plan, &s.edits, s.returned));
             let sent = self
                 .pending
                 .iter()
-                .map(|e| (&e.space, &e.instance, e.plan, &e.edits));
-            let mut edited = Fields::new();
-            for (from, owner, plan, edits) in settled.chain(sent) {
+                .map(|e| (&e.space, &e.instance, e.plan, &e.edits, false));
+            let mut edited = PlanTable::new();
+            for (from, owner, plan, edits, returned) in settled.chain(sent) {
                 if from != space || *owner != instance || plan != hash {
                     continue;
                 }
                 for edit in edits {
                     if let RowChange::Set(key, field, value) = &edit.change {
-                        edited.insert((key.clone(), *field), value.clone());
+                        edited.insert((key.clone(), *field), (value.clone(), returned));
                     }
                 }
             }
             let plan = self.plans[&hash].clone();
             let plan = plan.verified();
             let mut fields = Fields::new();
+            let mut withheld = Fields::new();
             for slot in reads {
                 let key = session_key(instance, slot.relation, policy.partition);
                 let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
                 let at = (key.clone(), slot.field);
-                let held = edited.get(&at).or_else(|| {
+                let edit = edited.get(&at);
+                let held = edit.map(|(value, _)| value).or_else(|| {
                     let row = world?.rows.get(&key)?;
                     row.fields.get(&slot.field)
                 });
@@ -328,22 +331,28 @@ impl BrowserCore {
                     None => held.cloned(),
                 };
                 let declared = world.and_then(|w| w.field_labels.get(&(slot.relation, slot.field)));
+                let returned = edit.is_some_and(|(_, returned)| *returned);
                 if let Some(value) = value
-                    && redeclared(&value, declared, &self.labels)
+                    && (returned || redeclared(&value, declared, &self.labels))
                 {
                     fields.insert(at, value);
+                } else if edit.is_some() {
+                    let reason = Value::Reason(UnavailableReason::Refused);
+                    withheld.insert(at, Datum::new(reason, self.labels.public()));
                 }
             }
             carried.extend(session_payload(&plan, fields, &mut self.labels)?);
+            carried.extend(withheld);
         }
         Ok(carried)
     }
 
     /// The session fields of each plan in `held` that the verbs which a handler
-    /// calls can read, directly or through further calls.
+    /// calls can read, directly or through further calls. This browser can lack
+    /// the inputs of a called instance, so a field that a parameter of the verb
+    /// could stand for counts as read.
     fn called_reads(
         &self,
-        policy: &BrowserPolicy,
         plan: PlanHash,
         handler: HandlerId,
         held: PlanSet<PlanHash>,
@@ -361,13 +370,18 @@ impl BrowserCore {
             let reader = reader.verified();
             let def = &reader.handlers[&id];
             if sent {
-                let inputs = policy.children.get(&hash).cloned();
-                let own = BrowserPolicy {
-                    inputs: inputs.unwrap_or_default(),
-                    ..Default::default()
-                };
-                let reads = session_reads(&reader, def, &own);
-                called.entry(hash).or_default().extend(reads);
+                let reads = &def.effects.reads;
+                let slots = reader.relations.iter().flat_map(|(&relation, def)| {
+                    let own = def.scope == Scope::PerSession && !def.presence();
+                    let fields = own.then_some(def.fields.keys());
+                    let fields = fields.into_iter().flatten();
+                    fields.map(move |&field| FieldUse { relation, field })
+                });
+                let slots = slots.filter(|slot| {
+                    let mut columns = reads.through_parameters.values();
+                    reads.fields.contains(slot) || columns.any(|c| c.contains(&slot.field))
+                });
+                called.entry(hash).or_default().extend(slots);
             }
             for target in &def.effects.sends {
                 let EventTarget::Member { interface, verb } = *target else {
@@ -375,7 +389,8 @@ impl BrowserCore {
                 };
                 for &member in &held {
                     if let Some(provider) = self.plans.get(&member)
-                        && let Ok(id) = reader.member_verb(interface, verb, &provider.verified())
+                        && let Some(id) =
+                            called_verb(&reader, interface, verb, &provider.verified())
                     {
                         pending.push((member, id, true));
                     }
@@ -384,6 +399,31 @@ impl BrowserCore {
         }
         called
     }
+}
+
+/// The handler of `provider` that a call of the verb can run. A caller finds the
+/// verb of an instance that a reference names by the name of the export.
+fn called_verb(
+    reader: &VerifiedPlan,
+    interface: InterfaceId,
+    verb: VerbId,
+    provider: &VerifiedPlan,
+) -> Option<HandlerId> {
+    if let Ok(id) = reader.member_verb(interface, verb, provider) {
+        return Some(id);
+    }
+    let name = &reader
+        .interface
+        .requires
+        .get(&interface)?
+        .verbs
+        .get(&verb)?
+        .name;
+    let mut exports = provider.interface.verbs.iter();
+    let (&export, _) = exports.find(|(_, export)| export.name.accepts(name))?;
+    let mut handlers = provider.handlers.iter();
+    let (&id, _) = handlers.find(|(_, def)| def.exported_verb == Some(export))?;
+    Some(id)
 }
 
 /// Whether a read of a field with the label `declared` adds the confidentiality

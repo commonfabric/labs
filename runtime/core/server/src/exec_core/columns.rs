@@ -272,6 +272,32 @@ impl From<PrincipalId> for Viewer<'_, '_> {
 /// its handler calls.
 pub(crate) type Carried = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
+/// What an event says about the session fields of one instance.
+#[derive(Default)]
+pub(crate) struct Supplied {
+    /// The fields whose values the event brings.
+    pub fields: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+    /// The fields whose values the browser holds and may not send.
+    pub withheld: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+}
+
+impl Supplied {
+    pub fn extend(&mut self, other: Self) {
+        self.fields.extend(other.fields);
+        self.withheld.extend(other.withheld);
+    }
+
+    /// Whether `run` read a session field whose value only the browser knows.
+    /// `held` says that the browser holds every session field of the instance.
+    pub fn lacks(&self, plan: &ExecutablePlan, run: &Run, held: bool) -> bool {
+        run.observations.fields.keys().any(|key| {
+            plan.relations[&key.0.relation].scope == Scope::PerSession
+                && !self.fields.contains(key)
+                && (held || self.withheld.contains(key))
+        })
+    }
+}
+
 /// Puts those of one instance into its world and names them. `source` is the
 /// dictionary of their labels, if it is not `labels`. Returns nothing if the
 /// plan does not admit one of them.
@@ -282,18 +308,22 @@ pub(crate) fn carry(
     policy: &BrowserPolicy,
     world: &mut commonfabric_core_exec::World,
     labels: &mut commonfabric_core_kernel::LabelDictionary,
-) -> Option<BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>> {
-    let mut supplied = BTreeSet::new();
+) -> Option<Supplied> {
+    let mut supplied = Supplied::default();
     for ((key, field), value) in carried {
         if *key != client::session_key(policy.instance, key.relation, policy.partition) {
             continue;
         }
         let relation = plan.relations.get(&key.relation)?;
-        if relation.scope != Scope::PerSession
-            || relation.presence()
-            || !crate::resolve::valid_principals(value)
-            || !client::valid_input(plan, &relation.fields.get(field)?.ty, value)
-        {
+        let ty = &relation.fields.get(field)?.ty;
+        if relation.scope != Scope::PerSession || relation.presence() {
+            return None;
+        }
+        if matches!(*value.value, Value::Reason(_)) {
+            supplied.withheld.insert((key.clone(), *field));
+            continue;
+        }
+        if !crate::resolve::valid_principals(value) || !client::valid_input(plan, ty, value) {
             return None;
         }
         if let Some(row) = world.rows.get_mut(key) {
@@ -305,7 +335,7 @@ pub(crate) fn carry(
             };
             row.fields.insert(*field, value);
         }
-        supplied.insert((key.clone(), *field));
+        supplied.fields.insert((key.clone(), *field));
     }
     Some(supplied)
 }

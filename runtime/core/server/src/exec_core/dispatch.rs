@@ -571,7 +571,7 @@ impl Transaction<'_, '_> {
         root: PlanHash,
         parent: Participant,
         run: Run,
-        supplied: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+        mut supplied: columns::Supplied,
         carried: &columns::Carried,
         budget: u64,
         result: &mut EventOverlay,
@@ -585,7 +585,6 @@ impl Transaction<'_, '_> {
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
         let mut written = BTreeMap::<_, BTreeMap<_, _>>::new();
-        let mut supplied_fields = supplied;
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
@@ -638,7 +637,7 @@ impl Transaction<'_, '_> {
                     &mut projection.dictionary,
                 )?;
                 let source = &participants[&root].projection.dictionary;
-                let Some(supplied) = columns::carry(
+                let Some(brought) = columns::carry(
                     carried,
                     Some(source),
                     definition,
@@ -648,7 +647,7 @@ impl Transaction<'_, '_> {
                 ) else {
                     return Ok(Err(refused(ReasonClass::Invalid)));
                 };
-                supplied_fields.extend(supplied);
+                supplied.extend(brought);
                 let participant = Participant {
                     projection,
                     edits: Edits::default(),
@@ -713,18 +712,15 @@ impl Transaction<'_, '_> {
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
             // The value of a field that the browser holds comes with the event.
-            if host.browser_holds(actor.id, destination.0, plan)
-                && next.observations.fields.keys().any(|key| {
-                    definition.relations[&key.0.relation].scope == Scope::PerSession
-                        && !supplied_fields.contains(key)
-                })
-            {
+            let held = host.browser_holds(actor.id, destination.0, plan);
+            if supplied.lacks(definition, &next, held) {
                 return Ok(Err(refused(ReasonClass::Invalid)));
             }
-            supplied_fields.extend(next.changes.iter().filter_map(|entry| match &entry.change {
+            let written_fields = next.changes.iter().filter_map(|entry| match &entry.change {
                 Change::Set(key, field, _) => Some((key.clone(), *field)),
                 _ => None,
-            }));
+            });
+            supplied.fields.extend(written_fields);
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)

@@ -669,6 +669,14 @@ impl Harness {
         end.extend(old.to_le_bytes());
         let unmounted = viewer.core.unsubscribe(&end);
         assert!(viewer.paint(b'T', unmounted).is_none());
+        self.open_beside(index, at, view).await;
+    }
+
+    /// Opens a page of another instance beside the one that a viewer has, in the
+    /// same tab. Later events wait for the frames of the new page.
+    #[allow(dead_code)]
+    pub(super) async fn open_beside(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
+        let viewer = &mut self.viewers[index];
         viewer.subscription += 1;
         viewer.request += 1;
         let (sub_id, request_id) = (viewer.subscription, viewer.request);

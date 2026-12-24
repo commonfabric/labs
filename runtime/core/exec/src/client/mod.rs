@@ -252,6 +252,9 @@ struct SessionOverlay {
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+    /// The server's run wrote the values. It returns only those whose
+    /// confidentiality it can add again.
+    returned: bool,
 }
 
 impl SessionOverlay {
@@ -961,6 +964,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
+                        returned: false,
                     });
                 }
             } else {
@@ -1537,6 +1541,7 @@ impl BrowserCore {
                 instance: request.instance,
                 plan,
                 edits,
+                returned: false,
             });
             refresh
         } else {

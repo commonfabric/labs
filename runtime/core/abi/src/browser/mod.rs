@@ -1269,6 +1269,10 @@ impl Inputs<'_> {
             14 => Value::Time(i64::from_le_bytes(read.fixed()?)),
             15 => Value::Date(i64::from_le_bytes(read.fixed()?)),
             16 => Value::Map(list(read, |read| Ok((child(read)?, child(read)?)))?),
+            18 if depth == 0 => match read.byte()? {
+                2 => Value::Reason(UnavailableReason::Refused),
+                _ => return Err(Error::Encoding),
+            },
             _ => (*commonfabric_core_exec::eval::constant_datum(
                 &literal_tag(read, depth, tag)?,
                 label,

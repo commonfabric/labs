@@ -3357,13 +3357,8 @@ impl Execution<'_> {
                 )
                 .map_err(|_| ReasonClass::Policy)?;
             // The value of a field that the browser holds comes with the event.
-            if from_tab
-                && live.has_page(peer, id, forwarded.hash)
-                && run.observations.fields.keys().any(|key| {
-                    forwarded.plan.relations[&key.0.relation].scope == Scope::PerSession
-                        && !supplied.contains(key)
-                })
-            {
+            let held = from_tab && live.has_page(peer, id, forwarded.hash);
+            if supplied.lacks(&forwarded.plan, &run, held) {
                 return Err(ReasonClass::Invalid);
             }
             // The receiver's own policies protect what it stores.

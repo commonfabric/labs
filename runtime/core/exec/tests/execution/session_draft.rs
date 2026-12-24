@@ -521,3 +521,45 @@ fn an_omitted_per_user_field_with_a_floor_still_refuses() {
         Err(Refusal::Refused)
     ));
 }
+
+/// CLIENT-53: a new connection does not change what the tab holds.
+#[test]
+fn a_session_value_is_sent_after_the_tab_connects_again() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">>; kept: Default<string, ""> };
+    const edit = handler<void, Pick<List, "draft">>((_, s) => { s.draft = "Milk"; });
+    const keep = handler<void, List>((_, s) => { s.kept = s.draft; });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div><button onClick={edit(s)}>{s.draft}</button><button onClick={keep(s)}>Keep</button></div>,
+    }));
+    "#;
+    let (mut first, _) = draft(source, |_| {});
+    let mut core = BrowserCore::default();
+    core.first(first.clone()).unwrap();
+    let mounted = |batch: RenderBatch| {
+        let mut changes = batch.changes.iter();
+        changes.find_map(|change| match change {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+    };
+    let instance = mounted(core.tick(1.).unwrap()).unwrap();
+    assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), "Milk");
+
+    core.reconnect();
+    first.sequence += 1;
+    first.request_id += 1;
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+    let instance = mounted(core.tick(3.).unwrap()).unwrap_or(instance);
+    let keep = Gesture {
+        binding: 1,
+        ..click(instance)
+    };
+    let event = core.submit_with(keep, 4., Ok).unwrap().event.unwrap();
+    let mut values = event.session_values.values();
+    assert!(values.any(|value| *value.value == Value::Text("Milk".into())));
+}

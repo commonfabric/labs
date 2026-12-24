@@ -5083,15 +5083,16 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
 async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
     use super::gesture::{Harness, click};
     let board = r#"
-import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
-type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>};
+import {handler,pattern,type Default,type PatternState,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>;own:PerUser<Default<string,"private">>};
+const hide=handler<void,Pick<State,"held"|"own">>((_,s)=>{s.held=s.own;});
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
 const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
 const copy=handler<void,State>((_,s)=>{s.note=s.held;});
 const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>({
     free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s),
-    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button></section>
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={hide(s)}>Hide</button></section>
 }));
 "#;
     let view = |shown: &str| {
@@ -5189,6 +5190,32 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
             app.fire(1, click("Own copy")).await;
             assert_eq!(stored(&app, 0), "free/called");
         }
+
+        // The tab may not send what it copied from the person's own field. The
+        // server refuses the call, and reads no older value or default instead.
+        let invalid = |outcome: &Option<Outcome>| {
+            matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+                if reason.class() == ReasonClass::Invalid)
+        };
+        app.turn(1, board, at(&lock)).await;
+        app.fire(1, click("Hide")).await;
+        assert_eq!(held(&app, 1), "private", "shown: {shown}");
+        app.turn(1, page, at(&paper)).await;
+        let before = stored(&app, 0);
+        let copied = app.fire(1, click("Copy")).await.outcome;
+        assert!(invalid(&copied), "shown: {shown}: {copied:?}");
+        assert_eq!(stored(&app, 0), before, "shown: {shown}");
+
+        // The same holds for an event that lacks a value although the tab has
+        // the board's own page open.
+        app.open_beside(2, page, at(&paper)).await;
+        let mut without = app.submit(2, click("Copy"));
+        without.event.as_mut().unwrap().session_values = vec![0; 4];
+        let copied = app.settle(without).await.outcome;
+        assert!(invalid(&copied), "shown: {shown}: {copied:?}");
+        assert_eq!(stored(&app, 0), before, "shown: {shown}");
+        app.fire(2, click("Copy")).await;
+        assert_eq!(stored(&app, 0), "free/called", "shown: {shown}");
     }
 
     // A caller without a tab has no value, and leaves none.
