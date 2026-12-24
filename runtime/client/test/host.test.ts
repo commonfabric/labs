@@ -5,6 +5,7 @@ import {
   bindWasmCore,
   type Bytes,
   type Change,
+  changedReview,
   type Clock,
   componentBindings,
   type CoreBridge,
@@ -294,6 +295,7 @@ function fixture(
   const batches = new Map<number, RenderBatch>();
   const gestures: SubmitResult[] = [];
   const submissions: string[] = [];
+  const overtaken: unknown[] = [];
   const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
   let deadlineMs: number | undefined;
@@ -392,9 +394,11 @@ function fixture(
   }
 
   const codec: HostCoreCodec = {
-    encodeGesture(gesture) {
+    encodeGesture(gesture, behind = 0) {
+      overtaken.push(behind);
       const writer = new FrameWriter();
       writer.text(gesture.eventType);
+      writer.u32(behind);
       return writer.finish();
     },
     decodeSubmit: decodeBatch,
@@ -433,6 +437,7 @@ function fixture(
       if (eventType !== (typing ? "cf-input" : "click")) {
         throw new Error("Unexpected gesture");
       }
+      reader.u32();
       reader.end();
       if (mode === "prepare") {
         if (prepare === "stall") return new Promise<Bytes>(() => {});
@@ -572,6 +577,8 @@ function fixture(
     host,
     entries,
     submissions,
+    /** How many new baselines overtook each gesture. */
+    overtaken,
     committedReply,
     deliveries,
     resumed,
@@ -592,6 +599,13 @@ function fixture(
     },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
+    },
+    /** Sends a new baseline on its own. The next paint contains it. */
+    rebase(seq: bigint) {
+      changes.push({ kind: "Baseline" });
+      const bytes = encodeMessage(first(transport.subscriptions()[0]!, seq));
+      baselineMode.set(bytes, "live");
+      transport.listener!.receive(bytes);
     },
     onDeliver(handler: (message: KnownServerMessage) => CoreReply) {
       onDeliver = handler;
@@ -1445,6 +1459,29 @@ describe("host", () => {
         "tick",
       ]);
       expect(f.issues).toEqual([]);
+    });
+
+    it("counts the new baselines that the page painted after each gesture", () => {
+      const f = fixture();
+      f.show();
+      const press = (name: string) =>
+        f.submit({ event: event(name), changes: [] });
+      press("shown");
+      // The core is already painting the new baseline when these are made.
+      f.onTick(() => {
+        f.onTick(() => {});
+        press("first");
+        press("second");
+      });
+      f.rebase(2n);
+      f.scheduler.paint();
+      press("after");
+      expect(f.overtaken).toEqual([0, 1, 1, 0]);
+      expect(f.transport.events().map((event) => event.clientEventId)).toEqual(
+        ["shown", "first", "second", "after"].map(id),
+      );
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
     });
 
     it("paints a stream as text inside the server frame batch", () => {
@@ -3409,6 +3446,56 @@ describe("host", () => {
       expect(errors).toEqual([]);
     });
 
+    it("takes a gesture between a new baseline and its paint", async () => {
+      const { instance, scan } = await releaseCore();
+      const { document, root } = testDom();
+      const scheduler = new TestScheduler();
+      const transport = new MemoryTransport();
+      const errors: unknown[] = [];
+      const notices: unknown[] = [];
+      const host = new RowClientHost({
+        document,
+        root,
+        scheduler,
+        clock: scheduler,
+        transport,
+        sessionId: "01",
+        core: bindWasmCore(instance.exports),
+        codec: browserCoreCodec,
+        entryCounter: { count() {} },
+        onError: (error) => errors.push(error),
+        renderer: { onRefused: (notice) => notices.push(notice) },
+      });
+      host.subscribe({
+        subId: 1,
+        space: "01",
+        instance: "02",
+        view: 0,
+        parameters: empty,
+        window: { cursor: empty, count: 5 },
+        includeChanges: true,
+      });
+      transport.receive(scan);
+      scheduler.paint();
+      transport.setConnected(false);
+      transport.setConnected(true);
+      const { requestId } = transport.subscriptions().at(-1)!;
+      // The new connection has a session of its own.
+      const identifiers = scan.identifiers.slice();
+      identifiers[4] = 2;
+      transport.receive({ ...scan, identifiers, requestId });
+      for (let i = 0; i < 2; i++) {
+        root.elements("button")[0]!.dispatch(new Event("click"));
+      }
+      scheduler.paint();
+      expect(errors).toEqual([]);
+      expect(notices).toEqual([]);
+      const ids = transport.events().map((event) => event.clientEventId);
+      expect(ids).toHaveLength(2);
+      expect(new Set(ids).size).toBe(2);
+      await host.close();
+    });
+
     it("cancels a dependent event before reconnecting between delivery and paint", async () => {
       const { instance, scan } = await releaseCore();
       const { document, root } = testDom();
@@ -3719,7 +3806,11 @@ for (
     "confirm",
     "cancel",
     "advance",
+    "new baseline",
+    "new baseline after focus",
     "reconnect",
+    "leave",
+    "leave and cancel",
     "expire",
     "preview error",
     "refuse",
@@ -3749,6 +3840,10 @@ for (
       nonce: oldHash,
       expiresAtMs: 60000n,
     }));
+    if (action === "new baseline after focus") {
+      f.rebase(3n);
+      f.scheduler.paint();
+    }
     f.submit(
       action === "refuse"
         ? { changes: [refused("approved", { class: "evidence" })] }
@@ -3769,16 +3864,22 @@ for (
         }]),
       );
     }
+    if (action === "new baseline") {
+      f.rebase(3n);
+      f.scheduler.paint();
+    }
     if (action === "reconnect") {
       f.transport.setConnected(false);
       f.transport.setConnected(true);
     }
+    const left = action.startsWith("leave");
+    if (left) f.host.unmount(1);
     if (action === "expire") f.scheduler.time += 1000;
-    if (action === "cancel") confirmation.reject(new Error("Canceled"));
+    if (action.endsWith("cancel")) confirmation.reject(new Error("Canceled"));
     else confirmation.resolve(signed);
     await Promise.resolve();
-    const fast = action === "confirm";
-    const canceled = action === "cancel" || action === "reconnect";
+    const fast = ["confirm", "new baseline after focus"].includes(action);
+    const canceled = left || ["cancel", "reconnect"].includes(action);
     expect(f.submissions).toEqual(
       canceled ? ["prepare"] : ["prepare", "commit"],
     );
@@ -3788,7 +3889,25 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    if (action === "reconnect") {
+      expect(f.notices).toEqual([{
+        kind: "Refused",
+        event: undefined,
+        reason: changedReview,
+      }]);
+    }
+    if (action === "cancel") {
+      expect(f.notices).toEqual([{
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "evidence" },
+      }]);
+    }
+    if (left) expect(f.notices).toEqual([]);
+    // The core refuses a reviewed gesture that a new baseline overtook. The
+    // server checks one whose evidence is older than the page.
     if (sent) {
+      expect(f.overtaken.at(-1)).toBe(action === "new baseline" ? 1 : 0);
       expect(f.transport.events()[0]?.evidence).toEqual(
         encodeSignedGestureEvidence(signed),
       );

@@ -1152,6 +1152,13 @@ fn click(instance: u32) -> Gesture {
     click_on(InstanceRef::Explicit(instance))
 }
 
+/// Checks that a press on an element that the page removed sends nothing.
+fn assert_gone(core: &mut BrowserCore, instance: u32, now: f64) {
+    let submission = core.submit(click(instance), now).unwrap();
+    assert_eq!(submission.render.changes, [Change::Outdated]);
+    assert!(submission.event.is_none());
+}
+
 fn click_on(instance: InstanceRef) -> Gesture {
     Gesture {
         instance,
@@ -1268,7 +1275,7 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     core.first(baseline(&fixture())).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     assert!(matches!(
-        core.gesture_with(click(instance), 0., true, Ok),
+        core.gesture_with(click(instance), 0., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
@@ -1572,12 +1579,14 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     for _ in 0..2 {
-        let preview = core.gesture_with(click(instance), 1., true, Ok).unwrap();
+        let preview = core
+            .gesture_with(click(instance), 1., GestureMode::Preview, Ok)
+            .unwrap();
         assert!(preview.render.changes.is_empty() && preview.children.is_empty());
         assert!(preview.event.unwrap().id.ends_with(&1u64.to_le_bytes()));
     }
     assert!(matches!(
-        core.gesture_with(click(instance), 1000., true, Ok),
+        core.gesture_with(click(instance), 1000., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
@@ -3326,7 +3335,7 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
         );
         core.unsubscribe(2);
         assert!(core.tick(2.).unwrap().changes.is_empty());
-        assert!(core.submit(click(old), 2.).is_err());
+        assert_gone(&mut core, old, 2.);
         let mut independent = baseline(&plan);
         independent.subscription.id = 3;
         independent.subscription.space = vec![2];
@@ -3882,36 +3891,11 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
     first.session.id = vec![2];
     core.first(first).unwrap();
     let renewed = core.tick(1000.).unwrap();
-    assert!(
-        renewed.changes.is_empty(),
-        "expected no DOM teardown on identical renewal baseline, got {:?}",
-        renewed.changes
-    );
-}
-
-#[test]
-fn retained_mounts_accept_gestures_only_after_the_replacement_is_published() {
-    let mut core = BrowserCore::default();
-    let mut first = baseline(&fixture());
-    core.first(first.clone()).unwrap();
-    let instance = hole(&core.tick(0.).unwrap(), 1);
-    first.sequence = 2;
-    core.first(first).unwrap();
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
     assert_eq!(
-        core.tick_with(0., |_| Err::<(), _>(Refusal::Limit)),
-        Err(Refusal::Limit)
+        renewed.changes,
+        [Change::Baseline],
+        "expected no DOM teardown on identical renewal baseline"
     );
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
-    core.tick(0.).unwrap();
-    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
-    assert!(event.id.ends_with(&1u64.to_le_bytes()));
 }
 
 #[test]
@@ -4859,6 +4843,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringSlice, LibraryOp::String("slice")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
         (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
         (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
         (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
@@ -6528,6 +6516,10 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
 
@@ -6562,6 +6554,9 @@ mod foreign_files;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
+
+#[path = "execution/new_baseline.rs"]
+mod new_baseline;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/provider_calls.rs"]
