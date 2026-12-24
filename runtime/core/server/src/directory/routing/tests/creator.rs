@@ -74,7 +74,7 @@ impl Shelves {
         let dir = tempfile::tempdir()?;
         let directory = open(dir.path())?;
         let shelf = RuleSpace::install(&directory, creator, shelf, |_| {}).await?;
-        let reader = RuleSpace::install_seeded(&directory, creator, READER, 4, |_| {}).await?;
+        let reader = RuleSpace::install_seeded(&directory, creator, 4, READER, |_| {}).await?;
         let this = Self {
             _dir: dir,
             directory,
