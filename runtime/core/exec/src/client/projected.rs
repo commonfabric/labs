@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 
 use super::*;
-use crate::render::{ChildKey, Command, Parent, SlotRef, UNAVAILABLE, failed_part, replaced};
+use crate::render::{ChildKey, Command, Parent, SlotRef, UNAVAILABLE, replaced};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scalar(value: &Datum) -> bool {
@@ -773,23 +773,14 @@ impl Windows {
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
             // The reference that chooses what the place shows, if a row has one.
-            let (field, text) = match slots.get(place.slot as usize) {
+            let field = match slots.get(place.slot as usize) {
                 Some(TemplateNode::MemberView { member, .. }) => {
-                    (Some(definition.holes[member].field), UNAVAILABLE)
+                    Some(definition.holes[member].field)
                 }
-                Some(TemplateNode::Application { sub_plan, bindings }) => {
-                    let site = &host.sub_plans[sub_plan];
-                    let part = match site.target {
-                        SubPlanTarget::Plan { hash } => plans.get(&hash),
-                        SubPlanTarget::Reference { .. } => None,
-                    };
-                    let part = part.map(|part| part.verified());
-                    let text = failed_part(part.as_deref(), |input| {
-                        site.bindings.contains_key(input) || bindings.contains_key(input)
-                    });
+                Some(TemplateNode::Application { sub_plan, .. }) => {
                     match host.interface.ref_sites.get(sub_plan) {
-                        Some(Binding::Column { field }) => (Some(*field), text),
-                        _ => (None, text),
+                        Some(Binding::Column { field }) => Some(*field),
+                        _ => None,
                     }
                 }
                 _ => return Err(Refusal::InvalidInput),
@@ -829,7 +820,7 @@ impl Windows {
             if !old_texts.contains(&slot) || !self.retained(&slot, subscriptions, id, &regions) {
                 output.push(Command::Minimum {
                     parent: slot.clone(),
-                    text: Some(Datum::new(Value::Text(text.into()), labels.public())),
+                    text: Some(Datum::new(Value::Text(UNAVAILABLE.into()), labels.public())),
                 });
             }
             self.texts.push(slot);

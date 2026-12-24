@@ -7,7 +7,7 @@ use super::{
 };
 use commonfabric_core_protocol::argument::Argument;
 
-const UNSUPPORTED: &str = "This part stores data, which is not supported here yet.";
+const UNAVAILABLE: &str = "This item is not available.";
 
 /// A page with parts that store data. `Stored` has a field of its own, and
 /// `Writer` has a button that writes a field of the page.
@@ -59,12 +59,12 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
         }
         // `Stored` stands alone, in `Around` and in both rows, and `Writer`
         // stands once.
-        assert_eq!(times(&first, UNSUPPORTED), 5, "{page}");
+        assert_eq!(times(&first, UNAVAILABLE), 5, "{page}");
         // The page follows a change, and an unchanged text is not sent again.
         let title = vec![("title", Argument::Text("second title".into()))];
         call(&mut owner, app, "rename", 90 + n as u8, title).await;
         let update = tab.follow(&page, vec!["second title"]).await;
-        assert_eq!(times(&update, UNSUPPORTED), 0, "{page}");
+        assert_eq!(times(&update, UNAVAILABLE), 0, "{page}");
     }
     server.stop().await;
 }

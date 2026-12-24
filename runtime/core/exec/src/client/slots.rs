@@ -573,9 +573,6 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
-    fn plan(&self, hash: PlanHash) -> Option<&InstalledPlan> {
-        self.plans.get(&hash).map(Rc::as_ref)
-    }
     fn slot_input(&self, hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         self.plans
             .get(&hash)?

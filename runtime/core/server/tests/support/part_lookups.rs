@@ -131,7 +131,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 14] = [
+const SHOWN: [&str; 13] = [
     "Ada",
     "Second",
     "Lovelace",
@@ -145,7 +145,6 @@ const SHOWN: [&str; 14] = [
     "no motto",
     "counted",
     "not available",
-    "not supported",
 ];
 
 /// Sends an event with named arguments to an exported verb.

@@ -1153,14 +1153,11 @@ A pattern that a page applies as an element, such as
 `PerUser` or shared field that the part declares and the page does not pass. It
 also covers a handler of the part that writes such a field after the page passed
 it, as `<Rating stars={state.stars} />`. The place of the part then shows "This
-part stores data, which is not supported here yet." and the rest of the page
-works. A part can show a stored field that the page passes. Keep the field in the
+item is not available." and the rest of the page works. The place of a part that
+fails for another reason shows the same text. A part can show a stored field that the page passes. Keep the field in the
 page, and put the control that writes it there too. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
-
-If a part fails for another reason, its place shows "This item is not
-available."
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a

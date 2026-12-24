@@ -555,8 +555,7 @@ instance of the sub-pattern's template per item.
   refused or failed, and the surrounding pattern cannot read it. A page cannot
   run a sub-pattern that stores data yet: one that has a stored field of its own
   (DATA-36), or a handler that writes a stored field that the page passes to it
-  (LANG-59). Its place says that this is not supported yet, which follows from
-  its plan alone. An output of a sub-pattern that the page reads as a value shows
+  (LANG-59). An output of a sub-pattern that the page reads as a value shows
   nothing where the sub-pattern cannot be drawn (LANG-92). A page that reaches a
   limit while it draws its parts is refused as a whole, because they share one
   budget. The server also draws no instance inside

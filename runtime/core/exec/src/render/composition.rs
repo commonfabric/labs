@@ -47,10 +47,6 @@ pub trait Snapshot {
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
     ) -> Result<ChildSnapshot<'_>, Refusal>;
-    /// The plan of a child, if this host has it.
-    fn plan(&self, _hash: PlanHash) -> Option<&InstalledPlan> {
-        None
-    }
     /// Resolve a contract input using the installed provider's local table.
     fn slot_input(&self, _hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         Some(InputId(field.0))
@@ -98,29 +94,6 @@ pub struct ComposedBatch {
 /// Stands at the position of a child that cannot be drawn (CLIENT-41). The
 /// text is the same for every reason.
 pub(crate) const UNAVAILABLE: &str = "This item is not available.";
-
-/// Stands at the position of a sub-pattern that a page cannot run yet.
-const UNSUPPORTED: &str = "This part stores data, which is not supported here yet.";
-
-/// The text for a sub-pattern that cannot be drawn. It depends on nothing but
-/// the plan, so it tells a viewer nothing about the data. `bound` says which
-/// inputs the page supplies.
-pub(crate) fn failed_part(
-    part: Option<&ExecutablePlan>,
-    bound: impl Fn(&InputId) -> bool,
-) -> &'static str {
-    let stores = |(id, input): (&InputId, &InputDef)| {
-        let own = input.default.is_some() || input.scope.is_some();
-        let writes = matches!(&input.kind, InputKind::Reference { writes, .. } if !writes.is_empty());
-        input.wish.is_none()
-            && input.scope != Some(Scope::PerSession)
-            && if bound(id) { writes } else { own }
-    };
-    match part {
-        Some(part) if part.inputs.iter().any(stores) => UNSUPPORTED,
-        _ => UNAVAILABLE,
-    }
-}
 
 #[derive(Clone)]
 struct Child {
@@ -368,28 +341,16 @@ impl Frame<'_> {
         self.output.commands.truncate(commands);
         self.children.truncate(children);
         let old = self.old(&address);
-        let text = match slot {
-            Slot::Member(..) => UNAVAILABLE,
-            Slot::Application(id, bindings) => {
-                let host = source.evaluator.plan();
-                // An output that the page reads as a value shows nothing, as any
-                // value that is not available (LANG-92).
-                if host.interface.ref_outputs.contains_key(id) {
-                    self.clear(&address, old);
-                    return Ok(());
-                }
-                let site = &host.sub_plans[id];
-                let part = match site.target {
-                    SubPlanTarget::Plan { hash } => self.snapshot.plan(hash),
-                    SubPlanTarget::Reference { .. } => None,
-                };
-                let part = part.map(InstalledPlan::verified);
-                failed_part(part.as_deref(), |input| {
-                    site.bindings.contains_key(input) || bindings.contains_key(input)
-                })
+        // An output that the page reads as a value shows nothing, as any value
+        // that is not available (LANG-92).
+        if let Slot::Application(id, _) = slot {
+            let page = source.evaluator.plan();
+            if page.interface.ref_outputs.contains_key(id) {
+                self.clear(&address, old);
+                return Ok(());
             }
-        };
-        let text = Datum::new(Value::Text(text.into()), self.labels.public());
+        }
+        let text = Datum::new(Value::Text(UNAVAILABLE.into()), self.labels.public());
         if old.is_none_or(|old| old.key.is_some()) {
             self.clear(&address, old);
             self.output.commands.push(Command::Minimum {
