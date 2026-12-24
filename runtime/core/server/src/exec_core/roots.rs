@@ -667,6 +667,26 @@ pub(crate) struct Snapshot {
     rows: SnapshotRows,
 }
 
+/// Whether `row` belongs to the dynamic Home of `person` that `policy` names.
+fn of_home(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    policy: &BrowserPolicy,
+    person: PrincipalId,
+    row: &image::Row,
+) -> bool {
+    let scope = plan.relations[&relation].scope;
+    if calls::caller(plan, relation).is_some() {
+        return calls::belongs(scope, row, &policy.instance, person);
+    }
+    let partition = match scope {
+        Scope::PerSpace => 0,
+        _ => policy.partition,
+    };
+    row.owner == crate::directory::application::owner(policy.instance, person.0, scope)
+        && row.partition == partition
+}
+
 impl Snapshot {
     fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
         if let SnapshotRows::Resident { reader, .. } = &self.rows
@@ -714,19 +734,14 @@ impl Snapshot {
             if def.scope == Scope::PerSession {
                 continue;
             }
-            let owner = crate::directory::application::owner(policy.instance, id, def.scope);
-            let partition = if def.scope == Scope::PerSpace {
-                0
-            } else {
-                policy.partition
-            };
             let source = image
                 .sequenced()
                 .relation(key(plan, relation))
                 .ok_or("Missing Home relation")?;
             for slot in source.slots() {
-                let header = source.row_header(slot).ok_or("Missing Home row")?;
-                if header.owner == owner && header.partition == partition {
+                let header =
+                    calls::header(plan, relation, source, slot).ok_or("Missing Home row")?;
+                if of_home(plan, relation, &policy, actor, &header) {
                     rows.push(confirmed_row(
                         relation,
                         source.unindexed_row(slot).ok_or("Unreadable Home row")?,
@@ -816,25 +831,16 @@ impl Snapshot {
             if key.lineage != plan.header.lineage {
                 continue;
             }
-            let Some(def) = plan.relations.get(&key.relation) else {
+            if !plan.relations.contains_key(&key.relation) {
                 continue;
-            };
-            let owner = crate::directory::application::owner(instance, space, def.scope);
+            }
             let Some(source) = image.relation(key) else {
                 continue;
             };
             let row = source
                 .slot(&id)
                 .and_then(|slot| source.unindexed_row(slot))
-                .filter(|r| {
-                    r.owner == owner
-                        && r.partition
-                            == if def.scope == Scope::PerSpace {
-                                0
-                            } else {
-                                policy.partition
-                            }
-                });
+                .filter(|row| of_home(plan, key.relation, &policy, PrincipalId(space), row));
             if let Some(index) = rows
                 .iter()
                 .position(|e| e.relation == key.relation && e.row.id == id)

@@ -1248,7 +1248,7 @@ impl Projection {
             let mut slots = vec![];
             let input = inputs.contains(&relation);
             for slot in source.slots() {
-                let row = source.row_header(slot).ok_or("Missing live row")?;
+                let row = calls::header(plan, relation, source, slot).ok_or("Missing live row")?;
                 if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }

@@ -1297,26 +1297,27 @@ impl Machine<'_, '_, '_> {
                 if !world.rows.contains_key(&row) {
                     row.id = marker;
                 }
-                if let Some(prior) = world
-                    .rows
-                    .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
-                    self.use_read_label(&prior.existence)?;
-                    let mut out = prior.fields.get(&FieldId(11)).cloned();
-                    // What the viewer may not read withholds only the expression
-                    // that shows it (VIEW-79), and not the whole view.
-                    if cfg!(not(target_arch = "wasm32"))
-                        && self.isolated
-                        && let Some(output) = &out
-                        && !crate::cfc::readable(
-                            output,
-                            self.environment.session.clearance(),
-                            self.labels,
-                        )?
+                let state = (world.rows.get(&row)).filter(|_| self.environment.in_scope(&row));
+                let mut out = state.and_then(|state| state.fields.get(&FieldId(11)).cloned());
+                let mut state = state.map(|state| &state.existence);
+                // A viewer reads a state that they may not know of as if nothing
+                // was sent. A result that they may not read withholds only the
+                // expression that shows it (VIEW-79). A page gets neither.
+                if cfg!(not(target_arch = "wasm32")) && self.isolated {
+                    let viewer = self.environment.session.clearance();
+                    if let Some(existence) = state
+                        && !self.labels.can_access_id(viewer, existence)?
+                    {
+                        state = None;
+                    }
+                    if let Some(output) = &out
+                        && !crate::cfc::readable(output, viewer, self.labels)?
                     {
                         out = None;
                     }
+                }
+                if let Some(existence) = state {
+                    self.use_read_label(existence)?;
                     let out = out.ok_or_else(Failure::unavailable)?;
                     self.use_read_label(&out.label)?;
                     return Ok(Some(Slot::immutable(self.with_branch(out)?)));

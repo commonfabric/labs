@@ -4441,13 +4441,18 @@ interface State {
   open: Default<boolean, false>;
   visits: Default<number, 0>;
   greeting: PerUser<Default<string, "not greeted">>;
+  greeted: Default<number, 0>;
   rooms: Default<{ name: string }[], []>;
 }
 const visit = handler<{ by: number }, State>(({ by }, s) => {
   s.visits += by;
   return s.visits;
 });
-const greet = handler<{ text: string }, State>(({ text }, s) => { s.greeting = text; });
+const greet = handler<{ text: string }, State>(({ text }, s) => {
+  s.greeting = text;
+  s.greeted += 1;
+  return s.greeted;
+});
 const refuse = handler<{ by: number }, State>(({ by }, s) => {
   if (by > 0) throw new Error("Closed");
   s.visits = by;
@@ -4463,11 +4468,11 @@ export const Calls = pattern((s: PatternState<State>) => {
   const refusing = refuse(s);
   const preparing = prepare(s);
   const whole = once<number>(visiting, s.open ? { by: 1 } : undefined);
-  const own = once<PerUser<boolean>>(greeting, { text: "hello" });
+  const own = once<PerUser<number>>(greeting, { text: "hello" });
   const refused = once(refusing, s.open ? { by: 1 } : undefined);
   return { visiting, greeting, refusing, preparing, add: add(s), [UI]: <div>
     <p>{whole.pending ? "waits" : whole.result === undefined ? "none" : `result ${whole.result}`}</p>
-    <p>{own.pending ? "waits" : s.greeting}</p>
+    <p>{own.pending ? "waits" : `${s.greeting} ${own.result}`}</p>
     <p>{refused.pending ? "waits" : refused.error === undefined ? "sent" : "refused"}</p>
     {s.rooms.map((room) => <p>{once(preparing, { name: room.name }).pending ? "waits" : room.name}</p>)}
     <button type="button" onClick={add(s)}>Add</button>
@@ -4482,20 +4487,28 @@ async fn a_page_shows_that_a_call_is_finished() {
     let plan = || compile(CALLS);
     let mut app = Harness::install(plan(), &[1, 2]).await;
     let shown = |view: &View| texts(view, "p");
-    let before = ["waits", "hello", "waits"];
-    let after = ["result 1", "hello", "refused", "hall"];
+    // Each person has their own greeting, which counts the ones so far.
+    let mut greetings = Vec::new();
     for viewer in 0..2 {
-        app.wait(viewer, |view| shown(view) == before).await;
+        app.wait(viewer, |view| shown(view)[1] != "waits").await;
+        greetings.push(shown(app.view(viewer)).swap_remove(1));
+        assert_eq!(
+            shown(app.view(viewer)),
+            ["waits", &greetings[viewer], "waits"]
+        );
     }
+    assert!(greetings.iter().all(|text| text.starts_with("hello ")));
+    assert_ne!(greetings[0], greetings[1]);
     app.fire(0, click("Add")).await;
+    let after = |viewer: usize| ["result 1", &greetings[viewer], "refused", "hall"];
     for viewer in 0..2 {
-        app.wait(viewer, |view| shown(view) == after).await;
+        app.wait(viewer, |view| shown(view) == after(viewer)).await;
         app.reload(viewer).await;
-        assert_eq!(shown(app.view(viewer)), after);
+        assert_eq!(shown(app.view(viewer)), after(viewer));
     }
     let app = app.restart(plan(), &[1, 2]).await;
     for viewer in 0..2 {
-        assert_eq!(shown(app.view(viewer)), after);
+        assert_eq!(shown(app.view(viewer)), after(viewer));
     }
     app.shutdown().await;
 }
@@ -4622,16 +4635,52 @@ const add ="#,
 /// key of now, which the server chooses.
 #[tokio::test]
 async fn a_page_shows_the_state_for_the_current_key() {
-    let source = page_with_call("", "", ", s.count");
+    let source = page_with_call(
+        "",
+        r#"<i>{asked.result ?? "none"}</i>
+    <button type="button" onClick={back(s)}>Back</button>"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        r#"const ask = handler<{ by: number }, State>(({ by }) => `answer ${by}`);
+const back = handler<void, State>((_, s) => { s.count -= 1; });
+const add ="#,
+    )
+    .replace(
+        "  return { marking,",
+        r#"  const asking = ask(s);
+  const asked = once<string>(asking, { by: s.count }, s.count);
+  return { asking, back: back(s), marking,"#,
+    );
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
-    for marks in ["marked 1", "marked 2"] {
-        app.fire(0, click("Add")).await;
+    for (press, answer) in [
+        ("Add", "answer 1"),
+        ("Add", "answer 2"),
+        ("Back", "answer 1"),
+        ("Back", "answer 0"),
+    ] {
+        app.fire(0, click(press)).await;
         for viewer in 0..2 {
-            app.wait(viewer, |view| view.one("p").text == marks).await;
+            app.wait(viewer, |view| view.one("i").text == answer).await;
         }
     }
     app.reload(1).await;
-    assert_eq!(app.view(1).one("p").text, "marked 2");
+    assert_eq!(app.view(1).one("i").text, "answer 0");
+    app.shutdown().await;
+}
+
+/// A page that was away while the calls finished gets their states with the
+/// rows that it missed.
+#[tokio::test]
+async fn a_page_that_returns_shows_that_a_call_is_finished() {
+    let mut app = Harness::install(compile(&page_with_call("", "", "")), &[1, 2]).await;
+    let done = |view: &View| view.one("p").text == "marked 1";
+    app.fire(0, click("Add")).await;
+    app.wait(0, done).await;
+    // The other page has not taken the frame of the call yet.
+    app.reconnect(1).await;
+    app.wait(1, done).await;
     app.shutdown().await;
 }
 
@@ -4693,8 +4742,10 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
         }
         app.wait(1, |view| view.one("p").text == "marked 1").await;
         assert_eq!(app.view(1).one("h1").text, "1");
-        assert_ne!(app.view(1).one("i").text, "plan");
+        assert_eq!(app.view(1).one("i").text, "");
     }
+    assert!(app.receives(1, "plan").await);
+    assert!(!app.receives(2, "plan").await);
     app.shutdown().await;
 }
 

@@ -622,7 +622,8 @@ the only source of confirmed state.
     that a view it computes reads (LANG-136), under an identifier made from
     the call and the row or instance that makes it. A result that the viewer
     may not read is left out of the state, and only what shows that result is
-    unavailable (VIEW-79). Which state belongs to a key, only the server can
+    unavailable (VIEW-79). A viewer who may not know that the event was sent
+    reads the call as pending. Which state belongs to a key, only the server can
     tell. So it evaluates a view that reads a call with a key.
   - Where neither applies, the hole keeps its confirmed value until the frame
     arrives.

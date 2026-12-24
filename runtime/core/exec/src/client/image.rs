@@ -592,11 +592,7 @@ pub fn materialize(
     dictionary: &mut LabelDictionary,
     classes: &PlanTable<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
-    // The stored answer of a call is found under this instance (LANG-136).
-    let mut world = World {
-        issue_instance: Some(Id::from_bytes(policy.instance)),
-        ..Default::default()
-    };
+    let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
@@ -844,6 +840,8 @@ fn bind_inputs(
     plan: &ExecutablePlan,
     public: &TimedLabel,
 ) -> Result<(), Refusal> {
+    // The state of a call is found under this instance (LANG-136).
+    world.issue_instance = Some(Id::from_bytes(policy.instance));
     for (&input, field) in &policy.inputs {
         let relation = plan
             .relations

@@ -1339,6 +1339,20 @@ impl ExecSpaceCore {
         if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
             return Err("A row expired since the retained position".into());
         }
+        // It also hides, on both sides, what the reader may no longer read.
+        let calls = demand.calls.values().flatten().copied().collect();
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
+            let reader = host.reader(actor.principal, policy.instance);
+            let stored = world::rows(old.sequenced(), plan, reader, calls)?;
+            if !stored.iter().all(|state| states.admits(&state.row)) {
+                return Err("A state of a call is withheld".into());
+            }
+        }
         let (views, applied, mounts) = read_old.project_at(
             &verified,
             &mut demand,

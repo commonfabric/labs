@@ -4,12 +4,23 @@ use commonfabric_core_exec::issues;
 use commonfabric_core_kernel::Clearance;
 use commonfabric_core_store::image::{Row, RowLabels};
 
+/// The fields of a state that name the instance of the call and the person whom
+/// its event ran as.
+const INSTANCE: u32 = 0;
+const ACTOR: u32 = 7;
 /// The field of a state that holds what the call reads as.
 const OUTPUT: u32 = 11;
 
 /// The relations that hold the states of the calls that `view` reads. Its plan
 /// does not list them among the inputs of the view.
 pub(super) fn read_by(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationId> {
+    if !plan
+        .rules
+        .keys()
+        .any(|id| caller(plan, RelationId(id.0)).is_some())
+    {
+        return Default::default();
+    }
     let query = &plan.queries[&plan.views[&view].query];
     issues::markers(plan, query.dependencies(plan).functions).unwrap_or_else(|| {
         let rules = plan.rules.keys().map(|id| RelationId(id.0));
@@ -32,6 +43,37 @@ pub(super) fn caller(plan: &ExecutablePlan, relation: RelationId) -> Option<(Sit
     }
 }
 
+/// Whether `row` is a state of a call of `instance`, and of `person` where each
+/// person has one. The owner of the row does not say so, because the state of a
+/// call in a list has the calling row as its owner.
+pub(super) fn belongs(scope: Scope, row: &Row, instance: &[u8; 32], person: PrincipalId) -> bool {
+    let names = |field, id: &[u8; 32]| matches!(row.fields.get(&field), Some(Stored::Bytes(bytes)) if bytes == id);
+    names(INSTANCE, instance)
+        && match scope {
+            Scope::PerSpace => row.partition == 0,
+            _ => row.partition == partition(person) && names(ACTOR, &person.0),
+        }
+}
+
+/// The header of a stored row. That of a state has the fields that say whose it
+/// is.
+pub(super) fn header(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    source: &image::RelationImage,
+    slot: image::Slot,
+) -> Option<Row> {
+    let mut row = source.row_header(slot)?;
+    if caller(plan, relation).is_some() {
+        for field in [INSTANCE, ACTOR] {
+            if let Some(value) = source.field(slot, field) {
+                row.fields.insert(field, value);
+            }
+        }
+    }
+    Some(row)
+}
+
 /// What a page may hold of the states of its calls.
 pub(super) struct States<'a> {
     release: Release<'a>,
@@ -41,6 +83,7 @@ pub(super) struct States<'a> {
     labels: &'a LabelStore,
     roots: &'a roots::Roots,
     actor: ActingSession,
+    relations: BTreeSet<RelationId>,
 }
 
 impl BrowserBindings {
@@ -54,7 +97,9 @@ impl BrowserBindings {
         relations: &BTreeSet<RelationId>,
     ) -> HostResult<Option<States<'a>>> {
         let plan = release.plan.executable();
-        if !relations.iter().any(|&r| caller(plan, r).is_some()) {
+        let states = relations.iter().copied();
+        let relations: BTreeSet<_> = states.filter(|&r| caller(plan, r).is_some()).collect();
+        if relations.is_empty() {
             return Ok(None);
         }
         let dictionary = labels.dictionary();
@@ -68,6 +113,7 @@ impl BrowserBindings {
             display,
             labels,
             actor,
+            relations,
         }))
     }
 }
@@ -121,6 +167,47 @@ impl States<'_> {
                 ..Default::default()
             },
         })
+    }
+
+    /// Adds the edits that bring the states of the page `sub` up to date.
+    pub fn update(
+        &self,
+        root: &image::Root,
+        viewer: &Reader,
+        page: &Recipient,
+        sub: u32,
+        edits: &mut Vec<client::RowEdit>,
+    ) -> HostResult<()> {
+        let plan = self.release.plan.executable();
+        let stored = world::rows(root, plan, viewer.clone(), self.relations.iter().copied())?;
+        let mut held: BTreeMap<_, _> = (stored.into_iter())
+            .filter_map(|row| self.held(row))
+            .map(|row| (row.row.id, row))
+            .collect();
+        for old in page.confirmed_rows(sub) {
+            if !self.relations.contains(&old.relation) {
+                continue;
+            }
+            match held.remove(&old.row.id) {
+                Some(row) if row.row == old.row => {}
+                Some(row) => edits.push(client::RowEdit::Put(Box::new(row))),
+                None => edits.push(client::RowEdit::Remove {
+                    relation: old.relation,
+                    id: old.row.id,
+                }),
+            }
+        }
+        edits.extend(
+            held.into_values()
+                .map(|row| client::RowEdit::Put(Box::new(row))),
+        );
+        Ok(())
+    }
+
+    /// Whether the reader may read all of the state `row`.
+    pub fn admits(&self, row: &Row) -> bool {
+        let output = row.field_labels.get(&OUTPUT);
+        self.readable(row.labels.existence) && self.readable(*output.unwrap_or(&row.labels.derived))
     }
 
     fn readable(&self, class: u32) -> bool {

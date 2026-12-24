@@ -892,14 +892,8 @@ impl From<PrincipalId> for Reader {
 impl Reader {
     fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
         if let Some((_, scope)) = calls::caller(plan, r) {
-            // The state of a call in a row is owned by that row. Its fields name
-            // the instance and the person.
-            let names = |field, id: &[u8; 32]| matches!(row.fields.get(&field), Some(Stored::Bytes(bytes)) if bytes == id);
-            let person = match scope {
-                Scope::PerSpace => row.partition == 0,
-                _ => row.partition == partition(self.principal) && names(7, &self.principal.0),
-            };
-            return person && self.instance.is_some_and(|instance| names(0, &instance));
+            let of = |instance| calls::belongs(scope, row, &instance, self.principal);
+            return self.instance.is_some_and(of);
         }
         self.selection.visible(
             r,
@@ -2235,7 +2229,10 @@ impl BrowserBindings {
                         Some(states) => states.held(row),
                         None => Some(row),
                     };
-                    let mut lost = false;
+                    // A changed right to read also changes what the page may hold
+                    // of the states that stay as they are.
+                    let prior = peer.recipient.policy(sub);
+                    let mut stale = prior.is_none_or(|prior| prior.access != policy.access);
                     for &(k, id) in changed {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
@@ -2243,11 +2240,16 @@ impl BrowserBindings {
                             continue;
                         }
                         let source = root.relation(k).ok_or("Missing loaded relation")?;
-                        let current = source
-                            .slot(&id)
-                            .and_then(|slot| source.row(slot))
+                        let current = source.slot(&id).and_then(|slot| source.row(slot));
+                        if calls::caller(plan, k.relation).is_some() {
+                            // The page holds a state under another identifier.
+                            stale |= (current.as_ref())
+                                .is_none_or(|row| viewer.visible(plan, k.relation, row));
+                            continue;
+                        }
+                        let current = current
                             .filter(|row| viewer.visible(plan, k.relation, row))
-                            .and_then(|row| held(confirmed_row(k.relation, row)))
+                            .map(|row| confirmed_row(k.relation, row))
                             .map(|mut row| {
                                 demand.mask_editor(
                                     plan,
@@ -2256,9 +2258,6 @@ impl BrowserBindings {
                                 );
                                 row
                             });
-                        // The page holds a state under another identifier.
-                        lost |= current.is_none() && calls::caller(plan, k.relation).is_some();
-                        let id = current.as_ref().map_or(id, |row| row.row.id);
                         match (current, peer.recipient.confirmed(sub, &id)) {
                             (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
                                 edits.push(client::RowEdit::Put(Box::new(row)));
@@ -2270,21 +2269,10 @@ impl BrowserBindings {
                             _ => {}
                         }
                     }
-                    if lost {
-                        let calls = (demand.relations.iter().copied())
-                            .filter(|&r| calls::caller(plan, r).is_some());
-                        let rows = world::rows(root, plan, viewer.clone(), calls)?;
-                        let ids: BTreeSet<_> = (rows.into_iter().filter_map(held))
-                            .map(|row| row.row.id)
-                            .collect();
-                        let prior = peer.recipient.confirmed_rows(sub).filter(|old| {
-                            calls::caller(plan, old.relation).is_some()
-                                && !ids.contains(&old.row.id)
-                        });
-                        edits.extend(prior.map(|old| client::RowEdit::Remove {
-                            relation: old.relation,
-                            id: old.row.id,
-                        }));
+                    if let Some(states) = &states
+                        && stale
+                    {
+                        states.update(root, &viewer, &peer.recipient, sub, &mut edits)?;
                     }
                     if !demand.targets.is_empty()
                         && changed.iter().any(|(k, _)| {
