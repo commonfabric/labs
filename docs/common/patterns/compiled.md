@@ -896,10 +896,19 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 `headers.get` takes a name from `responseHeaders`, written the same way, and
-gives `undefined` if the response has no such header. The server that runs the
-pattern has to allow each header for the destination. If it does not, `error` is
-`Destination`, nothing is sent, and the server prints the name of the header.
-Cookies and authentication headers never reach a pattern.
+gives `undefined` if the response has no such header. The service has to allow
+each header. If it does not, `error` is `Destination`, nothing is sent, and the
+server prints the name of the header. Cookies and authentication headers never
+reach a pattern.
+
+A request goes to a _service_ that the operator of the server
+[configured](../../development/cf.md#configure-services) under a name. Web
+requests use the name `http`, and model calls use the name `model`. Choose
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The same name
+works in every space of the server. If the server has no service with this name,
+or if a value in the request has declared readers, nothing is sent and `error`
+is set. A service whose answers or requests everybody can read, such as a public
+web API, takes requests only from a space that everybody may read.
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.

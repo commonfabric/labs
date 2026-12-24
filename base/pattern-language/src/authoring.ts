@@ -597,9 +597,9 @@ export type Text = string & {
 /** Reads the offsets attached to a stored text field. */
 export declare function anchorsOf(field: Text): FieldAnchors;
 
-/** A demand read at a repeatable destination configured by the host. */
+/** A demand read at a repeatable service of the server. */
 interface DemandOptions {
-  /** Installed destination name. */
+  /** Name of the service, `"http"` or `"model"` if left out. */
   sink?: string;
 
   /** Permission to issue requests from a view. */
@@ -793,7 +793,7 @@ type DialogTool =
 
 /** Messages and bound actions of one durable dialog. */
 export declare function llmDialog(options: {
-  /** Installed model destination. */
+  /** Name of the model service, `"model"` if left out. */
   sink?: string;
 
   /** Model name allowed by the destination. */
