@@ -12,10 +12,11 @@ use commonfabric_core_kernel as kernel;
 use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart, made_from};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
-    Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, HeldValue, IngestSource,
-    Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed, PartContent, Profile,
-    ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus,
-    SchemaPlace, SessionId, ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
+    Digest, Disposition, Ending, EndpointAddress, EnforcementMode, EventBody, EventKind, HeldValue,
+    IngestSource, Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed,
+    PartContent, Profile, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ProviderSource,
+    ReducedAssurance, RunOutcome, RunStatus, SchemaPlace, SecretDigest, SecretValue, SessionId,
+    ShownView, StatedOrigin, ToolEffect, ToolEndpoint, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -685,6 +686,46 @@ fn run_13_a_snapshots_profile_is_the_one_it_was_made_from_with_or_without_a_plac
             "{snapshot:?} from {given:?}"
         );
     }
+}
+
+#[test]
+fn run_13_a_snapshot_from_before_a_place_holds_a_schema_as_its_value() {
+    let owing = |schema: &str, secret: &str| {
+        let mut profile = submitting();
+        profile.providers[0].source = ProviderSource::ToolEndpoint(ToolEndpoint {
+            connect: EndpointAddress::Loopback("127.0.0.1:1".into()),
+            secret: SecretValue {
+                value: secret.into(),
+            },
+            spaces: Vec::new(),
+            caller: None,
+        });
+        profile.owes = vec![ProfileOwed::Result {
+            schema: serde_json::from_str(schema).unwrap(),
+            shown: None,
+        }];
+        profile
+    };
+    let written = r#"{ "type": "integer", "description": "Loaves" }"#;
+    let encoded = r#"{"description":"Loaves","type":"integer"}"#;
+    let mut held = owing(encoded, "one secret").map_secrets(|secret| SecretDigest {
+        digest: Digest::of(secret.value.as_bytes()),
+    });
+
+    assert!(made_from(&held, &owing(written, "one secret")));
+    assert!(!made_from(&held, &owing(written, "another secret")));
+    assert!(!made_from(
+        &held,
+        &owing(r#"{ "type": "integer" }"#, "one secret")
+    ));
+
+    // A snapshot that states the place holds the author's own text.
+    let ProfileOwed::Result { shown, .. } = &mut held.owes[0] else {
+        panic!("the profile owes no result");
+    };
+    *shown = Some(SchemaPlace::Instructions);
+    assert!(made_from(&held, &owing(encoded, "one secret")));
+    assert!(!made_from(&held, &owing(written, "one secret")));
 }
 
 #[tokio::test]

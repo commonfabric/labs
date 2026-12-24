@@ -1887,9 +1887,22 @@ pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
 }
 
 /// Whether `held`, which a snapshot holds, was made from `profile`. A
-/// snapshot written before a schema had a place states none.
+/// snapshot written before a schema had a place states none, and it holds the
+/// schema as its value is encoded and not as its author wrote it.
 pub fn made_from(held: &SnapshotProfile, profile: &Profile) -> bool {
-    *held == digests(profile) || *held == without_place(profile)
+    let states_no_place = owed_result(held).is_some_and(|(_, shown)| shown.is_none());
+    *held == digests(profile)
+        || (states_no_place && encoded(held.clone()) == encoded(without_place(profile)))
+}
+
+/// `profile` with the schema of an owed result as its value is encoded.
+fn encoded(mut profile: SnapshotProfile) -> SnapshotProfile {
+    for owed in &mut profile.owes {
+        if let ProfileOwed::Result { schema, .. } = owed {
+            *schema = schema.value().clone().into();
+        }
+    }
+    profile
 }
 
 /// The place of the first provider that opened when the session was accepted
