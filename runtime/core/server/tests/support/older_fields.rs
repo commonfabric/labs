@@ -181,16 +181,20 @@ impl Stopped {
     /// The stored rows that the card has in `relation`, in their order, and
     /// the fields that the installed plan gives them.
     fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+        self.stored_by(self.card, relation)
+    }
+
+    fn stored_by(&self, owner: [u8; 32], relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         let relation = self.lock.relations.active[relation];
         let store = Store::open(&self.space.join("space.sqlite")).unwrap();
-        let card = Id::from_bytes(self.card);
-        let head = store.read(|s| s.instance(card)).unwrap().unwrap();
+        let instance = Id::from_bytes(owner);
+        let head = store.read(|s| s.instance(instance)).unwrap().unwrap();
         let key = RelationKey {
             lineage: head.lineage,
             relation: RelationId(relation),
         };
         let mut rows = store.read(|s| s.scan_relation(key)).unwrap();
-        rows.retain(|row| row.owner == self.card);
+        rows.retain(|row| row.owner == owner);
         rows.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
         (rows, self.lock.fields[&relation].active.clone())
     }
@@ -317,28 +321,25 @@ async fn a_list_that_an_older_instance_shares_can_get_a_field() {
     ] {
         let mut older = Older::made_by("lend", &page("", "")).await;
         invoke_unit(&mut older.owner, older.page, "put", 61).await;
-        older.shows("whole", text("put")).await;
+        older.shows("lines", text("put")).await;
         older.save(page(field, added)).await;
         for nonce in [70, 71] {
             invoke_unit(&mut older.owner, older.page, "mark", nonce).await;
             // The line has the rank 3 at first.
             let rank = Value::number(f64::from(nonce) - 66.0);
-            older.shows("whole", rank).await;
+            older.shows("lines", rank).await;
             older = older.restart().await;
         }
-        let without = page("", "")
-            .replace("rank:number", "")
-            .replace(", rank:3", "");
-        let without = without.replace("line.rank = line.rank + 1", r#"line.text = "first""#);
-        let without = without.replace(", rank:5", "").replace(", rank:7", "");
-        let refused = older.try_save(without).await;
-        let SaveResult::Rejected { diagnostics } = refused else {
-            panic!("{refused:?}")
-        };
-        let reason = &diagnostics[0].message;
-        assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
         older.server.stop().await;
     }
+    let mut older = Older::made_by("lend", &page("; note:string", r#", note:"n""#)).await;
+    let refused = older.try_save(page("", "")).await;
+    let SaveResult::Rejected { diagnostics } = refused else {
+        panic!("{refused:?}")
+    };
+    let reason = &diagnostics[0].message;
+    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+    older.server.stop().await;
 }
 
 /// A person who may not read a later field does not learn when it changes.
@@ -348,7 +349,7 @@ async fn an_older_instance_does_not_tell_that_a_later_private_field_changed() {
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut older.owner, older.target, 240, grant).await;
     let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
-    let saved = page_with(secret, "", "", "[]");
+    let saved = page_with(secret, "", "", "s.lines");
     let mark = "line.rank = line.rank + 1; });\nconst keep";
     assert!(saved.contains(mark));
     let hides = r#"line.secret = "changed"; });
@@ -356,7 +357,7 @@ const keep"#;
     older.save(saved.replace(mark, hides)).await;
     invoke_unit(&mut older.owner, older.page, "put", 70).await;
 
-    let view = older.lock.views.active["entry#Card.whole"];
+    let view = older.lock.views.active["entry#Card.lines"];
     let reader = older.server.connect(2).await;
     let (space, card) = (older.card.0.to_vec(), older.card.1.to_vec());
     let (mut reader, first) = socket::subscription(reader, space, card, false, view).await;
@@ -371,7 +372,8 @@ const keep"#;
         line
     })
     .await;
-    let (rows, fields) = older.stop().await.stored("entry#Page.lines");
+    let page = older.page.1;
+    let (rows, fields) = older.stop().await.stored_by(page, "entry#Page.lines");
     let secrets: Vec<_> = rows
         .iter()
         .map(|row| &row.fields[&fields["secret"]])
