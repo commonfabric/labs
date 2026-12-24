@@ -405,18 +405,36 @@ fn save_with_lock(
     names: &LockSnapshot<'_>,
     current: impl FnOnce() -> bool,
 ) -> Result<SaveResult, AdminError> {
+    save_with_imports(space, actor, request, p, &[], text, names, current)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_with_imports(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    imports: &[ExecutablePlan],
+    text: &str,
+    names: &LockSnapshot<'_>,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
         lock: b"fixed".to_vec(),
     };
-    let plans = [SourcePlan {
-        plan: p,
-        entry: &files.entry,
-        export: "default",
-        debug: None,
-    }];
+    let plans = imports
+        .iter()
+        .chain([p])
+        .map(|plan| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        })
+        .collect::<Vec<_>>();
     let previous = lock(lineage);
     let previous_lock = space
         .lineages(OWNER)
@@ -460,6 +478,106 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
         matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
         "{result:?}"
     );
+}
+
+/// A plan whose one view draws an element with one constant attribute.
+fn drawn(attribute: &str) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    let string = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::String);
+    let value = ConstantId(p.constants.len() as u32);
+    p.constants.push(Constant::Value {
+        ty: string,
+        value: Literal::String { value: "x".into() },
+    });
+    let (query, view, template) = (QueryId(1), ViewId(1), TemplateId(1));
+    let inputs: PlanKeys<_> = [ViewInput::Relation { relation: R }].into();
+    p.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![QueryNode {
+                row_type: ROW,
+                operator: Operator::Scan { relation: R },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            viewer_dependent: false,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![],
+        },
+    );
+    p.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: ROW,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: Some(template),
+            label: LabelExpr::Dynamic,
+        },
+    );
+    p.templates.insert(
+        template,
+        TemplateDef {
+            view,
+            holes: Default::default(),
+            root: TemplateNode::Element {
+                tag: "div".into(),
+                attributes: [(attribute.into(), Attribute::Constant { value })].into(),
+                children: vec![],
+                events: Default::default(),
+            },
+        },
+    );
+    p
+}
+
+#[test]
+fn t_client_39_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold() {
+    let fixture = Fixture::new("unlisted-attribute");
+    let mut space = fixture.create();
+    let refused = drawn("popover");
+    commonfabric_core_verify::verify_plan(&refused).unwrap();
+    let result = save(
+        &mut space,
+        session(OWNER),
+        request(&[1; 16], SaveCondition::None),
+        &refused,
+        "popover",
+    );
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    let listed = drawn("title");
+    let names = lock_with_fields(LINEAGE, Some("amount"), Some("ready"));
+    let mut import = |id, plan| {
+        save_with_imports(
+            &mut space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &listed,
+            &[plan],
+            "import",
+            &names,
+            || true,
+        )
+    };
+    let result = import(2, refused);
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    import(3, listed.clone()).unwrap();
 }
 
 #[test]

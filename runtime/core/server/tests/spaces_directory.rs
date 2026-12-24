@@ -81,6 +81,7 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         open_enrolled(
             server.addr,
             2,
+            ClientKind::Row,
             vec![chain],
             None,
             vec![],
@@ -180,6 +181,7 @@ async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
         open_enrolled(
             addr,
             2,
+            ClientKind::Row,
             vec![grant.clone()],
             None,
             vec![],

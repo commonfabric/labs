@@ -2273,3 +2273,580 @@ const close = "#,
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+const VISITS: &str = r#"
+import {
+  handler, once, pattern, UI, type Default, type PatternState, type PerUser,
+} from "@commonfabric/pattern-language";
+
+type State = { visits: Default<number, 0>; rooms: Default<{ name: string }[], []> };
+const visit = handler<{ by: number }, State>(({ by }, s) => { s.visits += by; });
+const add = handler<void, State>((_, s) => { s.rooms.push({ name: "hall" }); });
+export const Topics = pattern((s: PatternState<State>) => {
+  const send = visit(s);
+  CALL
+  return {
+    send,
+    [UI]: <div>
+      {`visits: ${s.visits}`}
+      <button onClick={add(s)}>Add</button>
+      PAGE
+    </div>,
+  };
+});
+"#;
+const DOT: &str = r#"
+const Dot = pattern(({ size }: PatternState<{ size: number }>) => ({ [UI]: <i>{size}</i> }));
+"#;
+const SEND: &str = r#"once<PerUser<boolean>>(send, { by: 1 }).pending ? "waits" : "sent""#;
+
+/// Runs the steps of a test, which wait for an update of a page.
+async fn before_timeout(steps: impl Future<Output = ()>) {
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(60), steps).await;
+    assert!(sent.is_ok(), "no event was sent");
+}
+
+/// Waits for the row of the page that counts the visits.
+async fn expect_visits(tab: &mut socket::Socket, visits: f64) {
+    let frame = expect_frame(tab, &[1], None).await;
+    let delta = &frame.deltas[0].delta;
+    let mut numbers = delta.windows(8);
+    assert!(numbers.any(|n| n == visits.to_le_bytes()), "{frame:?}");
+}
+
+/// A person's first read of a call in the user scope sends its event
+/// (LANG-136), also where the queue delivers the page.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
+    let alone = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}PAGE");
+    let with_child = alone.replace("PAGE", "<Dot size={8} />") + DOT;
+    for source in [alone.replace("PAGE", ""), with_child] {
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+        before_timeout(async {
+            let (mut page, _) = open(1).await;
+            expect_visits(&mut page, 1.).await;
+            // The same person's next page has nothing to send.
+            let (_again, _) = open(1).await;
+            let (mut other, _) = open(2).await;
+            expect_visits(&mut other, 2.).await;
+            expect_visits(&mut page, 2.).await;
+        })
+        .await;
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+    }
+}
+
+/// No event is due for a person who may only read. It is sent when they open
+/// the page after they may write (VIEW-90).
+#[tokio::test]
+async fn opening_a_page_sends_no_call_for_a_reader() {
+    let source = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}");
+    let (dir, hash, lock) = seed_pattern(&source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let set_role = |role| {
+        let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+        let person = Subject::Principal(PrincipalId(installed::id(3)));
+        store.set_member(person, Some(role)).unwrap();
+        store.park().unwrap();
+    };
+    set_role(Role::Reader);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut reader, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        let (_other, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        expect_visits(&mut reader, 1.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(1)]);
+
+    set_role(Role::Writer);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut writer, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        expect_visits(&mut writer, 2.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+}
+
+/// A list of a page has a query of its own.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_of_its_lists() {
+    let list = format!("{{s.rooms.map((room) => <p>{{room.name}}{{{SEND}}}</p>)}}");
+    let source = VISITS.replace("CALL", "").replace("PAGE", &list);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+    before_timeout(async {
+        // The change of the first person sends the event for that person.
+        let (mut page, _) = open(1).await;
+        let event = click(&page, hash, &lock, "add", 1);
+        let outcome = settle(&mut page, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let (mut other, _) = open(2).await;
+        expect_visits(&mut other, 2.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+}
+
+/// A board that calls shelves. Only references that rows and page values hold
+/// name them, since the board has no `Members` input.
+const SHELVES: &str = r#"
+import {
+  handler, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession,
+  type PerUser, type Principal, type RequiresOwner, type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Shelf { note: Verb<void> }
+type ShelfState = { notes: Default<{ text: string; caller: Principal }[], []> };
+const note = handler<void, ShelfState>((_, s, { issuer }) => {
+  s.notes.push({ text: "Noted", caller: issuer });
+});
+export const Cupboard = pattern<ShelfState, Shelf>((s: PatternState<ShelfState>) => ({
+  note: note(s),
+  [UI]: <p>{s.notes.map(item => <i>{item.text}</i>)}</p>
+}));
+type Board = {
+  shelf?: InstanceRef<Shelf>;
+  mine?: PerUser<InstanceRef<Shelf>>;
+  open?: PerSession<InstanceRef<Shelf>>;
+  presses: PerSession<Default<number, 0>>;
+  shelves: Default<{ name: string; kept: InstanceRef<Shelf> }[], []>;
+  marks: Default<{ mark: string }[], []>;
+};
+const fill = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({});
+  s.shelf = shelf;
+  s.shelves.push({ name: "First", kept: shelf });
+});
+const keep = handler<void, Pick<Board, "shelf" | "mine">>((_, s) => {
+  const shelf = s.shelf;
+  if (shelf !== undefined) s.mine = shelf;
+});
+const mark = handler<void, Pick<Board, "marks">>((_, s) => { s.marks.push({ mark: "Marked" }); });
+const tell = handler<void, Pick<Board, "shelf">>((_, s) => {
+  const shelf = s.shelf;
+  if (shelf !== undefined) shelf.note();
+});
+const tellMine = handler<void, Pick<Board, "mine">>((_, s) => {
+  const shelf = s.mine;
+  if (shelf === undefined) throw new Error("Keep a shelf first.");
+  shelf.note();
+});
+const tellOpen = handler<void, Pick<Board, "open">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) shelf.note();
+});
+const tellFirst = handler<void, Pick<Board, "shelves">>((_, s) => {
+  const found = s.shelves.find(row => row.name === "First");
+  if (found !== undefined) found.kept.note();
+});
+const tellRow = handler<{ kept: InstanceRef<Shelf> }, {}>(({ kept }) => { kept.note(); });
+const press = handler<void, Pick<Board, "shelf" | "presses">>((_, s) => {
+  s.presses = s.presses + 1;
+  const shelf = s.shelf;
+  if (shelf !== undefined) shelf.note();
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const { shelf } = s;
+  const tellThis = tellRow(s);
+  return {
+    told: tell(s),
+    [UI]: <div>
+      <i>{s.presses}</i>
+      <button onClick={fill(s)}>Fill</button>
+      <button onClick={keep(s)}>Keep</button>
+      <button onClick={mark(s)}>Mark</button>
+      <button onClick={tell(s)}>Tell</button>
+      <button onClick={tellMine(s)}>Tell mine</button>
+      <button onClick={tellOpen(s)}>Tell open</button>
+      <button onClick={tellFirst(s)}>Tell first</button>
+      <button onClick={press(s)}>Press</button>
+      {shelf !== undefined && <button onClick={() => shelf.note()}>Direct</button>}
+      {s.shelves.map(row => <button onClick={() => tellThis({ kept: row.kept })}>{row.name}</button>)}
+      {s.marks.map(item => <p>{item.mark}</p>)}
+    </div>
+  };
+});
+"#;
+
+/// A stored board that holds a reference to one shelf.
+struct Shelves {
+    dir: tempfile::TempDir,
+    hash: PlanHash,
+    plan: commonfabric_core_ir::plan::ExecutablePlan,
+    lock: PlanLock,
+    shelf: [u8; 32],
+    /// The row of the list that keeps the shelf.
+    row: [u8; 32],
+}
+
+impl Shelves {
+    async fn new(source: &str) -> Self {
+        let (dir, hash, lock) = seed_pattern(source);
+        let plan = compile_board(source).plan_bytes;
+        let (plan, _) = decode_hashed_executable(&plan).unwrap();
+        let mut shelves = Self {
+            dir,
+            hash,
+            plan,
+            lock,
+            shelf: [0; 32],
+            row: [0; 32],
+        };
+        let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        save(addr, &shelves.lock, 1, source).await;
+        let mut page = shelves.page(addr, 1).await;
+        let fill = shelves.press(&page, "entry#fill", 90);
+        let filled = settle(&mut page, &fill).await;
+        assert!(matches!(filled, Outcome::Committed { .. }), "{filled:?}");
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let (columns, rows) = stored_rows(shelves.dir.path(), &shelves.lock, "kept");
+        let [row] = &rows[..] else { panic!("{rows:?}") };
+        let commonfabric_core_store::schema::Value::Ref(shelf) = row.fields[&columns["kept"]]
+        else {
+            panic!("{row:?}")
+        };
+        (shelves.shelf, shelves.row) = (shelf, row.id);
+        shelves
+    }
+
+    async fn page(&self, addr: std::net::SocketAddr, member: u8) -> socket::Socket {
+        let view = self.lock.views.active["entry#Topics.[UI]"];
+        socket::connect_view(addr, 7, self.hash, member, false, view)
+            .await
+            .0
+    }
+
+    /// The event of a button. Each reference that it carries names the shelf.
+    fn press(&self, page: &socket::Socket, handler: &str, id: u8) -> client::Event {
+        use commonfabric_core_exec::Reference;
+        use commonfabric_core_ir::{identity::Id, plan::TypeDef};
+        let mut event = socket::browser_event(page, 7, self.hash, &[id; 32]);
+        let Some(&number) = self.lock.handlers.active.get(handler) else {
+            panic!("{handler}: {:?}", self.lock.handlers.active)
+        };
+        event.handler = HandlerId(number);
+        let argument = self.plan.handlers[&event.handler].argument_row_type;
+        let TypeDef::Row { fields } = &self.plan.types[argument.0 as usize] else {
+            panic!("{handler} takes no record")
+        };
+        let shelf = Value::Reference(Reference::Handle(Id::from_bytes(self.shelf)));
+        let shelf = Datum::new(shelf, LabelDictionary::new().public());
+        event.arguments = fields.keys().map(|id| (id.0, shelf.clone())).collect();
+        event
+    }
+
+    /// Adds the value that the page holds for a `PerSession` field.
+    fn with_session(&self, event: &mut client::Event, member: u8, name: &str, value: Value) {
+        let relation = self.lock.relations.active["entry#Topics/PerSession"];
+        let field = FieldId(self.lock.fields[&relation].active[name]);
+        let partition = u32::from_le_bytes(installed::id(member)[..4].try_into().unwrap()).max(1);
+        let instance = event.instance.as_slice().try_into().unwrap();
+        let row = client::session_key(instance, RelationId(relation), partition);
+        let value = Datum::new(value, LabelDictionary::new().public());
+        event.session_values.insert((row, field), value);
+    }
+
+    /// Who made each call that the shelf ran, from the rows that the shelf owns.
+    fn callers(&self) -> Vec<commonfabric_core_store::schema::Value> {
+        let (columns, notes) = stored_rows(self.dir.path(), &self.lock, "caller");
+        assert!(
+            notes.iter().all(|note| note.owner == self.shelf),
+            "{notes:?}"
+        );
+        notes
+            .iter()
+            .map(|note| note.fields[&columns["caller"]].clone())
+            .collect()
+    }
+}
+
+/// How a row stores a member of the space.
+fn person(member: u8) -> commonfabric_core_store::schema::Value {
+    let key = socket::key(member);
+    let name = commonfabric_core_ir::plan::Text::from(key.did().as_str());
+    commonfabric_core_store::schema::Value::Opaque(name.index_key().to_vec())
+}
+
+/// The key of the handler that a button's own `shelf.note()` runs.
+fn direct(lock: &PlanLock) -> &str {
+    let mut handlers = lock.handlers.active.keys();
+    handlers
+        .find(|name| name.starts_with("interface:") && name.ends_with(".note"))
+        .unwrap_or_else(|| panic!("{lock:?}"))
+}
+
+// T-CALL-1. A press commits what the exported verb of the same handler commits.
+#[tokio::test]
+async fn a_button_calls_the_instance_that_a_stored_reference_names() {
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut results = vec![];
+    // A field, a row of a list, a reference that the event carries, and a
+    // button that calls the shelf itself.
+    let handlers = [
+        "entry#tell",
+        "entry#tellFirst",
+        "entry#tellRow",
+        direct(&shelves.lock),
+    ];
+    for (id, handler) in (1..).zip(handlers) {
+        let mut event = shelves.press(&page, handler, id);
+        if handler == "entry#tellRow" {
+            event.owning_row = Some(shelves.row);
+        }
+        let first = settle(&mut page, &event).await;
+        let again = settle(&mut page, &event).await;
+        results.push((handler, first == again, first));
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for (handler, same, outcome) in &results {
+        assert!(
+            *same && matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {results:#?}"
+        );
+    }
+    assert_eq!(shelves.callers(), vec![person(1); 4]);
+}
+
+#[tokio::test]
+async fn a_button_calls_the_instance_that_each_person_keeps() {
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut owner = shelves.page(addr, 1).await;
+    let mut other = shelves.page(addr, 2).await;
+    // Only the second member keeps the shelf, so only that member can call it.
+    let keep = shelves.press(&other, "entry#keep", 1);
+    let kept = settle(&mut other, &keep).await;
+    let tell = shelves.press(&other, "entry#tellMine", 2);
+    let told = settle(&mut other, &tell).await;
+    let missing = shelves.press(&owner, "entry#tellMine", 3);
+    let missed = settle(&mut owner, &missing).await;
+    drop((owner, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(kept, Outcome::Committed { .. }), "{kept:?}");
+    assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
+    assert!(
+        matches!(&missed, Outcome::Refused { reason } if reason.class() == ReasonClass::Handler),
+        "{missed:?}"
+    );
+    assert_eq!(shelves.callers(), [person(2)]);
+}
+
+#[tokio::test]
+async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#press", 1);
+    shelves.with_session(&mut press, 1, "presses", Value::Number(Number::new(0.0)));
+    send(&mut page, &press).await;
+    let answer = socket::receive(&mut page).await;
+    let mut open = shelves.press(&page, "entry#tellOpen", 2);
+    let shelf = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut open, 1, "open", shelf);
+    let opened = settle(&mut page, &open).await;
+    // The page stays usable, and its next event runs from the same session.
+    let mark = shelves.press(&page, "entry#mark", 3);
+    let marked = settle(&mut page, &mark).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
+    assert!(
+        matches!(&answer, ServerMessage::Frame(frame)
+            if matches!(frame.outcomes[..], [ref o] if matches!(o.kind, Outcome::Committed { .. }))),
+        "{answer:?}"
+    );
+    assert!(matches!(opened, Outcome::Committed { .. }), "{opened:?}");
+    assert_eq!(shelves.callers(), [person(1), person(1)]);
+}
+
+#[tokio::test]
+async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
+    let source = SHELVES.replace(
+        "const note = handler<void, ShelfState>",
+        "const note = handler<RequiresOwner<void>, ShelfState>",
+    );
+    assert_ne!(source, SHELVES);
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut owner = shelves.page(addr, 1).await;
+    let mut other = shelves.page(addr, 2).await;
+    let tell = shelves.press(&other, "entry#tell", 1);
+    let refused = settle(&mut other, &tell).await;
+    let direct = shelves.press(&other, direct(&shelves.lock), 2);
+    let direct = settle(&mut other, &direct).await;
+    let mark = shelves.press(&other, "entry#mark", 3);
+    let marked = settle(&mut other, &mark).await;
+    let tell = shelves.press(&owner, "entry#tell", 4);
+    let told = settle(&mut owner, &tell).await;
+    drop((owner, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for outcome in [&refused, &direct] {
+        let reason = match outcome {
+            Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
+            _ => panic!("{outcome:?}"),
+        };
+        assert_eq!(reason.class(), ReasonClass::Policy, "{outcome:?}");
+    }
+    assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
+    assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
+    assert_eq!(shelves.callers(), [person(1)]);
+}
+
+/// A list that anyone who may read it can add to.
+const VOTES: &str = r#"
+import {
+  type AdmitsSender, type Default, handler, pattern, type PatternState, type PerSession,
+  type Principal, type RequiresOwner, UI,
+} from "@commonfabric/pattern-language";
+
+type State = {
+  votes: Default<{ by: Principal; why: string }[], []>;
+  draft: PerSession<Default<string, "none">>;
+};
+const vote = handler<AdmitsSender<void>, State>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: s.draft });
+  s.draft = "none";
+});
+const hidden = handler<AdmitsSender<void>, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "hidden" });
+});
+const add = handler<void, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "added" });
+});
+const close = handler<RequiresOwner<void>, Pick<State, "votes">>((_, s, { issuer }) => {
+  s.votes.push({ by: issuer, why: "closed" });
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  vote: vote(s), add: add(s), close: close(s),
+  [UI]: <div>
+    <button onClick={vote(s)}>Vote</button>
+    <button onClick={hidden(s)}>Hidden</button>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.votes.map(item => <p>{item.why}</p>)}
+  </div>
+}));
+"#;
+
+// SHARE-22. A button admits the people that its exported verb admits.
+#[tokio::test]
+async fn a_readers_button_sends_a_verb_that_admits_readers() {
+    let (dir, hash, lock) = seed_pattern(VOTES);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let reader = Subject::Principal(PrincipalId(installed::id(3)));
+    store.set_member(reader, Some(Role::Reader)).unwrap();
+    store.park().unwrap();
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let relation = lock.relations.active["entry#Topics/PerSession"];
+    let field = FieldId(lock.fields[&relation].active["draft"]);
+    let mut outcomes = vec![];
+    // The writer goes first, so that the reader's page has rows. A button in a
+    // row of the list names that row in its event.
+    let mut listed = None;
+    for (member, id) in [(2, 1), (3, 11)] {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let (mut page, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
+        let buttons = ["vote", "hidden", "add", "close"].map(|name| (name, None));
+        let mut buttons = buttons.to_vec();
+        if let Some(row) = listed {
+            buttons.extend([("vote", Some(row)), ("hidden", Some(row))]);
+            buttons.push(("vote", Some([9; 32])));
+        }
+        for (id, (name, row)) in (id..).zip(buttons) {
+            let mut event = socket::browser_event(&page, 7, hash, &[id; 32]);
+            event.owning_row = row;
+            event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+            event.arguments.clear();
+            if name == "vote" {
+                let member = installed::id(member)[..4].try_into().unwrap();
+                let instance = event.instance.as_slice().try_into().unwrap();
+                let partition = u32::from_le_bytes(member).max(1);
+                let row = client::session_key(instance, RelationId(relation), partition);
+                let draft = Value::Text("my reason".into());
+                let draft = Datum::new(draft, LabelDictionary::new().public());
+                event.session_values.insert((row, field), draft);
+            }
+            let outcome = settle(&mut page, &event).await;
+            let class = match outcome {
+                Outcome::Committed { .. } => None,
+                Outcome::Refused { reason } | Outcome::Rejected { reason } => Some(reason.class()),
+                _ => panic!("{name}: {outcome:?}"),
+            };
+            outcomes.push((member, name, class));
+        }
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        listed = Some(stored_rows(dir.path(), &lock, "why").1[0].id);
+    }
+    assert_eq!(
+        outcomes,
+        [
+            (2, "vote", None),
+            (2, "hidden", None),
+            (2, "add", None),
+            (2, "close", Some(ReasonClass::Policy)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "add", Some(ReasonClass::NotFound)),
+            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "vote", Some(ReasonClass::NotFound)),
+        ]
+    );
+    let (columns, votes) = stored_rows(dir.path(), &lock, "why");
+    let text = |value: &str| {
+        let text = commonfabric_core_ir::plan::Text::from(value);
+        commonfabric_core_store::schema::Value::Text(text.index_key().to_vec())
+    };
+    let mut votes = votes
+        .iter()
+        .map(|row| {
+            (
+                row.fields[&columns["by"]].clone(),
+                row.fields[&columns["why"]].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    votes.sort_by_key(|vote| format!("{vote:?}"));
+    let mut expected = vec![
+        (person(3), text("my reason")),
+        (person(3), text("my reason")),
+        (person(2), text("my reason")),
+        (person(2), text("hidden")),
+        (person(2), text("added")),
+    ];
+    expected.sort_by_key(|vote| format!("{vote:?}"));
+    assert_eq!(votes, expected);
+}
