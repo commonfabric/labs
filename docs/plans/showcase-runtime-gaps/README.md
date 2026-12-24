@@ -33,7 +33,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
-| 31 | A copy button with private text of another space does not take the page away | SHOW-48 | | | ☐ | | | ☐ | ☐ | the part of SHOW-25 that #10953 leaves open; owner to be named by the review session |
+| 31 | A copy button with private text of another space does not take the page away | SHOW-48 | fix session "removed instances" | | ☐ | | | ☐ | ☐ | not for the builder; the part of SHOW-25 that #10953 leaves open; that session takes it after its current work |
 
 ### Items that already have an owner
 
@@ -57,6 +57,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | Merged (6159923ef5); the avatar **works** at `0c0cebf9be`, and the compiler refuses declared private text in a copy button. Text of another space still takes the page away: item 31 |
+| SHOW-51 | A person who may not read a private list gets no page at all, also when the names are plain text | fix session "removed instances" | | Asked on 24 December. The first step is to find out whether this page is the exception of VIEW-82, a strict read of a list. Test pattern: [`retests/private-avatar`](cases/retests/private-avatar), opened by a person who is not a baker |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
@@ -661,7 +662,7 @@ Not to be started yet. The confirmer writes a spec for each when batch 1 is unde
 | 11 | `cf-strokes`: draws by itself while the finger moves and sends one event for each stroke; can be used with the keyboard | Mika's Shop (removes its frame) | Item 7 |
 | 12 | Words in a drawing, and `<use href="#…">` within the same drawing | Line 4, Bar 42, Two Sleeves | Item 4 |
 | 13 | A page made from a page knows where it came from: `bindings={{ mother: self() }}`; its button has the author's words, and the person is taken to the new page | Cuttings, Line 4, Do You Know Anyone | |
-| 14 | Lists of plain records in the interface of another page, and a view that repeats over them | Cuttings, Laundry, Line 4, Nine-Part | Compare with #10898, #10910 and #10872. At `db9bcb85f0` and `0c0cebf9be`, a verb that receives a reference to an instance refuses it with only `not-found` if that instance exports its stored list itself (`people: s.people`). With `s.people.map((p) => ({ … }))` it is accepted |
+| 14 | Lists of plain records in the interface of another page, and a view that repeats over them | Cuttings, Laundry, Line 4, Nine-Part | Compare with #10898, #10910 and #10872. At `db9bcb85f0` and `0c0cebf9be`, a verb that receives a reference to an instance through `cf call` (not tried from a page) refuses it with only `not-found` if that instance exports its stored list itself (`people: s.people`). With `s.people.map((p) => ({ … }))` it is accepted |
 | 15 | Sound: `cf-tones` plays notes when its own button is pressed. A cue on a shared change comes later | Bar 42 (removes its frame), Mika's Shop, Nine-Part | Berni: who can mute, and where |
 | 16 | Bring an element into view: `inView={condition}` | Bar 42, Oven 2 | |
 | 17 | A press that declares what it releases, and "may be read after this event" | Do You Know Anyone, Oven 2, Mika's Shop, Laundry, Snowed, Oat Milk Court, Nine-Part | specs#158 |
@@ -716,7 +717,7 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | SHOW-18 | A `once` event of a person does not come from the browser | **Works** at `db9bcb85f0` ([`retests/greeting`](cases/retests/greeting)). The greeting is there when a person first opens the page, once for each person. The page still says that the call waits: item 30 |
 | SIDE-22 | The message of a handler that throws is not shown in the browser | **Works** at `db9bcb85f0` ([`retests/thrown-message`](cases/retests/thrown-message)). The message appears, and the next good press removes it |
 | SHOW-1 | Calls into another space | **Works** at `0c0cebf9be` ([`retests/call-another-space`](cases/retests/call-another-space)). Two people pressed both buttons, one that calls through a handler and one that calls the verb directly. The page and the board both went from 0 to 6 |
-| SHOW-25 | Private text in an avatar or a copy button empties the page | **The avatar works** at `0c0cebf9be` ([`retests/private-avatar`](cases/retests/private-avatar)): a baker sees the initials. A person who is not a baker still gets "Pattern subscription refused" for the whole page, and gets the same when the name is plain text, so this is not about the avatar. A copy button with text that the pattern declares `Confidential` is refused by the compiler, which names the property and the value. **Still broken:** text of another space. Item 31 |
+| SHOW-25 | Private text in an avatar or a copy button empties the page | **The avatar works** at `0c0cebf9be` ([`retests/private-avatar`](cases/retests/private-avatar)): a baker sees the initials. A person who is not a baker still gets "Pattern subscription refused" for the whole page, and gets the same when the name is plain text, so this is not about the avatar (SHOW-51). A copy button with text that the pattern declares `Confidential` is refused by the compiler, which names the property and the value. **Still broken:** text of another space. Item 31 |
 
 All finished showcases also compile at `0c0cebf9be`.
 
