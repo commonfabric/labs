@@ -829,7 +829,7 @@ press yet. No press causes the run of a rule either, so a rule cannot run a
 listed verb or write a reviewed field. A `once` call returns the error. If the
 rule is for new members, the person joins, the space records the refused event,
 and the server logs it. A rule that has to run without a review needs a handler
-that is not the listed verb.
+that is not a listed verb and writes no reviewed field.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
