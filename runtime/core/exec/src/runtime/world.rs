@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
+use crate::Refusal;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) type SnapshotTable<V> = RowTable<V>;
@@ -825,7 +826,7 @@ impl World {
         key: &RowKey,
         field: FieldId,
         labels: &mut LabelDictionary,
-    ) -> Result<Option<TimedLabel>, KernelFault> {
+    ) -> Result<Option<TimedLabel>, Refusal> {
         let Some(row) = self.rows.get(key) else {
             return Ok(None);
         };
@@ -833,8 +834,13 @@ impl World {
         let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
             return Ok(None);
         };
-        let label = labels.join_ids(&row.existence, declared)?;
-        labels.join_ids(&label, &value.label).map(Some)
+        let mut label = crate::cfc::row_membership(self, key, labels)?;
+        for part in [&row.existence, declared, &value.label] {
+            label = labels
+                .join_ids(&label, part)
+                .map_err(|_| Refusal::Refused)?;
+        }
+        Ok(Some(label))
     }
 
     /// Whether the host left out a row of this collection.

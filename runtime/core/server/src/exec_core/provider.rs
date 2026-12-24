@@ -885,10 +885,12 @@ impl BrowserBindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return Err("Mismatched instance binding".into());
             };
-            let mark = parent
-                .world
-                .stored_label(key, *field, &mut parent.dictionary)?
-                .ok_or("Unlabeled input")?;
+            let mark = checked(
+                parent
+                    .world
+                    .stored_label(key, *field, &mut parent.dictionary),
+            )?
+            .ok_or("Unlabeled input")?;
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();

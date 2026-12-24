@@ -133,6 +133,17 @@ impl FailedRead {
         });
         Self::after(self.refusal, read)
     }
+
+    /// The same for a source that shares the reader's dictionary.
+    fn beside(self, labels: &mut LabelDictionary, audience: &TimedLabel) -> Self {
+        let read = self.label.and_then(|label| {
+            let label = label.unwrap_or_else(|| labels.public());
+            labels
+                .join_ids(&label, audience)
+                .map_err(|_| Refusal::Refused)
+        });
+        Self::after(self.refusal, read)
+    }
 }
 
 /// Reads a window of an array the reader already holds whole. A mounted child
@@ -706,7 +717,11 @@ impl QuerySource {
                 })
                 .map_err(|failed| failed.across(&dictionary, labels, &self.audience))?
         } else {
-            let (value, bytes) = evaluate(argument, labels)?;
+            let (mut value, bytes) = evaluate(argument, labels)
+                .map_err(|failed| failed.beside(labels, &self.audience))?;
+            value.label = labels
+                .observe(&value.label, &self.audience)
+                .map_err(|_| FailedRead::unread(Refusal::Refused))?;
             (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {

@@ -4679,6 +4679,18 @@ async fn upgrade(
 }
 
 async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, card: Space) {
+    let reply = connect_reply(server, dir, space, app, card).await.unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+}
+
+/// What the first person gets who passes an instance to a page's `connect`.
+async fn connect_reply(
+    server: &Server,
+    dir: &Path,
+    space: Space,
+    app: Space,
+    card: Space,
+) -> Result<serde_json::Value, String> {
     use commonfabric_core_client::{Client, Credentials, Entity, Journal, at, parse_lenient};
     let credentials = Credentials {
         signer: key(1),
@@ -4695,7 +4707,7 @@ async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, car
     let entity = |id| Entity::Row(id);
     let card = at(&base, entity(card.1), vec![]).unwrap().to_string();
     let verb = at(&base, entity(app.1), vec!["connect".into()]).unwrap();
-    let reply = client
+    client
         .call(
             &verb,
             serde_json::json!({"card":card}),
@@ -4703,8 +4715,7 @@ async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, car
             &mut |_| Ok(false),
         )
         .await
-        .unwrap();
-    assert_eq!(reply["status"], "committed", "{reply}");
+        .map_err(|error| format!("{error:?}"))
 }
 
 // DATA-34, XSPACE-38. A reader selects the fields it declares by name, at
@@ -6362,7 +6373,7 @@ export const Page = pattern((s:PatternState<{title:string;items:Default<{name:st
 
 /// The ways that a page of the first space reaches [`TITLED`]: whether the
 /// instance is in another space, and whether the page has a text editor.
-const REACHES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+const REACHES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
 // DATA-12. Two fields can name one instance. What the public one shows does
 // not depend on the private one. A person who may not read the private field
@@ -6506,56 +6517,119 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
     server.stop().await;
 }
 
-// LABEL-32. A wish returns a handle that does not say who may know of the
-// instance. What the wish reads keeps the label of the instance's existence, and
-// is the same whether or not a private field names the instance too.
+/// Labels the existence of an instance as Alice's, while no server runs.
+fn protect(dir: &Path, instance: Space) {
+    let class = intern(dir, instance.0, alice());
+    let data = sharded_path(&dir.join("directory/data"), instance.0);
+    let mut store = Store::open(data.join("space.sqlite")).unwrap();
+    let id = Id::from_bytes(instance.1);
+    store.write(|w| w.label_instance(id, class)).unwrap();
+}
+
+// LABEL-32. A public field and a wish can name an instance that only one person may
+// know of. What that person reads through them keeps the label of the instance's
+// existence, and is the same whether or not a private field names the instance too.
 #[tokio::test]
-async fn a_wish_keeps_the_label_of_an_instance_that_a_private_field_names() {
+async fn a_protected_instance_keeps_its_values_private() {
     let board = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>)=>({shown:s.shown}));
 "#;
-    let state = "mine?:Confidential<InstanceRef<Titled>,Owner>;shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">";
+    let field = "shown?:InstanceRef<Titled>";
+    let wish = "shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">";
     let content = "{s.shown===undefined?null:<p>{s.shown.title}</p>}";
     // A page with a text editor reads an instance of its space only through an input.
-    for (editing, named) in [(false, false), (false, true), (true, true)] {
+    let cases = [
+        (field, &["shown"][..], false),
+        (field, &["shown"], true),
+        (wish, &[], false),
+        (wish, &["mine"], false),
+        (wish, &["mine"], true),
+    ];
+    let mut wrong = vec![];
+    for (shown, names, editing) in cases {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let place = space_for_root(&mut owner).await;
-        let reader = SpaceVerb::Grant(person(2), Role::Reader);
-        commit(&mut owner, place, 10, reader).await;
+        let writer = SpaceVerb::Grant(person(2), Role::Writer);
+        commit(&mut owner, place, 10, writer).await;
         let lock = pattern(&mut owner, place, TITLED, 11).await;
         let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
         let lock = save_as(&mut owner, place, board, 13, true).await;
-        let shown = [("shown", Value::Ref(note.1))];
-        let root = instance(&mut owner, place, &lock, 14, &shown).await;
+        let bound = [("shown", Value::Ref(note.1))];
+        let root = instance(&mut owner, place, &lock, 14, &bound).await;
         designate(&mut owner, root).await;
-        let source = owned_page(state, content, editing)
+        let state = format!("mine?:Confidential<InstanceRef<Titled>,Owner>;{shown}");
+        let source = owned_page(&state, content, editing)
             .replace("{handler,", "{handler,type Wish,")
             .replace("\"none\"", "s.shown===undefined?\"none\":s.shown.title");
         let page = pattern(&mut owner, place, &source, 15).await;
-        let mine = [("mine", Value::Ref(note.1))];
-        let bound = if named { &mine[..] } else { &[] };
-        let app = instance(&mut owner, place, &page, 16, bound).await;
+        let bound = names
+            .iter()
+            .map(|&name| (name, Value::Ref(note.1)))
+            .collect::<Vec<_>>();
+        let app = instance(&mut owner, place, &page, 16, &bound).await;
         drop(owner);
         server.stop().await;
-        let class = intern(dir.path(), place.0, alice());
-        let data = sharded_path(&dir.path().join("directory/data"), place.0);
-        let mut store = Store::open(data.join("space.sqlite")).unwrap();
-        let id = Id::from_bytes(note.1);
-        store.write(|w| w.label_instance(id, class)).unwrap();
-        drop(store);
+        protect(dir.path(), note);
 
         let server = Server::start(dir.path(), 99).await;
-        shows(open(&server, 1, app, &page).await, "first");
+        let case = (shown, names, editing);
+        let reply = open(&server, 1, app, &page).await;
+        if !matches!(&reply, ServerMessage::First(first) if contains_value(&first.rows, text("first")))
+        {
+            wrong.push((case, format!("the first person gets {reply:?}")));
+        }
         let mut owner = server.connect(1).await;
         let copy = unit_event(&mut owner, app, "copy", 20).await;
         let reply = invoke(&mut owner, copy).await;
-        assert!(
-            !matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
-            "{editing} {named}"
-        );
+        if !matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy)
+        {
+            wrong.push((case, format!("the copy gets {:?}", reply.outcomes)));
+        }
+        if let ServerMessage::First(first) = open(&server, 2, app, &page).await {
+            for rows in [&first.rows, &first.support_rows] {
+                if contains_value(rows, text("first")) {
+                    wrong.push((case, "the second person gets the title".into()));
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// A handler could store the instance that an event names where others can read it,
+// so an event cannot name one that only some people may know of.
+#[tokio::test]
+async fn an_event_does_not_pass_a_protected_instance() {
+    let source = r#"
+import {handler,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Titled = {title:string};
+type State = {card?:InstanceRef<Titled>};
+const connect = handler<{card:InstanceRef<Titled>},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({connect:connect(s), [UI]:<p>page</p>}));
+"#;
+    for protected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let lock = pattern(&mut owner, place, TITLED, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let page = pattern(&mut owner, place, source, 13).await;
+        let app = instance(&mut owner, place, &page, 14, &[]).await;
+        drop(owner);
+        server.stop().await;
+        if protected {
+            protect(dir.path(), note);
+        }
+        let server = Server::start(dir.path(), 99).await;
+        let reply = connect_reply(&server, dir.path(), place, app, note).await;
+        let committed = reply.as_ref().is_ok_and(|r| r["status"] == "committed");
+        assert_eq!(committed, !protected, "{reply:?}");
         server.stop().await;
     }
 }

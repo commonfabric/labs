@@ -541,7 +541,9 @@ impl Program {
             let named = world.rows.get(key).and_then(|row| row.fields.get(field));
             if named.is_some_and(|v| *v.value == Value::Reference(Reference::Handle(id)))
                 && let Some(name) = self.input_name(input)
-                && let Some(mark) = world.stored_label(key, *field, labels)?
+                && let Some(mark) = world
+                    .stored_label(key, *field, labels)
+                    .map_err(|_| "Unreadable input")?
             {
                 arguments.extend(
                     self.declaration()
@@ -1021,7 +1023,7 @@ impl Live {
             else {
                 continue;
             };
-            if installed.existence != Default::default() {
+            if owner != instance && installed.existence != Default::default() {
                 return None;
             }
             owners
@@ -1043,7 +1045,7 @@ impl Live {
                 );
                 continue;
             };
-            if installed.existence != Default::default() {
+            if owner != instance && installed.existence != Default::default() {
                 return None;
             }
             owners
@@ -1095,7 +1097,7 @@ impl Live {
         let view = self
             .member_owner(peer, instance, &name)
             .ok()?
-            .filter(|(_, p)| p.existence == Default::default())
+            .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
             .map(|(_, p)| crate::http::web_view(&p.plan).is_some());
         Frame::project_view(world, site.handle, site.interface, &site.audience, view);
         Some(Ok(expiry))
@@ -1247,6 +1249,7 @@ impl Live {
                 return None;
             }
             audience = labels.intern(target.existence.clone()).ok()?;
+            *known = audience.clone();
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
@@ -1760,13 +1763,12 @@ impl Live {
                         current.provider_expiry.include(expiry);
                     } else {
                         let reason = self.absence(external);
-                        let known = audience;
                         unavailable_instance(
                             &mut host.world,
                             &d.plan,
                             id,
                             interface,
-                            known,
+                            audience,
                             reason,
                         );
                     }
@@ -1956,6 +1958,8 @@ impl Live {
                                     .ok()?
                                 {
                                     value.occurrence = id;
+                                    let label = &mut value.datum.label;
+                                    *label = current.labels.observe(label, &existence).ok()?;
                                     exports.insert((id, interface, export), value);
                                 }
                             }
@@ -2099,9 +2103,10 @@ impl Live {
                             &mut counters,
                         )
                         .ok()?;
-                    let value = match export_value {
+                    let mut value = match export_value {
                         Ok(value) => value,
                         Err(Unreadable::Refused(reason)) => {
+                            let reason = current.labels.join_ids(&existence, &reason).ok()?;
                             host.world.member_unavailable.insert(
                                 (id, interface, Some(export)),
                                 commonfabric_core_exec::Datum::new(Value::Bool(true), reason),
@@ -2109,6 +2114,7 @@ impl Live {
                             continue;
                         }
                         Err(Unreadable::Syncing(label)) => {
+                            let label = current.labels.join_ids(&existence, &label).ok()?;
                             let reason = Value::Reason(UnavailableReason::Syncing);
                             host.world.member_unavailable.insert(
                                 (id, interface, Some(export)),
@@ -2123,6 +2129,8 @@ impl Live {
                             continue;
                         }
                     };
+                    let label = &mut value.datum.label;
+                    *label = current.labels.observe(label, &existence).ok()?;
                     match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
                         Ok(true) => {
                             exports.insert((id, interface, export), value);

@@ -550,8 +550,9 @@ impl Frame {
                 world.plain_members.remove(&slot);
             }
             match value {
-                Ok(value) => {
+                Ok(mut value) => {
                     let status = unavailable(Some(&value), &audience, labels)?;
+                    value.label = labels.observe(&value.label, &audience)?;
                     world.member_unavailable.insert(slot, status);
                     world.member_values.insert(slot, value);
                 }
