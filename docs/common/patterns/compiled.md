@@ -169,8 +169,10 @@ one list of that `interface`.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
-`interface`, and the child gives it no default. If the patterns are in two
-files, export the `interface` from one and import it in the other.
+`interface`, and the child gives it no default. To share the rows, neither list
+may be optional or allow `null`, and the list of the parent may not be a `Wish`.
+If the patterns are in two files, export the `interface` from one and import it
+in the other.
 
 A new instance starts with public data only:
 
