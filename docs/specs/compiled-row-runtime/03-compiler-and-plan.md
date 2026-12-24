@@ -171,24 +171,53 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  A request, and a child that is applied through a reference, are named by
-  the pattern, by every constant, property and attribute whose value contains
-  them, by the lists whose `map` contains them, and by what they call. These
-  are the names that the source uses, such as `room.editor`, without the
+  A request, a search, a call of `requireIntegrity`, and a child or an instance
+  that is made through a reference are named by the pattern or the handler, by
+  every constant, property and attribute whose value contains them, by the lists
+  whose `map` contains them, and by what they call. In a handler, the name also
+  has the field that is set to the value and the list whose `push` takes it.
+  These are the names that the source uses, such as `room.editor`, without the
   parameter that holds the state. A constant that binds a handler, as in
   `const speak = say(s)`, is named by the handler. Any other constant is named
-  by its own name and not by what it stands for, so another value for it
-  changes no name. A constant that takes several fields out of a value is named
-  by all of them. A property name can hold a character that separates the parts
-  of a name, such as `/`, and the lock then has the code of that character. Two
-  sites with the same name are refused, and a constant for each one gives them
-  names.
+  by its own name and not by what it stands for, so another value for it changes
+  no name. A constant that takes several fields out of a value is named by all
+  of them. A property name can hold a character that separates the parts of a
+  name, such as `/`, and the lock then has the code of that character. Two sites
+  with the same name are refused, and a constant for each one gives them names.
+  A slice of a list allocates nothing and has no entry.
+
+  A `fetch` in a handler is named by its place in the same way, and by its
+  method and its address. A sink is bound to such a call (FOLLOW-36), so another
+  address in the source is another call. A constant counts by the text that it
+  holds, also in a template, a sum or either side of a conditional. A field of
+  the state and a parameter count by their name: `{.hook}` is a field, and
+  `{@.text}` a field of the event. Every other expression counts as it is
+  written, without its layout and comments, as in `page - 1`, `urlOf(id)` and
+  `s.hooks.at(0)?.url`. In it, each variable stands for what the source gives
+  it: a constant for its value, a `let` for every value that is assigned to it,
+  the variable of a loop for the list, and a list, a map or a set of the handler
+  for every `push`, `set`, `add` and `delete` in the handler. Four other things
+  in the source can change the address and leave the name: what a caller passes
+  to a parameter, the body of a function, the content of a constant record, and
+  when the handler assigns or changes a value. A query can hold a key that the
+  lock must not repeat, so the name shows an address only up to the first `?`,
+  `&`, `=` or `#`. It also stops after a value that it can show only in part,
+  after 120 characters, before a host that can be a name and a password, and
+  where the text after a value does not start with `/`. It then ends in a digest
+  of the whole address. A key in a path is part of the name. What the name shows
+  of an expression can be the name of a variable or a function in it, so another
+  name for that one is another call. An address is refused if more than 256
+  expressions and constants stand in each other.
+  Such a call has no result for a constant to hold. Two calls with the same name
+  need a function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
   from. A server has that source and gives the entries their names when it
   saves the next one. A save that may not change the lock compares the names
-  in the same way and fails if a site would continue the entry of another.
+  in the same way and fails if a site would continue the entry of another. It
+  also fails if the lock has two numbers for one site, which the call of a
+  handler that two patterns run can have.
 
   Without that source, or when the compiler cannot compile it, the author
   decides about each numbered entry. A space that does not have the pattern yet
@@ -447,7 +476,13 @@ an `Apply`.
   of everything the shared work read. If that work fails, so does the
   operator, and it reports this failure before one in a row. In a view, only
   the values that use the failed work are unavailable (VIEW-79). Work under a
-  condition that depends on the row stays with the row.
+  condition that depends on the row stays with the row. A function has at
+  most 64 parameters, and a row that uses more results than that receives
+  the others in one record. A value in the record can also take the label
+  of what the shared work read for the others. A record cannot hold a list
+  of rows. All the work stays with the row where too many of the results
+  are such lists, and where the compiler has used up its fixed allowance
+  for this analysis. A notice then points to the list.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 

@@ -36,7 +36,7 @@ ReadonlyKeyword SymbolKeyword UniqueKeyword	handler	fixture.tsx	4	Unresolved typ
 ReadonlyKeyword SymbolKeyword UniqueKeyword	view	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 AssertsKeyword	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AssertsKeyword	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
-JsxSpreadAttribute	pattern	fixture.tsx	1	PLAN-61	name each JSX attribute
+JsxSpreadAttribute	pattern	fixture.tsx	2	PLAN-61	name each JSX attribute
 Collection.insertBefore	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.insertAfter	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.moveBefore	pattern	fixture.tsx	9	PLAN-61	write one value

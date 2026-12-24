@@ -668,6 +668,12 @@ impl<'a> Lower<'a, '_> {
         result: TypeId,
         handler: bool,
     ) -> Result<FunctionId> {
+        let count = frame.block.parameters.len();
+        if count > MAX_PARAMETERS {
+            return Err(frame.fail(&format!(
+                "this code receives {count} separate values, and it can receive at most {MAX_PARAMETERS}. Put some of them in one object, or use fewer"
+            )));
+        }
         let signature = self.ty(TypeDef::Signature {
             parameters: frame.block.parameters.clone(),
             result,
@@ -678,6 +684,7 @@ impl<'a> Lower<'a, '_> {
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()
+            || !effects.creates_instances.is_empty()
             || !effects.sends.is_empty()
             || !effects.context.is_empty();
         if frame.pure && writes {
@@ -2032,6 +2039,13 @@ impl<'a> Lower<'a, '_> {
                     return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
                 }
                 if l.operator.as_str() != "&&" && self.undefined(f, &l.left) {
+                    // The literal can leave out fields that the left side has.
+                    if let Expression::ObjectExpression(_) = l.right.get_inner_expression()
+                        && let ty @ Ty::Record(_) = self.graph.checked(&f.file, s)?.clone()
+                    {
+                        let ty = self.scalar(&ty)?;
+                        return self.expected(f, &l.right, ty);
+                    }
                     return self.expr(f, &l.right);
                 }
                 let left = self.expr(f, &l.left)?;
@@ -2246,7 +2260,20 @@ impl<'a> Lower<'a, '_> {
         };
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
-            if !checked.printable() {
+            if let Ty::Record(_) = checked {
+                // One of the records can leave out optional fields.
+                let ty = self.scalar(&checked.clone())?;
+                for (arm, value, branch) in [
+                    (&mut yes, &mut a, branches[0]),
+                    (&mut no, &mut b, branches[1]),
+                ] {
+                    let place = branch.get_inner_expression().span();
+                    let given = self.graph.checked(&f.file, place)?.clone();
+                    *value = self
+                        .convert_checked_value(arm, value.clone(), ty, Some(&given))
+                        .map_err(|error| self.locate(&f.file, branch.span(), error))?;
+                }
+            } else if !checked.printable() {
                 return Err(self.graph.error(
                     &f.file,
                     span,
@@ -3103,7 +3130,10 @@ impl<'a> Lower<'a, '_> {
             .as_ref()
             .map(|v| v.ty)
             .unwrap_or_else(|| self.ty(TypeDef::Unit));
-        let function = self.finish(inner, ty, false)?;
+        let file = inner.file.clone();
+        let function = self
+            .finish(inner, ty, false)
+            .map_err(|error| self.locate(&file, body.params.span, error))?;
         if let Some([name]) = self.graph.sources[key.0.as_str()]
             .value_exports
             .get(&key.1)

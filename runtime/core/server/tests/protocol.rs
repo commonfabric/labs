@@ -82,6 +82,7 @@ fn vectors() -> Vec<RowMessage> {
             held_plan_hashes: vec![[0xaa; 32], [0xbb; 32]],
             positions: Some(positions),
             include_changes: true,
+            session_values: vec![],
         })),
         RowMessage::Client(Window(WindowMessage {
             sub_id: 1,

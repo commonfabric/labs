@@ -9,6 +9,11 @@ use std::ops::ControlFlow::{Break, Continue};
 /// what precedes it.
 const MAX_ATTEMPTS: usize = 8;
 
+/// The work for sharing in a build, in instructions looked at. It is fixed, so
+/// sharing cannot use up the budget of the build. The rows of a list that needs
+/// more than is left repeat all their work.
+pub(in crate::lower) const TOTAL_WORK: usize = 1 << 18;
+
 /// How a row obtains a value that does not depend on it.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Work {
@@ -19,6 +24,18 @@ enum Work {
     Pass,
     /// Depends on the size of a collection. The rows always share it.
     Share,
+}
+
+/// Where the function that the rows share finds a value for them.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The result of an instruction.
+    Value(ValueId),
+    /// The final value of an assigned variable.
+    Variable(LocalId),
+    /// Work whose value no row uses can still fail. A placeholder keeps the
+    /// function among the arguments, so that the operator calls it.
+    Placeholder,
 }
 
 struct Split {
@@ -180,10 +197,11 @@ impl Lower<'_, '_> {
     /// function of the others, which it returns. That function's results
     /// become `arguments` that precede the last parameter. The instructions
     /// up to `callback` come from the pattern's body, and no row changes
-    /// their collections.
+    /// their collections. The callback is written at `span`.
     pub(super) fn share_row_work(
         &mut self,
         f: &mut Frame,
+        span: Span,
         callback: usize,
         arguments: &mut Vec<QueryArgument>,
     ) -> Result<Option<FunctionId>> {
@@ -195,7 +213,9 @@ impl Lower<'_, '_> {
                 ins.operation.push_blocks(&mut pending);
             }
         }
-        self.graph.budget.charge(&f.file, size)?;
+        if !self.charge_share_work(f, span, size) {
+            return Ok(None);
+        }
         let mut costs = Costs {
             plan: &self.plan,
             functions: Map::new(),
@@ -221,7 +241,9 @@ impl Lower<'_, '_> {
         let mut limit = end;
         let mut attempts = 0;
         let Split { shared, locals } = loop {
-            self.graph.budget.charge(&f.file, 4 * size)?;
+            if !self.charge_share_work(f, span, 4 * size) {
+                return Ok(None);
+            }
             let known = pinned.len();
             if let Some(split) = self.split(&f.block, &operands_of, (callback, limit), &mut pinned)
             {
@@ -283,33 +305,28 @@ impl Lower<'_, '_> {
         passed.reverse();
 
         let assigned = &self.plan.functions[f.id.0 as usize].locals;
-        let assigned = locals
-            .into_iter()
-            .map(|id| (id, assigned[id.0 as usize]))
-            .collect::<Vec<_>>();
         let mut columns = passed
-            .iter()
-            .map(|id| types[id.0 as usize])
-            .chain(assigned.iter().map(|(_, ty)| *ty))
+            .into_iter()
+            .map(|id| (Source::Value(id), types[id.0 as usize]))
+            .chain(
+                locals
+                    .into_iter()
+                    .map(|id| (Source::Variable(id), assigned[id.0 as usize])),
+            )
             .collect::<Vec<_>>();
-        // Work whose value no row uses can still fail. A placeholder keeps the
-        // function among the arguments, so that the operator calls it.
-        let placeholder = columns.is_empty().then(|| self.ty(TypeDef::Bool));
-        columns.extend(placeholder);
-        let count = columns.len() as u32;
-        let record = self.ty(TypeDef::Record {
-            fields: (0..)
-                .zip(&columns)
-                .map(|(field, &ty)| {
-                    let ty = FieldType {
-                        ty,
-                        optional: false,
-                        requires_integrity: None,
-                    };
-                    (field, ty)
-                })
-                .collect(),
-        });
+        if columns.is_empty() {
+            columns.push((Source::Placeholder, self.ty(TypeDef::Bool)));
+        }
+        let room = MAX_PARAMETERS.saturating_sub(inputs as usize + 1);
+        let Some(packed) = self.pack(&mut columns, room) else {
+            self.repeats(f, span, "its rows use too many values from outside the row");
+            return Ok(None);
+        };
+        let packed_type =
+            (!packed.is_empty()).then(|| self.record(packed.iter().map(|(_, ty)| *ty)));
+        let count = (columns.len() + usize::from(packed_type.is_some())) as u32;
+        let fields = columns.iter().map(|(_, ty)| *ty).chain(packed_type);
+        let record = self.record(fields);
 
         let mut once = self.frame(&f.file, true);
         self.plan.functions[once.id.0 as usize].locals =
@@ -321,26 +338,40 @@ impl Lower<'_, '_> {
             .collect::<Map<_, _>>();
         let mut row_ids = once_ids.clone();
         row_ids.insert(ValueId(inputs), ValueId(inputs + count));
-        row_ids.extend(
-            passed
-                .iter()
-                .zip(inputs..)
-                .map(|(&id, slot)| (id, ValueId(slot))),
-        );
-        f.block.parameters.extend(columns);
+        f.block
+            .parameters
+            .extend(columns.iter().map(|(_, ty)| *ty).chain(packed_type));
         f.block.parameters.push(item);
 
         let mut row = vec![];
-        for (&(local, _), slot) in assigned.iter().zip(inputs + passed.len() as u32..) {
+        let mut row_next = inputs + count + 1;
+        let mut received = (inputs..)
+            .zip(&columns)
+            .map(|(slot, (source, _))| (*source, ValueId(slot)))
+            .collect::<Vec<_>>();
+        for (field, &(source, ty)) in (0..).zip(&packed) {
             row.push(Instruction {
-                result: None,
-                operation: Operation::LocalSet {
-                    local,
-                    value: ValueId(slot),
+                result: Some(ty),
+                operation: Operation::RecordGet {
+                    record: ValueId(inputs + count - 1),
+                    field,
                 },
             });
+            received.push((source, ValueId(row_next)));
+            row_next += 1;
         }
-        let mut row_next = inputs + count + 1;
+        for (source, value) in received {
+            match source {
+                Source::Value(id) => {
+                    row_ids.insert(id, value);
+                }
+                Source::Variable(local) => row.push(Instruction {
+                    result: None,
+                    operation: Operation::LocalSet { local, value },
+                }),
+                Source::Placeholder => {}
+            }
+        }
         let mut once_next = inputs;
         let renumber = |ins: &mut Instruction, ids: &Map<ValueId, ValueId>| {
             operands(&mut ins.operation, |id| *id = ids[id])
@@ -372,35 +403,40 @@ impl Lower<'_, '_> {
             *id = row_ids[id];
         }
 
-        let mut fields = passed.iter().map(|id| once_ids[id]).collect::<Vec<_>>();
-        for (local, ty) in assigned {
+        let mut push = |ty, operation| {
             once.block.instructions.push(Instruction {
                 result: Some(ty),
-                operation: Operation::LocalGet { local },
+                operation,
             });
-            fields.push(ValueId(once_next));
             once_next += 1;
+            ValueId(once_next - 1)
+        };
+        let mut results = |sources: &[(Source, TypeId)]| {
+            let value = |&(source, ty): &(Source, TypeId)| match source {
+                Source::Value(id) => once_ids[&id],
+                Source::Variable(local) => push(ty, Operation::LocalGet { local }),
+                Source::Placeholder => {
+                    let value = Literal::Bool { value: false };
+                    let constant = self.constant(ty, value);
+                    push(ty, Operation::Constant { constant })
+                }
+            };
+            sources.iter().map(value).collect::<Vec<_>>()
+        };
+        let record_new = |values: Vec<ValueId>| Operation::RecordNew {
+            fields: (0..)
+                .zip(values)
+                .map(|(field, value)| RecordEntry { field, value })
+                .collect(),
+        };
+        let mut values = results(&columns);
+        if let Some(ty) = packed_type {
+            let packed = record_new(results(&packed));
+            values.push(push(ty, packed));
         }
-        if let Some(ty) = placeholder {
-            let constant = self.constant(ty, Literal::Bool { value: false });
-            once.block.instructions.push(Instruction {
-                result: Some(ty),
-                operation: Operation::Constant { constant },
-            });
-            fields.push(ValueId(once_next));
-            once_next += 1;
-        }
-        once.block.instructions.push(Instruction {
-            result: Some(record),
-            operation: Operation::RecordNew {
-                fields: (0..)
-                    .zip(fields)
-                    .map(|(field, value)| RecordEntry { field, value })
-                    .collect(),
-            },
-        });
+        let result = push(record, record_new(values));
         once.block.exit = Exit::Return {
-            value: Some(ValueId(once_next)),
+            value: Some(result),
         };
         // Both functions keep their parameters, which match the operator's
         // arguments by position.
@@ -410,6 +446,83 @@ impl Lower<'_, '_> {
         let function = self.finish(once, record, false)?;
         arguments.extend((0..count).map(|field| QueryArgument::Shared { function, field }));
         Ok(Some(function))
+    }
+
+    /// Takes this amount from what is left of `TOTAL_WORK`, if it is enough.
+    fn charge_share_work(&mut self, f: &Frame, span: Span, amount: usize) -> bool {
+        let left = self.share_work.checked_sub(amount);
+        if let Some(left) = left {
+            self.share_work = left;
+        } else {
+            self.repeats(
+                f,
+                span,
+                "the pattern has too much code in and above its lists",
+            );
+        }
+        left.is_some()
+    }
+
+    /// Reports a list whose rows do not share their work.
+    fn repeats(&mut self, f: &Frame, span: Span, reason: &str) {
+        self.notice(
+            &f.file,
+            span,
+            "PLAN-106",
+            &format!("Each row of this list calculates every value it uses, also those that are the same for all rows, because {reason}."),
+        );
+    }
+
+    /// While a function runs, a list of rows can be longer than an array value.
+    /// An argument can carry such a list, but no record can hold it.
+    fn is_list_of_rows(&self, ty: TypeId) -> bool {
+        let types = &self.plan.types;
+        matches!(types[ty.0 as usize], TypeDef::Array { element }
+            if matches!(types[element.0 as usize], TypeDef::Reference { .. }))
+    }
+
+    /// The type of a record of these values, in order.
+    fn record(&mut self, types: impl Iterator<Item = TypeId>) -> TypeId {
+        let field = |ty| FieldType {
+            ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        self.ty(TypeDef::Record {
+            fields: (0..).zip(types.map(field)).collect(),
+        })
+    }
+
+    /// Takes the values out of `columns` that a row must receive in one record,
+    /// because its function has `room` for fewer arguments. Returns `None` if
+    /// too many of them are lists of rows.
+    fn pack(
+        &self,
+        columns: &mut Vec<(Source, TypeId)>,
+        room: usize,
+    ) -> Option<Vec<(Source, TypeId)>> {
+        if columns.len() <= room {
+            return Some(vec![]);
+        }
+        // The record takes the place of one value.
+        let excess = columns.len() + 1 - room;
+        // A value in the record takes on the label of the shared work after it.
+        // Starting with the last value leaves the least of that work.
+        let mut order = (0..columns.len())
+            .rev()
+            .filter(|&i| !self.is_list_of_rows(columns[i].1))
+            .collect::<Vec<_>>();
+        order.sort_by_key(|&i| self.may_hold_collection(columns[i].1));
+        let chosen = order.get(..excess)?.iter().copied().collect::<Set<_>>();
+        let mut packed = vec![];
+        let mut index = 0;
+        columns.retain(|column| {
+            let take = chosen.contains(&index);
+            packed.extend(take.then_some(*column));
+            index += 1;
+            !take
+        });
+        Some(packed)
     }
 
     /// Chooses the instructions to share. If a row changes a collection that

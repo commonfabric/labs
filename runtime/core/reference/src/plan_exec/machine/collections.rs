@@ -178,6 +178,9 @@ impl Machine<'_, '_, '_> {
                         return self.result(Value::Array(range.to_vec()), true).map(Some);
                     }
                     ArrayPop { .. } | ArrayShift { .. } => {
+                        let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
+                        // What stays in the array does not depend on the removed element.
+                        let label = self.operation_label()?;
                         let first = matches!(operation, ArrayShift { .. }) && !items.is_empty();
                         let removed = if first { items.first() } else { items.last() };
                         let removed = match removed {
@@ -193,10 +196,9 @@ impl Machine<'_, '_, '_> {
                             self.charge((length / MOVED_ELEMENTS) as u64)?;
                         }
                         drop(datum);
-                        let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
                         let mut local = cell.borrow_mut();
                         self.unshare(&mut local, length)?;
-                        local.datum.label = self.operation_label()?;
+                        local.datum.label = label;
                         let Value::Array(items) = Rc::make_mut(&mut local.datum.value) else {
                             unreachable!()
                         };
