@@ -849,8 +849,17 @@ impl BrowserBindings {
             if !path.visit(edge.instance) {
                 break None;
             }
-            let column = state.inputs.get(&input);
-            let Some(policies) = inputs::policies(&owner.plan, column) else {
+            // An instance without an audience has no bound columns. Its public
+            // input still passes on its fields.
+            let column = state.inputs.get(&input).cloned().or_else(|| {
+                let columns = crate::directory::application::input_columns(
+                    &owner.plan,
+                    owner.lock,
+                    &Default::default(),
+                );
+                columns?.remove(&input)
+            });
+            let Some(policies) = inputs::policies(&owner.plan, column.as_ref()) else {
                 break None;
             };
             let unassigned = Default::default();
@@ -868,12 +877,14 @@ impl BrowserBindings {
             let label = reach
                 .reader
                 .input_label(&policies, roles, class, reach.labels);
-            let Some(label) = label else {
+            let Some((label, follows)) = label else {
                 break None;
             };
             path.enter(label);
             match next {
-                Some(next) if !(reach.protected)(Id::from_bytes(next.instance))? => edge = next,
+                Some(next) if follows && !(reach.protected)(Id::from_bytes(next.instance))? => {
+                    edge = next
+                }
                 _ => break None,
             }
         };

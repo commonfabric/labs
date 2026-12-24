@@ -707,8 +707,8 @@ pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u6
     })
 }
 
-/// The members of the roles that these policies use. None if a role has no
-/// members at this snapshot, or if not everyone may know them.
+/// The members of the roles that these policies use. None if a role is not bound,
+/// has expired or has no members at this snapshot, or if not everyone may know them.
 pub(crate) fn policy_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
@@ -1028,6 +1028,7 @@ impl Live {
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
         let mut path = crate::resolve::ExportPath::new(person);
+        let mut hidden = None;
         let owner = loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
                 break None;
@@ -1046,11 +1047,15 @@ impl Live {
             }
             let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
             let Some(next) = next.map_err(failure)? else {
+                hidden = path.hidden().then_some((id, owner));
                 break None;
             };
             id = next;
         };
-        Ok(path.ends(owner))
+        Ok(Passed {
+            hidden,
+            ..path.ends(owner)
+        })
     }
 }
 
@@ -1100,9 +1105,31 @@ fn validate_target(
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
         let person = live.path_reader(peer, None);
+        let member = || MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        // Whoever may not read the input of a wrapper can still name the wrapper: a
+        // reference shows its values to nobody. Then the minimum that the wrapper
+        // declares for the input has to have the member. This answer is the same
+        // wherever the input leads. Each read checks the declaring plan again.
+        let declaring =
+            |name: &ExportName, member: MinimumInterface| -> Result<Option<InstancePlan>> {
+                let passed = live.member_owner(peer, &person, instance, name)?;
+                if let Some((_, owner)) = passed.owner {
+                    return Ok(Some(owner));
+                }
+                let (_, wrapper) = passed.hidden.ok_or_else(invalid)?;
+                let program = super::compose::Program::load(live, &wrapper).ok_or_else(invalid)?;
+                let declared = reader.accepts_inherited(&member, &program.declaration().plan);
+                declared.then_some(None).ok_or_else(invalid)
+            };
         // A minimum can span several plans. Verify each field against the
         // declaration that will produce the value for this reader.
-        for field in expected.outputs.values() {
+        for (&id, field) in &expected.outputs {
             if field.ty.optional
                 || matches!(
                     reader.types[field.ty.ty.0 as usize],
@@ -1111,10 +1138,11 @@ fn validate_target(
             {
                 continue;
             }
-            let (_, owner) = live
-                .member_owner(peer, &person, instance, &field.name)?
-                .owner
-                .ok_or_else(invalid)?;
+            let mut alone = member();
+            alone.outputs.insert(id, field.clone());
+            let Some(owner) = declaring(&field.name, alone)? else {
+                continue;
+            };
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
             if let Some(shape) = reader.field_result(field, &provider) {
@@ -1125,24 +1153,26 @@ fn validate_target(
                 return Err(invalid());
             }
         }
-        for query in expected.queries.values() {
+        for (&id, query) in &expected.queries {
             if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
                 continue;
             }
-            let (_, owner) = live
-                .member_owner(peer, &person, instance, &query.name)?
-                .owner
-                .ok_or_else(invalid)?;
+            let mut alone = member();
+            alone.queries.insert(id, query.clone());
+            let Some(owner) = declaring(&query.name, alone)? else {
+                continue;
+            };
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
             let binding = reader.member_query(query, &provider).ok_or_else(invalid)?;
             crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
-        for verb in expected.verbs.values() {
-            let (_, owner) = live
-                .member_owner(peer, &person, instance, &verb.name)?
-                .owner
-                .ok_or_else(invalid)?;
+        for (&id, verb) in &expected.verbs {
+            let mut alone = member();
+            alone.verbs.insert(id, verb.clone());
+            let Some(owner) = declaring(&verb.name, alone)? else {
+                continue;
+            };
             if !owner
                 .plan
                 .interface
