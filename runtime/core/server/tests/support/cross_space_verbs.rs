@@ -777,6 +777,14 @@ const addAsOwner = handler<RequiresOwner<void>,State>((_,{board})=>{
 });
 "#;
 
+/// A handler that returns to the board what it reads of it.
+const DOUBLE: &str = r#"
+const double = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:board.n});
+});
+"#;
+
 /// The view's space gives a person the right to read the page. Whether the
 /// person may write is a question for the board, since a press writes nothing
 /// beside the view.
@@ -790,6 +798,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                 "<button onClick={send(s)}>Send</button>",
                 &format!(
                     "<button onClick={{send(s)}}>Send</button>{button}
+                     <button onClick={{double(s)}}>Double</button>
                      <button onClick={{save(s)}}>Save</button>
                      <button onClick={{addAndSave(s)}}>Both</button>
                      <button onClick={{addAndLog(s)}}>Log</button>
@@ -797,7 +806,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                      <button onClick={{reset(s)}}>Reset</button>"
                 ),
             )
-            .replacen(saving, &format!("{NOT_FOR_READERS}{saving}"), 1)
+            .replacen(saving, &format!("{DOUBLE}{NOT_FOR_READERS}{saving}"), 1)
             .replace("type Default,", "type Default,type RequiresOwner,")
             .replace(
                 "type State = {",
@@ -818,6 +827,10 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         assert_eq!(refused(&called), None, "{called:?}");
         assert!(shows(&frame, "Sent"), "{frame:?}");
         spaces.count(7.0).await;
+        let press = spaces.press("double");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(14.0).await;
 
         // These can change what is saved beside the view, or are for its owner.
         for name in ["save", "addAndSave", "addAndLog", "addAsOwner"] {
@@ -835,7 +848,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
             let called = reply(&mut page, press).await;
             assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
         }
-        spaces.count(7.0).await;
+        spaces.count(14.0).await;
         spaces.stop().await;
     }
 }
