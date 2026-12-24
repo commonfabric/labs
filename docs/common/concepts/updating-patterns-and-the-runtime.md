@@ -222,11 +222,12 @@ they exist:
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. `deno task compare-row-plans` lists them for the
   patterns in this repository.
-- Add a line to the list in `runtime/core/compiler/src/version.rs` in every
-  change after which the compiler can give another plan for the same source, or
-  the verifier can refuse an installed plan. `deno task compare-row-plans`
-  fails where a pattern in this repository shows such a change and no line was
-  added.
+- Add a line at the end of the list in `runtime/core/compiler/src/version.rs` in
+  every change after which the compiler can give another plan for the same source
+  or refuse it, or the verifier can refuse an installed plan. Never remove,
+  change or move a line. `deno task compare-row-plans` fails where a pattern in
+  this repository shows such a change and no line was added, and where an earlier
+  line is not in its place.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

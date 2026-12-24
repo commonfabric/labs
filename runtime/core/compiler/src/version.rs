@@ -2,9 +2,9 @@
 //! (PLAN-96). It is no part of a plan or its hash.
 
 /// One line for each change after which the compiler can give another plan for
-/// the same source, or the verifier can refuse an installed plan. Add the line
-/// for a change at the end. Two changes that are written at the same time then
-/// conflict in git, so each gets a version of its own.
+/// the same source or refuse it, or the verifier can refuse an installed plan.
+/// Add the line for a change at the end. Two changes that are written at the
+/// same time then conflict in git, so each gets a version of its own.
 ///
 /// Lines are only ever added. A revert keeps the line of the change it takes
 /// back and adds one, because stored plans can already name that version.
