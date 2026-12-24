@@ -479,7 +479,8 @@ pub(crate) struct Renders {
 #[derive(Clone)]
 pub(crate) struct Render {
     pub view: u32,
-    /// The positions of this delivery. The client gets 0 for each (CLIENT-15).
+    /// The positions of this delivery. The client gets [`Positions::TOLD`] for
+    /// each (CLIENT-15).
     pub positions: Positions,
     pub at: u64,
 }
@@ -487,7 +488,8 @@ pub(crate) struct Render {
 impl Render {
     /// The position field of the delivery as the client signs it.
     fn delivered_positions(&self) -> Vec<u8> {
-        vec![0; if self.positions.user.is_some() { 16 } else { 8 }]
+        let fields = 1 + usize::from(self.positions.user.is_some());
+        Positions::TOLD.to_le_bytes().repeat(fields)
     }
 }
 

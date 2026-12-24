@@ -29,7 +29,6 @@ import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
   directoryEndpoint,
   directorySocket,
-  discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
@@ -159,7 +158,7 @@ export interface RecoveryPeer {
   subscribeFresh(space?: string): Promise<void>;
 
   /** Discards derived state and outstanding deliveries for the old history. */
-  discard(space: string, reason: "generation" | "regression"): void;
+  discard(space: string): void;
 
   /** Checks journaled invocations before releasing retries. */
   queryOutcome?: Parameters<PendingEventsStore["recover"]>[1];
@@ -397,15 +396,9 @@ export class RowSession {
     this.#generations.set(space, generation);
     const updates = message.kind === "first" ? [message] : message.deltas;
     const held = this.#rows.get(space);
-    const changed = previous !== undefined && previous !== generation;
-    if (
-      changed ||
-      updates.some(({ subId, positions }) =>
-        discontinuity(held?.get(subId)?.positions, positions)
-      )
-    ) {
+    if (previous !== undefined && previous !== generation) {
       this.#rows.delete(space);
-      this.#peer.discard(space, changed ? "generation" : "regression");
+      this.#peer.discard(space);
       await this.#peer.subscribeFresh(space);
       await this.reconnected();
       return false;

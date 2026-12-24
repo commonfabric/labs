@@ -199,7 +199,7 @@ struct Outcome {
 
 enum Disposition {
     Committed {
-        positions: Positions,          // always 0 (CLIENT-15)
+        positions: Positions,          // always 2^53 - 1 (CLIENT-15)
         result: Shown<Value>,          // of the verb's result type
         minted: Vec<Minted>,           // site, ordinal, identifier
     },

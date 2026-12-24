@@ -351,7 +351,10 @@ async fn t_call_2_3_8_principal_target_restart_and_responses() {
     };
     assert_eq!(minted.len(), 1);
     assert_eq!(*result, Shown::Value(call::Value::Ref(minted[0].id)));
-    assert_eq!(*positions, Default::default());
+    assert_eq!(
+        (positions.space, positions.user),
+        (commonfabric_core_server::protocol::Positions::TOLD, None)
+    );
     let mut second = server.connect(1).await;
     assert_eq!(
         lookup(&mut second, &event).await,

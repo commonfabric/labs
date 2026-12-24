@@ -1,7 +1,7 @@
 //! Checks that a delivery leaves without the positions of its space (CLIENT-15).
 #![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 
-use commonfabric_core_protocol::{protocol::*, session::clear_positions};
+use commonfabric_core_protocol::{protocol::*, session::hide_positions};
 
 const POSITIONS: [Positions; 2] = [
     Positions {
@@ -16,14 +16,14 @@ const POSITIONS: [Positions; 2] = [
 
 fn told(positions: Positions) -> Positions {
     Positions {
-        space: 0,
-        user: positions.user.map(|_| 0),
+        space: Positions::TOLD,
+        user: positions.user.map(|_| Positions::TOLD),
     }
 }
 
-fn cleared(sent: Vec<u8>) -> Vec<u8> {
+fn hidden(sent: Vec<u8>) -> Vec<u8> {
     let mut bytes = sent.clone();
-    clear_positions(&mut bytes).unwrap();
+    hide_positions(&mut bytes).unwrap();
     assert_eq!(bytes.len(), sent.len());
     bytes
 }
@@ -49,7 +49,7 @@ fn a_first_keeps_everything_but_its_positions() {
             .encode()
             .unwrap()
         };
-        assert_eq!(cleared(first(positions)), first(told(positions)));
+        assert_eq!(hidden(first(positions)), first(told(positions)));
     }
 }
 
@@ -93,7 +93,7 @@ fn a_frame_keeps_everything_but_its_positions() {
         )
         .unwrap()
     };
-    assert_eq!(cleared(frame(|p| p)), frame(told));
+    assert_eq!(hidden(frame(|p| p)), frame(told));
 }
 
 #[test]
@@ -106,5 +106,5 @@ fn a_message_without_positions_stays_the_same() {
     })
     .encode()
     .unwrap();
-    assert_eq!(cleared(refusal.clone()), refusal);
+    assert_eq!(hidden(refusal.clone()), refusal);
 }

@@ -285,61 +285,52 @@ describe("WebSocketRowTransport", {
         transport.close();
       })
     ));
-  for (
-    const [reason, held, restored] of [
-      // The server sends no position, so only the generation shows a restore.
-      ["generation", { space: 0n, generation: 1n }, {
-        space: 0n,
-        generation: 2n,
-      }],
-      // The page got its rows from a server that still sent positions.
-      ["regression", { space: 7n, generation: 1n }, {
-        space: 0n,
-        generation: 1n,
-      }],
-    ] as const
-  ) {
-    it(
-      "T-CONN-6 discards positions on " + reason,
-      () =>
-        pair(async (client, server) => {
-          const transport = new WebSocketRowTransport(client);
-          const first = next(server);
-          const delivered = Promise.withResolvers<Bytes>();
-          expect(discontinuity(held, restored)).toBe(reason);
-          let requestId = 0;
-          const openings: (string | undefined)[] = [];
-          transport.listen({
-            connected(v, reason) {
-              if (v) {
-                openings.push(reason);
-                transport.send(
-                  encodeMessage({ ...subscribe(held), requestId: ++requestId }),
-                );
-              }
-            },
-            receive: delivered.resolve,
-            fail: delivered.reject,
-          });
-          await first;
-          const retry = next(server);
-          server.send(baseline(1n, 1, restored));
-          const message = decodeClientMessage(await retry);
-          expect(openings).toEqual([undefined, "positionReset"]);
-          if (message.kind !== "subscribe") {
-            throw new Error("Expected fresh subscription");
+  it("keeps what it holds when the position is another number", () => {
+    const held = { space: 7n, user: 3n, generation: 1n };
+    for (const space of [0n, 7n, 9n]) {
+      expect(discontinuity(held, { space, generation: 1n })).toBe(false);
+    }
+  });
+
+  it("T-CONN-6 discards positions on a new generation", () =>
+    pair(async (client, server) => {
+      const held = { space: 0n, generation: 1n };
+      const restored = { space: 0n, generation: 2n };
+      const transport = new WebSocketRowTransport(client);
+      const first = next(server);
+      const delivered = Promise.withResolvers<Bytes>();
+      expect(discontinuity(held, restored)).toBe(true);
+      let requestId = 0;
+      const openings: (string | undefined)[] = [];
+      transport.listen({
+        connected(v, reason) {
+          if (v) {
+            openings.push(reason);
+            transport.send(
+              encodeMessage({ ...subscribe(held), requestId: ++requestId }),
+            );
           }
-          expect(message.positions).toBeUndefined();
-          server.send(baseline(2n, message.requestId, restored));
-          const bytes = await delivered.promise;
-          expect(decodeServerMessage(bytes)).toMatchObject({
-            kind: "first",
-            positions: restored,
-            seq: 1n,
-          });
-          expect(deliveryFragment(bytes, 0, 2n)[5]).toBe(0x44);
-          transport.close();
-        }),
-    );
-  }
+        },
+        receive: delivered.resolve,
+        fail: delivered.reject,
+      });
+      await first;
+      const retry = next(server);
+      server.send(baseline(1n, 1, restored));
+      const message = decodeClientMessage(await retry);
+      expect(openings).toEqual([undefined, "positionReset"]);
+      if (message.kind !== "subscribe") {
+        throw new Error("Expected fresh subscription");
+      }
+      expect(message.positions).toBeUndefined();
+      server.send(baseline(2n, message.requestId, restored));
+      const bytes = await delivered.promise;
+      expect(decodeServerMessage(bytes)).toMatchObject({
+        kind: "first",
+        positions: restored,
+        seq: 1n,
+      });
+      expect(deliveryFragment(bytes, 0, 2n)[5]).toBe(0x44);
+      transport.close();
+    }));
 });

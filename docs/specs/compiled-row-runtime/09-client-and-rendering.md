@@ -300,11 +300,16 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   every write to its partition, so it would show writes the client may not see
   ([LABEL-81](08-labels-and-policy.md)). Example: a member's handler reads a
   value only that member may read, and writes only if it says "yes". Any other
-  member could read the answer from the next position. The position fields of
-  `first`, `frame`, a live change, and an outcome hold 0, and the version of a
-  support row does too. The server does not use the numbers in a position
-  field that a client sends. It keeps the positions of each delivery itself,
-  for as long as an action can name the delivery (CLIENT-80).
+  member could read the answer from the next position. Every position field of
+  `first`, `frame`, a live change, and an outcome holds the same number,
+  2^53 - 1, and the version of a support row is 0. That number is above every
+  real position: a page of an earlier version that gets a smaller number than
+  its last one takes the space for a restored one, and drops what a person
+  typed and the server does not have yet. A client does not compare positions.
+  Only the generation shows a restore (CONN-16). The server does not use the
+  numbers in a position field that a client sends. It keeps the positions of
+  each delivery itself, for as long as an action can name the delivery
+  (CLIENT-80).
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is

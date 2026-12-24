@@ -252,8 +252,8 @@ function run(
       order.push("fresh " + (space ?? "all"));
       return Promise.resolve();
     },
-    discard(space, reason) {
-      order.push(reason + " " + space);
+    discard(space) {
+      order.push("discard " + space);
     },
     send(bytes) {
       const event = decodeClientMessage(bytes);
@@ -1352,18 +1352,6 @@ describe("Compiled-row shell", () => {
       .toEqual(["e1", "e2", "e3"]);
   });
 
-  it("reports a position regression and resubscribes without the stale image", async () => {
-    const { original, order } = run(disk());
-    await original.receive("aa", first(1n));
-    const moved = await original.receive("aa", {
-      ...first(1n),
-      positions: { generation: 1n, space: 1n },
-    });
-    expect(moved).toBe(false);
-    expect(order).toEqual(["regression aa", "fresh aa"]);
-    expect(original.baseline("aa", 1)).toBeUndefined();
-  });
-
   for (const kind of ["first", "frame"]) {
     it(
       "discards all old baselines on a new `" + kind + "` generation (CONN-16)",
@@ -1392,7 +1380,7 @@ describe("Compiled-row shell", () => {
         expect(original.baseline("aa", 2)).toBeUndefined();
         expect(original.baseline("bb", 1)).toEqual(Uint8Array.of(77));
         expect(order.slice(-5)).toEqual([
-          "generation aa",
+          "discard aa",
           "fresh aa",
           "e1",
           "e2",

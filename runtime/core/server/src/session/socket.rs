@@ -1509,7 +1509,7 @@ async fn run(
                         auth.renders.lock().map_err(|_|Closing::Restart)?.delivered(&bytes,seq,crate::lifecycle::now(),auth.validity);
                     }
                     // The render keeps the positions that this session is not told.
-                    commonfabric_core_protocol::session::clear_positions(&mut bytes).map_err(|_|Closing::Restart)?;
+                    commonfabric_core_protocol::session::hide_positions(&mut bytes).map_err(|_|Closing::Restart)?;
                     bytes
                 }
                 msg=async {

@@ -621,11 +621,7 @@ export class RowDriver {
       : reply.kind === "frame"
       ? reply.deltas.find((d) => d.subId === subId)?.positions
       : undefined;
-    const reason = next && discontinuity(positions, next);
-    if (reason) {
-      if (reason === "regression") {
-        console.error("Server position regressed within one generation");
-      }
+    if (next && discontinuity(positions, next)) {
       return this.#view({
         ...request,
         requestId: this.#nextRequest(),

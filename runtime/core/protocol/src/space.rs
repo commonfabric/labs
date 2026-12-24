@@ -9,6 +9,14 @@ pub struct Positions {
     pub space: u64,
     pub user: Option<u64>,
 }
+
+impl Positions {
+    /// The number in every position field that a client gets (CLIENT-15). It says
+    /// nothing about the space. It is above every real position, because a page of
+    /// an earlier version takes a smaller number than its last one for a restored
+    /// space, and then drops what a person typed. JavaScript holds it exactly.
+    pub const TOLD: u64 = (1 << 53) - 1;
+}
 use commonfabric_core_ir::plan::LineageId;
 
 pub const CREATE: u8 = 26;

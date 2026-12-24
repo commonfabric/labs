@@ -156,7 +156,10 @@ function commandLine(dir: string, key: string): Surface {
               seq: 1n,
               requestId: result.sub_id,
               subId: result.sub_id,
-              positions: { space: 0n, generation },
+              positions: {
+                space: BigInt(Number.MAX_SAFE_INTEGER),
+                generation,
+              },
               identifiers: Uint8Array.fromHex(result.identifiers),
               labels: Uint8Array.fromHex(result.labels),
               rows: Uint8Array.fromHex(result.projection),

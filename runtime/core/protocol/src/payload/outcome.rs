@@ -76,7 +76,7 @@ impl Response {
                     Disposition::Committed { result, minted, .. } => {
                         // The log keeps the positions. The sender must not get
                         // them, or whether their own partition has one (CLIENT-15).
-                        server::positions(w, 0, None)?;
+                        server::positions(w, crate::space::Positions::TOLD, None)?;
                         w.byte(u8::from(matches!(result, Shown::Value(_))))?;
                         if let Shown::Value(value) = result {
                             server::values(w, value, 0)?;

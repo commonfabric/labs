@@ -174,7 +174,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
                 principal,
                 space,
                 instance,
-                position: 0n,
+                position: BigInt(Number.MAX_SAFE_INTEGER),
               });
               const tab = await page.evaluate(() => history.state.cfTab);
               expect(tab).toBeTruthy();
@@ -432,7 +432,7 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
-  it("keeps unsent text when a server that sends no positions takes over", async () => {
+  it("keeps unsent text when a server that hides its positions takes over", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
       async (page) => {
@@ -472,9 +472,10 @@ describe("directory instances", { ignore: unavailable }, () => {
         const interruption = page.getByText("Connection interrupted.");
         await earlier!.close();
         await interruption.waitFor();
-        await draft.pressSequentially(" and br");
+        // These keys go to the field only while it keeps the focus.
+        await page.keyboard.type(" and br");
         await interruption.waitFor({ state: "detached" });
-        await draft.pressSequentially("ead");
+        await page.keyboard.type("ead");
         await page.locator('span:text-is("Milk and bread")').waitFor();
         expect(await draft.inputValue()).toBe("Milk and bread");
         await page.getByRole("button", { name: "Save draft" }).click();

@@ -2,7 +2,9 @@
 //! the payload types lets the same event be retried on a different session.
 
 use super::FURTHER;
-use crate::{Error, MAX_FRAME_BYTES, Result, source::SourceMessage, wire::Reader};
+use crate::{
+    Error, MAX_FRAME_BYTES, Result, source::SourceMessage, space::Positions, wire::Reader,
+};
 
 const SESSION: u8 = 13;
 const READS_FOR: u8 = 11;
@@ -68,9 +70,10 @@ impl<'a> Routing<'a> {
     }
 }
 
-/// Sets every position in a `first` or a `frame` to 0 (CLIENT-15). The fields and
-/// the length of the message stay the same. Other messages carry no position.
-pub fn clear_positions(bytes: &mut [u8]) -> Result<()> {
+/// Replaces every position in a `first` or a `frame` by [`Positions::TOLD`]
+/// (CLIENT-15). The fields and the length of the message stay the same. Other
+/// messages carry no position.
+pub fn hide_positions(bytes: &mut [u8]) -> Result<()> {
     const LIVE_CHANGES: u8 = 8;
 
     let (kind, mut r) = Reader::message(bytes)?;
@@ -96,9 +99,10 @@ pub fn clear_positions(bytes: &mut [u8]) -> Result<()> {
         }
     }
     for start in starts {
-        bytes[start..start + 8].fill(0);
+        let told = Positions::TOLD.to_le_bytes();
+        bytes[start..start + 8].copy_from_slice(&told);
         if bytes[start + 8] == 1 {
-            bytes[start + 9..start + 17].fill(0);
+            bytes[start + 9..start + 17].copy_from_slice(&told);
         }
     }
     Ok(())

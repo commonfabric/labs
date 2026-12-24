@@ -898,7 +898,7 @@ export default pattern((s: PatternState<State>) => ({
     for (n, signer, partition) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 1, 1), (6, 1, 1)] {
         let payload = json!({"plan_hash":hex::encode(hash),"template_hash":template,"action_node":"RenameEvent",
         "instance":hex::encode(instance),"owning_row":hex::encode(row(partition).id.as_bytes()),
-        "positions":{"space":u64::from(n==2)},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
+        "positions":{"space":if n==2 {1} else {commonfabric_core_server::protocol::Positions::TOLD}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
         let mut m = event(
             (target.0, instance),
             n,

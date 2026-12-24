@@ -338,8 +338,6 @@ struct Snapshot {
     decoded: image::Decoded,
     support: PlanSet<Id>,
     deadlines: Deadlines,
-    space_position: u64,
-    user_position: Option<u64>,
 }
 
 /// A validated replacement waiting for all subscriptions to stage successfully.
@@ -777,8 +775,6 @@ impl BrowserCore {
             .is_some_and(|old| {
                 old.request.space != first.subscription.space
                     || old.request.instance != first.subscription.instance
-                    || first.space_position < old.space_position
-                    || first.user_position < old.user_position
             })
         {
             return Err(Refusal::InvalidInput);
@@ -847,8 +843,6 @@ impl BrowserCore {
             decoded,
             support: support_ids,
             deadlines,
-            space_position: first.space_position,
-            user_position: first.user_position,
         };
         if self.watermarks.len() >= MAX_ROWS
             && !self.watermarks.contains_key(&snapshot.request.space)
@@ -906,8 +900,6 @@ impl BrowserCore {
             if delta
                 .request_id
                 .is_some_and(|id| id <= snapshot.latest_request_id)
-                || delta.space_position < snapshot.space_position
-                || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
             {
                 return Err(Refusal::InvalidInput);
@@ -1187,8 +1179,6 @@ impl BrowserCore {
                 policy,
                 request_id,
                 window,
-                space_position,
-                user_position,
                 ..
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
@@ -1218,8 +1208,6 @@ impl BrowserCore {
                     snapshot.awaiting_resume = false;
                 }
             }
-            snapshot.space_position = space_position;
-            snapshot.user_position = user_position;
             advance(&mut self.watermarks, snapshot);
         }
         self.pending = pending;

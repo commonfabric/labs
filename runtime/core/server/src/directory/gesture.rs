@@ -55,10 +55,13 @@ pub(super) struct ReviewNonce {
 }
 
 /// The positions that evidence must name for a delivery at `positions`. The client
-/// was told 0 for each (CLIENT-15).
+/// was told [`Positions::TOLD`] for each (CLIENT-15).
 fn told(positions: Positions) -> std::collections::BTreeMap<String, u64> {
-    let user = positions.user.map(|_| ("user".into(), 0));
-    [("space".into(), 0)].into_iter().chain(user).collect()
+    let user = positions.user.map(|_| ("user".into(), Positions::TOLD));
+    [("space".into(), Positions::TOLD)]
+        .into_iter()
+        .chain(user)
+        .collect()
 }
 
 impl ReviewNonce {

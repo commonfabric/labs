@@ -322,8 +322,8 @@ async fn slow_session() {
         worst = worst.max(start.elapsed());
         assert_eq!(frame.seq, u64::from(id) + 1);
         let told = Positions {
-            space: 0,
-            user: Some(0),
+            space: Positions::TOLD,
+            user: Some(Positions::TOLD),
         };
         assert_eq!(frame.deltas[0].positions, told);
     }

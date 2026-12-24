@@ -743,17 +743,12 @@ export function authenticateSocket(
   return ready.promise;
 }
 
-/** Returns why a retained image must be discarded before applying a delivery. */
+/**
+ * Whether a restore separates a retained image from a delivery, so the image must
+ * be discarded first. Only the generation shows it (CLIENT-15).
+ */
 export function discontinuity(held: Positions | undefined, next: Positions) {
-  if (!held) return;
-  if (held.generation !== next.generation) return "generation";
-  if (
-    held.space > next.space ||
-    (held.user !== undefined &&
-      (next.user === undefined || held.user > next.user))
-  ) {
-    return "regression";
-  }
+  return held !== undefined && held.generation !== next.generation;
 }
 
 /** Connection and message notifications in transport order. */
@@ -1103,11 +1098,10 @@ export class WebSocketRowTransport implements RowTransport {
       ? m.deltas
       : [];
     for (const { subId, positions } of updates) {
-      const reason = discontinuity(this.#positions.get(subId), positions);
-      if (!reason || this.#reset.has(subId)) continue;
-      if (reason === "regression") {
-        console.error("Server position regressed within one generation");
-      }
+      if (
+        !discontinuity(this.#positions.get(subId), positions) ||
+        this.#reset.has(subId)
+      ) continue;
       const space = this.#subscriptions.get(subId)?.space;
       for (const [id, sub] of this.#subscriptions) {
         if (sub.space !== space) continue;

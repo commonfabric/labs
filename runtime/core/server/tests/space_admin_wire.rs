@@ -4765,7 +4765,7 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     request.extend(app.app.1);
     let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
     let instance = hex::encode(app.app.1);
-    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":0},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
+    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":commonfabric_core_server::protocol::Positions::TOLD},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
     let proof = |signer| {
         let signature = key(signer)
             .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))

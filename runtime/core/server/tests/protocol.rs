@@ -36,7 +36,10 @@ fn vectors() -> Vec<RowMessage> {
     use ServerMessage::{First, Frame, Refusal as Denial, Stream};
     let replies: Vec<_> = [
         Some(Disposition::Committed {
-            positions: Default::default(),
+            positions: call::Positions {
+                space: Positions::TOLD,
+                user: None,
+            },
             result: Shown::Value(call::Value::Bytes(bytes.clone())),
             minted: vec![],
         }),
@@ -449,7 +452,10 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             generation: 7,
             observation: None,
             disposition: Disposition::Committed {
-                positions: Default::default(),
+                positions: call::Positions {
+                    space: Positions::TOLD,
+                    user: None,
+                },
                 minted: vec![call::Minted {
                     site: [3; 32],
                     ordinal: 1,
