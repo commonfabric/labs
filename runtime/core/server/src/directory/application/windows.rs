@@ -201,9 +201,11 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -225,7 +227,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -259,8 +261,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             handles,
             labels,
             &mut self.windows.dependencies,
-            // A part can show the page that it is on.
-            &Trail::outside(),
+            trail,
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);

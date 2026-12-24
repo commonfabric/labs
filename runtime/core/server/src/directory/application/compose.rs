@@ -1781,6 +1781,15 @@ impl Trail {
         }
     }
 
+    /// Starts outside every instance and counts with this trail. A part of a page
+    /// can show the instance that the page belongs to.
+    pub fn aside(&self) -> Self {
+        Self {
+            indirect: self.indirect.clone(),
+            ..Self::outside()
+        }
+    }
+
     pub fn depth(&self) -> usize {
         self.levels.len().saturating_sub(1)
     }
@@ -1887,6 +1896,8 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
+    let part = next.aside().enter([0; 32]).unwrap();
+    assert!(part.enter([3; 32]).unwrap().enter([4; 32]).is_none());
     assert!(trail.enter([2; 32]).is_some());
 }
 
