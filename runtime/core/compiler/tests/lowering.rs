@@ -9234,6 +9234,26 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
     }
 }
 
+/// The text of `$value` comes in the editor's own stream, whose readers the
+/// server checks. The server sends an empty text for a private `value`.
+#[test]
+fn an_editor_can_be_bound_to_a_private_text() {
+    let page = |jsx: &str| {
+        request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState, type Text, UI }} from "@commonfabric/pattern-language";
+type Mine<T> = Confidential<T, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>;
+type State = {{ body: Mine<Default<Text, "">>; note: Mine<Default<string, "">> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{jsx}</div> }}));
+"#
+        ))
+    };
+    let (_, plan) = accepted(&page("<cf-code-editor $value={s.body} />"));
+    assert_eq!(plan.interface.text_editors.len(), 1);
+    let error = refused(&page("<cf-code-editor value={s.note} />"), "D18");
+    assert!(error.message.contains("cf-code-editor value"), "{error:?}");
+}
+
 #[test]
 fn guest_private_input_cannot_drive_a_public_row_write() {
     for reader in [
@@ -10108,11 +10128,12 @@ fn t_lang_31_links_opened_and_title() {
             .values()
             .any(|o| o.kind() == OutputKind::Title)
     );
-    assert!(
-        plan.interface
-            .opened_handlers
-            .contains(&plan.interface.verbs.values().next().unwrap().handler)
-    );
+    let block = LINKS.replace("return open(room);", "{ return open(room); }");
+    assert_ne!(block, LINKS);
+    for plan in [&plan, &accepted(&request(&block)).1] {
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(plan.interface.opened_handlers.contains(&verb.handler));
+    }
     let mut changed = plan.clone();
     let inside = changed
         .templates
@@ -14384,3 +14405,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
 
 #[path = "lowering/loops.rs"]
 mod loops;
+
+#[path = "lowering/statements.rs"]
+mod statements;

@@ -703,13 +703,14 @@ error: this write to a field anyone in the space may read reveals whether
   the _destination_ the site selects, which is the reference, the key, or
   the row the write goes to, and of _whether the site runs_, which is the
   branch label at the site (LABEL-29, LABEL-30): the join over every
-  condition, lookup, loop bound, `break`, `continue`, early return, and
-  `throw` on a path to it. A path to a site in a loop can go through earlier
-  passes of the loop, so the label includes what those passes read. Those
-  reads are in the record of the site, but they do not refuse a write when it
-  is compiled, because the first pass reaches the site without them. This is
-  sound because admission checks every write of an event against the branch
-  label at its end, which includes the reads of all passes.
+  condition, value of a `switch`, lookup, loop bound, `break`, `continue`,
+  early return, and `throw` on a path to it. A path to a site in a loop can
+  go through earlier passes of the loop, so the label includes what those
+  passes read. Those reads are in the record of the site, but they do not
+  refuse a write when it is compiled, because the first pass reaches the
+  site without them. This is sound because admission checks every write of
+  an event against the branch label at its end, which includes the reads of
+  all passes.
 - **PLAN-77.** Each term of a derivation keeps its _influences_: the source
   location of the read that contributed the term, which of the three
   derivations it entered, and the chain of calls between the read and the
@@ -1170,10 +1171,10 @@ the language and counts which ones compile to a plan that runs.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a
-  loop bound, a `break`, a `continue`, an early return, and a `throw`. In
-  each, the read is also placed two calls down in a helper. Every error
-  names the read's own line and the chain of calls. Renaming the helpers
-  changes no report.
+  `switch`, a loop bound, a `break`, a `continue`, an early return, and a
+  `throw`. In each, the read is also placed two calls down in a helper.
+  Every error names the read's own line and the chain of calls. Renaming
+  the helpers changes no report.
 - **T-PLAN-21. Static verdicts hold.** Over generated handlers and
   generated declarations, a site the compiler reports as refused is refused
   by the reference interpreter in every generated state that reaches it,

@@ -432,7 +432,7 @@ impl<'a> Lower<'a, '_> {
             at: self.graph.error(&file, call.span, "D18", "query output"),
             value: value.trace,
             branch: membership,
-            earlier: Trace::new(),
+            earlier: Rc::default(),
             ceiling: vec![],
             dynamic: false,
         });
