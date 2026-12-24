@@ -96,16 +96,6 @@ for a grant or a revocation and no arguments for leave or delete. The optional
 `space` is an address on this deployment. A result event carries ordinary client
 input and cannot establish that an act took place.
 
-`<cf-space-view address={profile.address} />` embeds the view of another
-instance on the deployment, in this space or another. The shell draws it and
-checks each click, key press, text edit, and drop: a view that is faded,
-clipped, covered, or under 80 pixels wide ignores them. Tab and Escape do not
-reach such a view either, but the browser still moves the focus and closes a
-dialog for them. An embedded view paints nothing outside its own box, so a menu
-that opens past its edge is cut off. It is as tall as its content: give a parent
-of a fixed height `overflow: auto`. Embedded views can embed others, up to four
-levels deep and 32 on a page.
-
 Use `subject="everyone"` to grant or revoke access for every authenticated user
 on the deployment. The role can be `reader`, `writer`, or `sender` where
 enabled. Only a principal can be an owner. Revoking the `everyone` entry leaves

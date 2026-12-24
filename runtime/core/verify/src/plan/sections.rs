@@ -1528,18 +1528,6 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
-                if tag.index_key() == b"cf-space-view" {
-                    // The shell mounts another instance's view in this element.
-                    // Its address is the pattern's only contribution.
-                    require(
-                        !native
-                            && events.is_empty()
-                            && children.is_empty()
-                            && attributes.len() == 1
-                            && attributes.contains_key(&Text::from("address")),
-                        InvalidTemplate,
-                    )?;
-                }
                 if tag.index_key() == b"cf-url-param" {
                     // A link raises this event with no gesture, so its handler
                     // may change nothing outside the session.
@@ -2812,9 +2800,9 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
-        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-space-view
-        cf-submit-input cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea
-        cf-theme cf-url-param cf-vscroll cf-vstack
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names

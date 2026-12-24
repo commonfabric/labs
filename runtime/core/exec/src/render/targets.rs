@@ -191,9 +191,6 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                         // the shell's proposal. Only confirmation sends their
                         // values. Routing fields still require a public sink.
                         (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
-                            // CLIENT-134: the shell resolves this address with
-                            // the deployment that delivered it.
-                            | (b"cf-space-view", b"address")
                             // CLIENT-132: the shell writes this value after
                             // the `#` of the viewer's own address bar.
                             | (b"cf-url-param", b"value")
@@ -263,7 +260,5 @@ mod tests {
         for property in ["act", "verb", "root", "space", "role"] {
             assert!(!hole_targets(&component("cf-space-act", property))[&hole].local);
         }
-        assert!(hole_targets(&component("cf-space-view", "address"))[&hole].local);
-        assert!(!hole_targets(&component("cf-space-view", "other"))[&hole].local);
     }
 }

@@ -416,7 +416,7 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. No closure from the pattern runs on the main thread.
-- **CLIENT-135.** A template sets only the attributes listed for its
+- **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
   `aria-flowto`, `aria-modal` and `aria-owns`, which change how a screen
@@ -1313,51 +1313,6 @@ collaboration were compared against the real-time targets:
   effect, or tool sends `create` or a reviewed verb of a space instance
   (SPACE-4, SPACE-18). The name is a placeholder.
 
-- **CLIENT-134.** The component `cf-space-view` stands for the view of
-  another instance on the same deployment, in the same space or another. Any
-  pattern may use it. Its one attribute, `address`, names what to draw. It
-  takes no other attribute, no child and no event. The renderer passes the
-  address to the shell and writes nothing on the element, so no class name,
-  label, or text elsewhere in a view stands for one. The shell mounts the
-  view itself, with the person's own authority in the space that holds it, and
-  the surrounding pattern learns nothing about what it shows. An embedded view
-  can embed others, and its guest frames run. The shell refuses a view of an
-  instance that is already open around it, a fifth level of views, and a view
-  beyond 32 on one page.
-
-  The surrounding pattern decides where the view goes and how much room it
-  has, so it could try to have the person click on something they cannot
-  see. Before the view receives a click, a key, typed text, or a drop, the
-  shell checks that the person can see what they are using. Every element
-  around the view must be opaque. None may cut the view off or leave it a
-  scroll window too small to read, and the view must be at least 80 pixels
-  wide. No other element may cover more than a third of the view or of the
-  control used. A shadow counts as a cover, and so does an element that lets
-  clicks through. The styles a pattern can set hold no transform, so none
-  can scale a view down. A gesture that fails the check does nothing, and
-  the shell writes a warning to the console. Tab and Escape do not reach the
-  view either, but the browser still moves the focus and closes a dialog for
-  them. For a view inside another, every view around it is part of the
-  surroundings.
-
-  An embedded view can neither cover the pattern around it nor take a gesture
-  meant for that pattern. The shell paints nothing of the view outside the
-  view's own box, whatever its position, layer or shadow. A menu that opens past
-  that edge is cut off. A dialog that the shell or a trusted surface opens is
-  not, because the browser draws it above the page. The box is as tall as the
-  view's content, so a pattern that gives the view a fixed height lets it
-  scroll there.
-
-  A gesture inside a guest frame never reaches the shell. The shell therefore
-  makes the same check of each frame in an embedded view four times a second.
-  A frame that fails takes no pointer and loses the focus until it passes. A
-  frame scrolled off the screen only loses the focus.
-
-  The check reads the page at one moment. It does not judge colors, which the
-  surrounding pattern's theme can change, or how long the view has been in
-  place, and a frame can be hidden for up to a quarter of a second before it
-  is taken out of use.
-
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
 and that a person made the gesture. The boundary of a trusted surface is the
@@ -1674,8 +1629,7 @@ presence.
   the host mounts no more frames on a page than the bound it states. When the
   session may no longer read something a frame was given, an `update` removes
   it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
-  no trusted surface (CLIENT-73) and holds neither a space control
-  (CLIENT-93) nor an embedded view (CLIENT-134).
+  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
 
 ## Failure modes this design rules out
 
@@ -1734,10 +1688,8 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
-| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-38 | |
-| An embedded view draws over the pattern around it and takes the clicks meant for that pattern | CLIENT-134 | T-CLIENT-38 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
-| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-39 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-38 | |
 
 ## Tests
 
@@ -2167,17 +2119,7 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
-- **T-CLIENT-38. An embedded view.** A pattern draws a counter from another
-  space, directly and inside a second embedded view, and a click on it
-  commits there. A guest frame in an embedded view does the same. A view
-  that would contain itself, a fifth level, and a thirty-third view on a
-  page are refused. A click, a key, typed text, and a drop each do nothing
-  while the view is transparent, cut off, too narrow, in a scroll window too
-  small to read, or covered, and a guest frame is out of use meanwhile. A
-  person can still use a view they have scrolled partly out of sight, and a
-  tall one in a scroll window. Content of the view placed over the pattern
-  around it is cut off, and a click there reaches that pattern.
-- **T-CLIENT-39. Listed attributes.** The verifier refuses a new plan that
+- **T-CLIENT-38. Listed attributes.** The verifier refuses a new plan that
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the
   same list.

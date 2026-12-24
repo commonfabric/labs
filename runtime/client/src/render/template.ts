@@ -67,7 +67,6 @@ interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
   readonly spaceActs: readonly Path[];
-  readonly spaceViews: readonly Path[];
 
   /** Elements that share a value with the page's URL, with their event. */
   readonly urlParameters: readonly {
@@ -135,7 +134,6 @@ export function compileTemplate(
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
-  const spaceViews: Path[] = [];
   const urlParameters: { path: Path; name: string; change: number }[] = [];
   const rejectedConstants: (string | undefined)[] = [];
 
@@ -226,15 +224,6 @@ export function compileTemplate(
             throw new TemplateCompileError("Invalid space control");
           }
           spaceActs.push(path);
-        }
-        if (lowerTag === "cf-space-view") {
-          if (
-            !component || node.children.length || node.events.size ||
-            node.properties.size !== 1 || !node.properties.has("address")
-          ) {
-            throw new TemplateCompileError("Invalid space view");
-          }
-          spaceViews.push(path);
         }
         if (lowerTag === "cf-url-param") {
           const name = component ? node.properties.get("name") : undefined;
@@ -423,7 +412,6 @@ export function compileTemplate(
     guests,
     displays,
     spaceActs,
-    spaceViews,
     urlParameters,
     rejectedConstants,
     regions,

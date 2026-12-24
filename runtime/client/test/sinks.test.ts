@@ -645,7 +645,7 @@ describe("sinks", () => {
     }
   });
 
-  it("shares one attribute list with the plan verifier (T-CLIENT-39)", async () => {
+  it("shares one attribute list with the plan verifier (T-CLIENT-38)", async () => {
     const list = await Deno.readTextFile(
       new URL(
         "../../core/verify/src/plan/element-attributes.txt",

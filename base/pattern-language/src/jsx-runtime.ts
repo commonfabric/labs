@@ -166,7 +166,6 @@ export declare namespace JSX {
       bindings?: readonly { id: number; value: string | number | boolean }[];
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
-    "cf-space-view": { address: string };
     "cf-principal": { value: Principal };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;

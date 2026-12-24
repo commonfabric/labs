@@ -6689,7 +6689,7 @@ fn plan_with_constants(
 }
 
 #[test]
-fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
+fn t_client_38_elements_take_only_the_attributes_listed_for_them() {
     for (tag, name, valid) in [
         ("button", "popover", false),
         ("button", "popovertarget", false),
@@ -6862,47 +6862,6 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
         );
         assert_eq!(admits_new(&plan), valid, "{name}");
     }
-}
-
-#[test]
-fn space_views_take_an_address_and_nothing_else() {
-    let view = |names: &[&str], children, events| {
-        plan_with_constants(names, |properties| TemplateNode::Component {
-            component: "cf-space-view".into(),
-            children,
-            events,
-            properties,
-        })
-    };
-    verify_plan(&view(&["address"], vec![], PlanTable::new())).unwrap();
-    for names in [&[] as &[&str], &["address", "style"], &["address", "class"]] {
-        let plan = view(names, vec![], PlanTable::new());
-        assert!(
-            matches!(verify_plan(&plan), Err(InvalidTemplate)),
-            "{names:?}"
-        );
-    }
-    let child = TemplateNode::Text { value: "x".into() };
-    let plan = view(&["address"], vec![child], PlanTable::new());
-    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
-
-    let mut plan = query_fixture();
-    let TemplateNode::Element { events, .. } = &plan.templates[&TEMPLATE].root else {
-        unreachable!()
-    };
-    let events = events.clone();
-    let value = ConstantId(plan.constants.len() as u32);
-    plan.constants.push(Constant::Value {
-        ty: STRING,
-        value: Literal::String { value: "x".into() },
-    });
-    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
-        component: "cf-space-view".into(),
-        children: vec![],
-        events,
-        properties: [("address".into(), Attribute::Constant { value })].into(),
-    };
-    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
 }
 
 #[test]
