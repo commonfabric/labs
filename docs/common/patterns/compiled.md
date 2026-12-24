@@ -1521,6 +1521,10 @@ that person may only send events to the space. It reads what the creator may
 read, and its result has the readers of what it read. It is not a gesture of the
 creator, so it cannot call a verb that needs one.
 
+An `agent` call works for the person whose change made it due. If that person
+may only send events, it starts with the next change by somebody who may write,
+and works for them.
+
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
 sent the first time that the person opens a page that reads the call, or changes
@@ -1532,9 +1536,10 @@ that instance's own page or changes something in it.
 
 A creator who can no longer write to the space, or read the instance, stops, for
 everyone, the calls that run as the creator. An event that becomes due then is
-not sent. Its call has the `error` `creator-lost-access` and keeps it, because
-an event that was refused is not tried again. Other events are sent once the
-creator has access. A creator who can no longer write to the space also stops
+not sent. With the next change by somebody who may write, its call gets the
+`error` `creator-lost-access`. It keeps the error, because an event that was
+refused is not tried again. Other events are sent once the creator has access. A
+creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
 the error `policy`. To go on without the creator, another person makes a new
 instance.

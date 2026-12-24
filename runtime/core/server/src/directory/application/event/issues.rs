@@ -280,7 +280,6 @@ impl Live {
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
             let installed = self.installed_plan(key, hash)?;
             let readable = self.reads_instance(key, actor)?;
-            let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
@@ -291,6 +290,13 @@ impl Live {
                             && p.verified.live(now()).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_write);
+            // No event is due for a member who may not write (VIEW-90). Somebody
+            // whose access has ended since is refused.
+            let denied = !admitted && self.core.role(actor).is_none_or(Role::can_write);
+            let mut outcome = match &installed {
+                Some(_) if !denied => "delivered",
+                _ => "refused",
+            };
             if let Some(installed) = installed
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
@@ -307,12 +313,12 @@ impl Live {
                 if !scan.unseen.is_empty() {
                     restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
                 }
-                outcome = if !admitted && runs(&installed.plan, true, |_| true) {
-                    "refused"
-                } else if scan.failed.is_empty() {
-                    "delivered"
-                } else {
+                outcome = if !scan.failed.is_empty() {
                     "failed"
+                } else if denied && runs(&installed.plan, true, |_| true) {
+                    "refused"
+                } else {
+                    "delivered"
                 };
                 if let Some(deadline) = deferred {
                     restore::defer_scan(

@@ -3114,8 +3114,8 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// A sender's change starts the calls that run as the creator, also once an
-/// allowance renews. The run of an agent waits for the next change of a member.
+/// A sender's change starts the calls that run as the creator, at once or when
+/// an allowance renews. The run of an agent waits for the next change of a member.
 #[test]
 fn a_senders_change_starts_the_calls_of_the_creator() {
     let source = r#"import {agent, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -3143,15 +3143,18 @@ export const rules = test("rules", t => {{
   const app = Rules({{}});
   return [
     mock("harness", {{ ok: '"done"' }}),
+    eve.sends(app.offer, {{ name: "kiwi" }}),
+    ada.sees(app.copies, [{{ name: "kiwi" }}]),
+    wait(1000),
     ada.sends(app.add, {{ names: {names} }}),
     eve.sends(app.offer, {{ name: "plum" }}),
-    ada.sees(app.copies, rows => rows.length === 64),
+    ada.sees(app.copies, rows => rows.length === 65),
     wait(1000),
-    ada.sees(app.copies, rows => rows.length === 65 && rows.some(row => row.name === "plum")),
+    ada.sees(app.copies, rows => rows.length === 66 && rows.some(row => row.name === "plum")),
     ada.sees(app.runs, rows => rows.every(row => row.result === undefined && row.error === undefined)),
     ada.sends(app.add, {{ names: ["fig"] }}),
     wait(1000),
-    ada.sees(app.copies, rows => rows.length === 66),
+    ada.sees(app.copies, rows => rows.length === 67),
     ada.sees(app.runs, rows => rows.some(row => row.result === "done")),
   ];
 }});"#

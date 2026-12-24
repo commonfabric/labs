@@ -6157,6 +6157,12 @@ pub(super) mod tests {
                     .unwrap(),
                 ),
             )
+        } else if matches!(case, AuthorityCase::SendsOnly) {
+            let scope = Scope {
+                role: commonfabric_core_identity::Role::Sender,
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else if let AuthorityCase::Within(space) = case {
             let scope = Scope {
                 spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
@@ -16479,18 +16485,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A session that acts for a person, or one of a person who may only send,
-    /// causes an event over the allowance. It ends, and the person leaves the
-    /// space. The retry sends the event as the creator. Another space learns that
-    /// the change came from that session, and not from the person.
+    /// A session causes an event over the allowance. It ends, and its person
+    /// leaves the space. The retry sends the event as the creator. Another space
+    /// learns who caused the change: the session, if it acts for its person, and
+    /// otherwise the person, here one who might only send.
     #[tokio::test]
-    async fn a_retry_keeps_the_limits_of_a_session_that_ended() -> HostResult<()> {
+    async fn a_retry_keeps_who_caused_an_event_after_they_have_left() -> HostResult<()> {
         check_retry_after_end(AuthorityCase::DelegateWriter, Role::Writer).await?;
         check_retry_after_end(AuthorityCase::Direct, Role::Sender).await
     }
 
     async fn check_retry_after_end(case: AuthorityCase, role: Role) -> HostResult<()> {
-        use commonfabric_core_store::members::Subject;
+        use commonfabric_core_store::{members::Subject, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, other, _out_b) = connect_as(&host, case, 5);
@@ -16528,11 +16534,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         space.submit(shared, &mut turn, 1, &creator, "add")?;
         space.submit(shared, &mut turn, 2, &other, "add")?;
         let relation = space.key(space.plan.rules.keys().next().unwrap().0);
-        let markers = |turn: &Turn| {
+        let runner = Value::Bytes(creator.session.principal.0.to_vec());
+        let markers = |turn: &Turn| -> HostResult<usize> {
             let store = turn.slot.live.as_ref().unwrap().core.store();
-            store
-                .read(|s| s.scan_relation(relation))
-                .map(|rows| rows.len())
+            let rows = store.read(|s| s.scan_relation(relation))?;
+            assert!(rows.iter().all(|row| row.fields[&7] == runner));
+            Ok(rows.len())
         };
         assert_eq!(markers(&turn)?, 1);
         space.edit(shared, &mut turn, |store| {
@@ -16562,8 +16569,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     /// Two instances of one pattern in a space, made by two people. A sender's
-    /// change starts the event of its row, as the creator, and no run of an
-    /// agent. The next change of a member starts the runs for both rows.
+    /// change starts the event of its row, as the creator. So does one through a
+    /// member's session that may only send, also a session of the creator. Neither
+    /// starts a run of an agent or a call in the user scope. The next change of a
+    /// member starts these for all rows, as that member. Then a creator leaves:
+    /// a sender's change sends nothing, and the next one of a member refuses the
+    /// events of both rows.
     #[tokio::test]
     async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
         use commonfabric_core_ir::plan::RulePrincipal;
@@ -16572,6 +16583,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_a, first, _out_a) = connect(&host);
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let (_c, sender, _out_c) = connect_as(&host, AuthorityCase::Direct, 6);
+        let (_d, capped, _out_d) = connect_as(&host, AuthorityCase::SendsOnly, 5);
+        assert_eq!(capped.session.principal, second.session.principal);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -16581,7 +16594,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,once,agent,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
+import {pattern,handler,once,agent,type AdmitsSender,type PatternState,type PerUser,type Default} from "@commonfabric/pattern-language";
 interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
 const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
@@ -16589,6 +16602,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),send,
  tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ mine:s.tasks.map(task=>({pending:once<PerUser<boolean>>(send,{text:task.text}).pending})),
  runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))};
 });"#;
         let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
@@ -16615,14 +16629,33 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             own = *made.unwrap().instance_id.as_bytes();
             Ok(live)
         })?;
-        let sent = |turn: &Turn, agent: bool| -> HostResult<Vec<Value>> {
-            let personal =
-                |rule: &RulePrincipal| commonfabric_core_exec::firing::personal(rule) == agent;
-            let mut rules = space.plan.rules.iter();
-            let (rule, _) = rules.find(|(_, r)| personal(&r.principal)).unwrap();
+        let rows = |turn: &Turn, personal: bool| -> HostResult<Vec<_>> {
+            let is = |rule: &RulePrincipal| commonfabric_core_exec::firing::personal(rule);
             let store = turn.slot.live.as_ref().unwrap().core.store();
-            let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+            let mut rows = Vec::new();
+            for (rule, def) in &space.plan.rules {
+                if is(&def.principal) == personal {
+                    rows.extend(store.read(|s| s.scan_relation(space.key(rule.0)))?);
+                }
+            }
+            Ok(rows)
+        };
+        let sent = |turn: &Turn, personal: bool| -> HostResult<Vec<Value>> {
+            let rows = rows(turn, personal)?;
             Ok(rows.iter().map(|row| row.fields[&7].clone()).collect())
+        };
+        // How the evaluation for the last change ended. Its target names one of
+        // two handlers, by whether the session has limits.
+        let outcome = |turn: &Turn| -> HostResult<Vec<u8>> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let db = rusqlite::Connection::open(store.path())?;
+            let handlers = [3, 4].map(|n| (u32::MAX - n).to_le_bytes());
+            Ok(db.query_row(
+                "SELECT outcome FROM events WHERE substr(target,33,4) IN (?,?) \
+                 ORDER BY batch DESC, ingress DESC LIMIT 1",
+                handlers,
+                |row| row.get(0),
+            )?)
         };
         let mut steps = 1..;
         for (n, instance, creator, member) in [
@@ -16636,21 +16669,44 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 ..space
             };
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
-            let runs = sent(&turn, true)?;
-            for (own, peer) in [(1, &sender), (2, member)] {
+            let personal = sent(&turn, true)?;
+            for (own, peer, ended) in [
+                (1, &sender, "delivered"),
+                (2, &capped, "refused"),
+                (3, member, "delivered"),
+            ] {
                 space.submit(shared, &mut turn, steps.next().unwrap(), peer, "add")?;
+                assert_eq!(outcome(&turn)?, ended.as_bytes(), "{n} {own}");
                 let actors = sent(&turn, false)?;
-                assert_eq!(actors.len(), 2 * (n - 1) + own);
+                assert_eq!(actors.len(), 3 * (n - 1) + own);
                 assert_eq!(actors.iter().filter(|&a| *a == creator).count(), own);
-                if own == 1 {
-                    assert_eq!(sent(&turn, true)?, runs, "{n}");
+                if own < 3 {
+                    assert_eq!(sent(&turn, true)?, personal, "{n} {own}");
                 }
             }
+            // Two calls for each of the three rows.
             let member = Value::Bytes(member.session.principal.0.to_vec());
-            let runs = sent(&turn, true)?;
-            assert_eq!(runs.len(), 2 * n);
-            assert_eq!(runs.iter().filter(|&actor| *actor == member).count(), 2);
+            let personal = sent(&turn, true)?;
+            assert_eq!(personal.len(), 6 * n);
+            assert_eq!(personal.iter().filter(|&a| *a == member).count(), 6);
         }
+
+        space.edit(shared, &mut turn, |store| {
+            let person = |peer: &Peer| Subject::Principal(peer.session.principal);
+            store.set_member(person(&second), Some(Role::Owner))?;
+            store.set_member(person(&first), None)?;
+            Ok(())
+        })?;
+        let before = rows(&turn, false)?;
+        space.submit(shared, &mut turn, steps.next().unwrap(), &sender, "add")?;
+        assert_eq!(rows(&turn, false)?.len(), before.len());
+        space.submit(shared, &mut turn, steps.next().unwrap(), &second, "add")?;
+        let mut refused = rows(&turn, false)?;
+        refused.retain(|row| before.iter().all(|old| old.id != row.id));
+        assert_eq!(refused.len(), 2);
+        let error = Value::text(&"creator-lost-access".into());
+        let error = Value::Record([(0, error), (1, Value::Bool(false))].into());
+        assert!(refused.iter().all(|row| row.fields[&11] == error));
         Ok(())
     }
 
@@ -17683,6 +17739,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Delegate,
         DelegateWriter,
         Narrowed,
+        /// A session of a person's own that may only send events.
+        SendsOnly,
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,

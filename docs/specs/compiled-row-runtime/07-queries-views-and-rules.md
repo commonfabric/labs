@@ -750,10 +750,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
   that caused it. That includes a person who may only send events to the space.
-  The rate of that person's events (SHARE-17), the bound of their rows
-  (SHARE-25) and the budget of the rule (VIEW-69) limit what they cause. The
-  server evaluates and runs an event of the creator in a session of its own, which has
-  the rights of the creator acting with no delegation, belongs to no
+  What such a person causes is limited by the rate of their events (SHARE-17),
+  by the bound of their own rows (SHARE-25) and by the budget of the rule
+  (VIEW-69), which all people share. The rows that an event of the creator
+  writes have the creator as their author and do not count as the person's. The
+  server evaluates and runs an event of the creator in a session of its own,
+  which has the rights of the creator acting with no delegation, belongs to no
   connection, and serves only this. That holds as well for an instance that a
   delegate made, whose creator is the person it acted for, and after the
   delegation has ended. The event's record then holds no signer and no
@@ -1109,11 +1111,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   add a row, with no subscription open: each event has the creator as its
   acting principal and no signer. So does the event of a row that a sender adds,
   also where the budget holds it and the sender has left the space before it is
-  sent. An `agent` call for that row starts no run until a writer adds the next
-  row, and then runs for the writer. A row that only its writer may read sends nothing, and one that only the creator may read
-  sends an event whose result no other member reads. The creator's role is
-  revoked: the next row gives a refusal that is recorded, and its call reads as
-  `creator-lost-access` for every reader, one who joined later included. The
+  sent. An `agent` call for that row, and a call in the user scope, starts
+  nothing for the sender, nor for a member whose session may only send. The
+  `agent` call starts when a writer adds the next row, and works for the writer.
+  A row that only its writer may read sends nothing, and one that only the
+  creator may read sends an event whose result no other member reads. The
+  creator's role is revoked: a row that a sender adds sends nothing, and the
+  next row of a writer gives a refusal for both that is recorded. Their calls
+  read as `creator-lost-access` for every reader, one who joined later
+  included. The
   role is granted again: the row after that sends its event. Two people each
   make an instance, and each instance's events have its own creator. A member
   who may not read an instance changes a row in another space that the instance
