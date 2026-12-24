@@ -82,7 +82,14 @@ dedicated worker.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is
-  composing. The binding of a text field is required to do three things,
+  composing. It does not replace newer text with older text either. The
+  server's answer to an edit shows the field as that edit left it, and the
+  person may have typed more. While an edit is unanswered, or a later
+  gesture whose immediate result wrote to the field, a value that comes from
+  the server waits. When the last of these answers is applied, the field
+  shows the latest value. The core's immediate result for the last edit, or
+  for a gesture after it, does not wait (CLIENT-10).
+  The binding of a text field is required to do three things,
   and where a kept component does not, the component is changed. It
   neither submits nor replaces text while an input-method composition is in
   progress. It shows a value that arrives from the core, a reset to the

@@ -6,6 +6,7 @@ import {
   type Bytes,
   type Change,
   type Clock,
+  componentBindings,
   type CoreBridge,
   type CoreEntry,
   type CoreReply,
@@ -13,6 +14,7 @@ import {
   decodeServerMessage,
   encodeMessage,
   encodeSignedGestureEvidence,
+  type EventArgument,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
@@ -261,6 +263,7 @@ function fixture(
       callerOwnedCore?: boolean;
       paired?: boolean;
       pendingDisplay?: boolean;
+      editor?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
     },
@@ -271,6 +274,7 @@ function fixture(
     onLoadingChange,
     paired,
     pendingDisplay,
+    editor,
     prepare,
     commit,
     ...limits
@@ -292,6 +296,7 @@ function fixture(
   const submissions: string[] = [];
   const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
+  let typing = false;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
   if (pendingDisplay) {
@@ -310,6 +315,30 @@ function fixture(
         children: [button, output],
       }, [{ kind: "Text" }]),
       constants: new Map([[0, "choice"], [1, "pending"]]),
+    };
+  }
+  if (editor) {
+    const edit = {
+      ...binding(),
+      arguments: new Map<number, EventArgument>([
+        [0, { kind: "Payload", name: "value" }],
+      ]),
+    };
+    templates[0] = {
+      ...templates[0]!,
+      definition: template({
+        kind: "Fragment",
+        children: [
+          {
+            kind: "Component",
+            component: "cf-input",
+            children: [],
+            properties: new Map([["value", { kind: "Hole", hole: 0 }]]),
+            events: new Map([["cf-input", edit]]),
+          },
+          element("button", [], [], [["click", binding()]]),
+        ],
+      }, [{ kind: "ComponentProperty", property: "value" }]),
     };
   }
   if (options?.confirmReview) {
@@ -389,7 +418,9 @@ function fixture(
       times.push({ entry: "submit", now });
       const reader = new FrameReader(bytes);
       const eventType = reader.text();
-      if (eventType !== "click") throw new Error("Unexpected gesture");
+      if (eventType !== (typing ? "cf-input" : "click")) {
+        throw new Error("Unexpected gesture");
+      }
       reader.end();
       if (mode === "prepare") {
         if (prepare === "stall") return new Promise<Bytes>(() => {});
@@ -452,6 +483,7 @@ function fixture(
       onLoadingChange?.(...change);
     },
     renderer: {
+      ...(editor ? { components: componentBindings } : {}),
       onRefused(notice) {
         notices.push(notice);
         onNotice?.();
@@ -487,6 +519,22 @@ function fixture(
     scheduler.paint();
   }
 
+  /** Types into the text field, which shows the new text before the core runs. */
+  function type(
+    value: string,
+    result: RenderBatch & { readonly event?: EventMessage },
+  ): void {
+    const { event } = result;
+    gestures.push(
+      event ? { ...result, event, subId: 1 } : { ...result, event },
+    );
+    const [field] = root.elements("cf-input");
+    field!.value = value;
+    typing = true;
+    field!.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+    typing = false;
+  }
+
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
@@ -518,6 +566,8 @@ function fixture(
     open,
     show,
     submit,
+    type,
+    typed: () => root.elements("cf-input")[0]?.value,
     get releases() {
       return releases;
     },
@@ -601,6 +651,76 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([]);
       expect(f.errors).toEqual([]);
       await f.host.close();
+    });
+  });
+
+  describe("a text field with unanswered gestures", () => {
+    /** Delivers outcomes with the value that the server's view shows. */
+    function answers() {
+      const f = fixture(undefined, { editor: true });
+      f.show();
+      let seq = 1n;
+      return {
+        ...f,
+        answer(value: string, ...outcomes: EventOutcome[]) {
+          f.onDeliver(() => {
+            f.stage([setHole(1, 0, value)]);
+            return success();
+          });
+          f.transport.receive(frame(++seq, outcomes));
+          f.scheduler.paint();
+        },
+      };
+    }
+    const typed = (value: string) => ({
+      event: event(value),
+      changes: [setHole(1, 0, value)],
+    });
+
+    it("keeps later letters when an answer shows an earlier text", () => {
+      const f = answers();
+      for (const value of ["M", "Mi"]) f.type(value, typed(value));
+      f.answer("M", committed("M"));
+      expect(f.typed()).toBe("Mi");
+      f.type("Mil", typed("Mil"));
+      f.answer("Mi", committed("Mi"));
+      expect(f.typed()).toBe("Mil");
+      f.answer("Mil", committed("Mil"));
+      expect(f.typed()).toBe("Mil");
+      expect(f.errors).toEqual([]);
+    });
+
+    it("keeps a field empty that a later gesture cleared", () => {
+      const f = answers();
+      f.type("Milk", typed("Milk"));
+      f.submit({ event: event("save"), changes: [setHole(1, 0, "")] });
+      expect(f.typed()).toBe("");
+      f.answer("Milk", committed("Milk"));
+      expect(f.typed()).toBe("");
+      f.answer("", committed("save"));
+      expect(f.typed()).toBe("");
+    });
+
+    it("shows the latest other value after the last answer", () => {
+      const f = answers();
+      f.type("mine", typed("mine"));
+      f.answer("theirs");
+      f.answer("later", {
+        kind: "busy",
+        clientEventId: id("mine"),
+        retryAfterMs: 5,
+      });
+      expect(f.typed()).toBe("mine");
+      f.answer("later", {
+        kind: "refused",
+        clientEventId: id("mine"),
+        generation: 1n,
+        reason: { class: "policy" },
+      });
+      expect(f.typed()).toBe("later");
+      f.type("local", { changes: [setHole(1, 0, "local")] });
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
     });
   });
 

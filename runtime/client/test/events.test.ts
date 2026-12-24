@@ -9,7 +9,6 @@ import {
   type RenderEvent,
   type RenderIssue,
 } from "../src/mod.ts";
-import { trackEditReply } from "../src/render/renderer.ts";
 import {
   binding,
   element,
@@ -207,43 +206,89 @@ describe("events", () => {
         );
         expect(renderer.apply([mount(2, 1)])).toEqual([]);
         const peer = root.elements(tag)[1];
+        const edits = renderer.pendingEdits;
+        const unanswered = new Set<string>();
         const type = (value: string) => {
           inner.value = value;
           host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+          edits.start(events.at(-1)!);
         };
-        const reply = (gesture: RenderEvent, value: string) => {
+        const show = (value: string, gesture?: RenderEvent) => {
           const changes = [setHole(1, 0, value), setHole(2, 0, value)];
-          trackEditReply(gesture, changes);
-          expect(renderer.apply(changes)).toEqual([]);
+          expect(renderer.apply(changes, gesture)).toEqual([]);
+        };
+        const reply = (index: number, value: string) => {
+          unanswered.add(String(index));
+          edits.sent(events[index], String(index));
+          show(value, events[index]);
           expect(peer.value).toBe(value);
+        };
+        const answer = (index: number, value: string) => {
+          unanswered.delete(String(index));
+          show(value);
+          edits.settle((id) => unanswered.has(id));
         };
         type("ab");
         type("");
         type("ax");
-        reply(events[0], "ab");
+        reply(0, "ab");
         expect(inner.value).toBe("ax");
-        reply(events[1], "");
+        reply(1, "");
         expect(inner.value).toBe("ax");
         submit(host.value);
         expect(events[3].payload?.value).toBe("ax");
-        reply(events[2], "ax");
+        reply(2, "ax");
         expect(host.value).toBe("ax");
-        reply(events[3], "");
+        answer(0, "ab");
+        expect([host.value, inner.value]).toEqual(["ax", "ax"]);
+        reply(3, "");
         expect([host.value, inner.value]).toEqual(["", ""]);
+        answer(1, "");
+        answer(2, "ax");
+        expect([host.value, inner.value]).toEqual(["", ""]);
+        answer(3, "");
+        expect([host.value, inner.value, peer.value]).toEqual(["", "", ""]);
+        show("elsewhere");
+        expect([host.value, inner.value]).toEqual(["elsewhere", "elsewhere"]);
+        expect(peer.value).toBe("elsewhere");
       });
 
-      it("keeps a buffered edit when the preceding change returns", () => {
+      it("keeps a buffered edit when the preceding change is answered", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change");
-        inner.value = "a";
-        host.dispatch(new CustomEvent("cf-change", { detail: { value: "a" } }));
-        inner.value = "ab";
-        host.dispatch(new Event("input"));
-        const changes = [setHole(1, 0, "a")];
-        trackEditReply(events[0], changes);
-        expect(renderer.apply(changes)).toEqual([]);
+        const edits = renderer.pendingEdits;
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        const change = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-change", { detail: { value } }));
+          const gesture = events.at(-1)!;
+          edits.start(gesture);
+          return gesture;
+        };
+        const buffer = (value: string) => {
+          inner.value = value;
+          host.dispatch(new Event("input"));
+        };
+        const older = change("a");
+        buffer("ab");
+        edits.sent(older, "older");
+        show("a", older);
+        edits.settle(() => false);
         expect(inner.value).toBe("ab");
-        expect(renderer.apply([setHole(1, 0, "a")])).toEqual([]);
-        expect(inner.value).toBe("a");
+        const newer = change("ab");
+        show("ab", newer);
+        edits.finish(newer);
+        show("elsewhere");
+        expect(inner.value).toBe("elsewhere");
+
+        // The person restores the text, so the component reports no change.
+        const last = change("b");
+        buffer("bc");
+        show("b", last);
+        edits.finish(last);
+        expect(inner.value).toBe("bc");
+        host.dispatch(new Event("focusout"));
+        expect(inner.value).toBe("b");
       });
 
       for (const timing of ["immediate", "debounce"]) {

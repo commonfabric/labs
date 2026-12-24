@@ -67,7 +67,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, trackEditReply } from "../render/renderer.ts";
+import { activation } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -794,9 +794,11 @@ export class RowClientHost {
     if (this.#closing) return;
     const mounted = activation(event);
     const epoch = this.#recoveryEpoch;
+    const edits = this.#renderer.pendingEdits;
+    edits.start(event);
     this.#enqueue(() => {
       const { core, codec } = this.#options;
-      if (signal?.aborted) return;
+      if (signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event);
@@ -810,6 +812,7 @@ export class RowClientHost {
             reason: { class: "invalid" },
           }],
         });
+        edits.finish(event);
         return;
       }
       const now = this.#clock.now();
@@ -863,11 +866,15 @@ export class RowClientHost {
             register(result.subId, result.event);
           } else {
             displays.discard(event);
-            if (result.event) return submitted?.();
+            if (result.event) {
+              edits.finish(event);
+              return submitted?.();
+            }
           }
           submitted?.(result);
-          trackEditReply(event, result.changes);
-          this.#apply(result);
+          if (result.event) edits.sent(event, result.event.clientEventId);
+          this.#apply(result, event);
+          edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
       );
@@ -2245,10 +2252,14 @@ export class RowClientHost {
       }, Math.max(0, batch.deadlineMs - this.#clock.now()));
     }
     this.#apply(batch);
+    // This tick painted every answer that the core received before it.
+    this.#renderer.pendingEdits.settle((id) =>
+      this.#pending.hasTransmission(id)
+    );
     this.#options.onTick?.(batch.changes.length);
   }
 
-  #apply(batch: RenderBatch): void {
+  #apply(batch: RenderBatch, gesture?: RenderEvent): void {
     if (batch.publications) this.#presence?.update(batch.publications);
     for (const template of batch.templates ?? []) {
       this.#renderer.registerTemplate(
@@ -2262,7 +2273,7 @@ export class RowClientHost {
         this.#cancel(change.event);
       }
     }
-    const issues = this.#renderer.apply(batch.changes);
+    const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
   }
 

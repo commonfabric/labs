@@ -3,6 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
+import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -170,12 +171,6 @@ interface HoleWriter {
   readonly refused?: ReturnType<typeof makeWriter>["refused"];
 }
 
-/** One mounted editor's most recent local edit. */
-interface Editor {
-  /** Local revision, including edits that repeat a value. */
-  revision: number;
-}
-
 const activations = new WeakMap<RenderEvent, () => boolean>();
 const boundClicks = new WeakSet<Event>();
 const reviewedClicks = new WeakSet<DomElement>();
@@ -221,29 +216,7 @@ export function activation(event: RenderEvent) {
   return activations.get(event);
 }
 
-// Keep the originating editor off the wire. A submit and its immediate
-// value echoes share this record only for the lifetime of those objects.
-const edits = new WeakMap<RenderEvent | Change, {
-  editor: Editor;
-  revision: number;
-  value: string;
-}>();
-
-/** Associates a gesture's own value echoes with the editor that sent it. */
-export function trackEditReply(
-  gesture: RenderEvent,
-  changes: readonly Change[],
-) {
-  const edit = edits.get(gesture);
-  if (!edit || edit.revision === edit.editor.revision) return;
-  for (const change of changes) {
-    if (change.kind === "SetHole" && change.value === edit.value) {
-      edits.set(change, edit);
-    }
-  }
-}
-
-/** A write suspended until the editing control finishes composing. */
+/** A write that waits until it can no longer replace text a person enters. */
 interface DeferredWrite {
   /** Latest core value for the writer, including resets. */
   readonly value: unknown;
@@ -365,6 +338,7 @@ export class Renderer {
   }
 
   readonly #pendingDisplays: PendingDisplays;
+  readonly #pendingEdits: PendingEdits;
   readonly #document: DomHost;
   readonly #root: DomContainer;
   readonly #observeTransitions: ReturnType<typeof observeTransitions>;
@@ -373,7 +347,6 @@ export class Renderer {
   readonly #instances = new Map<InstanceId, Mounted>();
   readonly #roots = new Set<Mounted>();
   readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
-  readonly #editors = new WeakMap<DomNode, Editor>();
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   #composing: DomNode | null = null;
@@ -388,6 +361,7 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -415,6 +389,11 @@ export class Renderer {
     return this.#pendingDisplays;
   }
 
+  /** Text controls whose gestures the host reports as sent and answered. */
+  get pendingEdits() {
+    return this.#pendingEdits;
+  }
+
   /** Registers an immutable decoded template and its plan's constant table. */
   registerTemplate(
     key: TemplateKey,
@@ -429,8 +408,12 @@ export class Renderer {
     }
   }
 
-  /** Applies commands in order and returns the addresses of refused writes. */
-  apply(changes: readonly Change[]): RenderIssue[] {
+  /**
+   * Applies commands in order and returns the addresses of refused writes.
+   *
+   * @param gesture The gesture whose submission returned these commands.
+   */
+  apply(changes: readonly Change[], gesture?: RenderEvent): RenderIssue[] {
     this.#assertOpen();
     if (this.#applying) {
       throw new Error(
@@ -446,6 +429,7 @@ export class Renderer {
           change,
           changeIndex,
           (issue) => issues.push({ ...issue, changeIndex }),
+          gesture,
         );
         if (fault) issues.push({ kind: fault, changeIndex });
       }
@@ -489,6 +473,7 @@ export class Renderer {
     change: Change,
     changeIndex: number,
     report: Report,
+    gesture?: RenderEvent,
   ): Fault | undefined {
     switch (change.kind) {
       case "Mount":
@@ -532,6 +517,7 @@ export class Renderer {
           change,
           changeIndex,
           report,
+          gesture,
         );
       }
       case "ListInsert":
@@ -865,7 +851,7 @@ export class Renderer {
         }));
         continue;
       }
-      const editor = this.#bindEditor(element, eventType, cleanups);
+      this.#pendingEdits.bind(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
       const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
@@ -935,7 +921,6 @@ export class Renderer {
           event,
           handles,
           payload,
-          editor,
           !!review,
           review
             ? (event) => {
@@ -1129,9 +1114,9 @@ export class Renderer {
     change: Extract<Change, { kind: "SetHole" }>,
     changeIndex: number,
     report: Report,
+    gesture?: RenderEvent,
   ): Fault | undefined {
     const { hole, value } = change;
-    const edit = edits.get(change);
     const writers = mounted.holes.get(hole);
     if (!writers) return "unknown-target";
     const issue = {
@@ -1143,15 +1128,13 @@ export class Renderer {
     let accepted = true;
     let declaration: string | undefined;
     for (const writer of writers) {
-      const { node, editingValue, write, refused } = writer;
-      // Other destinations of this hole still need the prediction.
-      if (editingValue && edit && edit.editor === this.#editors.get(node)) {
-        continue;
-      }
-      if (editingValue && this.#composing && node.contains(this.#composing)) {
+      const { write, refused } = writer;
+      // Other destinations of this hole still show the value.
+      if (this.#waits(writer, gesture)) {
         this.#deferredWrites.set(writer, { value, issue: deferredIssue });
         continue;
       }
+      this.#deferredWrites.delete(writer);
       if (!write(value)) {
         accepted = false;
         declaration ??= refused?.(value, false);
@@ -1170,11 +1153,29 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /** Applies the latest suspended value for each editing destination. */
+  /** Returns whether a write could replace text that a person enters. */
+  #waits(writer: HoleWriter, gesture?: RenderEvent): boolean {
+    const { node, editingValue } = writer;
+    if (!editingValue) return false;
+    return this.#pendingEdits.holds(
+      node,
+      this.#deferredWrites.has(writer),
+      gesture,
+    ) || (this.#composing !== null && node.contains(this.#composing));
+  }
+
   #finishComposition(): void {
     this.#composing = null;
-    const writes = [...this.#deferredWrites];
-    this.#deferredWrites.clear();
+    this.#writeDeferred();
+  }
+
+  /** Applies the latest value of each destination that need not wait. */
+  #writeDeferred(): void {
+    const writes = [...this.#deferredWrites].filter(([writer]) =>
+      !this.#waits(writer)
+    );
+    if (!writes.length) return;
+    for (const [writer] of writes) this.#deferredWrites.delete(writer);
     const rejected = new Set<SinkIssue>();
     const wasApplying = this.#applying;
     this.#applying = true;
@@ -1326,28 +1327,6 @@ export class Renderer {
     restore?.();
   }
 
-  /** Shares a revision across the text gestures of one mounted control. */
-  #bindEditor(
-    element: DomElement,
-    eventType: string,
-    cleanups: (() => void)[],
-  ): Editor | undefined {
-    if (
-      (eventType !== "cf-input" && eventType !== "cf-change") ||
-      (element.localName !== "cf-input" && element.localName !== "cf-textarea")
-    ) return;
-    const editor = this.#editors.get(element) ?? { revision: 0 };
-    this.#editors.set(element, editor);
-    if (eventType === "cf-change") {
-      // A debounced change may still be buffered when a reply arrives.
-      // Capture native input before the component schedules its change.
-      const advance = () => editor.revision++;
-      element.addEventListener("input", advance, true);
-      cleanups.push(() => element.removeEventListener("input", advance, true));
-    }
-    return editor;
-  }
-
   #dispatch(
     instance: InstanceRef,
     element: DomElement,
@@ -1355,7 +1334,6 @@ export class Renderer {
     event: Event,
     handleNames: readonly string[],
     payloadNames: readonly string[],
-    editor: Editor | undefined,
     reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
@@ -1416,12 +1394,8 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    if (editor && Object.is(event.target, element)) {
-      const value = payload.value ?? payload.detail ?? handles.value;
-      if (typeof value === "string") {
-        edits.set(gesture, { editor, revision: ++editor.revision, value });
-      }
-    }
+    const edited = event.type === "cf-input" || event.type === "cf-change";
+    this.#pendingEdits.capture(gesture, edited ? element : undefined);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
