@@ -1112,8 +1112,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   acting principal and no signer. So does the event of a row that a sender adds,
   also where the budget holds it and the sender has left the space before it is
   sent. An `agent` call for that row, and a call in the user scope, starts
-  nothing for the sender, nor for a member whose session may only send. The
-  `agent` call starts when a writer adds the next row, and works for the writer.
+  nothing for the sender. The `agent` call starts when a writer adds the next
+  row, and works for the writer.
   A row that only its writer may read sends nothing, and one that only the
   creator may read sends an event whose result no other member reads. The
   creator's role is revoked: a row that a sender adds sends nothing, and the

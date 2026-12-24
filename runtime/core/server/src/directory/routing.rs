@@ -6157,12 +6157,6 @@ pub(super) mod tests {
                     .unwrap(),
                 ),
             )
-        } else if matches!(case, AuthorityCase::SendsOnly) {
-            let scope = Scope {
-                role: commonfabric_core_identity::Role::Sender,
-                ..Scope::ALL
-            };
-            (vec![], Some(scope.encode().unwrap()))
         } else if let AuthorityCase::Within(space) = case {
             let scope = Scope {
                 spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
@@ -16569,9 +16563,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     /// Two instances of one pattern in a space, made by two people. A sender's
-    /// change starts the event of its row, as the creator. So does one through a
-    /// member's session that may only send, also a session of the creator. Neither
-    /// starts a run of an agent or a call in the user scope. The next change of a
+    /// change starts the event of its row, as the creator, also through a session
+    /// that covers only this space. It starts no run of an agent and no call in the
+    /// user scope. The next change of a
     /// member starts these for all rows, as that member. Then a creator leaves:
     /// a sender's change sends nothing, and the next one of a member refuses the
     /// events of both rows.
@@ -16583,8 +16577,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_a, first, _out_a) = connect(&host);
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let (_c, sender, _out_c) = connect_as(&host, AuthorityCase::Direct, 6);
-        let (_d, capped, _out_d) = connect_as(&host, AuthorityCase::SendsOnly, 5);
-        assert_eq!(capped.session.principal, second.session.principal);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -16606,6 +16598,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))};
 });"#;
         let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let (_d, limited, _out_d) = connect_as(&host, AuthorityCase::Within(space.id), 6);
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
         let mut own = [0; 32];
@@ -16670,13 +16663,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
             let personal = sent(&turn, true)?;
-            for (own, peer, ended) in [
-                (1, &sender, "delivered"),
-                (2, &capped, "refused"),
-                (3, member, "delivered"),
-            ] {
+            for (own, peer) in [(1, &sender), (2, &limited), (3, member)] {
                 space.submit(shared, &mut turn, steps.next().unwrap(), peer, "add")?;
-                assert_eq!(outcome(&turn)?, ended.as_bytes(), "{n} {own}");
+                assert_eq!(outcome(&turn)?, b"delivered", "{n} {own}");
                 let actors = sent(&turn, false)?;
                 assert_eq!(actors.len(), 3 * (n - 1) + own);
                 assert_eq!(actors.iter().filter(|&a| *a == creator).count(), own);
@@ -17739,8 +17728,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Delegate,
         DelegateWriter,
         Narrowed,
-        /// A session of a person's own that may only send events.
-        SendsOnly,
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,
