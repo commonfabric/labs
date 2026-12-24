@@ -3151,8 +3151,7 @@ fn each_run_of_one_plan_gives_a_new_row_the_same_place() {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     let mut other = plan.clone();
-    let unused = other.relations[&REL].clone();
-    other.relations.insert(RelationId(9), unused);
+    other.header.lineage = LineageId([7; 32]);
     let place = |plan: &ExecutablePlan| {
         let mut first = baseline(plan);
         first.rows.clear();

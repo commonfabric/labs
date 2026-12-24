@@ -391,7 +391,7 @@ async fn send(socket: &mut socket::Socket, event: EventMessage) -> Outcome {
 /// depends on it for a person who may not read that.
 #[tokio::test]
 async fn a_name_does_not_tell_which_branch_ran() {
-    let source = PRIVATE.replace("OWNER", &socket::key(1).did().to_string());
+    let source = PRIVATE.replace("OWNER", socket::key(1).did().as_ref());
     let mut app = Harness::everyone_writes(compile(&source), &[1]).await;
     let mut names = vec![];
     let mut row = [0; 32];
