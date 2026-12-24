@@ -611,7 +611,15 @@ impl render::Snapshot for Library<'_> {
             } => {
                 let hash = match self.policy.members.get(instance) {
                     Some(hash) => *hash,
-                    None => self.provider(*interface)?,
+                    None => {
+                        // The server sent nothing of this instance.
+                        let hash = self.provider(*interface)?;
+                        let plan = self.plans[&hash].verified();
+                        if plan.inputs.values().any(|input| input.wish.is_none()) {
+                            return Err(Refusal::Missing);
+                        }
+                        hash
+                    }
                 };
                 (hash, *instance)
             }

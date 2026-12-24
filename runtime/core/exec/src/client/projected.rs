@@ -341,7 +341,7 @@ fn hidden_region(
 }
 
 /// Shown where a member cannot be drawn.
-const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
