@@ -1207,6 +1207,47 @@ fn homes(
     })
 }
 
+/// The row types that an optional reference in a value of a field can name.
+pub(crate) fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> {
+    let mut pending = vec![(field.ty, field.optional)];
+    let mut seen = PlanKeys::new();
+    let mut found = vec![];
+    while let Some((ty, optional)) = pending.pop() {
+        if !seen.insert((ty, optional)) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
+            TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. },
+            } if optional => found.push(*row_type),
+            TypeDef::Optional { value } => pending.push((*value, true)),
+            TypeDef::Array { element } => pending.push((*element, false)),
+            TypeDef::Record { fields } => {
+                pending.extend(fields.values().map(|field| (field.ty, field.optional)));
+            }
+            TypeDef::Union { cases } => pending.extend(cases.values().map(|&case| (case, false))),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The relations whose rows an optional reference in a row of `relation` can
+/// name. The reference reads as absent after the row is removed (DATA-15).
+pub fn optional_targets(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> std::collections::BTreeSet<RelationId> {
+    let fields = plan.relations[&relation].fields.values();
+    let types = fields.flat_map(|field| optional_references(plan, &field.ty));
+    types
+        .flat_map(|row_type| homes(plan, row_type).map(|(id, _)| id))
+        .collect()
+}
+
 /// The parameters of the policies that say who may know of a row of the relation.
 fn membership_parameters<'a>(
     plan: &'a ExecutablePlan,

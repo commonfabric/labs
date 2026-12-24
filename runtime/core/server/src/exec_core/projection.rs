@@ -287,7 +287,11 @@ impl Read<'_> {
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let written = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let revision = |r| {
+            let named = demand.optional_targets.get(&r).into_iter().flatten();
+            named.map(|&r| written(r)).fold(written(r), u64::max)
+        };
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
