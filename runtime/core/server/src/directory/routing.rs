@@ -6482,7 +6482,7 @@ pub(super) mod tests {
             self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
 
-        fn host(self: &Arc<Self>) -> HostResult<Arc<Deployment>> {
+        fn host(self: &Arc<Self>) -> HostResult<Deployment> {
             let mut config = crate::lifecycle::SessionConfig::default();
             config.delegations.as_mut().unwrap().revocations = self.clone();
             Deployment::new(SigningKey::from_seed(&[1; 32]), config)
@@ -15414,7 +15414,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             let turns = [[9; 32]].into();
             // Returns whether something is left for a later interval.
-            let fire = |turn: &mut Turn, id, current, interval| -> HostResult<bool> {
+            let fire = |turn: &mut Turn, id, current, interval: u64| -> HostResult<bool> {
                 let mut left = None;
                 turn.slot.update(|mut live| {
                     live.application.issue_time = Some(start + interval * 2_000);
