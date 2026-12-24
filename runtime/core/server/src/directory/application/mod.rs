@@ -37,7 +37,7 @@ use crate::{
     lifecycle::now,
     protocol::Positions,
 };
-pub(crate) use bindings::Controls;
+pub(crate) use bindings::{Controls, Waiting};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,

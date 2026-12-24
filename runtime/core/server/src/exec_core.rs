@@ -1825,6 +1825,9 @@ impl BrowserBindings {
                 .filter(|d| d.subscription.instance == subscription.instance)
             {
                 demand.controls.extend(other.controls.clone());
+                if other.subscription.plan == demand.subscription.plan {
+                    demand.waiting.clone_from(&other.waiting);
+                }
             }
         }
         let session = browser(&self.connections, actor);
@@ -3483,7 +3486,7 @@ impl BrowserBindings {
                             .values_mut()
                             .filter(|d| d.subscription.instance == request.target.instance)
                         {
-                            demand.commit_controls(report.durable.batch, &edits);
+                            demand.commit_controls(report.durable.batch, &edits, None);
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();
@@ -3888,8 +3891,51 @@ impl ExecSpaceCore {
             .then(Default::default)
     }
 
+    /// The mounts of a session that show an instance under one plan.
+    fn mounts(
+        &mut self,
+        session: SessionId,
+        (instance, hash): ([u8; 32], PlanHash),
+    ) -> impl Iterator<Item = &mut Demand> {
+        let peer = self.bindings.peers.get_mut(&session);
+        let demands = peer.into_iter().flat_map(|peer| peer.demand.values_mut());
+        demands.filter(move |demand| {
+            demand.subscription.instance == instance && demand.subscription.plan == hash
+        })
+    }
+
+    /// Leaves in a page what `call` changes there when it commits. Gives false
+    /// if no page shows the instance on its own.
+    pub(crate) fn await_call(
+        &mut self,
+        session: SessionId,
+        page: ([u8; 32], PlanHash),
+        call: u64,
+        values: &crate::directory::application::Controls,
+    ) -> bool {
+        let mut held = false;
+        for demand in self.mounts(session, page) {
+            demand.waiting.add(call, values.clone());
+            held = true;
+        }
+        held
+    }
+
+    /// Takes what `call` still changes in a page. Every mount of the page has
+    /// seen the same writes. Gives nothing if the page has gone.
+    pub(crate) fn awaited(
+        &mut self,
+        session: SessionId,
+        page: ([u8; 32], PlanHash),
+        call: u64,
+    ) -> Option<crate::directory::application::Controls> {
+        let mounts = self.mounts(session, page);
+        mounts.filter_map(|demand| demand.waiting.take(call)).last()
+    }
+
     /// Applies session edits from an authenticated writer before releasing
-    /// the batch to any of this session's mounts.
+    /// the batch to any of this session's mounts. `call` is the call that left
+    /// them, if one did.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_controls(
         &mut self,
@@ -3898,6 +3944,7 @@ impl ExecSpaceCore {
         hash: PlanHash,
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
+        call: Option<u64>,
         returned: Option<client::SessionResult>,
         columns_changed: bool,
     ) {
@@ -3911,7 +3958,7 @@ impl ExecSpaceCore {
                     && demand.subscription.instance == instance
                     && demand.subscription.plan == hash
                 {
-                    demand.commit_controls(batch, edits);
+                    demand.commit_controls(batch, edits, call);
                 } else {
                     // An occurrence can be displayed through nested providers.
                     demand.cache.park();

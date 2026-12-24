@@ -737,7 +737,8 @@ server's durable store (DATA-24).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
-  event is refused, so a refused send returns the draft. A client that does
+  event is refused, so a refused send returns the draft. If the person has
+  changed the same field since, the later change stays. A client that does
   not predict the handler can lack stored rows that it reads, and its own
   run could then write another value or none. For such a handler the
   committed outcome comes with the values that the server's run wrote to

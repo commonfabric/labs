@@ -452,9 +452,21 @@ async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
 
 /// Whether a frame brings a page this text.
 fn shows(frame: &FrameMessage, text: &str) -> bool {
+    frame.deltas.iter().any(|d| holds(&d.delta, text))
+}
+
+fn subscribing(space: [u8; 32], instance: [u8; 32], sub_id: u32, view: u32) -> ClientMessage {
+    let request = ClientMessage::decode(&subscription(space, instance, view)).unwrap();
+    let ClientMessage::Subscribe(mut request) = request else {
+        panic!("{request:?}")
+    };
+    request.sub_id = sub_id;
+    ClientMessage::Subscribe(request)
+}
+
+fn holds(bytes: &[u8], text: &str) -> bool {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut deltas = frame.deltas.iter();
-    deltas.any(|d| d.delta.windows(text.len()).any(|w| w == text))
+    bytes.windows(text.len()).any(|w| w == text)
 }
 
 /// Whether a frame brings a page the values that an event left in its tab. They
@@ -574,6 +586,16 @@ fn drafting() -> String {
         .replace("reset:reset(s),", "reset:reset(s), send:send(s),")
 }
 
+/// A page that shows what the board exports reads it in a window of its own.
+/// Without that, a page gets its rows from the engine of the view's space.
+fn both_pages(shown: String) -> [String; 2] {
+    let hidden = shown
+        .replace("seen:board?.n, ", "")
+        .replace("by:board.n", "by:2");
+    assert!(!hidden.contains("board.n") && !hidden.contains("board?.n"));
+    [shown, hidden]
+}
+
 /// Whoever installs a view chooses the values it is created with, and a call
 /// without a page reads them.
 #[tokio::test]
@@ -596,14 +618,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
 /// the change, since the browser does not run this handler (CLIENT-54).
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
-    // A page that shows what the board exports reads it in a window of its
-    // own. The other page gets its rows from the engine of the view's space.
-    let shown = drafting();
-    let hidden = shown
-        .replace("seen:board?.n, ", "")
-        .replace("by:board.n", "by:2");
-    assert!(!hidden.contains("board.n") && !hidden.contains("board?.n"));
-    for source in [shown, hidden] {
+    for source in both_pages(drafting()) {
         let mut spaces = Spaces::new(&source).await;
         let mut page = spaces.page(2).await;
         let press = spaces.submit(&page, "send", 13.0);
@@ -660,7 +675,11 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
 
 /// A board whose `add` a sender may call and creates a row, on a server with
 /// `limits` for senders.
-async fn sending(mut limits: serde_json::Value) -> Spaces {
+async fn sending(limits: serde_json::Value) -> Spaces {
+    sending_from(limits, VIEW).await
+}
+
+async fn sending_from(mut limits: serde_json::Value, view: &str) -> Spaces {
     let board = BOARD
         .replace(
             "type RequiresOwner,",
@@ -673,7 +692,7 @@ async fn sending(mut limits: serde_json::Value) -> Spaces {
         )
         .replace("s.n=s.n+by;", "s.n=s.n+by; s.calls.push({by});");
     limits["sender_role"] = true.into();
-    let mut spaces = Spaces::configured(limits, &board, VIEW, &[]).await;
+    let mut spaces = Spaces::configured(limits, &board, view, &[]).await;
     spaces.role(Some(Role::Sender)).await;
     spaces
 }
@@ -700,6 +719,122 @@ async fn a_call_over_the_rate_waits_for_the_next_second() {
         spaces.count(n).await;
     }
     spaces.stop().await;
+}
+
+async fn next(page: &mut Socket) -> ServerMessage {
+    ServerMessage::decode(&receive(page).await).unwrap()
+}
+
+/// Sends messages of a page and gives the outcomes of its `events`. Gives
+/// nothing if the server asks to send one of them again.
+async fn outcomes(
+    page: &mut Socket,
+    messages: Vec<ClientMessage>,
+    events: usize,
+) -> Option<Vec<Outcome>> {
+    for message in messages {
+        let bytes = message.encode().unwrap();
+        page.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+    let mut outcomes = vec![];
+    while outcomes.len() < events {
+        if let ServerMessage::Frame(frame) = next(page).await {
+            outcomes.extend(frame.outcomes.into_iter().map(|outcome| outcome.kind));
+        }
+    }
+    let busy = |outcome: &Outcome| match outcome {
+        Outcome::Busy { retry_after_ms } => Some(*retry_after_ms),
+        _ => None,
+    };
+    let Some(wait) = outcomes.iter().find_map(busy) else {
+        return Some(outcomes);
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
+    None
+}
+
+/// Opens the view once more in the tab of a page. Gives the rows that it shows.
+async fn opened(spaces: &Spaces, page: &mut Socket, sub_id: u32) -> Vec<u8> {
+    let (space, instance) = spaces.view;
+    let view = spaces.view_lock.views.active["entry#View.[UI]"];
+    let request = subscribing(space, instance, sub_id, view);
+    loop {
+        let bytes = request.encode().unwrap();
+        page.send(Message::Binary(bytes.into())).await.unwrap();
+        let wait = loop {
+            match next(page).await {
+                ServerMessage::First(first) => return first.rows,
+                ServerMessage::Refusal(refusal) => match refusal.reason {
+                    Refusal::Busy { retry_after_ms } => break retry_after_ms,
+                    reason => panic!("{reason:?}"),
+                },
+                _ => {}
+            }
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
+    }
+}
+
+/// A call over the rate of a sender waits for the next second. The person can
+/// change the same field of the page in the meantime.
+#[tokio::test]
+async fn a_change_made_while_a_call_waits_stays() {
+    let source = drafting()
+        .replace(
+            "const send =",
+            r#"const edit = handler<void,State>((_,s)=>{s.note=s.draft>0?"Later":"";});
+            const send ="#,
+        )
+        .replace("send:send(s),", "send:send(s),edit:edit(s),");
+    for source in both_pages(source) {
+        let mut spaces = sending_from(serde_json::json!({"sender_rate": 1}), &source).await;
+        let mut page = spaces.page(2).await;
+        let press = spaces.submit(&page, "send", 1.0);
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        let made = loop {
+            let events = ["send", "edit"].map(|name| spaces.submit(&page, name, 1.0));
+            let events = events.map(ClientMessage::Event).into();
+            if let Some(made) = outcomes(&mut page, events, 2).await {
+                break made;
+            }
+        };
+        for outcome in &made {
+            assert_eq!(refused(outcome), None, "{outcome:?}");
+        }
+        let rows = opened(&spaces, &mut page, 2).await;
+        assert!(holds(&rows, "Later") && !holds(&rows, "Sent"));
+        spaces.stop().await;
+    }
+}
+
+/// As above, but the person closes the page and opens it again in the same tab.
+#[tokio::test]
+async fn a_call_changes_no_page_that_was_opened_after_it() {
+    for source in both_pages(drafting()) {
+        let mut spaces = sending_from(serde_json::json!({"sender_rate": 1}), &source).await;
+        let mut page = spaces.page(2).await;
+        let mut sub_id = 1;
+        let press = spaces.submit(&page, "send", 1.0);
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        let made = loop {
+            let press = spaces.submit(&page, "send", 1.0);
+            let close = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id });
+            sub_id += 1;
+            let (space, instance) = spaces.view;
+            let view = spaces.view_lock.views.active["entry#View.[UI]"];
+            let open = subscribing(space, instance, sub_id, view);
+            let messages = vec![ClientMessage::Event(press), close, open];
+            if let Some(made) = outcomes(&mut page, messages, 1).await {
+                break made;
+            }
+        };
+        assert_eq!(refused(&made[0]), None, "{made:?}");
+        let rows = opened(&spaces, &mut page, sub_id + 1).await;
+        assert!(!holds(&rows, "Sent"));
+        spaces.stop().await;
+    }
 }
 
 #[tokio::test]

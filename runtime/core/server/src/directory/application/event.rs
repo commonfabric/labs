@@ -824,11 +824,7 @@ impl Live {
             else {
                 return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
             };
-            controls
-                .lock()
-                .expect("branch controls")
-                .controls
-                .extend(edits);
+            controls.lock().expect("branch controls").write(edits, None);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
@@ -1566,6 +1562,7 @@ impl Live {
                                     installed.hash,
                                     report.durable.batch,
                                     ui.map(|ui| ui.edits.borrow()).as_deref(),
+                                    None,
                                     returned.clone(),
                                     session_changed,
                                 );
@@ -1606,7 +1603,7 @@ impl Live {
                     let edits = ui.edits.take();
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
-                    mount.controls.extend(edits);
+                    mount.write(edits, None);
                     mount.returned.extend(returned);
                 }
                 outcome

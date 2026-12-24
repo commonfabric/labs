@@ -9,7 +9,7 @@ use crate::{
     directory::{
         application::{Controls, bindings},
         create::Shared,
-        engine::BrowserFrames,
+        engine::{BrowserFrames, Engine},
         follow,
         routing::{RuleCause, RuleWriter},
         views::members_label,
@@ -43,7 +43,7 @@ use commonfabric_core_store::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 /// The calls this space made that have no outcome yet.
@@ -67,12 +67,16 @@ struct Caller {
 }
 
 /// Changes to a view's session state by a handler that made a call. They
-/// apply when the call commits.
+/// apply when the call commits, if the page is still there.
 pub(super) struct Edits {
     /// The state of a page with a window of its own. The engine of the space
     /// keeps that of any other page.
-    mounted: Option<bindings::State>,
+    mounted: Option<Weak<Mutex<bindings::Mounted>>>,
+    /// Empty while the call waits. The state of the page then holds them, since
+    /// the person can change the same fields before the call commits.
     values: Controls,
+    /// Whether the engine holds them. It has no state for a nested pattern.
+    held: bool,
     /// What the run leaves in the tab, if the browser cannot compute it.
     returned: Option<client::SessionResult>,
     plan: PlanHash,
@@ -92,8 +96,9 @@ impl Edits {
             values,
         });
         Self {
-            mounted,
+            mounted: mounted.as_ref().map(Arc::downgrade),
             values: ui.edits.take(),
+            held: false,
             returned,
             plan,
         }
@@ -101,6 +106,40 @@ impl Edits {
 
     fn is_empty(&self) -> bool {
         self.values.is_empty() && self.returned.is_none()
+    }
+
+    /// Leaves the values in the page of `peer` until `call` has an outcome.
+    fn wait(&mut self, engine: Option<&mut Engine>, peer: &Peer, instance: [u8; 32], call: u64) {
+        let values = std::mem::take(&mut self.values);
+        if let Some(mounted) = &self.mounted {
+            if let Some(mounted) = mounted.upgrade() {
+                let mut mount = mounted.lock().expect("live controls");
+                mount.waiting.add(call, values);
+            }
+        } else if let Some(engine) = engine {
+            self.held = engine.await_call(peer, (instance, self.plan), call, &values);
+        }
+    }
+
+    /// Takes the values that `call` still changes. Gives nothing if the page
+    /// has gone or if there is nothing left to change.
+    fn resume(
+        mut self,
+        engine: Option<&mut Engine>,
+        peer: &Peer,
+        instance: [u8; 32],
+        call: u64,
+    ) -> Option<Self> {
+        self.values = if let Some(mounted) = &self.mounted {
+            let mounted = mounted.upgrade()?;
+            let mut mount = mounted.lock().expect("live controls");
+            mount.waiting.take(call)?
+        } else if self.held {
+            engine?.awaited(peer, (instance, self.plan), call)?
+        } else {
+            Default::default()
+        };
+        (!self.is_empty()).then_some(self)
     }
 }
 
@@ -946,7 +985,7 @@ impl Live {
         signed: Option<SignedBy>,
         call: Outgoing,
         (receipt, effects): (EventOutcome, Effects),
-        edits: Option<Edits>,
+        mut edits: Option<Edits>,
     ) -> HostResult<(Self, Option<Outcome>)> {
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Ok((self, Some(rejected(ReasonClass::Policy))));
@@ -1008,6 +1047,9 @@ impl Live {
         let (mut store, resume) = self.core.pause_rows()?;
         let sequence = store.write(|w| table::insert(w, cause, &space, &bytes))?;
         self.core = resume(store)?;
+        if let Some(edits) = &mut edits {
+            edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
+        }
         self.application.receipts.wait(record.retry());
         let calls = &mut self.application.calls;
         calls.routes.insert((space, cause.principal));
@@ -1458,7 +1500,10 @@ impl Live {
             let Some(peer) = caller.peer.upgrade() else {
                 continue;
             };
-            if let Some(edits) = caller.edits.filter(|edits| !edits.is_empty()) {
+            if let Some(edits) = caller
+                .edits
+                .and_then(|edits| edits.resume(self.engine.as_mut(), &peer, call.caller, sequence))
+            {
                 author = Some(Author {
                     peer: peer.clone(),
                     message: caller.message.clone(),
@@ -1541,9 +1586,9 @@ impl Live {
                 message,
                 edits,
             }) => {
-                if let Some(mounted) = edits.mounted {
+                if let Some(mounted) = edits.mounted.and_then(|mounted| mounted.upgrade()) {
                     let mut mount = mounted.lock().expect("live controls");
-                    mount.controls.extend(edits.values);
+                    mount.write(edits.values, Some(sequence));
                     mount.returned.extend(edits.returned);
                 }
                 let origin = peer.verified.delivery_origin(&message, true);
@@ -1574,7 +1619,8 @@ impl Live {
             && effects.external.is_empty()
             && effects.patterns.is_empty()
             && effects.child.is_none();
-        let refusable = effects.settles.is_none();
+        let settles = effects.settles.as_ref().map(|settled| settled.sequence);
+        let refusable = settles.is_none();
         let mut decision = overlay.commit_decision.clone();
         let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
@@ -1614,6 +1660,7 @@ impl Live {
                     edits.plan,
                     report.durable.batch,
                     Some(&edits.values),
+                    settles,
                     edits.returned.clone(),
                     false,
                 );
