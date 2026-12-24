@@ -41,10 +41,10 @@ Fix sessions started before this plan keep these. Do not start them.
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
 | SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6), and works |
-| SHOW-8, SIDE-16 | Views read the hour and a time zone, and follow the clock; at least one minute | fix session "compiler" for #10932 | #10932, #11014, #11031 | All merged (1e34dac803, 03a3f5f912, f74f29308b); to be run again by the confirmer |
+| SHOW-8, SIDE-16 | Views read the hour and a time zone, and follow the clock; at least one minute | fix session "compiler" for #10932 | #10932, #11014, #11031 | All merged (1e34dac803, 03a3f5f912, f74f29308b); **works** at `1d2a12c20f` |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
-| SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
+| SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); **works** at `1d2a12c20f`. Not covered: a page that closes with more waiting events than fit loses the rest |
 | SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); to be run again by the confirmer |
 | SHOW-17 | A plain input that nothing reads breaks browser handlers | fix session "pages" | #10974 | Merged (e0765889db); to be run again by the confirmer |
 | SHOW-15, SHOW-16 | Tab values are lost | fix session "pages" | #11018 for SHOW-16 | SHOW-16: held, a browser test fails and the cause is not known. SHOW-15: in work |
@@ -652,6 +652,8 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | - | - | - |
 | SHOW-4 | A verb that also writes a tab value, pressed in another view | **Still broken.** Item 26 |
 | SHOW-5 | A component that is given a list or an action | **Works** at `dec2a34013`, in the browser, also for a page that the older build stored |
+| SHOW-14 | Fast typing or a held key ends the session | **Works** at `1d2a12c20f` ([`retests/held`](cases/retests/held)). 70 events, with the server paused for 4 seconds: the page stays, all 70 steps count, and the text and the slider keep their last value. At `dec2a34013` the same test lost the page each time |
+| SHOW-8 | A view cannot read the hour or a time zone | **Works** at `1d2a12c20f` ([`retests/time-zone`](cases/retests/time-zone)), in `cf test` and in the browser. An open page went on to the next minute by itself |
 | SHOW-2 | A field added to a record that another page reads | **Works** at `dec2a34013`: in `cf test`, and in a page that was open while the record got wider and narrow again |
 | SHOW-6 | Saving the previous source again is refused | **Works.** Narrow, wide, narrow and wide again were all saved |
 | SHOW-27 | After about 30 installations a save is refused | **Not seen** with 42 installations in one space, and no WAL message in the log |
