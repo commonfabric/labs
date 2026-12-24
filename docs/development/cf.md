@@ -598,7 +598,9 @@ can be sent back unchanged. The Rust client returns such text as
   for numeric field IDs and `--parameters HEX` for encoded view parameters.
   View replies, including catalog reads and invitation previews, carry the
   position, released row and reference addresses in `rows`, and hex ABI
-  bytes in `projection`, `identifiers` and `labels`. The `edits` array gives
+  bytes in `projection`, `identifiers` and `labels`. `more` says whether the
+  view has rows after the window, which `--after` with the last row's ID
+  reads. The `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a
@@ -916,7 +918,9 @@ that lasts longer than its limit. To accommodate clock skew, the command sets
 margin counts toward the lifetime limit. Expiry must follow issuance.
 `--no-expiry` excludes `--expires`, `--acts-for` and `--grant-scope`.
 
-`delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
+`delegation list HOME` reads up to 100 recorded links, and `more` says
+whether there are others: `read HOME/~space/delegations` takes `--count` and
+`--after`. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate. The server then closes the
 sessions that use the link and opens no new one with it. Run the command on
 the server that the link names. A profile control statement names none, so
