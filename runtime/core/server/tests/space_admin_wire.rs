@@ -1921,6 +1921,67 @@ async fn public_profile_with_confidential_session_draft() {
     public_profile("PerSession").await;
 }
 
+/// VIEW-83. A page keeps the row whose price its reader may not read. What the
+/// reader receives is the same for every price.
+#[tokio::test]
+async fn a_withheld_price_leaves_the_same_page_for_every_price() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, isRefused, pattern, UI, type Confidential, type Default, type PatternState}
+    from '@commonfabric/pattern-language';
+type Mine = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {items: Default<{name: string; price: Confidential<string, Mine>}[], []>};
+const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "9"}); });
+const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "1200"; });
+export const Prices = pattern((s: PatternState<State>) => ({
+    add: add(s), raise: raise(s),
+    asks: s.items.map((item) => ({ask: isRefused(item.price)})),
+    [UI]: <ul>{s.items.map((item) => <li title={item.price}>
+        {item.name}: {item.price} {item.price === "9" ? "cheap" : "dear"}
+    </li>)}</ul>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut owner, target, 4, grant).await;
+    let mut reader = server.connect(3).await;
+    let holds = |rows: &[u8], text: &str| {
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        rows.windows(text.len()).any(|at| at == text.as_bytes())
+            || rows.windows(wide.len()).any(|at| at == wide)
+    };
+    // The list is a view of its own beside the page and the export.
+    let views: Vec<u32> = lock.views.active.values().copied().collect();
+    let mut pages = vec![];
+    for (nonce, (verb, price)) in [("add", "9"), ("raise", "1200")].into_iter().enumerate() {
+        invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
+        let mut shown = [vec![], vec![]];
+        for &view in &views {
+            for (socket, shown) in [&mut owner, &mut reader].into_iter().zip(&mut shown) {
+                shown.push(rows(socket, app, view, None).await);
+            }
+        }
+        let [own, others] = shown;
+        assert!(own.iter().any(|rows| holds(rows, price)), "{verb}");
+        assert!(others.iter().any(|rows| holds(rows, "Pear")), "{verb}");
+        assert!(!others.iter().any(|rows| holds(rows, "1200")), "{verb}");
+        pages.push(others);
+    }
+    assert_eq!(pages[0], pages[1]);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn confidential_drafts_follow_the_authenticated_user() {
     let dir = tempfile::tempdir().unwrap();
