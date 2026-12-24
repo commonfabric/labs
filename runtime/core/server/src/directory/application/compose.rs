@@ -350,7 +350,6 @@ impl Foreign {
             .collect::<Option<Vec<_>>>()?;
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         let id = Id::from_bytes(policy.instance);
-        world.issue_instance = Some(id);
         inputs::attach(plan, &policy, &mut world)?;
         Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(head.space);

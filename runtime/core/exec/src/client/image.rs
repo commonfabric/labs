@@ -592,7 +592,11 @@ pub fn materialize(
     dictionary: &mut LabelDictionary,
     classes: &PlanTable<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
-    let mut world = World::default();
+    // The stored answer of a call is found under this instance (LANG-136).
+    let mut world = World {
+        issue_instance: Some(Id::from_bytes(policy.instance)),
+        ..Default::default()
+    };
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();

@@ -4295,6 +4295,102 @@ async fn a_tab_value_that_depends_on_stored_rows_reaches_the_next_handler() {
     app.shutdown().await;
 }
 
+/// Four calls: one of the space, one of the person, one that its handler
+/// refuses, and one for each row.
+const CALLS: &str = r#"
+import { handler, once, pattern, UI, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State {
+  open: Default<boolean, false>;
+  visits: Default<number, 0>;
+  greeting: PerUser<Default<string, "not greeted">>;
+  rooms: Default<{ name: string }[], []>;
+}
+const visit = handler<{ by: number }, State>(({ by }, s) => {
+  s.visits += by;
+  return s.visits;
+});
+const greet = handler<{ text: string }, State>(({ text }, s) => { s.greeting = text; });
+const refuse = handler<{ by: number }, State>(({ by }, s) => {
+  if (by > 0) throw new Error("Closed");
+  s.visits = by;
+});
+const prepare = handler<{ name: string }, State>(({ name }, s) => { s.visits += name.length; });
+const add = handler<void, State>((_, s) => {
+  s.open = true;
+  s.rooms.push({ name: "hall" });
+});
+export const Calls = pattern((s: PatternState<State>) => {
+  const visiting = visit(s);
+  const greeting = greet(s);
+  const refusing = refuse(s);
+  const preparing = prepare(s);
+  const whole = once<number>(visiting, s.open ? { by: 1 } : undefined);
+  const own = once<PerUser<boolean>>(greeting, { text: "hello" });
+  const refused = once(refusing, s.open ? { by: 1 } : undefined);
+  return { visiting, greeting, refusing, preparing, add: add(s), [UI]: <div>
+    <p>{whole.pending ? "waits" : whole.result === undefined ? "none" : `result ${whole.result}`}</p>
+    <p>{own.pending ? "waits" : s.greeting}</p>
+    <p>{refused.pending ? "waits" : refused.error === undefined ? "sent" : "refused"}</p>
+    {s.rooms.map((room) => <p>{once(preparing, { name: room.name }).pending ? "waits" : room.name}</p>)}
+    <button type="button" onClick={add(s)}>Add</button>
+  </div> };
+});
+"#;
+
+/// LANG-136: a page that is open while a call finishes shows its state, and so
+/// does a page that opens later.
+#[tokio::test]
+async fn a_page_shows_that_a_call_is_finished() {
+    let plan = || compile(CALLS);
+    let mut app = Harness::install(plan(), &[1, 2]).await;
+    let shown = |view: &View| texts(view, "p");
+    let before = ["waits", "hello", "waits"];
+    let after = ["result 1", "hello", "refused", "hall"];
+    for viewer in 0..2 {
+        app.wait(viewer, |view| shown(view) == before).await;
+    }
+    app.fire(0, click("Add")).await;
+    for viewer in 0..2 {
+        app.wait(viewer, |view| shown(view) == after).await;
+        app.reload(viewer).await;
+        assert_eq!(shown(app.view(viewer)), after);
+    }
+    let app = app.restart(plan(), &[1, 2]).await;
+    for viewer in 0..2 {
+        assert_eq!(shown(app.view(viewer)), after);
+    }
+    app.shutdown().await;
+}
+
+/// The same for a call in an instance that another page shows.
+#[tokio::test]
+async fn a_page_shows_that_a_call_of_an_embedded_instance_is_finished() {
+    const NOTE: &str = r#"
+interface Marks { open: Default<boolean, false>; marks: Default<number, 0> }
+const open = handler<void, Marks>((_, s) => { s.open = true; });
+const mark = handler<{ by: number }, Marks>(({ by }, s) => { s.marks += by; });
+export const Note = pattern((s: PatternState<Marks>) => {
+  const marking = mark(s);
+  const marked = once(marking, s.open ? { by: 1 } : undefined);
+  return { title: "Note", toggle: open(s), marking,
+    [UI]: <b>{s.open ? marked.pending ? "waits" : `marked ${s.marks}` : "closed"}</b> };
+});
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let source =
+        format!("{before}{NOTE}{after}").replace("import { handler,", "import { handler, once,");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    assert_eq!(app.view(1).one("b").text, "closed");
+    app.fire(0, click("Note")).await;
+    for viewer in 0..2 {
+        app.shows(viewer, "marked 1").await;
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("b").text, "marked 1");
+    }
+    app.shutdown().await;
+}
+
 /// The server also sends the identity of a row that the page does not show, so
 /// that the tab may name it in the next event.
 #[tokio::test]
