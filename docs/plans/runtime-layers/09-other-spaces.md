@@ -181,9 +181,12 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
    `calls.rs:71`), so a refused text is not lost.
 3. _3a._ An event that waits in its own space runs without a connection: an
    `agent` run, the event of a `once` for one person, the answer of a connector.
-   The server runs it in a session of its own, as it does for the creator of an
-   instance (VIEW-90). Its handler can then also read the members of another
-   instance (labs#10985). What the session may do depends on who acted:
+   What makes the event due and the person that it runs as stay as they are: a
+   `once` for one person runs as that person, and only their own act or first
+   read makes it due. New is that the server runs it in a session of its own,
+   like the one that it has for the creator of an instance (VIEW-90). When
+   labs#10985 has merged, the handler can also read the members of another
+   instance in that session. What the session may do depends on who acted:
    - _A tab on the person's own device_ has no limits (`Peer::has_limits` in
      labs#11154). `RuleWriter::new` counts it as limited, because it has a
      chain. The event needs the person's access when it runs, as a call into

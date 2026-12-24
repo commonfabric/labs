@@ -389,17 +389,18 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    _Tests,_ `server/tests/delegations.rs` and `gesture_delivery.rs`: an agent
    that read Ada's diary adds a line to a shared list. Without a statement the
    write is refused with `label`. If the statement releases the line, Ben reads
-   it. If it does not, the write is refused too, and from change 5 of plan 2 on
-   Ben reads "Not shown to you". Such an agent creates, renames and removes a
-   list in Family with a reason, and is refused with `label` without one. It
-   leaves Family without one. A limit of somebody else stays; a statement from a
-   person's session, a changed statement and one for another act are refused; a
-   field that asks for `Press` refuses it; an agent invites Ben with a reason,
-   and is refused with `evidence` without one; an agent with the role `writer`
-   invites nobody; Ben cannot read the reason; `cf-harness/tests/worker/`: a run
-   that a rule started states nothing. _A person notices:_ "Invite Ben to
-   Family", said to an agent in a terminal, is done. +700 −150. Depends on 2, 6,
-   changes 1 and 2 of plan 3 and change 2 of plan 10.
+   it. If it does not, the write is refused before change 5 of plan 2. From that
+   change on, the line is stored, and Ben reads "Not shown to you" in its place.
+   Such an agent creates, renames and removes a list in Family with a reason,
+   and is refused with `label` without one. It leaves Family without one. A
+   limit of somebody else stays; a statement from a person's session, a changed
+   statement and one for another act are refused; a field that asks for `Press`
+   refuses it; an agent invites Ben with a reason, and is refused with
+   `evidence` without one; an agent with the role `writer` invites nobody; Ben
+   cannot read the reason; `cf-harness/tests/worker/`: a run that a rule started
+   states nothing. _A person notices:_ "Invite Ben to Family", said to an agent
+   in a terminal, is done. +700 −150. Depends on 2, 6, changes 1 and 2 of plan 3
+   and change 2 of plan 10.
 10. **`agent()` compares the command with the act.** From change 9 on, a run
     needs a command for a statement, but any command of the run covers every act
     of the run. Now one call of the smallest configured model decides whether
