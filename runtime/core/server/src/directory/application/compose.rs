@@ -3822,16 +3822,22 @@ export const Page=pattern((s:PatternState<State>)=>({
                 .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
+            // The page's own row can come with the second outcome.
             let mut missing = vec!["After", "Kept 0 rows"];
-            while !missing.is_empty() {
-                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
-                    panic!("Expected the page")
-                };
+            let mut update = settled;
+            loop {
                 let shows = |text: &str| {
                     let mut deltas = update.deltas.iter();
                     deltas.any(|delta| has_text(&delta.delta, true, text))
                 };
                 missing.retain(|text| !shows(text));
+                if missing.is_empty() {
+                    break;
+                }
+                let ServerMessage::Frame(next) = socket::receive(&mut reader).await else {
+                    panic!("Expected the page")
+                };
+                update = next;
             }
             stop.cancel();
             server.await??;
