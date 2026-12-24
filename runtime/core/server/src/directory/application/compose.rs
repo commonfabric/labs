@@ -2212,11 +2212,6 @@ pub struct Child {
 }
 
 impl Effects {
-    /// The instance that the event makes.
-    pub(super) fn created(&self) -> Option<Id> {
-        self.child.as_ref().map(|child| child.instance.id)
-    }
-
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
     pub(super) fn same_changes(&self, other: &Self) -> bool {

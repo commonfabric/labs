@@ -6534,9 +6534,11 @@ async fn a_root_shows_the_instances_that_its_own_handler_makes() {
             .replace("show:show(s),", "show:show(s), make:make(s),")
             .replace(
                 "export const Page",
-                r#"export const Note = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]:<b>{s.title}</b>}));
+                r#"export const Note = pattern((s:PatternState<{title:string;items:{name:string}[]}>)=>({
+    title:s.title+s.items.map(i=>" "+i.name).join(""), [UI]:<b>{s.title}</b>
+}));
 const make = handler<{title:string},State>(({title},s)=>{
-    const note:InstanceRef<Titled> = Note({title});
+    const note:InstanceRef<Titled> = Note({title, items:[{name:"with"},{name:"rows"}]});
     s.shown = note;
 });
 export const Page"#,
@@ -6546,8 +6548,9 @@ export const Page"#,
         for (n, title) in (20..).zip(["made", "made again"]) {
             let args = serde_json::json!({ "title": title });
             front.call(front.app, "make", args, n).await;
-            follows(&mut reader, title).await;
-            shows(front.open(2).await, title);
+            let title = format!("{title} with rows");
+            follows(&mut reader, &title).await;
+            shows(front.open(2).await, &title);
         }
     })
     .await;

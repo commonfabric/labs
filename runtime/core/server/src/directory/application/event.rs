@@ -1319,7 +1319,8 @@ impl Live {
                 let created = prepared
                     .as_ref()
                     .ok()
-                    .and_then(|(_, _, effects)| effects.created());
+                    .and_then(|(_, _, effects)| effects.created())
+                    .map(|(id, _)| Id::from_bytes(id));
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
                         // A space on this server can be read again once its
