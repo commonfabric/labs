@@ -716,7 +716,7 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
                 .any(|c| matches!(c, Change::ListRemove { .. }))
         );
         let event = drop.event.unwrap();
-        assert!(event.session_values.is_empty());
+        assert!(event.session_values.fields.is_empty());
         assert_eq!(core.publications()[0].value.as_ref(), Some(&value));
         core.frame(Frame {
             sequence,

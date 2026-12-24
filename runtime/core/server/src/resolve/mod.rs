@@ -5,6 +5,7 @@ mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
     MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
+    valid_tab_values,
 };
 
 use crate::{

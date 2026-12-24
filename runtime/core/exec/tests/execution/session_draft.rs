@@ -455,7 +455,7 @@ fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
             ..click(instance)
         };
         let event = core.submit(gesture, time).unwrap().event.unwrap();
-        let sent = event.session_values.into_values().map(|v| v.value);
+        let sent = event.session_values.fields.into_values().map(|v| v.value);
         sent.collect::<Vec<_>>()
     };
     assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
@@ -494,7 +494,15 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         };
         core.submit(gesture, time).unwrap().event.unwrap()
     };
-    let sent = |event: Event| event.session_values.into_values().next().unwrap().value;
+    let sent = |event: Event| {
+        event
+            .session_values
+            .fields
+            .into_values()
+            .next()
+            .unwrap()
+            .value
+    };
     let delta = |session| ConfirmedDelta {
         session,
         window: None,
@@ -512,7 +520,7 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         let (mut core, instance) = mount_draft(source, |_| {});
         core.submit(typed(instance, "Milk"), 2.).unwrap();
         let event = press(&mut core, instance, 3.);
-        let (key, field) = event.session_values.keys().next().unwrap();
+        let (key, field) = event.session_values.fields.keys().next().unwrap();
         let ty = &plan.relations[&key.relation].fields[field].ty;
         let slot = FieldUse {
             relation: key.relation,

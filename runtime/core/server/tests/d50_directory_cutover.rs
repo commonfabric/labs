@@ -454,7 +454,7 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
     edit.arguments.clear();
     let relation = lock.relations.active["entry#Board/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    edit.session_values.insert(
+    edit.session_values.fields.insert(
         (
             client::session_key(author.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),

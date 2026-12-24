@@ -305,7 +305,10 @@ impl Spaces {
         let row = client::session_key(self.view.1, RelationId(relation), partition);
         let public = commonfabric_core_kernel::LabelDictionary::new().public();
         let draft = Datum::new(Value::Number(Number::new(draft)), public);
-        event.session_values.insert((row, FieldId(field)), draft);
+        event
+            .session_values
+            .fields
+            .insert((row, FieldId(field)), draft);
         let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
         match ClientMessage::decode(&bytes).unwrap() {
             ClientMessage::Event(event) => event,
