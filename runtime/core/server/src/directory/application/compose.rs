@@ -1713,17 +1713,6 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(trail.enter([2; 32]).is_some());
 }
 
-/// Adds the label of the inputs that led to an instance to the label that its
-/// values carry on a page.
-pub(crate) fn passed_on(
-    labels: &mut LabelDictionary,
-    audience: &commonfabric_core_kernel::TimedLabel,
-    path: Label,
-) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
-    let path = labels.intern(path)?;
-    labels.observe(audience, &path)
-}
-
 #[test]
 fn a_trail_starts_outside_and_counts_on_in_another_space() {
     let page = Trail::outside().enter([0; 32]).unwrap();
@@ -1740,6 +1729,17 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     assert!(away.full());
     assert!(away.enter([1; 32]).is_none());
     assert!(away.leave([3; 32]).is_none());
+}
+
+/// Adds the label of the inputs that led to an instance to the label that its
+/// values carry on a page.
+pub(crate) fn passed_on(
+    labels: &mut LabelDictionary,
+    audience: &commonfabric_core_kernel::TimedLabel,
+    path: Label,
+) -> Result<commonfabric_core_kernel::TimedLabel, commonfabric_core_kernel::KernelFault> {
+    let path = labels.intern(path)?;
+    labels.observe(audience, &path)
 }
 
 pub(crate) fn unavailable_instance(

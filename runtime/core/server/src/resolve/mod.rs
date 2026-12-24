@@ -59,21 +59,33 @@ impl<'a> PathReader<'a> {
     }
 
     /// The label of an input, if this person may read it: the audiences of its
-    /// policies and the class of the stored reference.
+    /// policies and the class of the stored reference. A reference whose class they
+    /// may not read looks like an empty input. The flag tells whether to follow it.
     pub(crate) fn input_label(
         &self,
         policies: &[&PolicyDef],
         roles: &BTreeMap<InputId, Vec<String>>,
         class: LabelClassId,
         labels: &LabelStore,
-    ) -> Option<Label> {
-        // A label that cannot leave its store does not go with the values.
-        let mut label = crate::exec_core::portable_class(labels, class).ok()?;
+    ) -> Option<(Label, bool)> {
+        let mut declared = Label::default();
         for policy in policies {
             let audience = crate::exec_core::audience(policy, &self.name, roles).ok()?;
-            label.confidentiality.extend(audience.confidentiality);
+            declared.confidentiality.extend(audience.confidentiality);
         }
-        (label.confidentiality.is_empty() || (self.admits)(&label, labels)).then_some(label)
+        let admits =
+            |label: &Label| label.confidentiality.is_empty() || (self.admits)(label, labels);
+        // A label that cannot leave its store does not go with the values.
+        let stored = crate::exec_core::portable_class(labels, class).ok();
+        let joined = stored.map(|mut label| {
+            let clauses = declared.confidentiality.iter().cloned();
+            label.confidentiality.extend(clauses);
+            label
+        });
+        match joined.filter(&admits) {
+            Some(label) => Some((label, true)),
+            None => admits(&declared).then_some((declared, false)),
+        }
     }
 }
 
@@ -88,6 +100,8 @@ pub(crate) struct ExportPath<'a> {
     seen: std::collections::BTreeSet<Identifier>,
     reader: &'a PathReader<'a>,
     label: Label,
+    /// Whether the last wrapper has an input that the reader may not read.
+    hidden: bool,
 }
 
 /// What an [`ExportPath`] leads to, and the label of the inputs on it.
@@ -96,6 +110,9 @@ pub(crate) struct Passed<T> {
     /// Belongs to everything that is read of the owner, because it tells which
     /// instance the inputs name. Without an owner it belongs to the reason.
     pub label: Label,
+    /// The wrapper whose input the reader may not read, if the path ends there.
+    /// Only `Live::member_owner` states it.
+    pub hidden: Option<T>,
 }
 
 impl<'a> ExportPath<'a> {
@@ -104,7 +121,12 @@ impl<'a> ExportPath<'a> {
             seen: Default::default(),
             reader,
             label: Label::default(),
+            hidden: false,
         }
+    }
+
+    pub(crate) fn hidden(&self) -> bool {
+        self.hidden
     }
 
     pub(crate) fn visit(&mut self, id: Identifier) -> bool {
@@ -115,6 +137,7 @@ impl<'a> ExportPath<'a> {
         Passed {
             owner,
             label: self.label,
+            hidden: None,
         }
     }
 
@@ -146,6 +169,7 @@ impl<'a> ExportPath<'a> {
             }
         };
         let Some((label, next)) = step else {
+            self.hidden = true;
             return Ok(None);
         };
         self.enter(label);
@@ -199,8 +223,10 @@ impl PathReader<'_> {
         };
         let class = edge.map_or(0, |(_, class, _)| class);
         let label = self.delegate_label(store, hash, plan, input, &bindings, class)?;
-        let next = edge.filter(|(.., known)| *known);
-        Ok(label.map(|label| (label, next.map(|(instance, ..)| instance))))
+        Ok(label.map(|(label, follows)| {
+            let next = edge.filter(|(.., known)| *known && follows);
+            (label, next.map(|(instance, ..)| instance))
+        }))
     }
 
     fn delegate_label(
@@ -211,7 +237,7 @@ impl PathReader<'_> {
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
         class: LabelClassId,
-    ) -> HostResult<Option<Label>> {
+    ) -> HostResult<Option<(Label, bool)>> {
         use crate::{
             directory::application::{input_columns, inputs},
             exec_core::install::installed_lock,
@@ -231,7 +257,7 @@ impl PathReader<'_> {
             policies
         };
         if class == 0 && policies.is_empty() {
-            return Ok(Some(Label::default()));
+            return Ok(Some((Label::default(), true)));
         }
         let mut labels = LabelStore::open(store)?;
         let roles = store.read(|s| inputs::policy_roles(s, &mut labels, &policies, bindings))?;

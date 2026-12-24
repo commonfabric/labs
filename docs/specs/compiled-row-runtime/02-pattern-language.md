@@ -912,7 +912,9 @@ ends.
   in either source order, even if the caller cannot use it. Whoever may not
   read the input gets none of its exports through the wrapper. Pages and
   handlers get each value with the label of the input as well
-  ([DATA-12](05-data-model.md)).
+  ([DATA-12](05-data-model.md)). A handler cannot send to a verb through an
+  input that not everyone may read, because what the receiver stores would
+  tell where the input leads.
 
   Only the result spread delegates. Spread inside a data expression copies
   its statically known fields. A pattern that names individual fields in

@@ -3355,9 +3355,9 @@ impl Execution<'_> {
                     &contract_verb.name,
                 )
                 .map_err(|_| ReasonClass::Unavailable)?;
-            // Without a label, what the receiver stores would tell everyone which
-            // instance a private input names. The reason is the same wherever the
-            // input leads.
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
             if passed.label != Default::default() {
                 let mut refused = declined(Disposition::Refused {
                     reason: call::Reason::new(ReasonClass::Policy),

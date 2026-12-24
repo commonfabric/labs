@@ -7722,9 +7722,9 @@ async fn a_private_input_looks_the_same_whether_it_is_set() {
     server.stop().await;
 }
 
-// VIEW-83. A page reads instances through at most twelve references. The last of
-// them can hold a private input that leads one further, and other people cannot tell
-// that it does.
+// VIEW-83. A page reads instances through at most eleven references, and one with a
+// text editor through twelve. The last of them can hold a private input that leads
+// one further, and other people cannot tell that it does.
 #[tokio::test]
 async fn a_long_chain_looks_the_same_whether_its_last_private_input_is_set() {
     let last = r#"
@@ -7750,21 +7750,23 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<{title:string
     let last = pattern(&mut owner, near, &last, next()).await;
     let link = pattern(&mut owner, near, link, next()).await;
     let content = "<p>{s.log}</p>{isUnavailable(s.card.title)?null:<p>{s.card.title}</p>}";
-    let source = owned_page("card:InstanceRef<{title:string}>", content, true);
-    let page = pattern(&mut owner, near, &source, next()).await;
-    for set in [false, true] {
-        let mut bound = titled.to_vec();
-        if set {
-            bound.push(("card", Value::Ref(note.1)));
-        }
-        let mut end = instance(&mut owner, near, &last, next(), &bound).await;
-        for _ in 0..11 {
+    for (editing, links) in [(false, 10), (true, 11)] {
+        let source = owned_page("card:InstanceRef<{title:string}>", content, editing);
+        let page = pattern(&mut owner, near, &source, next()).await;
+        for set in [false, true] {
+            let mut bound = titled.to_vec();
+            if set {
+                bound.push(("card", Value::Ref(note.1)));
+            }
+            let mut end = instance(&mut owner, near, &last, next(), &bound).await;
+            for _ in 0..links {
+                let bound = [("card", Value::Ref(end.1))];
+                end = instance(&mut owner, near, &link, next(), &bound).await;
+            }
             let bound = [("card", Value::Ref(end.1))];
-            end = instance(&mut owner, near, &link, next(), &bound).await;
+            let app = instance(&mut owner, near, &page, next(), &bound).await;
+            shows(open(&server, 2, app, &page).await, "first");
         }
-        let bound = [("card", Value::Ref(end.1))];
-        let app = instance(&mut owner, near, &page, next(), &bound).await;
-        shows(open(&server, 2, app, &page).await, "first");
     }
     server.stop().await;
 }
@@ -8504,6 +8506,153 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
         server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// DATA-10, DATA-12. A person can bind a wrapper whose input they may not read, because
+// a reference shows its values to nobody. They get the values that the wrapper
+// declares for the input, and the answer is the same as for its owner.
+#[tokio::test]
+async fn a_wrapper_can_be_bound_by_a_person_who_may_not_read_its_input() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let mut other = server.connect(2).await;
+    commit(
+        &mut owner,
+        near,
+        1,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let lock = pattern(&mut owner, near, PASSED, 2).await;
+    let note = instance(&mut owner, near, &lock, 3, &[("title", text("first"))]).await;
+    let mut wrong = vec![];
+    let mut n = 10;
+    for private in [false, true] {
+        let wrapper = pattern(&mut owner, near, &passing_on(private), n).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let wrapper = instance(&mut owner, near, &wrapper, n + 1, &bound).await;
+        n += 2;
+        for (contract, expected) in [
+            ("{title:string;rename:Verb<{}>}", None),
+            ("{title:number}", Some(ReasonClass::Invalid)),
+            ("{later:string}", Some(ReasonClass::Invalid)),
+        ] {
+            let source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({[UI]:<p>SHOWN</p>}));
+"#;
+            let shown = if expected.is_none() {
+                r#"{isUnavailable(card.title)?"gone":card.title}"#
+            } else {
+                "nothing"
+            };
+            let source = source.replace("CONTRACT", contract).replace("SHOWN", shown);
+            let page = pattern(&mut owner, near, &source, n).await;
+            n += 1;
+            for (viewer, socket) in [(1, &mut owner), (2, &mut other)] {
+                let input = page.exports.active["input:entry#Page.card"];
+                let bound = [(input, Value::Ref(wrapper.1))].into();
+                let mut request = instantiate(near, &page, bound);
+                request.client_event_id = vec![n; 32];
+                n += 1;
+                let reply = invoke(socket, request).await;
+                let refused = match &reply.outcomes[0].kind {
+                    Outcome::Refused { reason } => Some(reason.class()),
+                    _ => None,
+                };
+                if refused != expected {
+                    wrong.push(format!("{private} {contract} {viewer}: {refused:?}"));
+                }
+                if refused.is_some() {
+                    continue;
+                }
+                let Value::Bytes(app) = result(&reply) else {
+                    panic!("{reply:?}")
+                };
+                let app = (near.0, app.as_slice().try_into().unwrap());
+                for reader in [1, 2] {
+                    let title = if private && reader == 2 {
+                        "gone"
+                    } else {
+                        "first"
+                    };
+                    let first = match open(&server, reader, app, &page).await {
+                        ServerMessage::First(first) => first,
+                        refused => panic!("{private} {viewer} {reader}: {refused:?}"),
+                    };
+                    if !contains_value(&first.rows, text(title)) {
+                        wrong.push(format!("{private} {viewer}: {reader} misses {title}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LANG-61. A wrapper passes on the fields of its public input also while another of its
+// fields has no readers.
+#[tokio::test]
+async fn a_public_input_passes_on_its_fields_beside_a_field_without_readers() {
+    let source = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State = {team:Principal[];secret:Confidential<string,readonly [UserRole<"team">]>;card:InstanceRef<{title:string}>};
+export const Page = pattern(({card}:PatternState<State>)=>({...card}));
+"#;
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, near, TITLED, 1).await;
+    let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
+    let wrapper = pattern(&mut owner, near, source, 3).await;
+    let bound = [
+        ("team", team(2)),
+        ("secret", text("secret")),
+        ("card", Value::Ref(note.1)),
+    ];
+    let bound = instance(&mut owner, near, &wrapper, 4, &bound).await;
+    let content = r#"<p>{isUnavailable(s.card.title)?"gone":s.card.title}</p>"#;
+    let page = owned_page("card:InstanceRef<{title:string}>", content, true);
+    let page = pattern(&mut owner, near, &page, 5).await;
+    let app = [("card", Value::Ref(bound.1))];
+    let app = instance(&mut owner, near, &page, 6, &app).await;
+    shows(open(&server, 1, app, &page).await, "first");
+
+    let roster = wrapper.exports.active["input:entry#Page.team"];
+    let nobody = Value::Array(vec![]);
+    bind_input(&mut owner, near, bound.1, roster, 7, nobody).await;
+    for viewer in [1, 2] {
+        shows(open(&server, viewer, app, &page).await, "first");
+    }
+    server.stop().await;
+}
+
+// DATA-12. Someone who reads the space for the owner gets what the private
+// input of a wrapper leads to, as the owner does.
+#[tokio::test]
+async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, near, PASSED, 1).await;
+    let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
+    let wrapper = pattern(&mut owner, near, &passing_on(true), 3).await;
+    let bound = [("card", Value::Ref(note.1))];
+    let wrapper = instance(&mut owner, near, &wrapper, 4, &bound).await;
+    let content = r#"<p>{isUnavailable(s.card.title)?"gone":s.card.title}</p>"#;
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant(10, false);
+    for (n, editing) in [(5, false), (7, true)] {
+        let page = owned_page("card:InstanceRef<{title:string}>", content, editing);
+        let page = pattern(&mut owner, near, &page, n).await;
+        let bound = [("card", Value::Ref(wrapper.1))];
+        let app = instance(&mut owner, near, &page, n + 1, &bound).await;
+        shows(open(&server, 2, app, &page).await, "gone");
+        let kind = socket::browser();
+        let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
+        let view = page.views.active["entry#Page.[UI]"];
+        shows(
+            open_view(&mut tab, subscription(app.0, app.1, view)).await,
+            "first",
+        );
+    }
+    server.stop().await;
 }
 
 // DATA-12. A page opens for a person who may not read its private input, or that of

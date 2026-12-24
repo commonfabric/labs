@@ -1389,6 +1389,21 @@ export const"#,
     assert_eq!(text(&public, "heading"), "Profile");
     let clauses = |image: &Image| image.audience_label.confidentiality.len();
     assert!(clauses(&first) > clauses(&public));
+
+    // For someone who may not read the input, the wrapper has no such export.
+    grant(&mut owner, &framed, READER, 30).await;
+    let mut other = host.open(READER, framed.space()).await;
+    other.watch(1, &framed, ["absent", "heading", "name"]).await;
+    let theirs = other.image().await;
+    assert_eq!(text(&theirs, "heading"), "Profile");
+    assert_eq!(
+        theirs.pending,
+        BTreeMap::from([
+            ("absent".into(), Pending::Unavailable),
+            ("name".into(), Pending::Unavailable),
+        ])
+    );
+    assert_eq!(clauses(&theirs), clauses(&public));
     host.stop().await;
 }
 

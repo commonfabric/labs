@@ -132,7 +132,8 @@ impl DirectoryInputs {
         self.references.is_some()
     }
 
-    /// The members of the roles that `policies` use, unless a role has expired.
+    /// The members of the roles that `policies` use, unless a role has expired. They
+    /// are empty while the references of this instance cannot be resolved.
     pub(super) fn members(
         &self,
         policies: &[&PolicyDef],
