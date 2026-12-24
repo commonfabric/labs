@@ -53,7 +53,7 @@ fn each_call_reads_its_argument_as_its_own_type() {
             "noyesyesyes",
         ),
         (
-            "for (const w of ['', 'a']) { log += test<string>(w); for (const n of [0, 1]) { if (n === 0) continue; log += test<string | null>(w) + test<number>(n); } }",
+            "const words: (string | null)[] = [null, 'a']; for (const w of words) { log += test<string | null>(w); for (const n of [0, 1]) { if (n === 0) continue; log += test<string | null>(w) + test<number>(n); } }",
             "nonoyesyesyesyes",
         ),
     ] {
