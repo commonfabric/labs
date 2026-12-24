@@ -342,6 +342,7 @@ impl Engine {
         hash: commonfabric_core_ir::plan::PlanHash,
         batch: u64,
         edits: Option<&super::application::Controls>,
+        returned: Option<commonfabric_core_exec::client::SessionResult>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -351,6 +352,7 @@ impl Engine {
                 hash,
                 batch,
                 edits,
+                returned,
                 columns_changed,
             );
         }

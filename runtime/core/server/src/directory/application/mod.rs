@@ -1475,6 +1475,7 @@ impl Execution<'_> {
             Ui {
                 inputs: None,
                 edits: Default::default(),
+                returned: Default::default(),
             }
             .bind(plan, &mut policy, &store, actor)?;
         }

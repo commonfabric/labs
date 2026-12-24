@@ -354,6 +354,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
             allocations: vec![],
         }],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: None,
             request_id: None,
@@ -1065,6 +1066,7 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
     assert_eq!(event.subscription, 1);
 
     let delta = |subscription, row| ConfirmedDelta {
+        session: vec![],
         subscription,
         request_id: None,
         policy: None,
@@ -1730,6 +1732,7 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(denied),
             request_id: None,
@@ -1785,6 +1788,7 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 subscription: 1,
                 space_position: 2,
@@ -3269,6 +3273,7 @@ fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             subscription: 1,
             space_position: sequence,
@@ -3513,6 +3518,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(BrowserPolicy {
                 mounts: Some(vec![]),
@@ -6256,6 +6262,7 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: Some(2),
             policy: None,

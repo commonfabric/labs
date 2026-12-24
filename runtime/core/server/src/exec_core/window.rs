@@ -354,6 +354,7 @@ impl Window {
             plans: vec![],
             settlements: vec![],
             deltas: vec![client::ConfirmedDelta {
+                session: vec![],
                 subscription: sub,
                 request_id: Some(request),
                 window: Some(window),
