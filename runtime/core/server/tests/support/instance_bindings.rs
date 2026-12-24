@@ -5652,7 +5652,10 @@ export const Page = pattern((s:PatternState<State>)=>{
 });
 "#;
     let list = "<ul>{s.items.filter(i=>i.title===heading).map(i=><li>{i.title}</li>)}</ul>";
-    let source = source.replace("LIST", &format!("{{isUnavailable(heading) ? null : {list}}}"));
+    let source = source.replace(
+        "LIST",
+        &format!("{{isUnavailable(heading) ? null : {list}}}"),
+    );
     let mut pages = vec![];
     for (n, space) in [(3, near), (5, far)] {
         let lock = pattern(&mut owner, space, &source, n).await;
