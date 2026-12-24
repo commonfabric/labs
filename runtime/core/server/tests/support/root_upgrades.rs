@@ -802,6 +802,122 @@ async fn a_limited_session_gets_no_private_value_before_a_homes_first_shared_row
         .await;
 }
 
+/// A title and a collection of instances, which one relation holds.
+const ALBUM: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Members,UI} from "@commonfabric/pattern-language";
+interface Photo { name:string }
+type State = {title:string; count:Default<string,"none">; photos:Members<Photo>};
+const change = handler<void,Pick<State,"count">>((_,s)=>{s.count = "one";});
+export const Page = pattern((s:PatternState<State>)=>({
+    change:change(s), title:s.title, count:s.count,
+    [UI]: <main><p>{s.count}</p><p>{s.title}</p>{s.photos.map(p=><b>{p.name}</b>)}</main>
+}));
+"#;
+
+/// Puts an instance into the collection that setup made, which no pattern can
+/// do yet. Only the first person may read it.
+fn add_photo(dir: &Path, home: Space) {
+    use commonfabric_core_ir::{
+        identity::{Cause, Partition, mint},
+        plan::{FieldId, SiteId, decode_executable},
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        instances::{InterfaceCell, InterfaceRow, Labeled},
+        schema::{Value as Stored, key::Kind},
+    };
+
+    let label = intern(dir, home.0, private());
+    let mut store =
+        Store::open(sharded_path(&dir.join("directory/data"), home.0).join("space.sqlite"))
+            .unwrap();
+    let root = store.read(|s| s.root_instance()).unwrap().unwrap();
+    let plan = store.read(|s| s.plan_bytes(root.plan)).unwrap().unwrap();
+    let plan = decode_executable(&plan).unwrap();
+    let (_, interface) = plan.interface.requires.first_key_value().unwrap();
+    let (&name, _) = interface.outputs.first_key_value().unwrap();
+    let [&relation] = Vec::from_iter(plan.relations.keys())[..] else {
+        panic!("Expected one relation")
+    };
+    let mut site = root.lineage.0;
+    site[..4].copy_from_slice(&relation.0.to_le_bytes());
+    let collection = Cause::State {
+        owner: root.id,
+        site: SiteId(site),
+        partition: Partition::Space,
+    };
+    let collection = mint(&store.space_identity().unwrap(), &collection);
+    let value = Stored::text(&"private photo".into());
+    let row = InterfaceRow {
+        instance: home.1,
+        plan: [7; 32],
+        existence: label,
+        allow_skip: false,
+        fields: [(name.0, InterfaceCell::Value(Labeled { label, value }))].into(),
+    };
+    let kinds = [(FieldId(name.0), Kind::Text)].into();
+    store
+        .write(|w| w.put_interface(collection, Id::from_bytes([8; 32]), &row, &kinds, &[]))
+        .unwrap();
+    store.park().unwrap();
+}
+
+/// The title that setup binds and the collection beside it have separate
+/// state. A session that may not read the collection reads the title, and its
+/// answers are the same with and without an instance in the collection.
+#[tokio::test]
+async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", ALBUM)];
+    let bindings = |lock: &PlanLock| [(input(lock, "title"), text("bound title"))].into();
+    let (frame, lock, space) = set_up_home(&server, &modules, bindings).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    let page = [("page", home, view(&lock, "[UI]"))];
+    let empty = Reader::Limited.opens(&server, home, page[0].2).await;
+    shows(&server, 1, home, page[0].2, &["bound title", "none"]).await;
+    server.stop().await;
+
+    add_photo(dir.path(), home);
+    let photo = Secret {
+        views: &page,
+        values: &[wide("private photo")],
+    };
+    let title = Secret {
+        views: &[("export", home, view(&lock, "title"))],
+        values: &[wide("bound title")],
+    };
+    let server = Server::start(dir.path(), 99).await;
+    let filled = Reader::Limited.opens(&server, home, page[0].2).await;
+    assert_eq!(filled, empty);
+    photo
+        .check_all((dir.path(), server), home, (Reader::Limited, false))
+        .await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let source = ALBUM
+        .replace(
+            "type State = {",
+            "type State = {note:Default<string,\"new note\">; ",
+        )
+        .replace("title:s.title,", "title:s.title, note:s.note,");
+    upgrade(&mut owner, home.0, source, &lock, &[], FIRST_SAVE).await;
+    title
+        .check_all((dir.path(), server), home, (Reader::Limited, true))
+        .await;
+    let server = Server::start(dir.path(), 99).await;
+    photo
+        .check(&server, Reader::Limited, false, "After a save")
+        .await;
+    photo
+        .check(&server, Reader::Person(1), true, "After a save")
+        .await;
+    server.stop().await;
+}
+
 const CARDED: &str = r#"
 import {pattern,handler,type PatternState,type Default,type InstanceRef,type PerUser,UI} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; card?:CARD;
