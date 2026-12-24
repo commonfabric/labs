@@ -557,6 +557,68 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("stays ended when its connection closes after the page could not be drawn again (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const instance = page.url().split("cfrow1:")[1];
+        const socket = new URL("/ws", page.url());
+        socket.protocol = "ws:";
+        const withheld = Promise.withResolvers<() => void>();
+        const closing = Promise.withResolvers<() => void>();
+        let state: "open" | "withholding" | "lost" = "open";
+        await page.routeWebSocket(socket.href, (route) => {
+          const server = route.connectToServer();
+          const close = () => {
+            route.close();
+            server.close();
+          };
+          if (state === "lost") route.onClose(() => closing.resolve(close));
+          route.onMessage((message) => {
+            if (
+              state === "withholding" &&
+              sentEvent(message)?.instance === instance
+            ) {
+              state = "lost";
+              withheld.resolve(close);
+            } else server.send(message);
+          });
+          server.onMessage((message) => route.send(message));
+        });
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        state = "withholding";
+        await page.getByRole("button", { name: "Add item" }).click();
+        const lose = await withheld.promise;
+        // The page fails after its new connection has opened.
+        await page.evaluate(() => {
+          globalThis.IntersectionObserver = class {
+            constructor() {
+              throw new Error("Not drawn");
+            }
+          } as unknown as typeof IntersectionObserver;
+        });
+        lose();
+        const why = page.getByText("Could not reconnect: Not drawn");
+        await why.waitFor();
+        const close = await closing.promise;
+        state = "open";
+        close();
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        expect(await page.getByText("Connection interrupted").count()).toBe(0);
+        expect(await why.count()).toBe(1);
+        await page.getByText("1 change is kept in this tab").waitFor();
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        const milk = page.locator('p:text-is("Milk")');
+        await milk.waitFor();
+        expect(await milk.count()).toBe(1);
+      },
+    );
+  });
   for (
     const cause of ["a build that cannot be verified", "a failed reconnect"]
   ) {
@@ -637,6 +699,21 @@ describe("directory instances", { ignore: unavailable }, () => {
       });
     }
   }
+
+  it("keeps the row that a handler chose from a stored list", async () => {
+    await exerciseInstance(
+      new URL("./chosen-row.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Plant" }).click();
+        await page.getByRole("button", { name: "Choose" }).click();
+        await page.getByRole("button", { name: "Choose", pressed: true })
+          .waitFor();
+        await page.getByRole("button", { name: "Water" }).click();
+        await page.locator('p:text-is("Tulip, watered")').waitFor();
+      },
+    );
+  });
+
   it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),

@@ -73,6 +73,12 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+A handler refuses an action with a `throw` inside an `if`, as in
+`if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
+that it wrote is kept. The page shows the message to the person who acted, if
+that person may read the values that led to the `throw` and the page may show
+them.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.
@@ -94,6 +100,77 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
+
+## Write a loop
+
+A handler or a function at module scope can use `for (const item of items)`,
+`for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
+leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { words: Default<number, 0> };
+
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text.slice(i, i + 1) === " ") {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) words++;
+    inWord = true;
+  }
+  return words;
+}
+
+const read = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  for (const line of lines) {
+    if (line === "END") break;
+    state.words += countWords(line);
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  words: state.words,
+  read: read(state),
+}));
+```
+
+A loop that does not end uses up the budget of its event. The event is refused
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
+
+Labels are not supported. To leave two loops at once, move the inner loops to a
+function and leave them with `return`. In place of `for ... in`, write
+`for (const key of Object.keys(record))`. The keys come in the order of their
+names, as in `JSON.stringify`, and not in the order in which the record was
+written. Declare variables with `const` or `let`, not `var`.
+
+End a function that returns a value with `return`, also after a loop that only
+`return` leaves. Inside a `switch`, set a variable and return it afterwards.
+
+A `break`, `continue` or `return` that depends on a private value makes the
+rest of the loop, its later passes and the statements after the loop depend on
+that value too. A write there to a field with more readers is refused. A write
+before the jump is refused as well, because all writes of an event are checked
+together after its last statement.
 
 ## Create an instance in a handler
 
@@ -166,6 +243,13 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+A view can also pass a collection to a child, as in
+`<Reviews reviews={s.reviews} />`. Both then declare a list of the same
+`interface`, and the child gives it no default. To share the rows, neither list
+may be optional or allow `null`, and the list of the parent may not be a `Wish`.
+If the patterns are in two files, export the `interface` from one and import it
+in the other.
 
 A new instance starts with public data only:
 
@@ -447,8 +531,10 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- A pattern cannot ask for the present time. A handler gets the time of its event
-  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
+  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
+  start of the current period: [Show what depends on the time of
+  day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
   date.
@@ -569,6 +655,64 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Take a text apart
+
+`match` gives the first match of a regular expression without the flag `g`, or
+`null`. Read its groups by number or by name:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  year: Default<string, "">;
+  zone: Default<string, "">;
+  tags: Default<string[], []>;
+}
+
+const read = handler<{ text: string }, State>(({ text }, state) => {
+  const date = text.match(/^(\d{4})-\d\d-\d\d(?<zone>Z|[+-]\d+)?/);
+  if (date) {
+    state.year = date[1];
+    state.zone = date.groups?.zone ?? "unknown";
+  }
+  state.tags = [...text.matchAll(/#(\w+)/g)].map((tag) => tag[1]);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  year: state.year,
+  zone: state.zone,
+  tags: state.tags,
+  read: read(state),
+}));
+```
+
+`date[1]` is a `string`, because every match has that group. A match can leave
+out the group `zone`, so its type is `string | undefined`. Write the number of
+a group as a constant.
+
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
+`??` keeps `null`. For the array of all matched texts write
+`text.match(/a/g) || []`. After `?.` use `??`, as in
+`text.match(/a(b)/)?.[1] ?? ""`.
+
+`text[i]` is `undefined` if the text ends before, so its type is
+`string | undefined`. `text.charAt(i)` gives `""` there.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
+
+The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+lists the methods of texts, numbers, arrays and records, and which of them the
+compiler still refuses.
+
 ## Read a response and its headers
 
 In a pattern's body, a GET request with `fetch` gives the status, the text and
@@ -666,6 +810,11 @@ send `null` yet.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+A `PerUser` field that a person has not written yet reads as its default, and
+reading it stores nothing. So people can open a page that they have not used
+before, also after others have stored values. An optional wish for something in
+the home of a person without a home reads as `undefined`.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
@@ -879,19 +1028,27 @@ against that principal before writing.
 In `cf test`, ordinary handlers require `writer` even for view-only actions. For
 a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`.
+`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
+may make that change, as in a guest book or a poll.
 
-For a reader's button to work in the browser, keep the selection handler
-local to the tab. For example, pass the recipe name from a dinner button
-and store it in a `PerSession` field. Look up the selected recipe in the
-view among the recipes the reader can see. Show no details if the recipe
-is no longer available.
+A reader can press a button in the browser in two cases:
+
+- The handler writes only `PerSession` state and stays local to the tab. For
+  example, pass the recipe name from a dinner button and store it in a
+  `PerSession` field. Look up the selected recipe in the view among the recipes
+  the reader can see. Show no details if the recipe is no longer available.
+- The pattern returns the handler as a verb, and its event type is wrapped in
+  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
+  For example, a reader can sign a guest book or vote in a poll. Bind the same
+  application to the button and to the export: `const vote = add(s)`, then
+  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for that action. If an exported verb must reject
-unknown recipes, keep its validation and use a separate handler for the
-button. Test the button in a browser as a reader and check that a second
+requires at least `writer` for a handler that the pattern does not return,
+also if its event type is wrapped in `AdmitsSender<Event>`. If an exported verb
+must reject unknown recipes, keep its validation and use a separate handler for
+the button. Test the button in a browser as a reader and check that a second
 tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
@@ -900,6 +1057,49 @@ argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
+
+## Show what depends on the time of day
+
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that start after the current quarter of an hour began:
+
+```tsx
+// Shown as a compiled pattern.
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+type Slot = { label: string; start: number };
+
+export default pattern((s: PatternState<{ slots: Slot[] }>, { time }) => {
+  const now = time({ minutes: 15 });
+  return {
+    [UI]: (
+      <ul>
+        {s.slots.filter((slot) => slot.start > now).map((slot) => (
+          <li>{slot.label}</li>
+        ))}
+      </ul>
+    ),
+  };
+});
+```
+
+`time` returns the start of the current period in seconds since 1970. That is
+the unit of `time` in a handler, so a handler can store a time that the page
+compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
+that divides a day evenly. One minute is the shortest. For the date alone, use
+`utcDay`. For the hour that a clock shows in a time zone, use
+`Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(zone).hour`.
+
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
+even if nobody writes. A request to a model whose prompt contains the time is
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
 
 ## Show each reader the rows they may read
 
@@ -999,6 +1199,88 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Search text
+
+`searchText` finds the rows whose text holds the words of a query, best match
+first. Suppose a bakery has orders for several shops, and a clerk searches the
+open orders of one shop by customer and note.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  searchText,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  customer: string;
+  note: string;
+  shop: string;
+  done: boolean;
+}
+
+interface State {
+  orders: Default<Order[], []>;
+  shop: PerSession<Default<string, "Harbor">>;
+  query: PerSession<Default<string, "">>;
+}
+
+const add = handler<Order, State>((order, s) => {
+  s.orders.push(order);
+});
+const setQuery = handler<{ detail: { value: string } }, State>((event, s) => {
+  s.query = event.detail.value;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const open = s.orders.filter((o) => !o.done && o.shop === s.shop)
+    .map((o) => ({ customer: o.customer, text: `${o.customer} ${o.note}` }));
+  const hits = searchText(open, s.query, { fields: (o) => [o.text] });
+  return {
+    add: add(s),
+    [UI]: (
+      <main>
+        <cf-input
+          aria-label="Search orders"
+          value={s.query}
+          oncf-input={setQuery(s)}
+        />
+        <ul>{hits.slice(0, 20).map((hit) => <li>{hit.row.customer}</li>)}</ul>
+      </main>
+    ),
+  };
+});
+```
+
+The server keeps an index of the words for each `searchText` call, so a search
+reads only the rows that hold them. This works for a stored collection and for
+any chain of `filter` and `map` over one, under these conditions:
+
+- **The callbacks read only the row they are given.** They do not follow a
+  reference or read another collection.
+- **Other values are compared with `===`.** In a `filter`, a term such as
+  `o.shop === s.shop` or `o.baker === viewer` compares a value of the row with
+  an input of the pattern or with the viewer. Join such terms with `&&`.
+- **There are at most 32 steps.** Each `map` and each term of a `filter` is a
+  step.
+
+A search is refused when a callback or a searched field reads a value that the
+viewer may not read. A `filter` runs for every row, so this includes rows that
+it leaves out. What follows the `filter` runs only for the rows that it keeps.
+The terms of a `filter` run from left to right, so begin with the one that
+leaves out the rows with such values.
+
+Any other search reads its whole input each time, and is refused when the input
+has more than 4,096 rows. The compiler then gives a notice that names the
+reason. Often a comparison can be stored with the row. For example,
+`o.total > s.limit` cannot use the index, and `o.large === s.large` can when the
+handler writes `large`.
+
 ## Send an event for each row
 
 `once(verb, event)` inside a `map` calls a verb once for each row of a stored
@@ -1047,20 +1329,44 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The pattern has to return the verb that `once` calls, as `send` above.
+
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one.
+
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
+themselves, such as filling in a page that they open for the first time. It is
+sent the first time that the person opens a page that reads the call, or changes
+something themselves, while `event` has a value. It runs as that person, and the
+event may read fields in `PerUser`. Nothing is sent for a person who may only
+read the space. Opening a page sends the calls of the page's own pattern. The
+calls of an instance that is embedded in the page are sent when the person opens
+that instance's own page or changes something in it.
+
+A creator who can no longer write to the space, or read the instance, stops, for
+everyone, the calls that run as the creator. An event that becomes due then is
+not sent. Its call has the `error` `creator-lost-access` and keeps it, because
+an event that was refused is not tried again. Other events are sent once the
+creator has access. A creator who can no longer write to the space also stops
+the `agent` calls of the instance and the calls in the scope of a person, with
+the error `policy`. To go on without the creator, another person makes a new
+instance.
+
+An order can be private to some members, so that the creator may not read it.
+Write the callback so that this does not stop the other rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
-  its own. An order that the person may not read, or whose text cannot be
+  its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event, as
-  the person who made that change.
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
-  person may not read then stops every event, and each event has the readers of
+  creator may not read then stops every event, and each event has the readers of
   the whole list. Where each row needs a text made from another list, let the
   handler that changes that list also store the text in a single field, and read
   the field.
@@ -1076,6 +1382,25 @@ the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+## Name requests and pattern references
+
+A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
+update recognizes each one by the constants, properties, attributes and mapped
+lists around it, and by the operation and the handler that it calls. It
+recognizes a pattern reference in the same way, by the name that you apply, such
+as `room.editor`. Adding, removing or moving one leaves the others with their
+stored state. After a new name for one of these, the save asks whether it is
+still the same one.
+
+Give each request a constant that holds nothing else, such as
+`const summary = agent(...)`. A constant that takes fields out of a request, such
+as `const { result, pending } = agent(...)`, is named by all of its fields, so
+the save also asks after you add one. Two requests with the same name cannot be
+told apart, and the compiler asks for a constant for each. To show a pattern
+reference twice in one view, give the reference two constants, such as
+`const First = s.editor` and `const Second = s.editor`, and write
+`<First/><Second/>`.
 
 ## Review a saved copy
 
@@ -1127,6 +1452,75 @@ to it, it reports a `D18` error. A refusal on some paths can produce a
 notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
+
+## Call an instance in another space
+
+A view can show a board from another space and call its verbs. Declare the
+board as an `InstanceRef` with the exports and verbs you use, and call a verb
+as in one space:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+type Board = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type State = { board?: Board };
+
+const addTwo = handler<void, State>((_, { board }) => {
+  if (board === undefined) throw new Error("Choose a board first.");
+  board.add({ by: 2 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const { board } = s;
+  return {
+    [UI]: (
+      <div>
+        <button type="button" onClick={addTwo(s)}>Add two</button>
+        {board !== undefined && (
+          <button type="button" onClick={() => board.add({ by: 1 })}>
+            Add one
+          </button>
+        )}
+      </div>
+    ),
+  };
+});
+```
+
+The person who presses needs their own access to the board. The board's space
+checks it as for a call made there. If it refuses, the person sees the kind of
+refusal. The text of an error thrown by the board stays in its space, so check
+what you can in your own view.
+
+Data keeps its label when a call takes it to the board. If the handler uses
+data saved beside your view, in the argument or in a condition, that data goes
+to the board with the label of your view's space. A field of the board admits
+it if everybody can read your view's space, or if the field declares
+confidentiality for people who can read it. Any other field refuses it, and the
+person sees `policy`. What the person typed, constants, and the board's own
+exports do not add this label. An export of another board does, because which
+boards your view names is data of its space.
+
+The server receives the value of a press, but not which button sent it. If one
+button passes saved data to `board.add`, the values of every button in the view
+that calls `board.add` get the label. Pass saved data and other values to
+different verbs, or through different handlers of the view.
+
+A handler that calls another space makes that one call and can change
+`PerSession` state, such as clearing a draft. It cannot write anything else
+yet.
+
+[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+say how labels cross and which calls the runtime does not support yet, such as
+several calls in one handler and calls to a space on another server.
 
 ## Show a pending action
 

@@ -96,19 +96,29 @@ async fn delta(tab: &mut socket::Socket, author: bool) -> Vec<u8> {
 }
 
 fn values(bytes: &[u8], delta: bool) -> Vec<Value> {
+    view_values(bytes, delta, 0)
+}
+
+/// Returns the values that the view's edits carry. The delta for the tab that
+/// sent an event can also carry the values that the event left in the tab's
+/// own fields (CLIENT-54), in `returned` more entries.
+fn view_values(bytes: &[u8], delta: bool, returned: u32) -> Vec<Value> {
     use commonfabric_core_exec::client::views::Edit;
+    use commonfabric_core_protocol::payload;
     let mut input = commonfabric_core_protocol::wire::Reader::payload(bytes);
     if delta {
-        assert_eq!(input.u32().unwrap(), 1);
+        assert_eq!(input.u32().unwrap(), 1 + returned);
         assert_eq!(input.byte().unwrap(), 3);
     } else {
         assert_eq!(input.u32().unwrap(), 50);
         assert_eq!(board::check_window(&mut input), 10_000.0);
     }
-    let edits = commonfabric_core_protocol::payload::read_edits::<
-        commonfabric_core_exec::client::views::Field,
-    >(&mut input)
-    .unwrap();
+    let edits =
+        payload::read_edits::<commonfabric_core_exec::client::views::Field>(&mut input).unwrap();
+    for _ in 0..returned {
+        assert_eq!(input.byte().unwrap(), 4);
+        payload::blob(&mut input).unwrap();
+    }
     input.finish().unwrap();
     edits
         .into_values()
@@ -524,9 +534,8 @@ export const Board=pattern((s:PatternState<State>)=>({
         ServerMessage::First(_)
     ));
     bump(&mut author, hash, lock.handlers.active["entry#draft"], 1).await;
-    assert!(
-        values(&delta(&mut author, true).await, true).contains(&Value::text(&"private".into()))
-    );
+    let drafted = delta(&mut author, true).await;
+    assert!(view_values(&drafted, true, 1).contains(&Value::text(&"private".into())));
     // A shared write outside the projection must also leave the peer silent.
     bump(&mut author, hash, lock.handlers.active["entry#hide"], 2).await;
     delta(&mut author, true).await;
@@ -956,7 +965,7 @@ fn automatic_home_upgrade_serves_the_next_projection_and_write() {
             "--keep-source",
         ],
     );
-    server.call(1, &["wake-followers", source, lineage]);
+    server.wake(source, lineage, &serde_json::json!({"current":1}));
     let instance = format!("{base}/~root");
     assert_eq!(
         server.call(1, &["resolve", &instance])["target"]["plan_hash"],

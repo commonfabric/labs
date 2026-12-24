@@ -30,7 +30,7 @@ use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -204,7 +204,11 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;
@@ -404,6 +408,8 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
+    /// The other spaces that could not be read now, but might be read later.
+    pub lacking: BTreeSet<SpaceId>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -478,6 +484,7 @@ impl Pass {
     }
 
     fn await_image(&mut self, key: &ImageKey) {
+        self.lacking.insert(key.space);
         self.awaited
             .insert((key.read_by(), key.space, key.instance));
     }
@@ -587,6 +594,7 @@ impl Pass {
         self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
+        self.lacking.extend(other.lacking);
     }
 }
 

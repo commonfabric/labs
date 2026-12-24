@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame, MemberSelection, Unreadable, transfer_export},
+    exec_core::composition::{
+        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+    },
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -227,7 +229,9 @@ struct PreparedExports {
     // A spread can read from several declaring plans. Keep its upstream
     // observations for invalidation without treating it as a scalar cache.
     dependencies_only: bool,
-    fields: BTreeMap<String, client::views::Field>,
+    /// The prepared values, and whether each is plain
+    /// ([`crate::exec_core::composition::Exported`]).
+    fields: BTreeMap<String, (client::views::Field, bool)>,
     homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
     sources: BTreeMap<Space, Observation>,
     /// Spaces read through images. A new image reaches this reader, but the
@@ -588,16 +592,41 @@ impl Projection {
     }
 }
 
+/// The turn of another space for one read. A turn that the evaluation was lent
+/// goes back to it, because a later read can need the same space.
+pub(super) struct SourceTurn<'a> {
+    turn: Option<super::super::create::Turn>,
+    lender: Option<&'a Worker>,
+}
+
+impl std::ops::Deref for SourceTurn<'_> {
+    type Target = super::super::create::Turn;
+
+    fn deref(&self) -> &Self::Target {
+        self.turn.as_ref().expect("source turn")
+    }
+}
+
+impl Drop for SourceTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(lender) = self.lender
+            && let Some(turn) = self.turn.take()
+        {
+            lender.sources.borrow_mut().insert(turn.id, turn);
+        }
+    }
+}
+
 impl Live {
-    // A cold miss may need installation metadata. The turn belongs to
-    // the lookup and drops before evaluating the consumer, even on refusal.
-    pub(super) fn source(&self, space: Space) -> Option<super::super::create::Turn> {
-        let (turn, _) = self.acquire_source(space)?;
+    // A cold miss may need installation metadata. The lookup gives the turn
+    // back before the consumer is evaluated, even on refusal.
+    pub(super) fn source(&self, space: Space) -> Option<SourceTurn<'_>> {
+        let source = self.acquire_source(space)?;
         self.observe(space)?;
-        Some(turn)
+        Some(source)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
+    pub(super) fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -613,6 +642,7 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
+                    worker.remote.borrow_mut().lacking.insert(space);
                     return None;
                 }
             },
@@ -621,7 +651,10 @@ impl Live {
             worker.remote.borrow_mut().closed.insert(space);
             return None;
         }
-        Some((turn, reserved))
+        Some(SourceTurn {
+            turn: Some(turn),
+            lender: reserved.then_some(worker),
+        })
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -727,10 +760,15 @@ impl Live {
                         &host.session,
                         |name, ty, shape, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
-                            let field = exports.fields.get(name).ok_or("Uncached member")?;
-                            field.restore(schema, ty, labels).map(Ok).map_err(|error| {
-                                format!("Invalid cached projection: {error:?}").into()
-                            })
+                            let (field, plain) =
+                                exports.fields.get(name).ok_or("Uncached member")?;
+                            let value = field
+                                .restore(schema, ty, labels)
+                                .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
+                            Ok(Ok(Exported {
+                                value,
+                                plain: *plain,
+                            }))
                         },
                     ) {
                         return Some(Err(error));
@@ -777,7 +815,7 @@ impl Live {
                     )
                     .map(Ok);
             }
-            let (remote, reserved) = self.acquire_source(address.space)?;
+            let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
                 peer,
@@ -789,12 +827,7 @@ impl Live {
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
-            let observed = self.observe(address.space);
-            // Another edge in this refresh may need the same cold source.
-            if reserved {
-                worker.sources.borrow_mut().insert(address.space, remote);
-            }
-            observed?;
+            self.observe(address.space)?;
             result
         } else {
             self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
@@ -1268,11 +1301,11 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(address.space);
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(address.space);
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1357,11 +1390,11 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(live.core.space_id());
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(live.core.space_id());
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;
@@ -1389,8 +1422,8 @@ impl Live {
                         shape,
                         &mut counters,
                     )?;
-                    let value = match transfer_export(export, &nested.labels, labels, &audience)? {
-                        Ok(value) => value,
+                    let export = match transfer_export(export, &nested.labels, labels, &audience)? {
+                        Ok(export) => export,
                         // The cache holds values. It has no reason labels.
                         Err(reason) => {
                             cacheable = false;
@@ -1401,15 +1434,16 @@ impl Live {
                     // The scalar field cache does not encode occurrence IDs.
                     if shape.is_some_and(|s| s.sequence) {
                         cacheable = false;
-                        return Ok(Ok(value));
+                        return Ok(Ok(export));
                     }
-                    match client::views::Field::pack(schema, ty, &value, labels) {
+                    match client::views::Field::pack(schema, ty, &export.value, labels) {
                         Ok(field) => {
-                            exports.fields.insert(name.to_owned(), field);
+                            let prepared = (field, export.plain);
+                            exports.fields.insert(name.to_owned(), prepared);
                         }
                         Err(_) => cacheable = false,
                     }
-                    Ok(Ok(value))
+                    Ok(Ok(export))
                 },
             ) {
                 return Some(Err(error));
@@ -2138,7 +2172,10 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
-    pub refused_writer: Option<commonfabric_core_store::space::Provenance>,
+    /// Who signed for the person, if no session takes part in the commit.
+    pub writer: Option<commonfabric_core_store::space::Provenance>,
+    /// Who created `child` for the person, if no session takes part.
+    pub creator_delegate: Option<PrincipalId>,
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
@@ -2156,6 +2193,10 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// A call into another space, which is the event's only change.
+    pub call: Option<super::event::calls::Outgoing>,
+    /// The call whose outcome this event's batch records.
+    pub settles: Option<super::event::calls::Settled>,
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
@@ -2191,6 +2232,7 @@ impl Effects {
             && self.edits == other.edits
             && self.patterns == other.patterns
             && self.flags == other.flags
+            && self.call == other.call
             && destination(self) == destination(other)
     }
 
@@ -2377,7 +2419,7 @@ impl Child {
         for (&input, v) in &bindings {
             if matches!(*v.value, Value::Undefined) {
                 // An absent value has no stored form that could keep a label.
-                if v.label != labels.public() {
+                if !labels.is_public(&v.label) {
                     return Err("Protected creation requires a labeled instance".into());
                 }
                 continue;
@@ -2596,13 +2638,12 @@ pub(super) fn capture(
     })
 }
 
-#[tokio::test]
-async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+#[cfg(test)]
+fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2]) {
     use commonfabric_core_abi::space::{CreateResult, Genesis};
     use commonfabric_core_identity::SigningKey;
-    let root = tempfile::tempdir().unwrap();
     let directory = crate::directory::Directory::open(
-        root.path(),
+        root,
         CreationPolicy {
             default: Some(2),
             ..Default::default()
@@ -2627,8 +2668,14 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
         ));
         id
     };
-    let target = create(1);
-    let provider = create(2);
+    let spaces = [1, 2].map(create);
+    (directory, spaces)
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
     let mut turn = directory.shared.turn(target).await.unwrap();
     let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
@@ -2643,6 +2690,21 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn a_read_gives_back_the_turn_it_was_lent() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
+    let lent = directory.shared.turn(provider).await.unwrap();
+    let mut turn = directory.shared.turn(target).await.unwrap();
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.sources.get_mut().insert(provider, lent);
+    for _ in 0..2 {
+        assert_eq!(live.source(provider).unwrap().id, provider);
+        assert!(directory.shared.available(provider).is_err());
+    }
+    live.application.sources.get_mut().clear();
 }
 
 #[cfg(test)]
@@ -2713,7 +2775,7 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
-/// Reports that a test has to start again, because the freshness interval of
+/// Reports that a test has to start again, because the interval or the period of
 /// its request ended too early.
 #[cfg(test)]
 const LATE: &str = "The interval ended before the page was open";
@@ -2734,6 +2796,27 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 "#
         .replace("END", &end.to_string());
         match foreign_windows(&provider, Check::Freshness { end, margin }).await {
+            Err(error) if error.to_string() == LATE => {}
+            result => return result,
+        }
+    }
+    Err(LATE.into())
+}
+
+/// Only the query of the request reads the time. The page shows the answer.
+#[tokio::test]
+async fn configured_demand_follows_the_period_that_the_request_reads() -> HostResult<()> {
+    let provider = r#"
+import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>,{time})=>{
+    const answer=generateText({prompt:`${s.name} at ${time({minutes:1})}`});
+    return {title:answer.result??answer.error??s.name};
+});
+"#;
+    // An attempt that starts late in a minute can miss its end.
+    for margin in [1000, 4000, 16_000] {
+        let end = (now() / 60_000 + 1) * 60_000;
+        match foreign_windows(provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,
         }
@@ -2842,7 +2925,7 @@ pub(super) fn model_registry(
             [7; 32]
         }
         fn accepts(&self, bytes: &[u8]) -> bool {
-            bytes == br#"{"prompt":"Note"}"#
+            bytes.starts_with(br#"{"prompt":"Note"#)
         }
         fn send(&mut self, _: Delivery<'_>) -> Reply {
             self.0 += 1;
@@ -2941,7 +3024,7 @@ enum Check {
     Wave,
     Windows,
     Clock,
-    /// A request whose freshness interval ends at `end`. The page reads the
+    /// A request whose interval or period ends at `end`. The page reads the
     /// answer again `margin` before that. Both are in milliseconds.
     Freshness {
         end: u64,
@@ -4134,8 +4217,7 @@ export default Page;
                 }
                 let reply = exchange(&mut socket, message.encode()?).await;
                 assert!(
-                    matches!(&reply, ServerMessage::Frame(f) if matches!(&f.outcomes[0].kind,
-                    crate::protocol::Outcome::Refused { reason } if reason.class() == crate::protocol::ReasonClass::Unavailable)),
+                    matches!(&reply, ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Busy{..})),
                     "{reply:?}"
                 );
                 assert!(shared.heads.get(source).unwrap().root.positions().batch > before);
@@ -4431,4 +4513,28 @@ export const App = pattern((s: PatternState<Counter>) => ({
         Some("entry#Button")
     );
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_long_for_a_space_holds_no_other() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = two_spaces(root.path());
+    let shared = &directory.shared;
+    let spaces = std::collections::BTreeSet::from(spaces);
+    let (&first, &last) = (spaces.first().unwrap(), spaces.last().unwrap());
+    let second = std::time::Duration::from_secs(1);
+    let held = shared.turn(last).await.unwrap();
+    let mut read = std::pin::pin!(shared.ordered_turns(&spaces));
+    assert!(tokio::time::timeout(second, &mut read).await.is_err());
+    assert!(shared.available(first).is_ok());
+
+    // The read keeps its place before a later writer.
+    let mut writer = std::pin::pin!(shared.turn(last));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
+    drop(held);
+    let turns = read.await.unwrap();
+    assert!(turns.keys().eq(&spaces));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
+    drop(turns);
+    assert!(writer.await.is_ok());
 }

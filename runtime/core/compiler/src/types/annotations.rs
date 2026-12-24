@@ -925,9 +925,11 @@ impl<'a> Checker<'a, '_> {
                         T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
-                ("PatternContext", []) => {
-                    T::record([("viewer", T::Principal), ("utcDay", T::Number)])
-                }
+                ("PatternContext", []) => T::record([
+                    ("viewer", T::Principal),
+                    ("utcDay", T::Number),
+                    ("time", T::Author("time".into())),
+                ]),
                 (
                     "PerUser"
                     | "PerSpace"
@@ -1328,6 +1330,12 @@ impl<'a> Checker<'a, '_> {
                     return Err(c.error(
                         s,
                         "response headers are not data to store or pass on. Read each one with `headers.get(name)`",
+                    ));
+                }
+                T::Match(_) => {
+                    return Err(c.error(
+                        s,
+                        "a match is not data to store or pass on. Read its texts, such as `match[1]`",
                     ));
                 }
                 T::Row(_, fs) | T::Record(fs) => {

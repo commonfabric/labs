@@ -6,7 +6,7 @@ use harness_records::{
     Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
     DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
     FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
-    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
+    LoopTool, ModelView, Notice, NoticeBody, Owed, Referent, ReportProgressInput, ResponseId,
     ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
     ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
     run::ComparedLabel, usage::UsageSource,
@@ -49,8 +49,20 @@ const TURN_ENDED: &str = "The turn has ended.";
 const OVERTAKEN: &str =
     "The turn did not end, because a message of the caller arrived first. The message follows.";
 const RESULT_ACCEPTED: &str = "The result was accepted.";
+const RESULT_REFUSED: &str =
+    "invalid_result: The result does not match the schema of the result this run owes:";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
+
+/// `heading` and the first of what a check found, each in a line of its own.
+fn unmatched(heading: &str, found: &[String]) -> String {
+    let mut text = String::from(heading);
+    for line in found.iter().take(schema_check::NAMED) {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    text
+}
 
 /// An outcome whose text the loop wrote. It holds nothing of a provider's,
 /// so it has no label and passes no check.
@@ -613,11 +625,7 @@ impl Run {
         prepared.tool = Some(tool.clone());
         let descriptor = &tool.descriptor;
         if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.call.input) {
-            let mut text = String::from("The input does not match the tool's schema:");
-            for line in found.iter().take(16) {
-                text.push_str("\n- ");
-                text.push_str(line);
-            }
+            let text = unmatched("The input does not match the tool's schema:", &found);
             let shown = Shown::failed(Class::invalid(), true, text);
             return Ok(self.done(prepared, shown));
         }
@@ -1246,16 +1254,26 @@ impl Run {
                 }
             }
             LoopTool::SubmitResult => {
-                let owes_result = self
-                    .live
-                    .profile()
-                    .owes
-                    .iter()
-                    .any(|owed| matches!(owed, harness_records::ProfileOwed::Result { .. }));
-                if owes_result {
+                let checks: Vec<_> = self
+                    .declared()
+                    .filter_map(|owed| match owed {
+                        Owed::Result { schema } => Some(schema),
+                        Owed::Receipt { .. } => None,
+                    })
+                    .map(|schema| schema_check::check(&schema, &input["result"]))
+                    .collect();
+                let owes_result = !checks.is_empty();
+                let found: Vec<_> = checks
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .flatten()
+                    .collect();
+                if !owes_result {
+                    Shown::failed(Class::invalid(), true, NO_RESULT_OWED)
+                } else if found.is_empty() {
                     Shown::ok(RESULT_ACCEPTED)
                 } else {
-                    Shown::failed(Class::invalid(), true, NO_RESULT_OWED)
+                    Shown::failed(Class::invalid(), true, unmatched(RESULT_REFUSED, &found))
                 }
             }
             LoopTool::ReportProgress => {
@@ -1450,13 +1468,13 @@ impl Run {
             // A description that arrives during a run passes the tests a
             // description passes when the session is opened, and a tool
             // that was not offered stays so.
-            let (offered, label) = crate::session::offering(self.live.profile(), entry, &described);
+            let (reason, label) = crate::session::offering(self.live.profile(), entry, &described);
             let sink_changed = self
                 .live
                 .snapshot
                 .command(described.descriptor.name.as_str())
                 .is_some_and(|(_, sink)| sink.is_some() && sink != described.sink.as_ref());
-            tool.offered = tool.offered && offered && !sink_changed;
+            tool.offered = tool.offered && reason.is_none() && !sink_changed;
             tool.descriptor = described.descriptor.clone();
             let offered = tool.offered;
             drop(tools);

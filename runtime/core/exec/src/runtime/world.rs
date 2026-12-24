@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -340,6 +340,19 @@ impl Row {
     }
 }
 
+impl World {
+    /// Returns whether a display may show the existence and all contents of each row.
+    pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
+        self.rows.values().all(|row| {
+            labels.can_access_id(display, &row.existence) == Ok(true)
+                && row
+                    .fields
+                    .values()
+                    .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
     /// Estimated size of the decoded rows, text history and indexes after evaluation.
@@ -505,6 +518,9 @@ pub struct World {
     pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// The members of instances in other spaces whose label is only that of
+    /// their space. A member that is not here can have more.
+    pub plain_members: PlanKeys<(Id, InterfaceId, Option<ExportFieldId>)>,
     /// The read-only source behind a projected collaborative string.
     pub member_text: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Read-only text from a separately installed provider. Its fields are
