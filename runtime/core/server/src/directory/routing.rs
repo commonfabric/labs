@@ -17470,6 +17470,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (id, target) = (space.id, space.instance);
         let tasks = space.relation("text");
         let markers = space.key(space.plan.rules.keys().next().unwrap().0);
+        // The server evaluates the calls of the new instance on its own.
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        directory.park_idle(Duration::ZERO)?;
         let path = super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite");
         let mut store = Store::open(&path)?;
         store.set_member(

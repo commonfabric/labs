@@ -3925,7 +3925,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                     )
                     .replace(
                         "    [UI]:",
-                        "    title:s.card?.title,mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
+                        "    title:s.card?.title,mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,{key:`${s.rows.length}`}).pending,\n    [UI]:",
                     )
                     // The view shows nothing of another space, so the rows of the
                     // rule go out as soon as it has run.
