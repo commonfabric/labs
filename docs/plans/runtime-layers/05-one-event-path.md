@@ -191,10 +191,13 @@ quickly would fail after 7.
 `SendMember` in `prepare` by a loop over `Participant`s that share one amount of
 fuel, as `Transaction::deliver` does. It accepts several calls, calls with
 writes, calls from a called handler, agents, restricted sessions, branches, and
-receivers with effects or new instances. Each write of each receiver gets the
-check of 1. *Tests,* `event_paths.rs`, `member_delivery.rs`: two calls and a
-write commit together, also for an agent; if the caller may not read one
-receiver, nothing is committed.
+receivers with effects or new instances. An argument keeps its label, which the
+branch cannot pass on: it refuses every argument that is not public, and so
+every one that an agent states, because that has the agent's read limit. Each
+write of each receiver gets the check of 1. *Tests,* `event_paths.rs`,
+`member_delivery.rs`: two calls and a write commit together, also for an agent;
+a number that an agent states arrives with its label; if the caller may not read
+one receiver, nothing is committed.
 
 **4b. Calls and values of the tab.** (+300/-50) The browser adds the
 `PerSession` values of the mounted instances that have a verb with the called
