@@ -128,9 +128,8 @@ pub(in crate::directory) struct Isolated<'a> {
 struct ReadingState {
     held: Vec<SpaceId>,
     observed: BTreeMap<SpaceId, Observation>,
-    busy: BTreeSet<SpaceId>,
+    attempt: Attempt,
     cuts: BTreeSet<SpaceId>,
-    dependencies: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
     height: usize,
@@ -140,12 +139,8 @@ impl ReadingState {
     fn swap(&mut self, worker: &Worker) {
         std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
         std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
-        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        self.attempt.swap(worker);
         std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
-        std::mem::swap(
-            &mut self.dependencies,
-            &mut worker.remote_dependencies.borrow_mut(),
-        );
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
         std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
         self.height = worker.height.replace(self.height);
@@ -168,7 +163,7 @@ impl<'a> Isolated<'a> {
         read.swap(self.worker);
         read.sources.clear();
         // This server does not read through a third one for a peer.
-        read.busy.append(&mut read.remote.touched);
+        read.attempt.busy.append(&mut read.remote.touched);
         read
     }
 }
@@ -258,10 +253,10 @@ impl SourceRead<'_> {
         let read = isolated.finish();
         let (mut fields, expiry) = match projected {
             Some(projected) => projected,
-            None if read.busy.is_empty() => return None,
+            None if read.attempt.busy.is_empty() => return None,
             None => Default::default(),
         };
-        if !read.busy.is_empty() {
+        if !read.attempt.busy.is_empty() {
             // An export can hide a busy source behind a default, so none of
             // them is known to be complete.
             fields.clear();
@@ -292,7 +287,7 @@ impl SourceRead<'_> {
             .collect();
         heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
         let homes = self.homes(&installed);
-        let mut dependencies = read.dependencies;
+        let mut dependencies: BTreeSet<_> = read.attempt.all().collect();
         dependencies.extend(
             homes
                 .keys()
@@ -321,7 +316,7 @@ impl SourceRead<'_> {
                 }),
                 read_at,
                 dependencies,
-                busy: read.busy,
+                busy: read.attempt.busy,
             },
         })
     }

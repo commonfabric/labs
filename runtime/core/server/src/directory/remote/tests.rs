@@ -1604,6 +1604,22 @@ impl Client {
 }
 
 impl Host {
+    /// Sends an event as a client does, again for as long as it is `busy`.
+    async fn commit(&self, client: &mut Client, event: EventMessage) -> HostResult<()> {
+        let settled = async {
+            loop {
+                match self.settle(client, event.clone()).await? {
+                    Outcome::Busy { retry_after_ms } => {
+                        tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+                    }
+                    outcome => return HostResult::Ok(outcome),
+                }
+            }
+        };
+        committed(tokio::time::timeout(Duration::from_secs(60), settled).await??);
+        Ok(())
+    }
+
     /// Parks every space, until `space` is parked.
     async fn park(&self, space: SpaceId) -> HostResult<()> {
         let parked = async {
@@ -1696,16 +1712,17 @@ async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<(
     assert!(shown.contains(&"Ada".into()), "{shown:?}");
     assert!(shown.contains(&"syncing".into()), "{shown:?}");
 
-    // An event that names something there waits. Another one does not.
+    // An event that names something there waits, and the session's later events
+    // wait behind it (SERVER-21). An event of another session does not.
     let name = host.link("addProfile", ben.home, ben.people, 5);
     let outcome = host.settle(&mut client, name.clone()).await?;
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
-    committed(host.settle(&mut client, host.sign("hello", 6)).await?);
+    let mut other = host.connect();
+    host.commit(&mut other, host.sign("hello", 6)).await?;
 
     host.repair(ben.home)?;
-    let texts = tokio::time::timeout(Duration::from_secs(60), viewer.texts()).await?;
-    assert_eq!(texts, ["Ben"]);
-    committed(host.settle(&mut client, name).await?);
+    viewer.shows("Ben").await?;
+    host.commit(&mut client, name).await?;
     Ok(())
 }
 
@@ -1796,7 +1813,7 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     browser.shows("Ada").await?;
     let answer = host.answer(&mut list, "signed").await?;
     assert!(matches!(answer, ServerMessage::First(_)), "{answer:?}");
-    committed(host.settle(&mut viewer, host.void("make", 2)).await?);
+    host.commit(&mut viewer, host.void("make", 2)).await?;
     let mut client = host.connect();
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
     Ok(())

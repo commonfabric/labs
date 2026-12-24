@@ -148,6 +148,12 @@ no second way to write.
   specifies, before the event is queued.
 - **SERVER-21.** Events of one session run in the order the session sent
   them. Events of different sessions run in the order they were admitted.
+  An event whose turn comes while another space that it reads is in use,
+  changes during the read, or cannot be read at the moment, is answered
+  `busy`. The session's later events in the event's own space are then
+  answered `busy` too, until the session sends the event again, and for at
+  most five seconds after its latest `busy`. Merges and events on a branch
+  do not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
   as an atomic two-event pair (CLIENT-115, CALL-2).
@@ -426,11 +432,12 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   of a fenced space shows the rest of itself, and that value reads as syncing
   until the space reopens. A client sends an event again later if its handler
   reads such a value, or if its argument names an instance there: it gets
-  `busy` with the delay of SERVER-65. The other events run. The same holds for
-  what a pattern wishes for from a fenced home (LANG-114). An event of a `once`
-  call waits for a home that it reads, also while the server parks its space or
-  restarts (VIEW-95). A call from another space whose verb reads the home of the
-  person who made it waits, and continues when that home has reopened.
+  `busy` with the delay of SERVER-65. The other events run, in the order of
+  SERVER-21. The same holds for what a pattern wishes for from a fenced home
+  (LANG-114). An event of a `once` call waits for a home that it reads, also
+  while the server parks its space or restarts (VIEW-95). A call from another
+  space whose verb reads the home of the person who made it waits, and continues
+  when that home has reopened.
 - **SERVER-64.** A fenced space reopens only through the recovery checks that
   a start of the server runs. If they fail, the space stays fenced. The first
   attempt comes 250 milliseconds after the failure. Each further failure
@@ -652,7 +659,10 @@ relies on are taken outside the code they measure:
 - **T-SERVER-5. Queue bounds.** A full queue answers `busy` and loses
   nothing: every event sent has an outcome. One principal sending on a fixed
   schedule faster than a person can is held to the bound, while a hundred
-  gestures from ten principals pass without delay.
+  gestures from ten principals pass without delay. A session sends two
+  events that read a space in use. Both are answered `busy`, even if the
+  space becomes free between them, and both commit once, in order, after the
+  session sends them again.
 - **T-SERVER-6. Slow session.** One session stops reading. Commit latency
   for the others does not change, and the slow session receives a
   resynchronization when it reads again and then shows the current rows.

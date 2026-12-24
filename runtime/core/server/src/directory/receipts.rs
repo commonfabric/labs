@@ -755,12 +755,12 @@ impl Live {
                     AdminError::Save(r) => r.class(),
                     _ => ReasonClass::Guard,
                 };
-                // Nothing is recorded for a busy provider, so the client can
-                // send the same event again.
+                // Nothing is recorded for a provider that cannot be read, so
+                // the client can send the same event again.
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    return Ok((self.application.not_admitted(peer, class), previous));
+                    return Ok((self.before_admission(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
