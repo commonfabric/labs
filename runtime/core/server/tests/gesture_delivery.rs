@@ -24,6 +24,7 @@ use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
+use commonfabric_core_store::members::Role;
 use gesture::*;
 use serde_json::json;
 
@@ -697,6 +698,28 @@ async fn session_edit_is_immediate_local_and_ephemeral() {
     app.shutdown().await;
 }
 
+/// The browser cannot run this handler, because the server computes the text
+/// that it replaces. The event has to carry the draft (CLIENT-53).
+#[tokio::test]
+async fn a_button_saves_the_optional_draft_that_a_person_typed() {
+    let source = include_str!("../../../shell/test/optional-draft.fixture.tsx");
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (draft, stored) in [(Some("Milk"), "Milk"), (None, "No draft")] {
+        if let Some(text) = draft {
+            app.fire(0, edit(text)).await;
+        }
+        let saved = app.fire(0, click("Save draft")).await;
+        assert!(
+            matches!(saved.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            saved.outcome
+        );
+        assert_eq!(app.view(0).one("p").text, stored);
+        assert_eq!(app.view(0).one("cf-input").value, "");
+    }
+    app.shutdown().await;
+}
+
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }
@@ -723,6 +746,145 @@ export const Editor = pattern((s: PatternState<State>) => ({
         delivery.outcome
     );
     assert_eq!(app.view(0).one("p").text, "second writer");
+    app.shutdown().await;
+}
+
+/// Only the person whose visit opens the engine is known when it installs the
+/// root. Everybody else is admitted to a running one.
+#[tokio::test]
+async fn everyone_sees_the_defaults_of_a_page_with_user_state() {
+    let plan = compile(&COUNTER.replace("PerSpace", "PerUser"));
+    let mut app = Harness::everyone_writes(plan.clone(), &[1, 2, 3, 4, 5, 6]).await;
+    for i in 0..6 {
+        assert_eq!(app.view(i).one("span").text, "0");
+    }
+    let result = app.fire(3, click("Bump")).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    for i in 0..6 {
+        app.reload(i).await;
+        let expected = if i == 3 { "1" } else { "0" };
+        assert_eq!(app.view(i).one("span").text, expected);
+    }
+    // A new process opens the space for somebody else first.
+    let app = app.restart(plan.clone(), &[6, 5, 4, 3, 2, 1]).await;
+    for i in 0..6 {
+        let expected = if i == 2 { "1" } else { "0" };
+        assert_eq!(app.view(i).one("span").text, expected);
+    }
+    // Only the person who pressed the button has a row.
+    let owners = app
+        .stored_owners(&plan, &format!("{}/PerUser", plan.root))
+        .await;
+    assert_eq!(owners, [installed::id(4)]);
+}
+
+#[tokio::test]
+async fn a_page_with_user_state_opens_for_everyone_who_may_only_read() {
+    let plan = compile(&COUNTER.replace("PerSpace", "PerUser"));
+    let mut app = Harness::everyone(Role::Reader, plan, &[1, 2, 3]).await;
+    for i in 0..3 {
+        assert_eq!(app.view(i).one("span").text, "0");
+        app.reload(i).await;
+        assert_eq!(app.view(i).one("span").text, "0");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn everyone_sees_a_page_that_wishes_for_a_profile_they_do_not_have() {
+    let plan = compile(
+        r#"
+import { type InstanceRef, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace, type Wish } from "@commonfabric/pattern-language";
+interface ProfileView { profile?: { displayName: string } }
+interface State { now: PerSpace<Default<number, 0>>; profile?: Wish<InstanceRef<ProfileView>, "home", "profile">; }
+export const Page = pattern((s: PatternState<State>) => {
+  const name = s.profile === undefined || isUnavailable(s.profile.profile) ? "nobody" : s.profile.profile?.displayName ?? "unnamed";
+  return { [UI]: <div><span>{s.now}</span><p>{name}</p></div> };
+});
+"#,
+    );
+    for role in [Role::Reader, Role::Writer] {
+        let mut app = Harness::everyone(role, plan.clone(), &[1, 2, 3]).await;
+        for i in 0..3 {
+            assert_eq!(app.view(i).one("span").text, "0");
+            assert_eq!(app.view(i).one("p").text, "nobody");
+            app.reload(i).await;
+            assert_eq!(app.view(i).one("p").text, "nobody");
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The default of such a selection carries evidence that names its reader. A
+/// person who is let in later needs that label too.
+#[tokio::test]
+async fn everyone_sees_that_they_have_selected_nothing_of_their_own() {
+    let plan = compile(
+        r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSpace, type PerUser, type Principal, type RepresentsCurrentUser } from "@commonfabric/pattern-language";
+interface Person { principal: Principal; name: string }
+interface State { people: PerSpace<Default<Person[], []>>; me?: PerUser<RepresentsCurrentUser<Person>>; }
+const join = handler<void, Pick<State, "people">>((_, s, { issuer }) => { s.people.push({ principal: issuer, name: "Ada" }); });
+export const Page = pattern((s: PatternState<State>) => ({ [UI]: <div>
+  <p>{s.me === undefined ? "nobody" : s.me.name}</p>
+  <button type="button" onClick={join(s)}>Join</button>
+</div> }));
+"#,
+    );
+    for role in [Role::Reader, Role::Writer] {
+        let app = Harness::everyone(role, plan.clone(), &[1, 2, 3]).await;
+        for i in 0..3 {
+            assert_eq!(app.view(i).one("p").text, "nobody");
+        }
+        let app = app.restart(plan.clone(), &[4, 3, 2, 1]).await;
+        for i in 0..4 {
+            assert_eq!(app.view(i).one("p").text, "nobody");
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The columns beside a wish can be written while there is nothing to read
+/// through it.
+#[tokio::test]
+async fn a_page_keeps_its_state_beside_wishes_that_offer_nothing() {
+    let plan = compile(
+        r#"
+import { handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace, type PerUser, type Wish } from "@commonfabric/pattern-language";
+interface State {
+  fruit?: Wish<string, "space", "fruit">;
+  taster?: Wish<string, "home", "taster">;
+  all: PerSpace<Default<number, 0>>;
+  mine: PerUser<Default<number, 0>>;
+}
+const bump = handler<void, Pick<State, "all" | "mine">>((_, s) => { s.all = s.all + 1; s.mine = s.mine + 1; });
+export const Page = pattern((s: PatternState<State>) => ({ [UI]: <div>
+  <p>{s.fruit === undefined || isUnavailable(s.fruit) ? "no fruit" : s.fruit}, {s.taster === undefined || isUnavailable(s.taster) ? "no taster" : s.taster}</p>
+  <span>{s.all} {s.mine}</span>
+  <button type="button" onClick={bump(s)}>Bump</button>
+</div> }));
+"#,
+    );
+    let mut app = Harness::everyone_writes(plan.clone(), &[1, 2, 3]).await;
+    for i in 0..3 {
+        assert_eq!(app.view(i).one("p").text, "no fruit, no taster");
+        assert_eq!(app.view(i).one("span").text, "0 0");
+    }
+    let result = app.fire(1, click("Bump")).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    let app = app.restart(plan, &[3, 2, 1]).await;
+    for (i, expected) in ["1 0", "1 1", "1 0"].into_iter().enumerate() {
+        assert_eq!(app.view(i).one("p").text, "no fruit, no taster");
+        assert_eq!(app.view(i).one("span").text, expected);
+    }
     app.shutdown().await;
 }
 
@@ -772,6 +934,72 @@ async fn mixed_write_finalizes_a_captured_draft_even_when_the_handler_only_write
     assert_eq!(app.view(0).one("cf-input").value, "");
     assert_eq!(app.view(1).one("p").text, "sent");
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn handlers_keep_their_session_writes_beside_an_input_they_do_not_use() {
+    // The view shows none of these inputs, so the browser does not hold them.
+    for unused in [
+        "",
+        "bakers: Default<Principal[], []>;",
+        "place: Default<string, \"Oven 2\">;",
+        "since?: number;",
+    ] {
+        let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession,
+  type PerSpace, type Principal, UI } from "@commonfabric/pattern-language";
+interface Line { text: string }
+type State = {
+  UNUSED
+  log: PerSpace<Default<Line[], []>>;
+  count: PerSession<Default<number, 0>>;
+  words: PerSession<Default<string, "old">>;
+};
+const more = handler<void, State>((_, s) => { s.count = s.count + 1; });
+const branch = handler<void, State>((_, s) => {
+  if (s.count === 1) s.words = "new";
+  s.count = s.count + 1;
+});
+const record = handler<void, State>((_, s) => {
+  s.log.push({ text: `count was ${s.count}` });
+  s.count = s.count + 1;
+});
+export const Log = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <span>{s.count} {s.words}</span>
+    <button onClick={more(s)}>More</button>
+    <button onClick={branch(s)}>Branch</button>
+    <button onClick={record(s)}>Record</button>
+    {s.log.map((line) => <p>{line.text}</p>)}
+  </main>,
+}));
+"#
+        .replace("UNUSED", unused);
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        for (button, shown) in [("More", "1 old"), ("Branch", "2 new")] {
+            let local = app.fire(0, click(button)).await;
+            assert!(!app.view(0).refused, "{unused} {button}");
+            assert!(local.submission.event.is_none(), "{unused} {button}");
+            assert_eq!(app.view(0).one("span").text, shown, "{unused} {button}");
+        }
+        for shown in ["3 new", "4 new"] {
+            let recorded = app.fire(0, click("Record")).await;
+            assert!(
+                matches!(recorded.outcome, Some(Outcome::Committed { .. })),
+                "{unused} {:?}",
+                recorded.outcome
+            );
+            assert_eq!(app.view(0).one("span").text, shown, "{unused}");
+        }
+        assert!(
+            app.view(0)
+                .all("p")
+                .map(|line| line.text.as_str())
+                .eq(["count was 2", "count was 3"]),
+            "{unused}"
+        );
+        app.shutdown().await;
+    }
 }
 
 fn predicted_editor() -> CompiledPlan {

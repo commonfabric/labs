@@ -1728,7 +1728,8 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src" && self.stored_file(value.ty) {
+                        let sink = if key == "src" {
+                            // The verifier refuses anything but a stored file.
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1749,8 +1750,6 @@ impl<'a> Lower<'a, '_> {
                                     );
                                 }
                             }
-                        } else if key == "src" {
-                            SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
                                 property: key.into(),
@@ -3319,8 +3318,9 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
-// Handler arms and loops forward the frame in slot order. A parameter
-// used anywhere keeps its transfers on every path, including their labels.
+// Handler arms and loops forward the frame in slot order. A loop can add
+// slots after it, such as the accumulator of `reduce`. A parameter used
+// anywhere keeps its transfers on every path, including their labels.
 fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
     if unused.is_empty() {
         return Ok(());
@@ -3363,13 +3363,11 @@ fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
             })?,
         }
         visit_frames(&mut ins.operation, |args, body| {
-            if !args
-                .iter()
-                .copied()
-                .eq((0..body.parameters.len() as u32).map(ValueId))
-                || unused.last().is_some_and(|id| id.0 as usize >= args.len())
-            {
-                unused.clear();
+            unused.retain(|id| args.get(id.0 as usize) == Some(id));
+            for (i, arg) in args.iter().enumerate() {
+                if arg.0 as usize != i {
+                    unused.remove(arg);
+                }
             }
             state_uses(body, unused)
         })?;
