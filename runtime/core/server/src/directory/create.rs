@@ -53,6 +53,8 @@ pub struct CreationPolicy {
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
+    #[serde(skip)]
+    pub supplied: Arc<super::system::Supplied>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -440,7 +442,9 @@ struct Resident {
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
-/// The last lease drops after its guard, even on cancellation.
+/// The last lease drops after its guard, even on cancellation. The sweeper
+/// parks a space only if nobody else holds a lease on it, so work of several
+/// turns holds one between them.
 pub(super) struct Lease {
     maintenance: bool,
     id: SpaceId,
@@ -618,6 +622,8 @@ impl Sweeper {
         shared.adopt_runtime();
         let thread = thread::Builder::new()
             .name("directory-parking".into())
+            // Opening a space evaluates the calls that were due when it closed.
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .spawn(move || {
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1038,6 +1044,21 @@ fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostR
             "Invalid reviewed action"
         );
     }
+    // The server has a rule of its own for a decision on a Home proposal.
+    let proposals = &super::system::PROPOSALS;
+    let supplied = |kind, verb| super::Surface {
+        plan: hex(&proposals.hash().0),
+        verb: proposals.verb(verb),
+        ..surface(kind, 2, "0")
+    };
+    for verb in ["approve", "reject", "expire"] {
+        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
+        assert_eq!(refused.to_string(), "Invalid reviewed action");
+    }
+    open(vec![
+        supplied(Verb, "propose"),
+        supplied(Template, "approve"),
+    ])?;
     open(vec![
         surface(Verb, 2, "0"),
         surface(Template, 2, "0"),
@@ -1129,8 +1150,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let mut policy = policy;
-        policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
         if !policy
             .endorsed_plans
@@ -1150,6 +1169,7 @@ impl Directory {
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((&surface.plan, surface.verb, binding))
+                || super::system::decides(surface)
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs
@@ -1920,6 +1940,64 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    /// The turns of `spaces` for one read. Returns `None` if the gate refuses a
+    /// space, if one is fenced, or if the spaces are never free together.
+    pub(crate) async fn ordered_turns(
+        &self,
+        spaces: &BTreeSet<SpaceId>,
+    ) -> Option<BTreeMap<SpaceId, Turn>> {
+        const ATTEMPTS: usize = 8;
+        // The longest wait for one more space while this read holds others.
+        const LIMIT: Duration = Duration::from_millis(20);
+        self.adopt_runtime();
+        let mut awaited: Option<Turn> = None;
+        for _ in 0..ATTEMPTS {
+            let mut turns: BTreeMap<_, _> = awaited.take().map(|t| (t.id, t)).into_iter().collect();
+            let mut busy = None;
+            for &space in spaces {
+                let last = turns.last_key_value().map(|(&id, _)| id);
+                let turn = match last {
+                    _ if turns.contains_key(&space) => continue,
+                    None => self.projection_turn(space).await,
+                    // Reads wait for each other in ascending order alone, so
+                    // that no two of them wait in a circle.
+                    Some(last) if last < space => {
+                        let turn = self.projection_turn(space);
+                        let Ok(turn) = tokio::time::timeout(LIMIT, turn).await else {
+                            busy = Some(space);
+                            break;
+                        };
+                        turn
+                    }
+                    Some(_) => match self.available(space) {
+                        Ok(turn) => turn,
+                        Err(Unavailable::Busy) => {
+                            busy = Some(space);
+                            break;
+                        }
+                        Err(Unavailable::Refused(_)) => return None,
+                    },
+                };
+                turns.insert(space, turn);
+            }
+            if let Some(space) = busy {
+                // Keep the turn that this waits for, because the next one in a
+                // steady queue would take as long again.
+                drop(turns);
+                awaited = Some(self.projection_turn(space).await);
+                continue;
+            }
+            for (&space, turn) in &mut turns {
+                turn.permit = self.admit_local(space).ok()?;
+                if self.fenced(space) {
+                    return None;
+                }
+            }
+            return Some(turns);
+        }
+        None
     }
 
     // Queue behind earlier writers so a continuous stream cannot starve

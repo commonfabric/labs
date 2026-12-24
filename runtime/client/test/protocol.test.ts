@@ -14,11 +14,8 @@ import {
 } from "../src/mod.ts";
 
 import { FrameWriter } from "../src/protocol/binary.ts";
-import {
-  limits,
-  readResponse,
-  writeResponse,
-} from "../src/protocol/outcome.ts";
+import { limits } from "../src/protocol/limits.ts";
+import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -438,8 +435,6 @@ describe("protocol", () => {
           "--locked",
           "--offline",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
           "--",
@@ -604,6 +599,26 @@ describe("DATA-89", () => {
     for (const event of [message, { ...message, instance: "0300" }]) {
       expect(decodeClientMessage(encodeMessage(event))).toEqual(event);
     }
+  });
+});
+
+describe("browserCoreCodec.decodeSubmit", () => {
+  it("gives the message of a handler that refused in the browser", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(11);
+    write.text("The list is full.");
+    write.u8(0);
+    const { changes, event } = abi.browserCoreCodec.decodeSubmit(
+      write.finish(),
+    );
+    expect(event).toBeUndefined();
+    expect(changes).toEqual([{
+      kind: "Refused",
+      event: undefined,
+      reason: { class: "handler", detail: "The list is full." },
+    }]);
   });
 });
 

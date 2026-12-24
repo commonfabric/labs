@@ -4,6 +4,7 @@ mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
 pub(crate) mod cursor;
+pub use cursor::reads_call;
 pub(crate) mod demand;
 mod editor;
 mod engine;
@@ -227,8 +228,8 @@ pub struct BrowserBindings {
     worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
-    directory_lineages: BTreeSet<LineageId>,
     directory_instances: Option<BTreeSet<Id>>,
+    removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
@@ -544,8 +545,8 @@ impl BrowserBindings {
             worker: None,
             directory_image: None,
             opening_actor: None,
-            directory_lineages: Default::default(),
             directory_instances: None,
+            removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
             links: None,
@@ -1882,7 +1883,7 @@ impl BrowserBindings {
                     &session,
                     self.identity.as_ref().unwrap(),
                     image.sequenced(),
-                    actor,
+                    self.viewer(actor, policy.instance, columns::Source::Store(store)),
                 )?
             {
                 relations.remove(relation);
@@ -1932,11 +1933,13 @@ impl BrowserBindings {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
-        let mut rows = world::rows(
+        let mut rows = self.reader_rows(
             image.sequenced(),
             plan,
-            self.reader(actor.principal, policy.instance),
-            demand.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &demand.relations,
         )?;
         rows.extend(demand.prediction_rows(
             Release {
@@ -1945,7 +1948,7 @@ impl BrowserBindings {
                 session: &session,
             },
             image.sequenced(),
-            self.reader(actor.principal, policy.instance),
+            &self.viewer(actor, policy.instance, columns::Source::Store(store)),
             read.labels,
             &projected,
         )?);
@@ -2342,7 +2345,7 @@ impl BrowserBindings {
                                 session: &peer.session,
                             },
                             root,
-                            self.reader(peer.actor.principal, instance),
+                            &self.viewer(peer.actor, instance, columns::Source::Store(store)),
                             labels,
                             &current,
                         )?
@@ -3377,13 +3380,14 @@ struct PeerProjection {
 }
 
 /// All active spaces share the same bounded set of auxiliary workers.
-fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
+pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let count = std::thread::available_parallelism().ok()?.get().min(8);
         rayon_core::ThreadPoolBuilder::new()
             .num_threads(count)
             .thread_name(|_| "row-projection".into())
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .build()
             .ok()
     })
@@ -4153,13 +4157,9 @@ impl ExecSpaceCore {
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
-        self.bindings.directory_lineages = space
-            .rule_instances()
-            .filter(|i| !i.is_root)
-            .map(|i| i.lineage)
-            .collect();
         self.bindings.directory_instances =
             Some(space.rule_instances().map(|i| i.instance_id).collect());
+        self.bindings.removed_instances = space.removed_instances().collect();
         self.bindings.directory_states(space)?;
         for peer in self.bindings.peers.values_mut() {
             for demand in peer.demand.values_mut() {

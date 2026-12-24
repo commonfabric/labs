@@ -5,6 +5,13 @@ starts with `CRAB 01`. A reply starts with that header and a status byte. Status
 zero introduces the payloads below. Status one uses the scalar ABI error
 envelope.
 
+The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
+name the bound that the page reached, as a limit name, a space and a decimal
+value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
+the other limits of an evaluation appear only when the viewer may see every row
+that the evaluation was given, with all of its contents. Otherwise the detail is
+empty.
+
 ## Primitives
 
 Unsigned integers, signed 64-bit integers, and binary64 use little-endian bytes.
@@ -146,7 +153,7 @@ canonical envelopes.
   with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
   tag 2 with row target and u32 field. The session input blob is empty or a list
   of row target, u32 field, and value triples. An expected refusal succeeds with
-  a Refused command and no outbound event.
+  a Refused or a Threw command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
@@ -387,11 +394,12 @@ numbers, and 2 session local.
 | ListRemove | 6   | List reference, row identity                                         |
 | Rekey      | 7   | List reference, old row identity, new row identity                   |
 | Refused    | 8   | Optional event identifier                                            |
+| Threw      | 11  | Text with the message of a handler that refused in the browser       |
 
-A parent is tag 0 for a root or tag 1 followed by a list reference. A refusal
-carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte, 2 i64, 3
-binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values, 9 a list
-of u32 field and value pairs, and 10 u32 relation and row identity.
+A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
+command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
+2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values,
+9 a list of u32 field and value pairs, and 10 u32 relation and row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

@@ -556,7 +556,8 @@ impl DerivedRequests {
                 {
                     OutboxResponse::Error(f) => DerivedFailure::Sink(f),
                     OutboxResponse::Unknown => DerivedFailure::Unknown,
-                    _ => return Err(invalid_row()),
+                    // The answer was lost before it could run.
+                    OutboxResponse::Ok(_) => DerivedFailure::Sink(Failure::Expired),
                 };
                 DerivedState::Failed {
                     failure,
@@ -781,16 +782,19 @@ impl DerivedRequests {
     /// Consumes the dispatcher's logged response by ingress. A late response
     /// can settle only the row that still names its request ID.
     pub fn receive(&self, outbox: &mut Outbox, event: QueuedEvent) -> Result<BatchReport> {
-        self.receive_with_firings(outbox, event, &[])
+        self.receive_with_firings(outbox, event, &[], false)
     }
 
     /// Queue dependent rules in the response batch only when the request
-    /// still owns the pending row.
+    /// still owns the pending row. A `lost` answer has no plan left to run
+    /// in, so its row shows the error of an expired request in place of a
+    /// value. A failure stays the failure it is.
     pub fn receive_with_firings(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
+        lost: bool,
     ) -> Result<BatchReport> {
         let response = outbox
             .response_for_ingress(event.ingress)?
@@ -814,6 +818,11 @@ impl DerivedRequests {
             return Err(invalid_row());
         }
         event.arguments = vec![response.argument()?];
+        let expired = OutboxResponse::Error(Failure::Expired);
+        let answer = match &response.response {
+            OutboxResponse::Ok(_) if lost => &expired,
+            answer => answer,
+        };
         let time = event.admitted_at_ms;
         let relation = self.site.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
@@ -831,9 +840,7 @@ impl DerivedRequests {
                     // Cancellation is logged before the demand turn deletes
                     // the pending row. Finish the deletion after a restart
                     // or a refusal of the replacement request.
-                    if request.attempt == 0
-                        && response.response == OutboxResponse::Error(Failure::Canceled)
-                    {
+                    if request.attempt == 0 && *answer == OutboxResponse::Error(Failure::Canceled) {
                         overlay.deletes.push((relation, id));
                         return Ok(overlay);
                     }
@@ -841,11 +848,11 @@ impl DerivedRequests {
                     for class in row.visibility.values_mut() {
                         *class = response.label;
                     }
-                    let state = if let OutboxResponse::Ok(payload) = &response.response {
+                    let state = if let OutboxResponse::Ok(payload) = answer {
                         row.fields.insert(10, Value::Bytes(payload.clone()));
                         1
                     } else {
-                        let error = match &response.response {
+                        let error = match answer {
                             OutboxResponse::Error(f) => format!("{f:?}"),
                             OutboxResponse::Unknown => "Unknown".into(),
                             _ => return Err(invalid_row()),
