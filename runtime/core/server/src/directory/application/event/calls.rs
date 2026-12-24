@@ -69,7 +69,9 @@ struct Caller {
 /// Changes to a view's session state by a handler that made a call. They
 /// apply when the call commits.
 pub(super) struct Edits {
-    controls: bindings::State,
+    /// The state of a page with a window of its own. The engine of the space
+    /// keeps that of any other page.
+    mounted: Option<bindings::State>,
     values: Controls,
     /// What the run leaves in the tab, if the browser cannot compute it.
     returned: Option<client::SessionResult>,
@@ -80,7 +82,7 @@ impl Edits {
     /// Takes the changes that the run of `event` left in `ui`.
     pub(super) fn new(
         ui: &bindings::Ui,
-        controls: bindings::State,
+        mounted: Option<bindings::State>,
         plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
@@ -90,7 +92,7 @@ impl Edits {
             values,
         });
         Self {
-            controls,
+            mounted,
             values: ui.edits.take(),
             returned,
             plan,
@@ -1539,9 +1541,11 @@ impl Live {
                 message,
                 edits,
             }) => {
-                let mut mount = edits.controls.lock().expect("live controls");
-                mount.controls.extend(edits.values);
-                mount.returned.extend(edits.returned);
+                if let Some(mounted) = edits.mounted {
+                    let mut mount = mounted.lock().expect("live controls");
+                    mount.controls.extend(edits.values);
+                    mount.returned.extend(edits.returned);
+                }
                 let origin = peer.verified.delivery_origin(&message, true);
                 Publication::Session(call.caller, origin)
             }

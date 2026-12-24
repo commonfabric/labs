@@ -1271,9 +1271,8 @@ impl Live {
                     release(&mut self.application)?;
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
                     let admitted = (queued, admitted_at_ms);
-                    let edits = ui.zip(controls).map(|(ui, controls)| {
-                        calls::Edits::new(ui, controls, installed.hash, message)
-                    });
+                    let edits =
+                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
                     let (live, outcome) =
                         self.make_call(peer, message, admitted, signed, call, made, edits)?;
                     return Ok((live, outcome, None));
