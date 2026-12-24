@@ -2667,15 +2667,26 @@ export const Page = pattern((s: PatternState<{title:Default<string,"Page">}>) =>
 }
 
 #[tokio::test]
-async fn rootless_browser_event_updates_the_addressed_instance() {
+async fn an_event_reads_an_optional_wish_as_absent_without_a_root() {
+    absent_wish_in_a_handler(false).await;
+}
+
+#[tokio::test]
+async fn an_event_reads_an_optional_wish_as_absent_when_the_root_lacks_the_export() {
+    absent_wish_in_a_handler(true).await;
+}
+
+async fn absent_wish_in_a_handler(rooted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
-import {handler, pattern, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
+import {handler, pattern, type AdmitsSender, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
 type State = {title?: Wish<string,"space","missing">, status: Default<string,"waiting">};
-const update = handler<{},State>((_,s) => {s.status = "done";});
+const update = handler<void,State>((_,s) => {s.status = `${s.status}, ${s.title ?? "no title"}`;});
+const reset = handler<AdmitsSender<{}>,Pick<State,"status">>((_,s) => {s.status = "reset";});
+const note = handler<AdmitsSender<{}>,State>((_,s) => {s.status = s.title ?? "no title";});
 export const Page = pattern((s: PatternState<State>) => ({
-    status: s.status,
+    status: s.status, update: update(s), reset: reset(s), note: note(s),
     [UI]: <button onClick={update(s)}>{s.title ?? s.status}</button>
 }));
 "#;
@@ -2685,7 +2696,7 @@ export const Page = pattern((s: PatternState<State>) => ({
         "main.tsx",
         &[("main.tsx", source)],
         |_| Default::default(),
-        false,
+        rooted,
     )
     .await;
     let Value::Bytes(instance) = result(&frame) else {
@@ -2693,14 +2704,19 @@ export const Page = pattern((s: PatternState<State>) => ({
     };
     let app = (target.0, instance.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    let request = Describe {
-        space: app.0,
-        instance: app.1,
-        request_id: 1,
-    }
-    .encode()
-    .unwrap();
-    let desc = Described::decode(&exchange(&mut owner, request).await).unwrap();
+    let status = lock.views.active["entry#Page.status"];
+    assert_value(
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting".into()),
+    );
+    invoke_unit(&mut owner, app, "update", 8).await;
+    assert_value(
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting, no title".into()),
+    );
+
+    let mut action = unit_event(&mut owner, app, "update", 9).await;
+    action.handler = lock.handlers.active["entry#update"];
     let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     let (mut browser, _) = socket::subscription(
         browser,
@@ -2710,23 +2726,28 @@ export const Page = pattern((s: PatternState<State>) => ({
         lock.views.active["entry#Page.[UI]"],
     )
     .await;
-    let mut action = event(app, 8, SpaceVerbId::Leave, vec![0; 4], None);
-    action.plan = Some(desc.plan_hash.0);
-    assert_eq!(lock.handlers.active.len(), 1);
-    action.handler = *lock.handlers.active.values().next().unwrap();
     let reply = invoke(&mut browser, action).await;
     assert_eq!(result(&reply), &Value::Unit);
     assert_eq!(reply.deltas.len(), 1);
     assert_value(
-        &rows(
-            &mut owner,
-            app,
-            lock.views.active["entry#Page.status"],
-            None,
-        )
-        .await,
-        Value::text(&"done".into()),
+        &rows(&mut owner, app, status, None).await,
+        Value::text(&"waiting, no title, no title".into()),
     );
+
+    if rooted {
+        // Someone who may not read the space may not learn what its root offers.
+        let grant = SpaceVerb::Grant(person(2), Role::Sender);
+        commit(&mut owner, target, 11, grant).await;
+        let mut sender = server.connect(2).await;
+        invoke_unit(&mut sender, app, "reset", 12).await;
+        let call = unit_event(&mut sender, app, "note", 13).await;
+        let reply = invoke(&mut sender, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{reply:?}"
+        );
+    }
     server.stop().await;
 }
 

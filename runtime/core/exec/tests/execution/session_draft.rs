@@ -128,6 +128,45 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
     }
 }
 
+/// CLIENT-48: the handler runs in the browser, either alone or
+/// before the server, and refuses the gesture there.
+#[test]
+fn a_handler_that_throws_in_the_browser_shows_its_message() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<void, List>((_, s) => {
+        const full = s.draft === "";
+        s.draft = "Milk";
+        if (full) throw new Error("The list is full.");
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <button onClick={edit(s)}>{s.draft}</button>,
+    }));
+    "#;
+    for prediction in [
+        Prediction::SessionLocal,
+        Prediction::Predict { holes: [].into() },
+    ] {
+        let (mut core, instance) = mount_draft(source, |plan| {
+            for template in plan.templates.values_mut() {
+                if let TemplateNode::Element { events, .. } = &mut template.root {
+                    for binding in events.values_mut() {
+                        binding.prediction = prediction.clone();
+                    }
+                }
+            }
+        });
+        let refused = core.submit_with(click(instance), 2., Ok).unwrap();
+        assert!(refused.event.is_none());
+        let text = "The list is full.".into();
+        assert_eq!(refused.render.changes, [Change::Threw { text }]);
+        assert!(core.tick(3.).unwrap().changes.is_empty());
+    }
+}
+
 /// Returns the image of a plan's only view and the identity of its only row.
 fn only_view(
     plan: &ExecutablePlan,

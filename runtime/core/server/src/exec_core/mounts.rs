@@ -213,7 +213,7 @@ pub(crate) fn collect<'a>(
                     let contract = host.interface.requires.get(interface)?;
                     let query = contract.queries.get(&ExportQueryId(view.0))?;
                     let assets = source.assets(hash)?;
-                    let asset = assets.installed_plan(hash)?;
+                    let asset = assets.entries.get(&hash)?;
                     let provider = asset.installed.verified();
                     if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
                         return None;

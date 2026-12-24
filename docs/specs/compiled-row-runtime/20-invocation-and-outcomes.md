@@ -515,6 +515,12 @@ identifier and the step, and it keeps no journal.
   Apart from the positions CALL-13 lets the caller see, no byte of any
   outcome differs between two runs in which another principal sent a
   different number of events to the space.
+  A handler calls a verb of an instance that it finds in a field, a row of a
+  list, its event, or session-scope state. The event of a button that is
+  bound to the handler commits as the handler's exported verb does. The
+  called verb runs as the person who pressed, and the rows that it creates
+  belong to the called instance. A person who may not call that verb gets
+  `policy`, and it writes nothing.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran

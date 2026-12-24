@@ -408,6 +408,8 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
+    /// The other spaces that could not be read now, but might be read later.
+    pub lacking: BTreeSet<SpaceId>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -482,6 +484,7 @@ impl Pass {
     }
 
     fn await_image(&mut self, key: &ImageKey) {
+        self.lacking.insert(key.space);
         self.awaited
             .insert((key.read_by(), key.space, key.instance));
     }
@@ -591,6 +594,7 @@ impl Pass {
         self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
+        self.lacking.extend(other.lacking);
     }
 }
 

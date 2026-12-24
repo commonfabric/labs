@@ -32,9 +32,7 @@ pub(in crate::directory) struct Ui {
 impl Ui {
     pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
         let lineage = plan.header.lineage;
-        let configured = install::configured(store, lineage)
-            .ok()?
-            .is_some_and(|root| root.id.as_bytes() == &instance);
+        let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
@@ -292,56 +290,45 @@ impl Live {
         id: [u8; 32],
         dependencies: &mut BTreeSet<[u8; 32]>,
     ) -> Option<String> {
+        use commonfabric_core_abi::resolve::Resolved;
+        use commonfabric_core_address::{Address, Entity};
         dependencies.insert(id);
-        let Some(target) = self
+        let remote;
+        let (live, id) = if let Some(target) = self
             .reader
             .borrow_mut()
             .read(|s| s.external_instance(Id::from_bytes(id)))
             .ok()?
-        else {
-            return self.instance_address(peer, id);
+        {
+            if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
+                return None;
+            }
+            dependencies.insert(target.space);
+            let directory = self.application.directory.upgrade()?;
+            if directory.elsewhere(target.space) {
+                // The address cache keeps the cut that showed the target.
+                return self
+                    .application
+                    .observed
+                    .borrow()
+                    .contains_key(&target.space)
+                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .flatten();
+            }
+            remote = self.source(target.space)?;
+            (remote.slot.live.as_deref()?, *target.instance.as_bytes())
+        } else {
+            (self, id)
         };
-        if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
-            return None;
-        }
-        dependencies.insert(target.space);
-        let directory = self.application.directory.upgrade()?;
-        if directory.elsewhere(target.space) {
-            // The address cache keeps the cut that showed the target.
-            return self
-                .application
-                .observed
-                .borrow()
-                .contains_key(&target.space)
-                .then(|| self.application.remote.borrow().address(peer, &target))
-                .flatten();
-        }
-        let (turn, reserved) = self.acquire_source(target.space)?;
-        let address = self.observe(target.space).and_then(|_| {
-            let live = turn.slot.live.as_deref()?;
-            live.instance_address(peer, *target.instance.as_bytes())
-        });
-        // Another read of this refresh can need the same turn.
-        if reserved {
-            let mut sources = self.application.sources.borrow_mut();
-            sources.insert(target.space, turn);
-        }
-        address
-    }
-
-    /// The address of an instance in this space, if the peer may read it.
-    fn instance_address(&self, peer: &Peer, id: [u8; 32]) -> Option<String> {
-        use commonfabric_core_abi::resolve::Resolved;
-        use commonfabric_core_address::{Address, Entity};
-        let role = peer.access(self).filter(|r| r.can_read())?;
+        let role = peer.access(live).filter(|r| r.can_read())?;
         let address = Address::new(
             peer.authority.clone(),
-            Some(did(&self.core.space_id())),
+            Some(did(&live.core.space_id())),
             Some(Entity::Row(id)),
             vec![],
         )
         .ok()?;
-        let Resolved::Found { canonical, .. } = self.resolve(role, &address, peer, None)? else {
+        let Resolved::Found { canonical, .. } = live.resolve(role, &address, peer, None)? else {
             return None;
         };
         Some(canonical)
@@ -487,7 +474,7 @@ pub(super) fn collection<'a>(
                             }
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
-                            let asset = assets.installed_plan(PlanHash(row.plan));
+                            let asset = assets.entries.get(&PlanHash(row.plan));
                             let mut child = live
                                 .instance_with_asset(
                                     peer,
@@ -557,7 +544,7 @@ pub(super) fn collection<'a>(
             },
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
-                let asset = assets.installed_plan(member.plan)?;
+                let asset = assets.entries.get(&member.plan)?;
                 let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
@@ -3218,21 +3205,35 @@ export const Links=pattern((s:PatternState<State>)=>({
             })
             .unwrap();
         let public = labels.public();
+        let nested = |label| {
+            let item = Datum::new(Value::Int(1), label);
+            Datum::new(Value::Array(vec![item]), public.clone())
+        };
         let failure = ReadFailure {
             cause: commonfabric_core_exec::Refusal::Limit,
             bound: Some((crate::protocol::call::Limit::Elements, 4096)),
         };
         for (existence, field, visible) in [
-            (public.clone(), public.clone(), true),
-            (public.clone(), hidden.clone(), false),
-            (hidden, public, false),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), public.clone()),
+                true,
+            ),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), hidden.clone()),
+                false,
+            ),
+            (public.clone(), nested(public.clone()), true),
+            (public.clone(), nested(hidden.clone()), false),
+            (hidden, Datum::new(Value::Int(1), public.clone()), false),
         ] {
             let mut world = World::default();
             world.rows.insert(
                 client::session_key([2; 32], RelationId(7), 3),
                 Row {
                     existence,
-                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                    fields: [(FieldId(0), field)].into(),
                 },
             );
             assert_eq!(failure.visible(&world, &display, &mut labels), visible);

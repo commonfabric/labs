@@ -860,11 +860,8 @@ impl Live {
     /// The readers of another space's unlabeled data, or `None` while it has
     /// no readers or cannot be opened.
     fn audience(&self, space: SpaceId) -> Option<Label> {
-        let (turn, reserved) = self.acquire_source(space)?;
-        let label = turn.slot.live.as_ref().map(|live| members_label(live));
-        if reserved {
-            self.application.sources.borrow_mut().insert(space, turn);
-        }
+        let source = self.acquire_source(space)?;
+        let label = source.slot.live.as_ref().map(|live| members_label(live));
         label.filter(|label| {
             label
                 .confidentiality
