@@ -14,7 +14,6 @@ import {
   type EventOutcome,
   type FirstMessage,
   type FrameMessage,
-  type Positions,
 } from "@commonfabric/client/protocol";
 
 import { RowDisconnected } from "../../../client/src/driver/connection.ts";
@@ -197,10 +196,7 @@ export class RowSession {
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
   readonly #generations = new Map<string, bigint>();
-  readonly #rows = new Map<
-    string,
-    Map<number, { baseline: Bytes; positions: Positions }>
-  >();
+  readonly #rows = new Map<string, Map<number, Bytes>>();
   #wake?: () => void;
   #paused = false;
   #connecting = false;
@@ -371,7 +367,7 @@ export class RowSession {
 
   /** Returns the baseline held for one subscription in this generation. */
   baseline(space: string, subId: number) {
-    return this.#rows.get(space)?.get(subId)?.baseline.slice();
+    return this.#rows.get(space)?.get(subId)?.slice();
   }
 
   /** A replacement view can have its own clock, including a private branch. */
@@ -394,7 +390,6 @@ export class RowSession {
     }
     const previous = this.#generations.get(space);
     this.#generations.set(space, generation);
-    const updates = message.kind === "first" ? [message] : message.deltas;
     const held = this.#rows.get(space);
     if (previous !== undefined && previous !== generation) {
       this.#rows.delete(space);
@@ -406,15 +401,8 @@ export class RowSession {
     if (message.kind === "first") {
       let rows = this.#rows.get(space);
       if (!rows) this.#rows.set(space, rows = new Map());
-      rows.set(message.subId, {
-        baseline: message.rows.slice(),
-        positions: { ...message.positions },
-      });
+      rows.set(message.subId, message.rows.slice());
     } else {
-      for (const { subId, positions } of updates) {
-        const image = held?.get(subId);
-        if (image) image.positions = { ...positions };
-      }
       for (const refusal of message.refusals ?? []) held?.delete(refusal.subId);
       for (const outcome of message.outcomes) await this.settle(outcome);
     }

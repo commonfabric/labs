@@ -1188,7 +1188,7 @@ export class RowClientHost {
     }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
-      // A sequence gap or a position reset keeps the socket session. Only
+      // A sequence gap or a restored space keeps the socket session. Only
       // a new socket retires the session ID before any catch-up can arrive.
       if (reason !== "positionReset") {
         this.#enqueue(() => {

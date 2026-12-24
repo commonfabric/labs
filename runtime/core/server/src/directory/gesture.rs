@@ -129,7 +129,10 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         plan_hash: surface.plan.clone(),
         template_hash: surface.template.clone(),
         action_node: surface.action.clone(),
-        positions: [("space".into(), 1)].into(),
+        positions: told(Positions {
+            space: 1,
+            user: None,
+        }),
         disclosed_bindings: Default::default(),
     };
     let payload = serde_json::json!({
@@ -760,15 +763,18 @@ impl Transaction for Approval<'_> {
         self.peer.reviews.lock().ok()?.get(nonce).and_then(claim)
     }
     fn current(&self, record: &NonceRecord) -> Option<ReviewState> {
-        let mut positions = std::collections::BTreeMap::from([("space".into(), self.position)]);
-        if let Some(current) = self.template {
-            if current.inputs != self.surface.inputs {
-                return None;
-            }
-            if let Some(user) = current.positions.user {
-                positions.insert("user".into(), user);
-            }
+        if self
+            .template
+            .is_some_and(|t| t.inputs != self.surface.inputs)
+        {
+            return None;
         }
+        // The kernel compares these with the positions in the record, which are
+        // those that the client was told.
+        let positions = told(Positions {
+            space: self.position,
+            user: self.template.and_then(|t| t.positions.user),
+        });
         let s = self.surface;
         Some(ReviewState {
             plan_hash: s.plan.clone(),

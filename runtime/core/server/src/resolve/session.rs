@@ -149,7 +149,7 @@ impl Drop for SessionIds {
 
 /// Identifier provenance for a checked subscription head. Only the writer
 /// installs it, after the reply survives outbound queue pressure.
-pub(crate) struct MountIdentity {
+struct MountIdentity {
     pub sub_id: u32,
     target: Option<(Identifier, Identifier)>,
     view: Visible,
@@ -259,7 +259,7 @@ impl SessionIds {
         self.table.lock().expect("session identifiers")
     }
 
-    pub(crate) fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
+    fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
         let mut table = self.table();
         if let Some((actual, instance)) = head.target
             && actual == space

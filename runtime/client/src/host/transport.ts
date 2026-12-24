@@ -753,7 +753,7 @@ export function discontinuity(held: Positions | undefined, next: Positions) {
 
 /** Connection and message notifications in transport order. */
 export interface RowTransportListener {
-  /** A position reset reopens subscriptions on the same authenticated socket. */
+  /** After a restore, the views subscribe again on the same authenticated socket. */
   connected(connected: boolean, reason?: "positionReset"): void;
 
   receive(bytes: Bytes): void;
