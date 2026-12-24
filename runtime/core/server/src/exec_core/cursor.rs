@@ -621,12 +621,15 @@ pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
     Some(scans(query(plan, plan.rules.get(&rule)?.query)?))
 }
 
-/// The relations that the queries of the exported `views` read, with the
-/// markers of the calls that they reach.
+/// The relations that the exported `views` and their queries read, with the
+/// markers of the calls that the queries reach. Nothing renders these views,
+/// so no template can reach another call.
 pub(crate) fn exports(plan: &ExecutablePlan, views: &[ViewId]) -> Option<Named> {
     let mut relations = BTreeSet::new();
     for view in views {
-        relations.extend(query(plan, plan.views.get(view)?.query)?);
+        let view = plan.views.get(view)?;
+        relations.extend(sources(plan, &view.inputs)?);
+        relations.extend(query(plan, view.query)?);
     }
     Some(scans(relations))
 }

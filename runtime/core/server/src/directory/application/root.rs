@@ -17,7 +17,7 @@ use commonfabric_core_verify::VerifiedPlan;
 use std::{rc::Rc, sync::Arc};
 
 use super::{Execution, InstancePlan, Peer, compose::Program, cursor};
-use crate::protocol::ReasonClass;
+use crate::{exec_core::demand, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
 /// it.
@@ -148,8 +148,8 @@ impl Execution<'_> {
     }
 }
 
-/// The inputs that a handler gets, and those that its queries read or take as
-/// parameters.
+/// The inputs that a handler gets, and those that its queries read, directly or
+/// through a view, or take as parameters.
 fn wished<'a>(
     plan: &'a ExecutablePlan,
     handler: &'a HandlerDef,
@@ -157,8 +157,9 @@ fn wished<'a>(
     let queries = handler.effects.reads.queries.iter();
     let queried = queries.flat_map(move |id| {
         let query = &plan.queries[id];
-        let read = query.inputs.iter().filter_map(|input| match input {
-            ViewInput::Binding { input } => Some(*input),
+        let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
+        let read = inputs.into_iter().filter_map(|input| match input {
+            ViewInput::Binding { input } => Some(input),
             _ => None,
         });
         let taken = query.parameters.iter().filter_map(|p| match p.source {
