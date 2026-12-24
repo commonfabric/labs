@@ -391,8 +391,8 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
-    /// Stops the server, finishes the only call that waits with `answer`, and
-    /// serves the data again.
+    /// Stops the server, stores `answer` as the result of the only call that
+    /// failed, and serves the data again.
     #[allow(dead_code)]
     pub async fn answer(self, plan: CompiledPlan, signers: &[u8], answer: &str) -> Self {
         use commonfabric_core_ir::plan::{RelationId, decode_executable};
@@ -400,25 +400,24 @@ impl Harness {
         let dir = self.stop().await;
         let executable = decode_executable(&plan.plan_bytes).unwrap();
         let mut store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
-        let mut waiting = Vec::new();
+        let mut failed = Vec::new();
         for rule in executable.rules.keys() {
             let relation = RelationKey {
                 lineage: executable.header.lineage,
                 relation: RelationId(rule.0),
             };
             let rows = store.read(|s| s.scan_relation(relation)).unwrap();
-            waiting.extend(rows.into_iter().filter_map(|mut row| {
+            failed.extend(rows.into_iter().filter_map(|mut row| {
                 let Some(Stored::Record(state)) = row.fields.get_mut(&11) else {
                     return None;
                 };
-                let waits = state.insert(1, Stored::Bool(false)) == Some(Stored::Bool(true));
+                state.remove(&0)?;
                 state.insert(2, Stored::text(&answer.into()));
-                row.fields.insert(8, Stored::Int(1));
-                waits.then_some((relation, row))
+                Some((relation, row))
             }));
         }
-        let [(relation, row)] = &waiting[..] else {
-            panic!("Expected one call, got {}", waiting.len())
+        let [(relation, row)] = &failed[..] else {
+            panic!("Expected one call, got {}", failed.len())
         };
         store.write(|w| w.upsert(*relation, row)).unwrap();
         drop(store);
@@ -610,6 +609,18 @@ impl Harness {
                 .unwrap();
         }
         drop(store);
+        // A handler of the reader can make an instance of a linked pattern, which
+        // needs the plan as it was compiled.
+        for link in &plan.links {
+            let made = (reader.sub_plans.values()).any(
+                |sub| matches!(sub.target, SubPlanTarget::Plan { hash } if hash.0 == link.plan_hash),
+            );
+            if made {
+                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
+                fs::write(&file, &link.plan_bytes).unwrap();
+                paths.push(file);
+            }
+        }
         installed::seed(
             path,
             SPACE,
@@ -930,7 +941,8 @@ impl Harness {
     }
 
     /// Opens the page in a session of `signer` that reads for the first person,
-    /// and of that person's data only what everybody may read.
+    /// and of that person's data only what everybody may read. The server has to
+    /// hold the Home of the first person, which says what is revoked.
     pub async fn read_for_the_first(&mut self, signer: u8) -> usize {
         use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();

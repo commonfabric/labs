@@ -4755,12 +4755,13 @@ const add ="#,
 }
 
 /// An `agent` call stores its answer in the same kind of state. No agent works
-/// here, so the test stores the answer while the server is stopped.
+/// here, so the call fails, and the test stores an answer while the server is
+/// stopped.
 #[tokio::test]
 async fn a_page_shows_the_answer_of_an_agent() {
     let source = page_with_call(
         "",
-        r#"<i>{asked.pending ? "asking" : asked.result ?? "none"}</i>"#,
+        r#"<i>{asked.pending ? "asks" : asked.error !== undefined ? "failed" : asked.result ?? ""}</i>"#,
         "",
     )
     .replace("import { handler,", "import { agent, handler,")
@@ -4771,11 +4772,16 @@ async fn a_page_shows_the_answer_of_an_agent() {
     );
     let plan = || compile(&source);
     let mut app = Harness::install(plan(), &[1, 2]).await;
+    assert_eq!(app.view(0).one("i").text, "asks");
     app.fire(0, click("Add")).await;
-    app.wait(0, |view| view.one("p").text == "marked 1").await;
-    assert_eq!(app.view(0).one("i").text, "asking");
+    for viewer in 0..2 {
+        app.wait(viewer, |view| view.one("i").text == "failed")
+            .await;
+    }
     let app = app.answer(plan(), &[1, 2], "found").await;
-    assert_eq!(app.view(0).one("i").text, "found");
+    for viewer in 0..2 {
+        assert_eq!(app.view(viewer).one("i").text, "found");
+    }
     app.shutdown().await;
 }
 
@@ -4789,7 +4795,7 @@ async fn a_page_that_returns_shows_that_a_call_is_finished() {
     app.fire(0, click("Add")).await;
     app.wait(0, done).await;
     assert!(app.returns(away).await);
-    assert!(done(app.view(1)));
+    assert!(done(app.view(1)), "{:?}", app.view(1));
     app.shutdown().await;
 }
 
@@ -4851,7 +4857,11 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
   const kept = once(telling, s.count > 1 ? undefined : told.result === "plan" ? { by: 2 } : undefined);
   return { telling, marking,"#,
     );
-    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let (page, home) = (compile(&source), compile(HOME));
+    let home = commonfabric_core_ir::plan::decode_executable(&home.plan_bytes).unwrap();
+    let dir = Harness::seed(&page, &[1, 2]);
+    installed::root(dir.path(), 1, &socket::key(1), &home);
+    let mut app = Harness::start(dir, page, &[1, 2]).await;
     let limited = app.read_for_the_first(3).await;
     app.fire(0, click("Add")).await;
     app.wait(0, |view| {
