@@ -782,7 +782,7 @@ pub fn settle_rows(
     };
     for key in unsettled {
         let definition = &plan.relations[&key.relation];
-        let mut row = world.rows[&key].clone();
+        let mut row = world.rows.get(&key).ok_or(Refusal::Refused)?.clone();
         let mut references = References {
             plan,
             world,

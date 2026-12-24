@@ -153,7 +153,8 @@ impl Machine<'_, '_, '_> {
     /// cannot tell, and does not have every row.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn removed(&self, key: &RowKey) -> bool {
-        let Evaluator { world, gone, .. } = self.environment;
+        let world = self.environment.world;
+        let gone = &self.environment.gone;
         world.partial
             || world.tombstones.contains_key(key)
             || gone.is_some_and(|gone| gone.contains_key(key))
