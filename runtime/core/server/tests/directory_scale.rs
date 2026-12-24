@@ -1279,15 +1279,13 @@ fn entries_stay_without_a_record_of_the_deletion() {
             fs::remove_file(lost).unwrap();
         }
         fs::remove_file(root.join("catalog.sqlite")).unwrap();
+        let data = sharded_path(&root.join("data"), space.space_id);
         for _ in 0..2 {
-            drop(Directory::open(root, policy()));
+            let opened = Directory::open(root, policy());
             assert_eq!(fs::read(&entries).unwrap(), kept, "without {missing}");
-        }
-        if missing == "records" {
-            // The entries belong to the earlier space with this name.
-            let directory = Directory::open(root, policy()).unwrap();
-            assert!(directory.create(PrincipalId(id(1)), &space).is_err());
-            assert_eq!(fs::read(&entries).unwrap(), kept);
+            assert_eq!(data.exists(), missing != "data");
+            // A space without a registration keeps the directory closed.
+            assert_eq!(opened.is_err(), missing == "records");
         }
     }
 }
