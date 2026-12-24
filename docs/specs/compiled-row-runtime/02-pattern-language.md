@@ -1814,8 +1814,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `exec` to the next, so these calls are compile errors.
   - A regular expression reads a text of any length that a text can have
     (CORE-112). Its cost grows with the length of the text and not faster
-    (CORE-71). The fuel of a handler is enough to search about 120,000
-    characters once, and about 4,500 with a class of whole texts such as
+    (CORE-71). The fuel of a handler is enough to search about 150,000
+    characters once, and a few thousand with a class of whole texts such as
     `\p{RGI_Emoji}`. The text `m.input` is the text that was searched, and costs
     nothing. A result has at most 4,096 matches, as an array has at most 4,096
     elements. A search for more ends the event with a `Range` fault, so a

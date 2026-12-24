@@ -905,11 +905,12 @@ a group as a constant.
 
 A regular expression can search a long text. Its cost grows with the length of
 the text, also for an expression such as `/(a|ab)*c/`, for which other engines
-need a time that grows much faster. A handler can search about 120,000
+need a time that grows much faster. A handler can search about 150,000
 characters once, or a shorter text more often. In a longer text the event ends
 with the limit `fuel` and stores nothing: [Read a long text in several
-events](#read-a-long-text-in-several-events). `matchAll` and `match` with the flag `g`
-give at most 4,096 matches, and a text with more ends the event.
+events](#read-a-long-text-in-several-events). `matchAll`, `match` with the flag
+`g` and `split` give at most 4,096 matches or parts, and a text with more ends
+the event.
 
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
@@ -1752,17 +1753,16 @@ const load = handler<{ text: string }, State>(({ text }, s) => {
 const readPart = handler<{ from: number }, State>(({ from }, s) => {
   // Everyone who may write can call a verb, so it checks what it is sent.
   if (from !== s.from) return;
-  const text = s.text;
-  let to = Math.min(from + MOST, text.length);
-  if (to < text.length) {
-    // A link that a part cuts is lost, so end the part with a line.
-    const line = text.lastIndexOf("\n", to);
-    if (line > from + LEAST) to = line;
+  let part = s.text.slice(from, from + MOST);
+  if (from + part.length < s.text.length) {
+    // A part must not cut a link, so end it with a line or a word.
+    const end = Math.max(part.lastIndexOf("\n"), part.lastIndexOf(" "));
+    if (end > LEAST) part = part.slice(0, end);
   }
-  for (const link of text.slice(from, to).matchAll(/https?:\/\/\S+/g)) {
+  for (const link of part.matchAll(/https?:\/\/\S+/g)) {
     s.links.push({ url: link[0] });
   }
-  s.from = to;
+  s.from = from + part.length;
 });
 
 export default pattern((s: PatternState<State>) => {
@@ -1801,7 +1801,9 @@ export default pattern((s: PatternState<State>) => {
   ever if it did not show the error. Choose the least size of a part so that
   the longest text needs fewer than 32. A text has at most 1,048,576 characters.
 - **Each event is stored on its own.** Readers see the parts arrive, and a
-  failure in a later part does not take back an earlier one.
+  failure in a later part does not take back an earlier one. A second text that
+  arrives during the reading replaces the first, and the links that were found
+  stay.
 
 An answer from outside starts the count again. So a pattern can read any number
 of pages, each of which names the next one:
@@ -1863,7 +1865,8 @@ export default pattern((s: PatternState<State>) => {
 
 Each `once` sends at most 64 events in a second. If more pages arrive, the rest
 goes on by itself in the next seconds. After a page that failed, `answer.error`
-stays until the request changes.
+stays until the request changes. If a page names itself or an earlier one as the
+next, the import ends there, because `once` sends one event for each key.
 
 ## Name requests, searches and pattern references
 

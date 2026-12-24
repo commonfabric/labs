@@ -15718,7 +15718,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 let mut page = self.0.lock().unwrap();
                 *page += 1;
                 let next = if *page < PAGES { *page + 1 } else { 0 };
-                Reply::Immediate(Ok(format!(r#"{{"next":{next}}}"#).into_bytes()))
+                // The head, and the body of the answer after it.
+                let answer = format!("{{\"headers\":{{}},\"status\":200}}\n{{\"next\":{next}}}");
+                Reply::Immediate(Ok(answer.into_bytes()))
             }
         }
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -15796,6 +15798,41 @@ export const Pages=pattern((s:PatternState<State>)=>{
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let read = store.read(|s| s.scan_relation(space.relation("seen")))?;
         assert_eq!(read.len(), PAGES);
+        Ok(())
+    }
+
+    /// A pattern that searches the longest text that a field can hold, one
+    /// part in each event. `once` sends all these events after one act.
+    #[tokio::test]
+    async fn a_pattern_searches_the_longest_text() -> HostResult<()> {
+        use commonfabric_core_protocol::argument::Argument;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = include_str!("../../../../../patterns/dev/regression/long-text-in-parts.tsx");
+        let space = RuleSpace::install(&directory, &peer, code, |_| ()).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+
+        let words = "word ".repeat(1_990);
+        let text = format!("{words}https://example.org/a\n").repeat(106);
+        let text = Argument::Text(text[..1_048_576].into());
+        space.submit_with(shared, &mut turn, (1, &peer), "load", Some(text))?;
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
+
+        let turn = shared.turn(space.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let links = store.read(|s| s.scan_relation(space.relation("url")))?;
+        // The text has 105 whole lines.
+        assert_eq!(links.len(), 105);
         Ok(())
     }
 

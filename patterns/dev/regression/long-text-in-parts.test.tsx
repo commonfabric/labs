@@ -1,17 +1,17 @@
-/** Searches the longest text that a field can hold, one part in each event. */
+/** Searches a text that is too long for one event, one part in each event. */
 
 import { test } from "@commonfabric/pattern-language/test";
 
 import Subject from "./long-text-in-parts.tsx";
 
-/** 1,048,576 characters have 105 whole lines of 9,972 characters. */
-export const longest = test("reads the longest text in several events", (t) => {
+/** 300,000 characters have 30 whole lines of 9,972 characters. */
+export const long = test("reads a long text in several events", (t) => {
   const owner = t.owner("Ada");
   const subject = Subject({});
   return [
-    owner.sends(subject.fill, { size: 1_048_576 }),
-    owner.sees(subject.from, 1_048_576),
-    owner.sees(subject.count, 105),
+    owner.sends(subject.fill, { size: 300_000 }),
+    owner.sees(subject.from, 300_000),
+    owner.sees(subject.count, 30),
     owner.sees(subject.problem, ""),
   ];
 });

@@ -4877,6 +4877,8 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringIncludes, LibraryOp::String("includes")),
         (StringStartsWith, LibraryOp::String("startsWith")),
         (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (

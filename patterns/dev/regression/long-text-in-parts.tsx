@@ -38,7 +38,10 @@ const load = handler<{ text: string }, State>(({ text }, s) => {
   s.from = 0;
 });
 
-/** Loads a text of `size` characters with a link at the end of each line. */
+/**
+ * Loads a text of `size` characters with a link at the end of each line. The
+ * fuel of an event is enough to make about 400,000.
+ */
 const fill = handler<{ size: number }, State>(({ size }, s) => {
   const line = `${"word ".repeat(1_990)}https://example.org/a\n`;
   s.text = line.repeat(Math.ceil(size / line.length)).slice(0, size);
@@ -49,17 +52,16 @@ const fill = handler<{ size: number }, State>(({ size }, s) => {
 const readPart = handler<{ from: number }, State>(({ from }, s) => {
   // Everyone who may write can call a verb, so it checks what it is sent.
   if (from !== s.from) return;
-  const text = s.text;
-  let to = Math.min(from + MOST, text.length);
-  if (to < text.length) {
-    // A link that a part cuts is lost, so end the part with a line.
-    const line = text.lastIndexOf("\n", to);
-    if (line > from + LEAST) to = line;
+  let part = s.text.slice(from, from + MOST);
+  if (from + part.length < s.text.length) {
+    // A part must not cut a link, so end it with a line or a word.
+    const end = Math.max(part.lastIndexOf("\n"), part.lastIndexOf(" "));
+    if (end > LEAST) part = part.slice(0, end);
   }
-  for (const link of text.slice(from, to).matchAll(/https?:\/\/\S+/g)) {
+  for (const link of part.matchAll(/https?:\/\/\S+/g)) {
     s.links.push({ url: link[0] });
   }
-  s.from = to;
+  s.from = from + part.length;
 });
 
 export default pattern((s: PatternState<State>) => {

@@ -335,18 +335,26 @@ fn regexp_match_all_faults_before_copying_an_oversized_result() {
     assert!(matches!(found, Ok(Data::Array(found)) if found.len() == collections::MAX_ELEMENTS));
     let (found, _) = run("a", &"a".repeat(collections::MAX_ELEMENTS + 1));
     assert_eq!(found, Err(Error::Fault(Fault::Range)));
-    // Each group captures the whole text here, twice if it has a name.
-    let text = "a".repeat(600_000);
+    // Each group captures the whole word, and has a name, so it counts twice.
     let nested = |groups: usize| {
         (0..groups).fold("a+".to_owned(), |inner, group| {
             format!("(?<g{group}>{inner})")
         })
     };
-    let (fitting, copied) = run(&nested(8), &text);
-    assert!(fitting.is_ok());
-    let (oversized, refused) = run(&nested(16), &text);
+    let word = format!("{} ", "a".repeat(1_000));
+    let words = |count: usize| run(&nested(8), &word.repeat(count));
+    let array = |found| match found {
+        Ok(Data::Array(found)) => found,
+        found => panic!("{found:?}"),
+    };
+    let bytes = array(words(1).0)[0].weight().unwrap();
+    let most = (collections::MAX_VALUE_BYTES - 32) / bytes;
+    let (fitting, copied) = words(most);
+    assert_eq!(array(fitting).len(), most);
+    let (oversized, refused) = words(most + 1);
     assert_eq!(oversized, Err(Error::Fault(Fault::Range)));
-    assert!(refused < copied, "{refused} {copied}");
+    // It searched one word more, and copied nothing of it.
+    assert!(refused < copied + bytes as u64 / 2, "{refused} {copied}");
 }
 
 /// A mail reader looks for these in a long text. The cost for each code unit
@@ -354,32 +362,37 @@ fn regexp_match_all_faults_before_copying_an_oversized_result() {
 #[cfg(feature = "text")]
 #[test]
 fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
-    let line =
-        "On 12 May 2026 at 10:41, Ada <ada@example.org> wrote: see https://example.org/a?b=1\r\n";
-    for (pattern, flags) in [
-        (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "g"),
-        (r"^([\w-]+):[ \t]*(.*)$", "gm"),
-        (r"\b(\d{1,2}) (\w{3}) (\d{4})\b", "g"),
-        (r"^On (.*) wrote:$", "gm"),
-        (r#"https?://[^\s<>"]+"#, "g"),
-        ("x{3,9}y", "g"),
-        ("(?:a|ab|abc)*!", "g"),
+    let mail = "Date: Tue, 12 May 2026 10:41:00 +0200\r\n\
+                On 12 May 2026 at 10:41, Ada <ada@example.org> wrote:\r\n\
+                > see https://example.org/a?b=1 for more\r\n";
+    for (pattern, flags, matches) in [
+        (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "g", 1),
+        (r"^([\w-]+):[ \t]*(.*)$", "gm", 1),
+        (r"\b(\d{1,2}) (\w{3}) (\d{4})\b", "g", 2),
+        (r"^On (.*) wrote:$", "gm", 1),
+        (r#"https?://[^\s<>"]+"#, "g", 1),
+        ("x{3,9}y", "g", 0),
+        ("(?:a|ab|abc)*!", "g", 0),
     ] {
-        let cost = |lines: usize| {
-            let text = line.repeat(lines);
+        let cost = |mails: usize| {
+            let text = mail.repeat(mails);
             let args = vec![Data::text(pattern), Data::text(flags), Data::text(&text)];
             let mut fuel = Fuel::new(1 << 25);
-            collections::run_text("matchAll", args, &mut fuel).unwrap();
+            let found = collections::run_text("matchAll", args, &mut fuel).unwrap();
+            let Data::Array(found) = found else {
+                panic!("{found:?}")
+            };
+            assert_eq!(found.len(), matches * mails, "{pattern}");
             ((1 << 25) - fuel.remaining()) as f64 / text.len() as f64
         };
-        let (short, long) = (cost(40), cost(4_000));
+        let (short, long) = (cost(40), cost(2_000));
         assert!(long < short * 1.05, "{pattern}: {short} {long}");
-        assert!(long < 30., "{pattern}: {long}");
+        assert!(long < 10., "{pattern}: {long}");
     }
 }
 
-/// The worst text has a row of its own at each position. Fuel then ends the
-/// search, and it pays for the memory of the rows.
+/// The worst text has a row of its own at each position, and each row costs
+/// four for each of its 121 states.
 #[cfg(feature = "text")]
 #[test]
 fn regexp_pays_for_each_different_row() {
@@ -397,9 +410,12 @@ fn regexp_pays_for_each_different_row() {
             Data::text(&letters),
         ]
     };
-    let mut fuel = Fuel::new(1 << 20);
+    let mut fuel = Fuel::new(1 << 22);
+    collections::run_text("test", args(), &mut fuel).unwrap();
+    let used = (1 << 22) - fuel.remaining();
+    assert!(used > 4 * 121 * 6_000, "{used}");
     assert_eq!(
-        collections::run_text("test", args(), &mut fuel),
+        collections::run_text("test", args(), &mut Fuel::new(1 << 20)),
         Err(Error::Fault(Fault::Fuel))
     );
 }

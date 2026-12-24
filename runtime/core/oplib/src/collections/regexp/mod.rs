@@ -324,6 +324,8 @@ fn match_record(
     names: &[Option<Vec<u16>>],
     fuel: &mut Fuel,
 ) -> Result<Data> {
+    // A record needs memory also if the match is empty.
+    fuel.charge(match_record_bytes(entry, names) as u64 / 8)?;
     let mut captures = vec![slice(input, entry.start, entry.end, fuel)?];
     let mut named = Vec::new();
     for (part, name) in entry.captures.iter().zip(names) {

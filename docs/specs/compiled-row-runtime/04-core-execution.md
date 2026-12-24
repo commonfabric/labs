@@ -595,9 +595,11 @@ run's inputs and of nothing else.
   an expression in a text does not examine any part of the text twice for
   one state. Positions whose states have the same continuations share one row
   of states. Each code unit of the text costs a few units of fuel. In
-  addition, each different character costs one for each state, and each
-  different pair of a character's kind and the row after it costs four for
-  each state. A text of ordinary lines has few such pairs, so the size of the
+  addition, each different character costs one for each state and one for each
+  part of a class, and each different row costs four for each state. Its causes
+  are the kind of the character, the row after it and the assertions that hold
+  there, such as `^` and `\b`. A match also costs its texts and the size of its
+  record. A text of ordinary lines has few such pairs, so the size of the
   expression matters little. In the worst text each position has a row of its
   own, and fuel pays for its memory too. A class of whole texts, such as
   `\p{RGI_Emoji}`, needs a row for each position.

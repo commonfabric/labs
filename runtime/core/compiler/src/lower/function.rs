@@ -3726,7 +3726,8 @@ impl<'a> Lower<'a, '_> {
                         &f.file,
                         c.span,
                         "LANG-41",
-                        "a handler cannot send an event to a handler of its own pattern yet. \
+                        "write the instance and its verb, as in `board.add({ text })`. A \
+                         handler cannot send an event to a handler of its own pattern yet. \
                          Move the work that both do to a function. If one event cannot do all \
                          the work, store how far it is and let `once` send the next event",
                     ));
