@@ -103,6 +103,16 @@ async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
         .unwrap()
 }
 
+/// The request that the person with this key made.
+fn asked_by(queue: &Json, person: u8) -> &serde_json::Map<String, Json> {
+    let edits = queue["edits"].as_array().unwrap();
+    let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
+    let mut records = rows.filter_map(|slots| slots.values().next()?.as_object());
+    let person = json!(key(person).did().as_str());
+    let asked = records.find(|record| record.values().any(|value| *value == person));
+    asked.expect("a request of this person")
+}
+
 fn fields(j: &Json) -> &serde_json::Map<String, Json> {
     j["edits"]
         .as_array()
@@ -313,7 +323,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
     // When another writer posts first, the owner's read issues a separate
-    // request. The other writer's request cannot occupy the owner's slot.
+    // request. The other writer's request does not occupy the owner's slot.
     let per_user = matches!(
         scenario,
         Scenario::OtherAuthor
@@ -538,14 +548,19 @@ export const Work=pattern((s:PatternState<State>)=>{
     let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
     assert!(saved.to_string().contains("first"), "{saved}");
     let queue = worker.read(&requests, Read::default()).await.unwrap();
-    assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
-    let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
+    // A rule asks the harness for each writer whose event made the call due.
+    let writers = match scenario {
+        Scenario::OtherAuthor | Scenario::Fired => 2,
+        _ => 1,
+    };
+    assert_eq!(queue["rows"].as_array().unwrap().len(), writers, "{queue}");
+    let asked = asked_by(&queue, 1);
+    let inputs: Json = serde_json::from_str(asked["3"].as_str().unwrap()).unwrap();
     assert!(inputs["list"]["collection"].is_number());
     assert!(inputs["list"]["instance"].is_string());
     assert_eq!(inputs["list"]["path"], "tasks");
 
-    let parts: Vec<(String, Label)> =
-        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
+    let parts: Vec<(String, Label)> = serde_json::from_str(asked["9"].as_str().unwrap()).unwrap();
     assert_eq!(
         parts[1].0,
         if scenario == Scenario::Composed {
@@ -610,7 +625,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         task.await.unwrap().unwrap();
         return;
     }
-    let id = fields(&queue)
+    let id = asked
         .values()
         .filter_map(Json::as_str)
         .find(|v| v.len() == 64)

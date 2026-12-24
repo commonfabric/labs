@@ -796,7 +796,8 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
             ..request()
         };
         submit(&mut d, spec(true), 1, (0..3).map(request).collect());
-        // A request without a connector is refused instead.
+        // Without a service a request ends when it expires.
+        let now = if registered { 1010 } else { DEADLINE };
         let mut registry = Registry::default();
         if registered {
             let mut sink = TestSink::new(dir.path(), true);
@@ -809,12 +810,51 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
         let waker = Waker::from(woken.clone());
         for done in 1..=3 {
             woken.0.store(false, Ordering::Relaxed);
-            d.drive(&registry, 1010, &waker, Duration::ZERO).unwrap();
+            d.drive(&registry, now, &waker, Duration::ZERO).unwrap();
             let sent = TestSink::new(dir.path(), true).record().received.len();
             assert_eq!(sent, if registered { done } else { 0 });
             assert_eq!(d.outbox().ready().unwrap().len(), 3 - done);
             assert!(done == 3 || woken.0.load(Ordering::Relaxed));
         }
+    }
+}
+
+/// The operator can bring back a service that this server no longer has.
+#[tokio::test]
+async fn a_request_waits_for_its_service_until_it_expires() {
+    for (sent, back) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (dir, mut d, id, mut sink) = fixture();
+        if sent {
+            sink.mode = Mode::Deferred;
+            d.dispatch(&mut sink, 1010).unwrap();
+        }
+        drop(d);
+        let store = Store::open(dir.path().join("space")).unwrap();
+        let mut d = OutboxDispatcher::open(store, BTreeMap::new()).unwrap();
+        let drive = |d: &mut OutboxDispatcher, now| {
+            let registry = Registry::default();
+            let driven = d.drive(&registry, now, Waker::noop(), Duration::ZERO);
+            assert_eq!(driven.unwrap(), (None, false));
+        };
+        drive(&mut d, DEADLINE - 1);
+        assert_eq!(d.outbox().ready().unwrap(), [id]);
+        if back {
+            drop(d);
+            let mut d = open(dir.path(), spec(true));
+            sink.mode = Mode::Immediate;
+            d.dispatch(&mut sink, DEADLINE - 1).unwrap();
+            assert_eq!(sink.record().effects, [id]);
+            let answer = OutboxResponse::Ok(b"ok".to_vec());
+            assert_settled(&d, id, State::Completed, answer);
+            continue;
+        }
+        drive(&mut d, DEADLINE);
+        // The page of a request that was never sent asks again.
+        let (state, reason) = match sent {
+            true => (State::Expired, Failure::Expired),
+            false => (State::Canceled, Failure::Canceled),
+        };
+        assert_settled(&d, id, state, OutboxResponse::Error(reason));
     }
 }
 

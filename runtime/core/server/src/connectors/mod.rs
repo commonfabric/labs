@@ -146,21 +146,36 @@ pub struct Registry {
     names: BTreeMap<String, (SinkId, Duration)>,
 }
 
-/// Names in the log why a service gets no request. Each line is written once, and
-/// not more than `LINES` in all, because anybody who may write in a space can
-/// cause many of them.
+/// Names in the log why a service gets no request.
 pub(crate) fn note_refusal(service: &str, reason: &str) {
-    const LINES: usize = 1000;
-    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let service: String = service.chars().take(100).collect();
-    let line = format!("Refused a request to the service {service:?}: {reason}");
+    note(format!(
+        "Refused a request to the service {service:?}: {reason}"
+    ));
+}
+
+/// Writes a line to the log, and the same line again only after an hour. Anybody
+/// who may write in a space can cause many refusals and failures, so at most
+/// `LINES` different lines are written in an hour. A line holds no text of a
+/// space.
+pub(crate) fn note(line: String) {
+    const LINES: usize = 1000;
+    const AGAIN: Duration = Duration::from_secs(60 * 60);
+    static WRITTEN: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
     let mut written = WRITTEN.lock().unwrap_or_else(|poison| poison.into_inner());
-    if written.len() < LINES && !written.contains(&line) {
-        eprintln!("{line}");
-        written.insert(line);
-        if written.len() == LINES {
-            eprintln!("The server names no more refused requests until it starts again");
+    if written.get(&line).is_some_and(|at| at.elapsed() < AGAIN) {
+        return;
+    }
+    if written.len() >= LINES {
+        written.retain(|_, at| at.elapsed() < AGAIN);
+        if written.len() >= LINES {
+            return;
         }
+    }
+    eprintln!("{line}");
+    written.insert(line, Instant::now());
+    if written.len() == LINES {
+        eprintln!("The log names no other refused requests and failures of services for a while");
     }
 }
 
@@ -599,17 +614,29 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None => {
-                        self.outbox
-                            .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                        true
-                    }
+                    None => self.without_service(&request, now)?,
                 },
                 None => true,
             };
         }
         let deadlines = self.active.values().map(|v| v.request.expires_at_ms);
         Ok((deadlines.min(), unsent))
+    }
+
+    /// Leaves a request whose service is gone until it expires, because the
+    /// operator can bring the service back. Returns whether the request ended.
+    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+        if now < request.expires_at_ms && !request.canceled {
+            note("Stored requests wait for a service that this server no longer has".into());
+            return Ok(false);
+        }
+        // The page of a request that was never sent asks again.
+        let reason = match request.attempt {
+            0 => Failure::Canceled,
+            _ => Failure::Expired,
+        };
+        self.outbox.settle(request, OutboxResponse::Error(reason))?;
+        Ok(true)
     }
 
     fn finish(

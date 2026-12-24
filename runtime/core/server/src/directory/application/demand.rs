@@ -4,8 +4,12 @@
 
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
-    HostResult, connectors::Registry, directory::CreationPolicy, lifecycle::now,
-    protocol::ReasonClass, queue::journal,
+    HostResult,
+    connectors::{Registry, Service, note_refusal},
+    directory::CreationPolicy,
+    lifecycle::now,
+    protocol::ReasonClass,
+    queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -103,9 +107,10 @@ pub(super) fn resolve(
         let creator = live.core.instance_creator(Id::from_bytes(instance))?;
         let roles = SpaceRoles::new(live.core.store().members());
         let asks = roles.asks_for_pages(creator)?;
-        let (site, binding) =
-            resolve_site(verified, instance, id, &application.effects, asks, time).ok()?;
-        Some((site, asks, binding))
+        let (site, service) = find_site(verified, instance, id, &application.effects).ok()?;
+        let rate = verified.executable().rules[&id].budget.effects;
+        let sends = service.spec.repeatable && service.spec.serves(&roles);
+        sends.then(|| (site, asks, bind(&service, asks, rate, time)))
     })
 }
 
@@ -123,15 +128,14 @@ pub(super) fn answered_by(
         })
 }
 
-/// Returns an error that the page shows if no request can be sent.
-fn resolve_site(
+/// Finds where a page's requests go. Without a service, nothing names their
+/// answers. An error is what the page shows.
+fn find_site<'a>(
     verified: &commonfabric_core_exec::VerifiedPlan,
     instance: [u8; 32],
     id: RuleId,
-    registry: &Registry,
-    asks: PrincipalId,
-    time: i64,
-) -> Result<(Site, Binding), &'static str> {
+    registry: &'a Registry,
+) -> Result<(Site, Service<'a>), &'static str> {
     const UNSUPPORTED: &str = "Unsupported";
     let plan = verified.executable();
     let rule = plan.rules.get(&id).ok_or(UNSUPPORTED)?;
@@ -144,26 +148,24 @@ fn resolve_site(
     {
         return Err(UNSUPPORTED);
     }
-    if !service.spec.repeatable {
-        crate::connectors::note_refusal(name, "a page can only read, with GET");
-        return Err("Destination");
-    }
+    Ok((site, service))
+}
+
+/// Binds the requests of a page to the service and to the person who `asks`.
+fn bind(service: &Service<'_>, asks: PrincipalId, max_requests: u32, time: i64) -> Binding {
     let lifetime = i64::try_from(service.lifetime.as_millis()).unwrap_or(i64::MAX);
-    Ok((
-        site,
-        Binding {
-            sink_id: service.spec.sink_id,
-            parameters: vec![],
-            allow_demand: true,
-            payer: PayerConfig::Installer(asks),
-            expires_at_ms: time.saturating_add(lifetime),
-            debounce_ms: 0,
-            max_requests: rule.budget.effects,
-            charge_per_request: 0,
-            charge_limit: 0,
-            interval_ms: NonZeroU64::MIN,
-        },
-    ))
+    Binding {
+        sink_id: service.spec.sink_id,
+        parameters: vec![],
+        allow_demand: true,
+        payer: PayerConfig::Installer(asks),
+        expires_at_ms: time.saturating_add(lifetime),
+        debounce_ms: 0,
+        max_requests,
+        charge_per_request: 0,
+        charge_limit: 0,
+        interval_ms: NonZeroU64::MIN,
+    }
 }
 
 impl Subscription {
@@ -745,11 +747,14 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
     ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
 }
 
-/// The principal that answers for a rule's requests, and where they go.
+/// Where a rule's requests go, and the person for whom they are sent.
 struct Sponsor {
     site: Site,
     sink: SinkSpec,
-    installer: Clearance,
+
+    /// An error says why no request can be sent now. A page still shows the
+    /// stored answers.
+    asks: Result<Clearance, &'static str>,
     budget: RuleBudget,
     /// The end of the date or period that the request reads. A view that shows
     /// the response does not declare that input.
@@ -761,7 +766,7 @@ struct Sponsor {
 pub(crate) struct Requests {
     time: i64,
     viewer: Clearance,
-    /// An error stands for a rule whose requests cannot be sent.
+    /// An error stands for a rule whose answers cannot be named.
     sponsors: BTreeMap<RuleId, Result<Sponsor, &'static str>>,
     classes: Classes,
     sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
@@ -796,17 +801,24 @@ impl Requests {
                         return Err("Unsupported");
                     }
                     let (roles, _) = space.as_ref().ok_or("Unsupported")?;
-                    let asks = asks.ok_or("Canceled")?;
-                    let (site, binding) =
-                        resolve_site(verified, policy.instance, id, effects, asks, time)?;
-                    let sink = effects.specs()[&binding.sink_id].clone();
-                    if !sink.serves(roles) {
-                        return Err("Unsupported");
-                    }
+                    let (site, service) = find_site(verified, policy.instance, id, effects)?;
+                    let sink = service.spec.clone();
+                    let asks = if !sink.repeatable {
+                        let name = &plan.effects[&EffectId(id.0)].sink;
+                        let name = String::from_utf8_lossy(name.index_key());
+                        note_refusal(&name, "a page can only read, with GET");
+                        Err("Destination")
+                    } else if !sink.serves(roles) {
+                        Err("Unsupported")
+                    } else {
+                        let clearance =
+                            |asks| crate::describe::clearance_at(asks, classes, policy.time);
+                        asks.map(clearance).ok_or("Canceled")
+                    };
                     Ok(Sponsor {
                         site,
                         sink,
-                        installer: crate::describe::clearance_at(asks, classes, policy.time),
+                        asks,
                         budget: rule.budget.clone(),
                         clock: ProviderExpiry::clock(
                             &plan.queries[&rule.query].inputs,
@@ -893,8 +905,8 @@ impl Requests {
 }
 
 impl Host for Requests {
-    /// The viewer and the dispatch principal each need read authority. The
-    /// configured payer contributes no evidence to either clearance.
+    /// The viewer needs read authority, and so does the person for whom a request
+    /// would be sent. The payer contributes no evidence to either clearance.
     fn key(
         &self,
         rule: RuleId,
@@ -904,7 +916,7 @@ impl Host for Requests {
         let sponsor = self.sponsor(rule)?;
         let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
         if !self.viewer.allows(shape)
-            || !sponsor.installer.allows(shape)
+            || sponsor.asks.as_ref().is_ok_and(|asks| !asks.allows(shape))
             || !super::bindings::portable(shape).is_some_and(|label| sponsor.sink.fits(&label))
         {
             return Err("Denied");
@@ -919,6 +931,9 @@ impl Host for Requests {
         world: &World,
         labels: &LabelDictionary,
     ) -> Result<(), &'static str> {
+        if let Err(error) = &self.sponsor(asked.rule)?.asks {
+            return Err(error);
+        }
         let over_rate = if self.waits.get() {
             Ok(())
         } else {

@@ -642,8 +642,11 @@ fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
         let id = f.reply(json!({"text":written.to_string()}));
         let shows = f.rows().iter().filter(|row| row.text == shown).count();
         assert_eq!(shows, 1, "{written}");
-        let sent = f.run(Action::Dispatch(id)).map_or(0, |r| r.outbox.len());
-        assert_eq!(sent, calls, "{written}");
+        let called = f.rows().iter().filter(|row| row.call.is_some()).count();
+        assert_eq!(called, calls, "{written}");
+        if calls > 0 {
+            assert_eq!(f.run(Action::Dispatch(id)).unwrap().outbox.len(), calls);
+        }
     }
 }
 

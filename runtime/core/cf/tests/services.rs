@@ -5,6 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::{
+    cell::RefCell,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -49,7 +50,7 @@ interface State { text: Default<string, ""> }
 const write = handler<{ text: string }, State>(({ text }, s) => { s.text = text; });
 export const Summary = pattern((s: PatternState<State>) => {
   const answer = agent<{ summary: string }>(s.text === "" ? undefined : { prompt: ["Summarize", s.text] });
-  return { write: write(s), text: s.text, summary: answer.pending ? "pending" : answer.error ?? "idle" };
+  return { write: write(s), text: s.text, summary: answer.error ?? "waiting" };
 });"#;
 
 /// Asks a model about a note that only its writer may read, and about a title.
@@ -196,6 +197,9 @@ struct Host {
     deployment: String,
     server: Option<(Process, String)>,
     log: Receiver<String>,
+
+    /// The lines of the log so far.
+    logged: RefCell<Vec<String>>,
 }
 
 impl Host {
@@ -218,6 +222,7 @@ impl Host {
             deployment: init["deployment"].as_str().unwrap().to_owned(),
             server: None,
             log: channel().1,
+            logged: Default::default(),
         };
         host.configure(services);
         host.restart();
@@ -264,9 +269,24 @@ impl Host {
         self.server = Some((process, format!("ws://{address}")));
     }
 
-    /// Waits for a line of the server's log that holds `text`.
+    /// Waits until a line of the server's log holds `text`.
     fn logs(&self, text: &str) {
-        while !self.log.recv_timeout(LIMIT).expect(text).contains(text) {}
+        let mut logged = self.logged.borrow_mut();
+        while !logged.iter().any(|line| line.contains(text)) {
+            logged.push(self.log.recv_timeout(LIMIT).expect(text));
+        }
+    }
+
+    /// Puts the present port into an address. Each start listens on another one.
+    fn here(&self, text: &str) -> String {
+        let Some((_, path)) = text
+            .strip_prefix("cf://")
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return text.into();
+        };
+        let server = &self.server.as_ref().unwrap().1;
+        format!("cf://{}/{path}", server.strip_prefix("ws://").unwrap())
     }
 
     fn command(&self, person: u8, args: &[&str]) -> Command {
@@ -286,7 +306,7 @@ impl Host {
             .env("CF_SERVER", &self.server.as_ref().unwrap().1)
             .env("CF_DEPLOYMENT", &self.deployment)
             .env("CF_JOURNAL", self.dir.path().join("journal"))
-            .args(args);
+            .args(args.iter().map(|arg| self.here(arg)));
         command
     }
 
@@ -362,7 +382,7 @@ impl Host {
         writeln!(
             input,
             "{}",
-            json!({ "id": 1, "op": "follow", "address": view })
+            json!({ "id": 1, "op": "follow", "address": self.here(view) })
         )
         .unwrap();
         Page {
@@ -492,6 +512,10 @@ fn a_service_that_everyone_can_read_takes_requests_only_from_public_spaces() {
     provider.receives("GET /weather/Lisbon ");
     host.done(1, &post);
     provider.receives("POST /board?room=1 HTTP/1.1\nHello");
+
+    // The answer that the space has stays there when it is private again.
+    host.done(1, &["revoke", &space, "everyone"]);
+    host.page(1, &weather).shows("Sunny");
     provider.received_nothing_else();
 }
 
@@ -503,7 +527,7 @@ fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     let host = Host::start(&provider, json!({ "model": model(&provider) }));
     let space = host.cf(1, &["create"]);
     let space = space["address"].as_str().unwrap();
-    host.admits(1, space, &did(2), "writer");
+    host.admits(1, space, &did(2), "owner");
     let instance = host.instantiate(2, space, &host.file(ANSWER));
     let page = host.page(1, &format!("{instance}/answer"));
     provider.receives("Q: ");
@@ -523,17 +547,18 @@ fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     provider.received_nothing_else();
 }
 
+/// The operator takes the service away while it works on an answer.
 #[test]
-fn a_request_ends_when_the_operator_removes_its_service() {
+fn a_request_waits_until_its_service_is_back() {
     let provider = Provider::start();
     let mut host = Host::start(&provider, json!({ "model": model(&provider) }));
     let (_, instance) = host.install(1, &host.file(ANSWER));
     let answer = format!("{instance}/answer");
     let page = host.page(1, &answer);
     page.shows("Answer to Q: ");
+    provider.receives("Q: ");
     provider.silent.store(true, Ordering::SeqCst);
     host.ask(1, &instance, "Who are you?");
-    provider.receives("Q: \"");
     provider.receives("Who are you?");
     drop(page);
     host.server = None;
@@ -542,14 +567,14 @@ fn a_request_ends_when_the_operator_removes_its_service() {
     host.configure(json!({}));
     host.restart();
     host.page(1, &answer).shows("failed: MissingService");
+    host.logs("wait for a service that this server no longer has");
+    provider.received_nothing_else();
 
-    // The request is over, and a new question gets an answer.
     host.configure(json!({ "model": model(&provider) }));
     host.restart();
-    let page = host.page(1, &answer);
-    page.shows("failed: Unknown");
-    host.ask(1, &instance, "And now?");
-    page.shows("Answer to Q: And now?");
+    host.page(1, &answer).shows("Answer to Q: Who are you?");
+    provider.receives("Who are you?");
+    provider.received_nothing_else();
 }
 
 #[test]
@@ -576,7 +601,9 @@ fn the_log_names_what_a_person_does_not_see() {
     let (_, instance) = host.install(1, &host.file(&other));
     host.page(1, &format!("{instance}/answer"))
         .shows("failed: Destination");
-    host.logs("to the service \"model\": its \"models\" do not list \"huge\"");
+    host.logs("to the service \"model\": its \"models\" do not list the one");
+    let logged = host.logged.borrow().concat();
+    assert!(!logged.contains("huge"), "{logged}");
     provider.received_nothing_else();
 }
 
@@ -587,7 +614,7 @@ fn an_agent_call_fails_at_once() {
     let host = Host::start(&provider, json!({}));
     let (_, instance) = host.install(1, &host.file(AGENT));
     let summary = host.page(1, &format!("{instance}/summary"));
-    summary.shows("idle");
+    summary.shows("waiting");
     host.done(
         1,
         &[

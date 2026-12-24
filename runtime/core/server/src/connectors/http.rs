@@ -70,6 +70,11 @@ impl HttpRequest {
     pub fn encode(&self, body: &[u8]) -> Vec<u8> {
         encode(self, body)
     }
+
+    /// Reads the payload of a `fetch` and returns a borrowed body.
+    pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        decode(bytes)
+    }
 }
 
 /// The status and the requested headers, retained with the response body.
@@ -112,6 +117,15 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<(T, &[u8])> {
     let head = serde_json::from_slice::<T>(&bytes[..at]).ok()?;
     (serde_json::to_vec(&head).ok()? == bytes[..at]).then_some((head, &bytes[at + 1..]))
 }
+
+/// The headers that a pattern can set.
+const REQUEST_HEADERS: [&str; 5] = [
+    "accept",
+    "accept-language",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+];
 
 /// The response headers that a binding returns unless it lists others.
 const RESPONSE_HEADERS: [&str; 6] = [
@@ -184,14 +198,11 @@ impl HttpConnector {
         bytes: &'a [u8],
     ) -> Result<(Request<&'a [u8]>, BTreeSet<String>), String> {
         let (head, body) =
-            decode::<HttpRequest>(bytes).ok_or("it takes web requests, and this is another one")?;
+            HttpRequest::decode(bytes).ok_or("it takes web requests, and this is another one")?;
         let method = head.method.parse::<Method>().ok();
         let method = method
             .filter(|method| self.methods.contains(method))
-            .ok_or_else(|| {
-                let name: String = head.method.chars().take(100).collect();
-                format!("its \"methods\" do not list {name:?}")
-            })?;
+            .ok_or("its \"methods\" do not list the method of the request")?;
         if !safe_target(&head.path) {
             return Err("the path must begin with one slash, without spaces and \"#\"".into());
         }
@@ -205,25 +216,15 @@ impl HttpConnector {
         }
         let mut request = Request::builder().method(method).uri(head.path);
         for (name, value) in head.headers {
-            let refused = || {
-                let name: String = name.chars().take(100).collect();
-                format!("a pattern cannot set the header {name:?}")
-            };
-            if !matches!(
-                name.as_str(),
-                "accept"
-                    | "accept-language"
-                    | "content-type"
-                    | "if-none-match"
-                    | "if-modified-since"
-            ) {
-                return Err(refused());
-            }
-            let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| refused())?;
+            let header = REQUEST_HEADERS
+                .contains(&name.as_str())
+                .then(|| HeaderName::from_bytes(name.as_bytes()).ok())
+                .flatten()
+                .ok_or_else(|| format!("a pattern can set only the headers {REQUEST_HEADERS:?}"))?;
             if self.endpoint.config.headers.contains_key(&header)
                 || self.endpoint.config.idempotency_header == header
             {
-                return Err(refused());
+                return Err(format!("its entry sets the header {name:?} already"));
             }
             request = request.header(header, value);
         }

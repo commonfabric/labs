@@ -624,7 +624,7 @@ async fn a_service_of_everyone_gets_nothing_from_a_space_that_became_private() {
         let request = effect.d.outbox().request(effect.id).unwrap().unwrap();
         assert_eq!(request.attempt > 0, reader.is_some());
         if reader.is_none() {
-            let failure = OutboxResponse::Error(Failure::Destination);
+            let failure = OutboxResponse::Error(Failure::Canceled);
             assert_eq!(effect.outcome(), failure);
         }
     }

@@ -613,10 +613,13 @@ fn refuses_disabled_or_non_repeatable_sinks() {
 #[test]
 fn a_refused_request_rolls_back_pending_and_outbox() {
     let mut f = Fixture::new();
-    f.outbox
-        .store_mut()
-        .set_member(Subject::Principal(WRITER), Some(Role::Reader))
-        .unwrap();
+    let owner = PrincipalId([9; 32]);
+    for (member, role) in [(owner, Role::Owner), (WRITER, Role::Reader)] {
+        let store = f.outbox.store_mut();
+        store
+            .set_member(Subject::Principal(member), Some(role))
+            .unwrap();
+    }
     f.ask(1, 0, b"x", 0);
     let report = f.fire(0);
     assert_eq!(report.refused, 1);

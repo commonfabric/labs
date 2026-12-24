@@ -1212,7 +1212,8 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
             settled(&mut owner).await;
             settled(&mut other).await;
         }
-        // The space still answers. Only the owner may write.
+        // The space still answers. Only the owner may write, and change 1.1 of
+        // docs/plans/runtime-layers says so to the reader.
         let bytes = event(&other, 11);
         let bytes = exchange(&mut other, bytes).await;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
@@ -1220,7 +1221,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         };
         assert!(matches!(
             &frame.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() == ReasonClass::Policy
+            Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound
         ));
         drop((owner, other, child));
 

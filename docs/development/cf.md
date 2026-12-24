@@ -109,7 +109,7 @@ A request whose service has no entry is not sent, and the page reads an error.
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for a raw body that is sent to one address |
+| `kind` | `model` for chat completions, `http` for the paths of one origin, or `post` for one address, such as a webhook, that gets the body of a `POST` |
 | `address` | The complete address for `model` and `post`, and an origin for `http`. It uses `https`, or `http` with an address of this machine such as `127.0.0.1` |
 | `credential_file` | A file with the origin of the address and a token |
 | `headers` | Headers that each request has, such as `{"x-caller": "bakery"}` for a gateway that wants to know who calls. A secret does not belong here |
@@ -129,6 +129,10 @@ space that everybody may read. A `deployment` service takes them from every
 space. A value whose label names its readers is sent to neither. A model at a
 provider that keeps no text for others, a map and a weather service are
 examples of `deployment`.
+
+A pattern sends to a `post` service with the path `/`, as in
+`fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
+the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
 money. The viewers of one call share its limit, which is 64 requests a second
@@ -181,25 +185,31 @@ A pattern's `fetch` can read the response headers `Cache-Control`,
 `Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
 `Last-Modified`. To allow others, list every header that a request may ask for,
 as in `"response_headers": ["Link", "Retry-After"]`. A request for a header that
-is not listed is not sent, and the server prints the name. Cookies and
+is not listed is not sent, and the server's log has the name. Cookies and
 authentication headers such as `WWW-Authenticate` stop startup.
 
 The lock names a `fetch` in a handler by its address as the source has it, and
 shows the start of that address. An operator can read a key there that stands in
 a constant path, as in the address of some webhooks. If the lock does not show
 the whole address, it has a digest of it, and a short key can be guessed from
-that. Keep the whole address in a field of the pattern instead, and send to that
-field, as in `url: s.hook`. The lock then shows only the field's name.
+that. Use a service of the kind `post` for such a webhook, or keep the whole
+address in a field of the pattern and send to that field, as in `url: s.hook`.
+The lock then shows only the field's name.
 
 No server can run an agent for a pattern yet. A call of `agent` fails at once
 with the error `unavailable`, and no entry changes that. The name `harness` is
 reserved for these calls.
 
-If a service gets no request, the server's log names the service and the reason,
-for example a model that the entry does not list. Each reason appears once until
-the server starts again.
+If an entry is missing or does not allow what a pattern asks for, the server's
+log names the service and the reason, and also if a model refuses a request or
+its answer has the wrong form. A line holds no text of a space, so it does not
+name a model that is not listed. The same line appears again only after an hour,
+and at most 1,000 different lines appear in an hour.
 
-Restart after changing the configuration or rotating credentials.
+Restart after changing the configuration or rotating credentials. If you remove
+an entry, its waiting requests stay until their `request_ms` is over. With an
+entry of the same name and kind they are sent after all, and until then a page
+reads `MissingService`.
 
 ## Test a pattern locally
 
@@ -791,6 +801,8 @@ can be sent back unchanged. The Rust client returns such text as
 A pattern can ask the caller's agent harness for a run. Each such request is a
 row in the queue of the space where it was made, and the caller's home lists it
 with the queue's address. These commands show only the caller's own requests.
+No server has such a queue yet, so a call of `agent` fails and the list stays
+empty.
 
 - `cf agent ls` prints every request the home lists as `id`, `queue` and
   `status`. The status is `pending`, `claimed`, `completed` or `canceled`.

@@ -27,7 +27,7 @@ pub(super) fn credential(root: &Path, name: &str, origin: &str, token: &str) {
 /// The body with which the model `small` is asked one question.
 pub(super) fn question(prompt: &str) -> Vec<u8> {
     let messages = [json!({"role":"user", "content":prompt})];
-    json!({"model":"small", "messages":messages})
+    json!({"model":"small", "messages":messages, "max_completion_tokens":16_384})
         .to_string()
         .into_bytes()
 }

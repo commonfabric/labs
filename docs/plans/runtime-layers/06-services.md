@@ -222,10 +222,11 @@ and tool endpoints too.
 ## Specification
 
 - Module 10: the table of a sink loses "Ceiling" and "Response label".
-  EFFECT-2, 9, 11, 21 and 23: `may_send`. EFFECT-12: the person who asked, not the owner, decides about an
-  uncertain request. EFFECT-29 and 53: the count for each person. EFFECT-55, 62
-  and 64: the queue is part of the space instance, without a notice, and a
-  session that acts for the person may cancel and remove.
+  EFFECT-2, 9, 11, 21 and 23: `may_send`. EFFECT-12: the person who asked, not
+  the owner, decides about an uncertain request. EFFECT-29 and 53: the count for
+  each person. EFFECT-55, 62 and 64: the queue is part of the space instance,
+  without a notice, and a session that acts for the person may cancel and
+  remove.
 - SPACE-16 and 17, LABEL-8, SEARCH-32, FOLLOW-34 and 36, AGENT-26, 39 to 41 and
   56, TOOL-13, 37, 38 and 43, and RUN-15.
 

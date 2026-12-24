@@ -15,7 +15,7 @@ use crate::{
         AGENTS, Connector, Delivery, Registry, Reply, answered_by,
         http::{HttpConfig, HttpConnector, HttpRequest},
         model::ModelConnector,
-        service_id,
+        note_refusal, service_id,
     },
 };
 use axum::http::{
@@ -108,28 +108,49 @@ impl Default for Limits {
     }
 }
 
-/// Sends the payload of an effect as the body of a POST to one address. The HTTP
-/// connector checks it and adds the credential and the idempotency key.
-struct Post(HttpConnector, HttpRequest);
+/// Sends the body of a `fetch` to one address. Only the entry states the path.
+/// The HTTP connector checks the request and adds the credential and the
+/// idempotency key.
+struct Post {
+    http: HttpConnector,
+    name: String,
+    path: String,
+}
+
+impl Post {
+    /// The error is a reason for the log.
+    fn request(&self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let request = HttpRequest::decode(bytes);
+        let (mut head, body) = request.ok_or("it takes web requests, and this is another one")?;
+        if head.method != "POST" || head.path != "/" {
+            return Err("it takes only the method POST and the path \"/\"");
+        }
+        head.path.clone_from(&self.path);
+        Ok(head.encode(body))
+    }
+}
 
 impl Connector for Post {
     fn sink_id(&self) -> [u8; 32] {
-        self.0.sink_id()
+        self.http.sink_id()
     }
     fn accepts(&self, bytes: &[u8]) -> bool {
-        self.0.accepts(&self.1.encode(bytes))
+        self.request(bytes)
+            .inspect_err(|reason| note_refusal(&self.name, reason))
+            .is_ok_and(|bytes| self.http.accepts(&bytes))
     }
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        self.0.send(Delivery {
-            bytes: &self.1.encode(delivery.bytes),
+        let bytes = self.request(delivery.bytes).unwrap_or_default();
+        self.http.send(Delivery {
+            bytes: &bytes,
             ..delivery
         })
     }
     fn decodes(&self, bytes: &[u8]) -> bool {
-        self.0.decodes(bytes)
+        self.http.decodes(bytes)
     }
     fn complete_end_frame(&self) -> bool {
-        self.0.complete_end_frame()
+        self.http.complete_end_frame()
     }
 }
 
@@ -340,14 +361,18 @@ impl Service {
             Kind::Post => {
                 let http = HttpConnector::new(config, vec![Method::POST])
                     .map_err(|_| "The address or a limit is invalid")?;
+                let post = Post {
+                    http,
+                    name: name.into(),
+                    path,
+                };
                 let request = HttpRequest {
                     headers: Default::default(),
                     method: "POST".into(),
-                    path,
+                    path: "/".into(),
                     response_headers: Default::default(),
                 };
-                let post = Post(http, request);
-                if !post.accepts(&[]) {
+                if !post.accepts(&request.encode(&[])) {
                     return Err("The path of the address is invalid".into());
                 }
                 registry.register(name, lifetime, spec, post)
@@ -422,7 +447,7 @@ mod tests {
         }))
         .unwrap();
         let service = |name: &str| registry.service(&Text::from(name)).unwrap();
-        let kinds = ["model", "http", "mixed", "hook", AGENTS].map(|name| {
+        let kinds = ["model", "http", "mixed", "hook"].map(|name| {
             let spec = service(name).spec;
             (spec.repeatable, spec.idempotent, spec.recipient)
         });
@@ -432,7 +457,6 @@ mod tests {
                 (true, true, Recipient::Deployment),
                 (true, true, Recipient::Everyone),
                 (true, false, Recipient::Deployment),
-                (false, true, Recipient::Deployment),
                 (false, true, Recipient::Deployment),
             ]
         );
@@ -463,6 +487,44 @@ mod tests {
         let mut headers = http(1);
         headers["response_headers"] = json!(["ETag"]);
         assert_ne!(first, id("one", headers));
+    }
+
+    /// A pattern writes `fetch({ sink: "hook", method: "POST", url: "/", body })`.
+    #[test]
+    fn a_post_service_takes_only_the_body_and_the_headers_of_a_request() {
+        let config = HttpConfig {
+            name: "hook".into(),
+            sink_id: [1; 32],
+            url: Uri::from_static("https://hooks.example/"),
+            headers: Default::default(),
+            idempotency_header: HeaderName::from_static("idempotency-key"),
+            timeout: Duration::from_secs(1),
+            max_response_bytes: 1,
+        };
+        let post = Post {
+            http: HttpConnector::new(config, vec![Method::POST]).unwrap(),
+            name: "hook".into(),
+            path: "/new?room=1".into(),
+        };
+        let request = |method: &str, path: &str| HttpRequest {
+            headers: [("content-type".into(), "text/plain".into())].into(),
+            method: method.into(),
+            path: path.into(),
+            response_headers: Default::default(),
+        };
+        let sent = post.request(&request("POST", "/").encode(b"Hello"));
+        assert_eq!(
+            sent.unwrap(),
+            request("POST", "/new?room=1").encode(b"Hello")
+        );
+        assert!(post.accepts(&request("POST", "/").encode(b"Hello")));
+        for other in [
+            request("GET", "/").encode(&[]),
+            request("POST", "/other").encode(&[]),
+            b"Hello".to_vec(),
+        ] {
+            assert!(!post.accepts(&other));
+        }
     }
 
     #[test]
@@ -514,7 +576,7 @@ mod tests {
         );
         refused(
             http("limits", json!({ "max_response_bytes": 0 })),
-            "0 bytes",
+            "must not be 0",
         );
         refused(
             json!({ "kind": "post", "address": "https://example.org/", "recipient": "deployment",
@@ -528,6 +590,6 @@ mod tests {
         let error = load(json!({ AGENTS: http("limits", json!({})) }))
             .err()
             .unwrap();
-        assert!(error.to_string().contains("exists without an entry"));
+        assert!(error.to_string().contains("which take no entry"));
     }
 }

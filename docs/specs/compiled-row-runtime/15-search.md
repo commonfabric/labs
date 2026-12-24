@@ -123,8 +123,8 @@ placeholders that
   the dimension the sink's service names (SEARCH-30), and for one from
   `toVector`, its dimension. The type cannot name these, because a
   deployment can change its service after the pattern is compiled, and a
-  vector stored in a field under one service is still there under the next. Two vectors are compared only
-  when their origins are equal (SEARCH-23).
+  vector stored in a field under one service is still there under the next.
+  Two vectors are compared only when their origins are equal (SEARCH-23).
 
 ### Tokens
 

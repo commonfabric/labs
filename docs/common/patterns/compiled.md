@@ -979,7 +979,7 @@ none. State `model` only if the pattern needs that model.
 
 | `error` | What happened |
 | --- | --- |
-| `MissingService` | The server has no service with this name |
+| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, or the model does not accept the `schema` of a `generateObject`. The server's log names the reason |
 | `Denied` | A value in the request has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
@@ -987,7 +987,7 @@ none. State `model` only if the pattern needs that model.
 | `Budget` | The call site has used its requests of this second. The request is sent later |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
-| `Closed` | The service could not be reached, or it failed |
+| `Closed`, `Connector` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
 | `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
 

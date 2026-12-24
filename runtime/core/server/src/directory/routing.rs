@@ -18896,20 +18896,13 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let pending = shared.catalog.pending_rules(None)?;
                 if !deferred {
                     assert!(pending.is_empty());
-                    // Only the first writer holds the connector grant. The second
-                    // attempt must be refused under its own principal. Its call
-                    // then reads as an error.
+                    // Each writer has a call of their own. It reads as an error,
+                    // because this server has no queue for agents.
                     assert_eq!(rows.len(), 2);
-                    let refused = rows
-                        .iter()
-                        .find(|row| row.fields[&7] == Value::Bytes(second.0.to_vec()))
-                        .unwrap();
-                    assert_eq!(
-                        refused.fields[&11],
-                        Value::Record(
-                            [(0, Value::text(&"policy".into())), (1, Value::Bool(false))].into()
-                        )
-                    );
+                    assert!(actors.contains(&Value::Bytes(second.0.to_vec())));
+                    let reason = Value::text(&"unavailable".into());
+                    let failed = Value::Record([(0, reason), (1, Value::Bool(false))].into());
+                    assert!(rows.iter().all(|row| row.fields[&11] == failed));
                     let attempts = live.core.store().read(|s| {
                         let head = s.image_positions()?;
                         let mut attempts = vec![];
@@ -18937,8 +18930,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                         }
                         Ok(attempts)
                     })?;
-                    // The host refuses the second request before the commit, so
-                    // one event records the refusal and sends nothing.
+                    // The host refuses a request before the commit, so one event
+                    // records the refusal and sends nothing.
                     assert_eq!(attempts, [(first.0, true), (second.0, true)]);
                     assert_eq!(
                         live.core.store().read(|s| s.scan_relation(key))?[0].fields[&incoming],
@@ -18947,7 +18940,6 @@ export const Work=pattern((s:PatternState<State>)=>{
                     drop(turn);
                     shared.tasks.close();
                     shared.tasks.wait().await;
-                    // The first writer's run waits until a harness asks for it.
                     assert!(calls.lock().unwrap().is_empty());
                     return Ok(());
                 }

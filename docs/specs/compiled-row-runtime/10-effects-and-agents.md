@@ -143,6 +143,7 @@ firings with no session-event ancestor).
   | --- | --- |
   | A request with no attempt reserved | Dispatch from step 2 |
   | An attempt reserved, no egress record, the sink honors idempotency keys | Send again with the same key |
+  | An attempt reserved, no egress record, the deployment does not have the sink any more, the sink honored idempotency keys | Leave it until the sink is back or the request expires (EFFECT-82) |
   | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |
   | An egress record, the outbox row not cleared | Clear and deliver |
 
@@ -299,11 +300,14 @@ declares one.
   freshness interval ends, or retention removes the row. The attempts made
   before a request counts as failed are the sink's to decide (EFFECT-13).
   The failure of one row's request does not hold back another row's.
-  Every request ends. Its answer or its failure is stored in its response
-  row also if the deployment has no such service any more, or if the person
-  for whom it was sent has lost their role. If this person loses the role
-  before an attempt is reserved, the request is canceled and its row is
-  removed (EFFECT-25), so a consumer that still needs it asks again.
+  Every stored request ends at its `expires_at_ms` or before. Its answer or
+  its failure is stored in its response row also if the person for whom it
+  was sent has lost their role. If this person loses the role before an
+  attempt is reserved, the request is canceled and its row is removed
+  (EFFECT-25), so a consumer that still needs it asks again. A request whose
+  service the deployment does not have any more waits for that service until it
+  expires. One without a reserved attempt is then canceled in the same way. A
+  consumer reads a stored answer also when a new request could not be sent.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
@@ -416,7 +420,8 @@ leaves from a handler's commit.
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no
   harness holds the requester's chain, the request waits and the call reads as
-  pending. What a person is shown about a request that waits, and where they
+  pending. A deployment without an agent queue stores no request, and the call
+  reads as the error `unavailable`. What a person is shown about a request that waits, and where they
   add a harness, is their home pattern's to decide: it has the notices in the
   home to show it from (EFFECT-64), and the engine holds nothing more for it
   ([SHARE-2](23-sharing-and-invitations.md)).
@@ -852,9 +857,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   composed into one string with other text. A changing call the run makes on
   either is refused, and its result is still written. Ben marks Ana's task
   ready: the run is Ben's, Ana's text is quoted material to it, and it
-  changes nothing. Editing the text starts no second run, and
-  changing the key starts one. With no harness holding the requester's chain,
-  the call reads as pending, and a harness that is given the chain later
+  changes nothing. Editing the text starts no second run, and changing the key
+  starts one. In a deployment without an agent queue the call reads as the
+  error `unavailable`. With a queue and no harness that holds the requester's
+  chain, it reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
   derived value. A run given a list through `inputs` reads its rows as the
   requester, a row the requester may not read is refused to it, and the

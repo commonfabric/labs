@@ -48,11 +48,11 @@ impl Host for Unsent {
         _: &Request,
         _: &LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        Err("MissingService")
+        Err("Unsupported")
     }
 
     fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
-        Err("MissingService")
+        Err("Unsupported")
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}

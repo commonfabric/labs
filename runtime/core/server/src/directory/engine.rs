@@ -3145,10 +3145,12 @@ mod recovery {
             for _ in 0..responses {
                 store = suspend_connector(store, principal, root, None)?.0;
             }
-            // This one has no connector, so it records a response for each.
+            // Without a service each request ends when it expires, which records
+            // a response.
             let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
             let long = std::time::Duration::from_secs(60);
-            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let waker = std::task::Waker::noop();
+            dispatcher.drive(&Default::default(), i64::MAX, waker, long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
             for _ in 0..requests {

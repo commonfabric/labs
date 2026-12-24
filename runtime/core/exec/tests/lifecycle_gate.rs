@@ -1619,6 +1619,11 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         charge_limit: 10,
         interval_ms: 1000.try_into().unwrap(),
     };
+    // The class of the public request, which a server records before it asks.
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
+        .unwrap();
     drop(store);
     let sink = SinkSpec {
         sink_id,

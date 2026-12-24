@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Connector, Delivery, Reply,
     http::{Endpoint, ExchangeFailure, HttpConfig, Response, reserved},
-    note_refusal,
+    note, note_refusal,
 };
 
 /// The length of an answer to a request that states none. Some providers write
@@ -50,30 +50,39 @@ pub struct ModelRequest {
 
 impl ModelRequest {
     /// The body of the chat completions request.
-    fn body(&self) -> Value {
+    fn body(&self) -> Completion<'_> {
         let turn = |role: &str, content: &str| json!({ "role": role, "content": content });
         let system = self.system.iter().map(|text| turn("system", text));
         let dialog = self.messages.iter().map(|m| turn(&m.role, &m.content));
         let prompt = self.prompt.iter().map(|text| turn("user", text));
-        let messages: Vec<_> = system.chain(dialog).chain(prompt).collect();
-        let mut body = json!({
-            "model": self.model,
-            "messages": messages,
-            "max_completion_tokens": self.max_tokens.unwrap_or(MAX_TOKENS),
-        });
-        if let Some(schema) = &self.schema {
+        let format = |schema: &Map<String, Value>| {
             let schema = Value::Object(schema.clone());
             let strict = requires_every_property(&schema);
-            body["response_format"] = json!({
+            json!({
                 "type": "json_schema",
                 "json_schema": { "name": "answer", "schema": schema, "strict": strict },
-            });
+            })
+        };
+        Completion {
+            max_completion_tokens: self.max_tokens.unwrap_or(MAX_TOKENS),
+            messages: system.chain(dialog).chain(prompt).collect(),
+            model: self.model.as_deref(),
+            response_format: self.schema.as_ref().map(format),
+            stream: self.stream,
         }
-        if self.stream {
-            body["stream"] = json!(true);
-        }
-        body
     }
+}
+
+/// What the address receives.
+#[derive(Serialize)]
+struct Completion<'a> {
+    max_completion_tokens: u32,
+    messages: Vec<Value>,
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 /// Whether a provider can hold the answer to the schema. Providers refuse that
@@ -139,8 +148,8 @@ impl ModelConnector {
             .ok_or("it answers models, and this is another request")?;
         let name = input.model.get_or_insert_with(|| self.models[0].clone());
         if !self.models.contains(name) {
-            let name: String = name.chars().take(100).collect();
-            return Err(format!("its \"models\" do not list {name:?}"));
+            // The name can be a text of the space, so the log does not get it.
+            return Err("its \"models\" do not list the one that the request names".into());
         }
         Ok(input)
     }
@@ -253,9 +262,9 @@ impl Asked {
         let Self { service, model, .. } = &self;
         let status = response.status;
         if !status.is_success() {
-            eprintln!(
+            note(format!(
                 "The service {service:?} answered {status} to a request for the model {model:?}"
-            );
+            ));
             let later = [
                 StatusCode::REQUEST_TIMEOUT,
                 StatusCode::TOO_EARLY,
@@ -287,7 +296,9 @@ impl Asked {
             }
             Err(failure) => return Err(failure),
         };
-        eprintln!("The model {model:?} of the service {service:?} {fault}");
+        note(format!(
+            "The model {model:?} of the service {service:?} {fault}"
+        ));
         Err(failure)
     }
 }

@@ -397,7 +397,8 @@ impl OutboxDispatcher {
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
-            if r.state != State::Reserved || !registry.is_harness(&r.sink_id) {
+            let gone = !registry.specs().contains_key(&r.sink_id);
+            if !gone && (r.state != State::Reserved || !registry.is_harness(&r.sink_id)) {
                 return Ok(false);
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));

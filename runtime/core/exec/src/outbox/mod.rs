@@ -321,11 +321,17 @@ impl OutboxCheck<'_> {
         if !authorized(&roles, request.principal) {
             return Err(Failure::Canceled);
         }
+        // The page of a request that was never sent finds the reason itself, and
+        // asks again if the service takes its requests later.
+        let gone = match request.attempt {
+            0 => Failure::Canceled,
+            _ => Failure::Destination,
+        };
         let sink = self
             .sinks
             .get(&request.sink_id)
             .filter(|sink| sink.sink_id == request.sink_id && sink.serves(&roles))
-            .ok_or(Failure::Destination)?;
+            .ok_or(gone)?;
         let labels = current_labels(store).map_err(|_| Failure::Denied)?;
         let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
         if !sink.fits(&source) || sink.stamp(&source) != request.binding.response_label {
@@ -350,7 +356,13 @@ pub fn recover(
                 .ok_or(Error::Format("Missing egress record"))?
                 .response
         }
-        State::Reserved if !can_resume(&request, sinks) => OutboxResponse::Unknown,
+        // The operator can bring back a service that is gone.
+        State::Reserved
+            if !request.binding.idempotent
+                || sinks.contains_key(&request.sink_id) && !can_resume(&request, sinks) =>
+        {
+            OutboxResponse::Unknown
+        }
         _ => return Ok(Some(request)),
     };
     outbox.settle(&request, response)?;
