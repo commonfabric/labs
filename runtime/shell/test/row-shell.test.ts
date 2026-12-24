@@ -1103,13 +1103,20 @@ describe("Row shell browser", () => {
       lease.driver,
       verb,
       lease,
-      { ...inputs, title: "Approve", details: "Send the item" },
+      {
+        ...inputs,
+        title: "Approve",
+        details: [{ label: "Action", values: ["Send the item"] }],
+      },
       { seq: 1n, subId: 2, positions: { space: 3n } },
       4,
     );
     const modal = await page.shown;
     expect(modal.children[0].textContent).toBe("Approve");
-    expect(modal.children[2].textContent).toBe("Send the item");
+    expect(modal.children[2].children.map((node) => node.textContent)).toEqual([
+      "Action",
+      "Send the item",
+    ]);
     modal.children[3].onclick!({ isTrusted: true });
     const event = await review;
     await lease.driver.invoke(event);

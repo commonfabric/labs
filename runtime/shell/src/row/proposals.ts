@@ -9,7 +9,11 @@ import type {
   DeviceConnection,
   DeviceIdentity,
 } from "@commonfabric/lib-shell/row";
-import { interaction } from "@commonfabric/client";
+import {
+  interaction,
+  type ReviewEntry,
+  reviewList,
+} from "@commonfabric/client";
 import {
   decodeRows,
   type InterfaceExport,
@@ -26,15 +30,20 @@ import { committed, reviewRows } from "./members.ts";
 import {
   type ProposalText,
   reviewTarget,
+  targetBusy,
   type TargetReview,
+  unread,
 } from "./proposal-target.ts";
 
 const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
 const subscription = 0x7fff_fff0;
 
-/** The server accepts no event that is older than this many seconds. */
-const retryWindow = 24 * 60 * 60;
+/**
+ * How many targets are read at a time. The server ends a session that has more
+ * than 32 requests waiting.
+ */
+const readsAtOnce = 4;
 
 /** The decisions that the panel offers, with the labels of their buttons. */
 const labels = {
@@ -50,8 +59,23 @@ interface Proposal extends ProposalText {
   readonly settlement: string;
   readonly status: string;
 
+  /** The approved plan of the target. Absent in a release without the field. */
+  readonly plan?: string;
+
   /** Seconds, or 0 while pending. Absent in a release without the field. */
   readonly decidedAt?: number;
+}
+
+/** One proposal on the page. */
+interface Card {
+  readonly proposal: Proposal;
+  readonly item: HTMLElement;
+
+  /** What the card shows about the target. */
+  review: TargetReview;
+
+  /** Shows another review, and offers what it allows. */
+  draw(review: TargetReview, note?: string): void;
 }
 
 /** Reads each proposal by the names of its fields. */
@@ -73,6 +97,7 @@ function readProposals({ type }: InterfaceField, value?: ResultValue) {
       if (found?.kind !== "text") throw new Error("Missing proposal field");
       return found.value;
     }
+    const plan = field("plan");
     const decidedAt = field("decidedAt");
     return {
       args: text("args"),
@@ -83,18 +108,10 @@ function readProposals({ type }: InterfaceField, value?: ResultValue) {
       summary: text("summary"),
       target: text("target"),
       verb: text("verb"),
+      ...(plan?.kind === "text" && { plan: plan.value }),
       ...(decidedAt?.kind === "number" && { decidedAt: decidedAt.value }),
     };
   });
-}
-
-/** The decisions that a person can still make about a proposal. */
-function open({ status, decidedAt }: Proposal): (keyof typeof labels)[] {
-  if (status === "pending") return ["approve", "reject"];
-  return status === "approved" && decidedAt !== undefined &&
-      Date.now() / 1000 - decidedAt < retryWindow
-    ? ["cancel"]
-    : [];
 }
 
 /** Prefers the instance whose plan the server supplies. */
@@ -125,7 +142,7 @@ async function inbox({ driver }: DeviceConnection) {
 /** What a decision sends, and the text that the person confirms. */
 export interface Decision {
   readonly title: string;
-  readonly details: string;
+  readonly details: readonly ReviewEntry[];
   readonly proposalId: string;
 
   /** Names the decision. A cancellation names the approval that it ends. */
@@ -225,12 +242,16 @@ export async function proposalsPanel(
 ) {
   const panel = element("section");
   const { driver } = connection;
-  let renders = 0;
-  let latest: ResultValue | undefined;
-  const unavailable = () => {
-    renders++;
-    panel.replaceChildren(element("p", "Proposals unavailable"));
+  let cards = new Map<string, Card>();
+  // Cards whose target is still to be read, and those being read now.
+  let waiting: Card[] = [];
+  const reading = new Set<Card>();
+  const clear = (...shown: HTMLElement[]) => {
+    cards = new Map();
+    waiting = [];
+    panel.replaceChildren(...shown);
   };
+  const unavailable = () => clear(element("p", "Proposals unavailable"));
   parent.append(panel);
   try {
     const found = await inbox(connection);
@@ -247,6 +268,18 @@ export async function proposalsPanel(
     }
     const column = view.rows.fields[0];
     const options = { instance, view: view.id };
+
+    /** Finds a decision that the person can make in this release. */
+    const decision = (name: keyof typeof labels) => {
+      const verb = api.exports.find((v) =>
+        v.kind === "verb" && v.name === name
+      );
+      return verb?.kind === "verb" && verb.needsPerson &&
+          verb.callable !== "doesNotMeet"
+        ? verb
+        : undefined;
+    };
+    const cancel = decision("cancel");
 
     /** Finds the row as the server has it now, or fails if it differs. */
     const current = async (proposal: Proposal) => {
@@ -270,20 +303,17 @@ export async function proposalsPanel(
       return fresh;
     };
 
-    const decide = async (
-      verb: VerbExport,
-      proposal: Proposal,
-      review: TargetReview,
-    ) => {
+    const decide = async (verb: VerbExport, title: string, card: Card) => {
+      const { proposal, review } = card;
       // The approval holds for the plan that the target has now.
       if (verb.name === "approve") {
-        const { details, plan } = await reviewTarget(connection, proposal);
-        if (details !== review.details || plan !== review.plan) {
-          await render(latest);
-          panel.append(
-            element("p", "The target changed. Review the proposal again."),
+        const now = await reviewTarget(connection, proposal);
+        if (now.retry) throw new Error(targetBusy);
+        if (JSON.stringify(now) !== JSON.stringify(review)) {
+          return card.draw(
+            now,
+            "The target changed. Review the proposal again.",
           );
-          return;
         }
       }
       const fresh = await current(proposal);
@@ -295,8 +325,7 @@ export async function proposalsPanel(
         verb,
         { instance, planHash: api.planHash },
         {
-          title: labels[verb.name as keyof typeof labels] + ": " +
-            review.title,
+          title: labels[verb.name as keyof typeof labels] + ": " + title,
           details: review.details,
           proposalId: proposal.proposalId,
           settlement: verb.name === "cancel" ? proposal.settlement : id,
@@ -309,72 +338,123 @@ export async function proposalsPanel(
       committed(await driver.invoke(event));
     };
 
-    const card = (proposal: Proposal, review: TargetReview) => {
-      const item = element("article");
-      const details = element("pre", review.details);
-      details.style.whiteSpace = "pre-wrap";
-      item.append(element("strong", review.title), details);
-      if (proposal.status === "approved") {
-        const time = new Date(proposal.decidedAt! * 1000).toLocaleString();
-        item.append(element("p", "Approved " + time));
+    /** Reads the waiting targets, a few at a time. */
+    const read = () => {
+      while (reading.size < readsAtOnce) {
+        const card = waiting.shift();
+        if (!card) return;
+        reading.add(card);
+        reviewTarget(connection, card.proposal).then((review) => {
+          reading.delete(card);
+          card.draw(review);
+          read();
+        });
       }
-      for (const name of open(proposal)) {
-        const verb = api.exports.find((v) =>
-          v.kind === "verb" && v.name === name
-        );
-        if (
-          verb?.kind !== "verb" || !verb.needsPerson ||
-          verb.callable === "doesNotMeet" ||
-          name === "approve" && review.plan === undefined ||
-          !decisionInputs(verb.event, { ...proposal, plan: review.plan })
-        ) continue;
-        action(item, labels[name], () => decide(verb, proposal, review));
-      }
-      return item;
     };
 
-    const render = async (value?: ResultValue) => {
-      latest = value;
-      const turn = ++renders;
-      const rows = readProposals(column, value).filter((row) =>
-        open(row).length
-      );
-      const cards = await Promise.all(
-        rows.map(async (row) => card(row, await reviewTarget(connection, row))),
-      );
-      // A later delivery replaces what this one read about the targets.
-      if (turn !== renders) return;
-      panel.replaceChildren(
-        ...(cards.length
-          ? [element("h2", "Proposals of your agents"), ...cards]
-          : []),
-      );
+    /** Draws a proposal, which can be refused before its target is read. */
+    const newCard = (proposal: Proposal): Card => {
+      const approved = proposal.status === "approved";
+      const title = approved
+        ? "You approved an action for your agent"
+        : "Your agent wants to run an action";
+      const item = element("article");
+      const about = element("div");
+      const later = element("div");
+      item.append(element("strong", title), about);
+      if (approved) {
+        const time = proposal.decidedAt
+          ? " " + new Date(proposal.decidedAt * 1000).toLocaleString()
+          : "";
+        item.append(element("p", "Approved" + time));
+      }
+      const offer = (parent: HTMLElement, name: keyof typeof labels) => {
+        const verb = decision(name);
+        const { plan } = card.review;
+        if (!verb || !decisionInputs(verb.event, { ...proposal, plan })) return;
+        action(parent, labels[name], () => decide(verb, title, card));
+      };
+      const card: Card = {
+        proposal,
+        item,
+        review: unread(proposal),
+        draw(review, note) {
+          card.review = review;
+          about.replaceChildren(reviewList(review.details));
+          later.replaceChildren();
+          if (note) later.append(element("p", note));
+          if (review.retry) {
+            action(later, "Read the target again", () => {
+              card.draw(unread(proposal));
+              waiting.push(card);
+              read();
+              return Promise.resolve();
+            });
+          }
+          if (review.plan === undefined) return;
+          if (!approved) offer(later, "approve");
+          else if (proposal.plan && proposal.plan !== review.plan) {
+            later.append(
+              element("p", "The target's pattern changed after the approval."),
+            );
+          }
+        },
+      };
+      card.draw(card.review);
+      offer(item, approved ? "cancel" : "reject");
+      item.append(later);
+      return card;
     };
-    const apply = async (rows: ReturnType<typeof decodeRows>) => {
+
+    const render = (value?: ResultValue) => {
+      const all = readProposals(column, value);
+      const having = (status: string) => all.filter((p) => p.status === status);
+      // An approval can be canceled for as long as it is approved.
+      const rows = [
+        ...having("pending"),
+        ...(cancel ? having("approved") : []),
+      ];
+      // A card of an unchanged proposal keeps what it read about the target.
+      cards = new Map(rows.map((row) => {
+        const key = JSON.stringify(row);
+        return [key, cards.get(key) ?? newCard(row)];
+      }));
+      waiting = [...cards.values()].filter((card) =>
+        card.review.plan === undefined && !reading.has(card)
+      );
+      panel.replaceChildren(
+        ...(rows.length ? [element("h2", "Proposals of your agents")] : []),
+        ...[...cards.values()].map((card) => card.item),
+      );
+      read();
+    };
+    const apply = (rows: ReturnType<typeof decodeRows>) => {
       if (rows.instance !== instance || rows.view !== view.id || rows.hasMore) {
         return unavailable();
       }
       for (const edit of rows.edits) {
-        if (edit.kind === "remove") {
-          renders++;
-          panel.replaceChildren();
-        }
+        if (edit.kind === "remove") clear();
         if (edit.kind === "update") {
-          await render(edit.fields.get(column.id)?.value);
+          render(edit.fields.get(column.id)?.value);
         }
       }
     };
     const first = await driver.subscribe(subscription, undefined, options);
     if (first.kind !== "first") return unavailable();
-    // The rest of Home does not wait until every target has answered.
-    const show = async (...frame: Parameters<typeof decodeRows>) =>
-      await apply(decodeRows(...frame));
-    show(first, subscription, api).catch(unavailable);
+    // The rest of Home does not wait until the targets have answered.
+    apply(decodeRows(first, subscription, api));
     const release = driver.onFrame((frame) => {
       if (!frame.deltas.some((d) => d.subId === subscription)) return;
-      show(frame, subscription, api).catch(unavailable);
+      try {
+        apply(decodeRows(frame, subscription, api));
+      } catch {
+        unavailable();
+      }
     });
-    connection.socket.addEventListener("close", release, { once: true });
+    connection.socket.addEventListener("close", () => {
+      release();
+      waiting = [];
+    }, { once: true });
   } catch {
     unavailable();
   }

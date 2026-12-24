@@ -555,19 +555,28 @@ declared input and result types.
   Where the deployment has lost the plan or the lock of a release, the server
   starts, logs this, and refuses every verb of that release.
 
-  For each open proposal the shell reads the target's description in the
-  person's session. It shows the space, the verb with its description, and
-  each argument under the name of the field that takes it. The agent's
-  principal and summary follow, marked as the agent's own. Text that others
-  wrote is quoted, with control and format characters escaped. The shell
-  offers an approval only where the target is on this server, the person can
-  open it, it has the verb, the person's role allows the verb, and the
-  arguments have the names that the verb takes. Otherwise it says which of
-  these is missing and offers a rejection. The plan in an approval is the one
-  in that description. The shell reads the description again when the person
-  chooses to approve, and shows the proposal again if the text or the plan
-  differs. The shell offers to cancel an approval within the retry window
-  ([STORE-17](06-store-and-commit.md#events)).
+  The shell shows each pending proposal at once, with the text that the agent
+  filed and a rejection. It reads the targets' descriptions in the person's
+  session, a few at a time, so one target that does not answer delays only
+  its own approval. It then shows the title and address of the space and
+  of the instance that the address resolves to, the instance that provides an
+  inherited verb, the verb with its description, and each argument under the
+  name of the field that takes it, with the optional ones that are missing.
+  The agent's principal and the proposal's summary follow. Text that others
+  wrote is quoted, and each such text has an indented element of its own.
+  Characters that leave no mark are escaped, and so are repeated spaces.
+  A number is shown as it is stored.
+
+  The shell offers an approval only where the person can open the target, it
+  has the verb, the person's role allows the verb, and the arguments have the
+  names that the verb takes. Otherwise it says which of these is missing. It
+  offers none for a target on another server either, because a page has a
+  session with its own server only. That is a limit of the page and not a rule
+  about servers. The plan in an approval is the one in the description. The
+  shell reads the target again when the person chooses to approve, and shows
+  the proposal again if anything that it showed differs. An approval can be
+  canceled for as long as the proposal is `approved`, and the shell says when
+  the target has another plan than the approved one.
 
 ### The agent harness
 
@@ -891,7 +900,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   before and after a restart. A Home that runs an earlier release refuses
   the same calls. It accepts no verb once the deployment has lost the lock or
   the plan of that release. A signed decision that names no argument is refused
-  as well.
+  as well. With forty proposals, one of which has a target that never answers,
+  the shell shows all of them with a rejection, has at most four unanswered
+  requests about targets, and offers the other 39 approvals.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

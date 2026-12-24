@@ -232,8 +232,12 @@ engine's protocol, and a _server outcome_ is the outcome of
   ([EFFECT-45](10-effects-and-agents.md#tools)), the provider records the
   call as a proposal and returns `pending` on a person. It follows the
   proposal, and the call's outcome is what the person's event did, or
-  `refused` with the class `declined` where the proposal is `rejected`,
-  `expired` or `canceled`. A refusal with the class `evidence`
+  `refused` with the class `declined` where the proposal is `rejected` or
+  `expired`. A `canceled` proposal had an approval, so the provider first asks
+  for the outcome of the event that the settlement reference names. If there
+  is one, it is the call's outcome. If the server recorded none and still has
+  every outcome since the call, the call is `declined`. Otherwise its effect
+  is unknown. A refusal with the class `evidence`
   for a verb not so described is `refused`. How a description says this,
   and where a proposal is kept, are not stated by the engine's modules.
   This provider is built on the proposal of
@@ -524,7 +528,9 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   When a person confirms it in the kit's stand-in for the Common Fabric
   shell, the run
   continues with a committed outcome and one order exists. When the person
-  declines, the outcome is `refused` with the class `declined`.
+  declines, or cancels an approval that has had no effect, the outcome is
+  `refused` with the class `declined`. An approval that is canceled after the
+  action ran has the outcome of the action.
 - **T-TOOL-15. Containment.** A read through a symbolic link that leaves
   the mounts is refused. A write to a read-only mount is refused. A ninth
   named terminal is refused. A profile with no network reaches no address,

@@ -270,7 +270,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
         assert_value(&stored, Value::text(&status.into()));
     }
 
-    // Withdraws the first decision, which its settlement names.
+    // Cancels the first decision, which its settlement names.
     let decision = Decision {
         verb: "cancel",
         proposal: "proposal-10",

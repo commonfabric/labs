@@ -116,7 +116,7 @@ const expire = handler<Decision, Inbox>(
   },
 );
 
-/** Withdraws the approval that has this settlement. */
+/** Cancels the approval that has this settlement. */
 const cancel = handler<Decision, Inbox>(
   ({ proposalId, settlement }, state, { issuer, time }) => {
     const row = state.proposals.find((r) => r.proposalId === proposalId);

@@ -9,6 +9,8 @@ use super::*;
 
 enum Decision {
     Approved(Id),
+    /// The approval ended. The action can have run before that.
+    Canceled(Id),
     Declined,
 }
 
@@ -54,11 +56,11 @@ fn decision(
                         return Err("Inconsistent proposal".into());
                     }
                 }
+                let settlement = || client::fixed(text("settlement").ok_or("Missing settlement")?);
                 return match text("status") {
-                    Some("approved") => Ok(Some(Decision::Approved(client::fixed(
-                        text("settlement").ok_or("Missing settlement")?,
-                    )?))),
-                    Some("rejected" | "expired" | "canceled") => Ok(Some(Decision::Declined)),
+                    Some("approved") => Ok(Some(Decision::Approved(settlement()?))),
+                    Some("canceled") => Ok(Some(Decision::Canceled(settlement()?))),
+                    Some("rejected" | "expired") => Ok(Some(Decision::Declined)),
                     Some("pending") => Ok(None),
                     _ => Err("Unknown proposal status".into()),
                 };
@@ -88,24 +90,28 @@ impl Engine {
         Ok((address, d.plan_hash.0))
     }
 
-    pub async fn decision(&mut self, offer: &Value, wait: bool) -> Result<ToolOutcome> {
+    /// Follows the proposal that the call journaled at `created` filed.
+    pub async fn decision(
+        &mut self,
+        offer: &Value,
+        created: u64,
+        wait: bool,
+    ) -> Result<ToolOutcome> {
         let (inbox, _) = self.inbox().await?;
         let mut follow = self
             .client
             .follow_handle(&export(&inbox, "proposals")?, Read::default())
             .await?;
-        let settlement = loop {
+        let declined = |bound| {
+            let class = Class::declined();
+            events::plain(Disposition::Refused { class }, bound)
+        };
+        let (settlement, canceled) = loop {
             let delivery = follow.next().await?;
             match decision(&delivery, &fields(follow.export())?, offer)? {
-                Some(Decision::Declined) => {
-                    return Ok(events::plain(
-                        Disposition::Refused {
-                            class: Class::declined(),
-                        },
-                        &self.ceiling,
-                    ));
-                }
-                Some(Decision::Approved(id)) => break id,
+                Some(Decision::Declined) => return Ok(declined(&self.ceiling)),
+                Some(Decision::Approved(id)) => break (id, false),
+                Some(Decision::Canceled(id)) => break (id, true),
                 None if !wait => return Ok(events::pending(PendingOn::Person, &self.ceiling)),
                 None => continue,
             }
@@ -126,6 +132,16 @@ impl Engine {
         let reply = loop {
             let reply = self.client.query_labeled(&base, target, settlement).await?;
             match reply.json["status"].as_str() {
+                // The server still has every outcome since the call, so the
+                // action did not run.
+                Some("not-recorded")
+                    if canceled
+                        && reply.json["trimmed_before_ms"]
+                            .as_u64()
+                            .is_some_and(|t| t <= created) =>
+                {
+                    return Ok(declined(&self.ceiling));
+                }
                 Some("not-recorded") => {
                     return Ok(events::failed(
                         Class::unknown_effect(),

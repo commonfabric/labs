@@ -8,11 +8,19 @@ import {
   formatAddress,
   parseAddressLenient,
 } from "@commonfabric/client/address";
+import type { ReviewEntry } from "@commonfabric/client";
 import type { InterfaceField } from "@commonfabric/client/protocol";
-import type { DeviceConnection } from "@commonfabric/lib-shell/row";
+import {
+  describeSettled,
+  type DeviceConnection,
+  resolveSettled,
+} from "@commonfabric/lib-shell/row";
 
-import { RowUnavailable } from "../../../client/src/driver/mod.ts";
-import { rootTitle } from "./membership.ts";
+import {
+  DirectoryBusy,
+  RowUnavailable,
+} from "../../../client/src/driver/mod.ts";
+import { instanceTitle, rootTitle } from "./membership.ts";
 
 /** The text of a proposal, as its agent wrote it. */
 export interface ProposalText {
@@ -25,21 +33,31 @@ export interface ProposalText {
 
 /** What the person is shown about a proposal before they decide. */
 export interface TargetReview {
-  readonly title: string;
-  readonly details: string;
+  readonly details: readonly ReviewEntry[];
 
   /**
    * The plan of the target that has the shown action. Absent where the action
    * cannot be approved, and `details` then says why.
    */
   readonly plan?: string;
+
+  /** Reading the target again can give another answer. */
+  readonly retry?: true;
 }
 
+/** What `describeTarget()` found, before the agent's own text is added. */
+type Found = Pick<TargetReview, "details" | "plan">;
+
+/** Says why a target cannot be read now. */
+export const targetBusy = "The target cannot be read now.";
+
 /**
- * Characters that could make one text look like another: controls, line
- * separators, and format characters such as marks of the text direction.
+ * Characters that leave no mark or could make one text look like another:
+ * controls, line separators, marks of the text direction, fillers, every space
+ * except the ordinary one, and an ordinary space after another.
  */
-const hidden = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const hidden =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|(?! )\p{Zs}|(?<= ) /gu;
 
 /** Writes any value on one line, with hidden characters as escapes. */
 function shown(value: unknown) {
@@ -49,67 +67,144 @@ function shown(value: unknown) {
   );
 }
 
-/** Pairs each proposed argument with a field that the action takes. */
-function pairs(fields: readonly InterfaceField[], text: string) {
+/** The parts of `JSON` that TypeScript's library does not declare. */
+const json = JSON as unknown as {
+  parse(
+    text: string,
+    read: (key: string, value: unknown, token: { source: string }) => unknown,
+  ): unknown;
+  rawJSON(text: string): unknown;
+};
+
+/**
+ * Writes each proposed argument, and each optional one that is missing, or
+ * returns nothing where the action does not take these arguments. A number is
+ * shown as it is stored, because a parsed one can differ.
+ */
+function argumentLines(fields: readonly InterfaceField[], text: string) {
   let args: unknown;
   try {
-    args = JSON.parse(text);
+    args = json.parse(
+      text,
+      (_, value, { source }) =>
+        typeof value === "number" ? json.rawJSON(source) : value,
+    );
   } catch {
     return;
   }
   if (typeof args !== "object" || args === null || Array.isArray(args)) return;
   const given = new Map(Object.entries(args));
-  const known = fields.filter((field) => given.has(field.name));
+  const missing = fields.filter((field) => !given.has(field.name));
   if (
-    known.length !== given.size ||
-    fields.some((field) => !field.optional && !given.has(field.name))
+    fields.length - missing.length !== given.size ||
+    missing.some((field) => !field.optional)
   ) return;
-  return known.map(({ name }) => [name, given.get(name)] as const);
+  return fields.map(({ name }) =>
+    shown(name) + (given.has(name) ? ": " + shown(given.get(name)) : " not set")
+  );
+}
+
+/** Returns the title, or nothing where none is released to this person. */
+async function quoted(title: Promise<string | undefined>) {
+  try {
+    const text = await title;
+    return text?.trim() ? [shown(text)] : [];
+  } catch (error) {
+    if (error instanceof DirectoryBusy) throw error;
+    return [];
+  }
 }
 
 /** Reads the target's description, or says why the action cannot be shown. */
 async function describeTarget(
   { driver }: DeviceConnection,
   { args, target, verb: name }: ProposalText,
-) {
+): Promise<Found | string> {
   let address;
   try {
     address = parseAddressLenient(target);
   } catch {
     return "The target is not an address.";
   }
-  const { host, port } = address.authority;
+  const { authority: { host, port }, space } = address;
   if (location.host !== host + (port === null ? "" : ":" + port)) {
-    return "The target is on another server.";
+    return "This page reads only targets on its own server.";
   }
-  const { space } = address;
-  const found = await driver.resolve(formatAddress(address));
-  if (found.kind === "unavailable") return "The target cannot be read now.";
-  if (
-    space === null || found.kind !== "found" ||
-    found.target.kind !== "instance"
-  ) return "You cannot open the target.";
-  const api = await driver.describe(found.entity, { space: found.space });
+  const found = await resolveSettled(driver, formatAddress(address));
+  if (found.kind === "unavailable") throw new Error(targetBusy);
+  if (found.kind !== "found") return "You cannot open the target.";
+  if (space === null || found.target.kind !== "instance") {
+    return "The target address does not name a pattern's instance.";
+  }
+  const api = await describeSettled(
+    { describe: (id) => driver.describe(id, { space: found.space }) },
+    found.entity,
+  );
   const verb = api.exports.find((e) => e.name === name && e.kind === "verb");
   if (verb?.kind !== "verb") return "The target does not have this action.";
   if (verb.callable === "doesNotMeet") {
     return "Your role in the space does not allow this action.";
   }
-  const values = verb.event.kind === "record" &&
-    pairs(verb.event.fields, args);
-  if (!values) return "The action does not take the proposed values.";
-  const title = await rootTitle(driver, space).catch(() => undefined);
+  const lines = verb.event.kind === "record" &&
+    argumentLines(verb.event.fields, args);
+  if (!lines) return "The action does not take the proposed values.";
+  // One request at a time, because the caller limits how many it starts.
+  const spaceTitle = await quoted(rootTitle(driver, space));
+  const title = await quoted(
+    instanceTitle(driver, found.space, found.entity, api),
+  );
   return {
-    place: title?.trim() ? shown(title) : space,
-    lines: [
-      "Space: " + space,
-      "Action: " + shown(verb.name),
-      ...(verb.description
-        ? ["What the pattern says about it: " + shown(verb.description)]
+    details: [
+      { label: "Space", values: [...spaceTitle, space] },
+      { label: "Runs on", values: [...title, found.canonical] },
+      // An inherited action runs on the instance that provides it.
+      ...(verb.origin
+        ? [{
+          label: "Provided by",
+          values: [formatAddress({
+            ...address,
+            entity: {
+              kind: "row",
+              id: Uint8Array.fromHex(verb.origin.instance),
+            },
+            tokens: [],
+          })],
+        }]
         : []),
-      ...values.map(([field, value]) => `  ${shown(field)}: ${shown(value)}`),
+      { label: "Action", values: [shown(verb.name)] },
+      ...(verb.description
+        ? [{
+          label: "What the pattern says about the action",
+          values: [shown(verb.description)],
+        }]
+        : []),
+      ...(lines.length ? [{ label: "Values", values: lines }] : []),
     ],
     plan: verb.origin?.planHash ?? api.planHash,
+  };
+}
+
+/** The entries that repeat what the proposal says about itself. */
+function origin({ delegate, summary }: ProposalText) {
+  return [
+    { label: "Proposed by the agent", values: [shown(delegate)] },
+    { label: "Summary in the proposal", values: [shown(summary)] },
+  ];
+}
+
+/** Shows the text of a proposal whose action the target does not describe. */
+export function unread(
+  proposal: ProposalText,
+  reason = "The target has not been read yet.",
+): TargetReview {
+  return {
+    details: [
+      { label: reason, values: [] },
+      { label: "Proposed target", values: [shown(proposal.target)] },
+      { label: "Proposed action", values: [shown(proposal.verb)] },
+      { label: "Proposed values", values: [shown(proposal.args)] },
+      ...origin(proposal),
+    ],
   };
 }
 
@@ -118,30 +213,14 @@ export async function reviewTarget(
   connection: DeviceConnection,
   proposal: ProposalText,
 ): Promise<TargetReview> {
-  const found = await describeTarget(connection, proposal).catch((error) =>
-    error instanceof RowUnavailable
-      ? "You cannot open the target."
-      : "The target cannot be read now."
-  );
-  const agent = [
-    "Agent: " + shown(proposal.delegate),
-    "The agent's explanation: " + shown(proposal.summary),
-  ];
-  if (typeof found !== "string") {
-    return {
-      title: "Your agent wants to run an action in " + found.place,
-      details: [...found.lines, ...agent].join("\n"),
-      plan: found.plan,
-    };
+  try {
+    const found = await describeTarget(connection, proposal);
+    return typeof found === "string"
+      ? unread(proposal, found)
+      : { ...found, details: [...found.details, ...origin(proposal)] };
+  } catch (error) {
+    return error instanceof RowUnavailable
+      ? unread(proposal, "You cannot open the target.")
+      : { ...unread(proposal, targetBusy), retry: true };
   }
-  return {
-    title: "Your agent wants to run an action",
-    details: [
-      found,
-      "Proposed target: " + shown(proposal.target),
-      "Proposed action: " + shown(proposal.verb),
-      "Proposed values: " + shown(proposal.args),
-      ...agent,
-    ].join("\n"),
-  };
 }

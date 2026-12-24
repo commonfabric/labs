@@ -4,12 +4,14 @@
  */
 
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { formatAddress } from "@commonfabric/client/address";
 import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -20,7 +22,7 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { RowUnavailable } from "../../client/src/driver/mod.ts";
+import { DirectoryBusy, RowUnavailable } from "../../client/src/driver/mod.ts";
 import { writeValue } from "../../client/src/protocol/outcome.ts";
 import { proposalsPanel } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -31,17 +33,19 @@ const column = 2;
 const view = 7;
 const plan = "c3".repeat(32);
 const bakery = didFromDigest(new Uint8Array(32).fill(5));
+/** An instance that provides an action to the bakery's shop. */
+const provider = "07".repeat(32);
 const verbs = [
   { id: 11, name: "approve", inputs: ["plan", "proposalId", "settlement"] },
   { id: 12, name: "reject", inputs: ["proposalId", "settlement"] },
   { id: 13, name: "cancel", inputs: ["proposalId", "settlement"] },
 ];
 
-function shopAddress(host: string) {
+function shopAddress(host: string, id = "06".repeat(32)) {
   return formatAddress({
     authority: { host, port: null },
     space: bakery,
-    entity: { kind: "row", id: new Uint8Array(32).fill(6) },
+    entity: { kind: "row", id: Uint8Array.fromHex(id) },
     tokens: [],
   });
 }
@@ -69,6 +73,8 @@ class FakeElement {
   style = {};
   textContent = "";
 
+  constructor(readonly tag = "main") {}
+
   append(...children: FakeElement[]) {
     this.children = [...this.children, ...children];
   }
@@ -87,7 +93,20 @@ function hash(byte: string) {
   return byte.repeat(32);
 }
 
-const proposal = {
+interface Row {
+  args: string;
+  decidedAt: number;
+  delegate: string;
+  plan: string;
+  proposalId: string;
+  settlement: string;
+  status: string;
+  summary: string;
+  target: string;
+  verb: string;
+}
+
+const proposal: Row = {
   args: '{"kind":"rye","count":2}',
   decidedAt: 0,
   delegate: "agent",
@@ -107,8 +126,13 @@ function fieldNames({ earlier }: Installed) {
   );
 }
 
-/** The delivery of one proposal, as the server encodes it. */
-function delivery(subId: number, home: Installed, row: typeof proposal) {
+/** A first delivery of proposals, or a later frame, as the server encodes it. */
+function delivery(
+  subId: number,
+  home: Installed,
+  list: Row[],
+  later = false,
+) {
   const { instance, planHash } = home;
   const identifiers = new FrameWriter("payload");
   identifiers.u32(subId);
@@ -116,19 +140,25 @@ function delivery(subId: number, home: Installed, row: typeof proposal) {
   identifiers.bytes(Uint8Array.fromHex(planHash));
   identifiers.u32(view);
   identifiers.bool(false);
-  const fields = new Map<number, ResultValue>(
-    fieldNames(home).map((name, id) => {
-      const value = row[name as keyof typeof row];
-      return [
-        id,
-        typeof value === "number"
-          ? { kind: "number", value }
-          : { kind: "text", value },
-      ];
-    }),
-  );
+  const items = list.map((row): ResultValue => ({
+    kind: "record",
+    fields: new Map(
+      fieldNames(home).map((name, id) => {
+        const value = row[name as keyof Row];
+        return [
+          id,
+          typeof value === "number"
+            ? { kind: "number", value }
+            : { kind: "text", value },
+        ];
+      }),
+    ),
+  }));
   const rows = new FrameWriter("payload");
-  rows.u32(0); // no prediction rows
+  if (later) {
+    rows.u32(1); // one confirmed projection
+    rows.u8(3);
+  } else rows.u32(0); // no prediction rows
   rows.u32(1); // one window
   rows.u32(view);
   rows.u32(0);
@@ -141,7 +171,7 @@ function delivery(subId: number, home: Installed, row: typeof proposal) {
   rows.bool(true);
   rows.bool(false);
   rows.bool(true);
-  writeValue(rows, { kind: "array", items: [{ kind: "record", fields }] });
+  writeValue(rows, { kind: "array", items });
   rows.u32(0);
   rows.u32(0);
   return {
@@ -154,14 +184,27 @@ function delivery(subId: number, home: Installed, row: typeof proposal) {
   };
 }
 
+/** A record type. A name that ends with "?" is optional. */
 function record(names: readonly string[], type = "string") {
   return {
     kind: "record",
     fields: names.map((name, id) => ({
       id,
-      name,
+      name: name.replace("?", ""),
+      optional: name.endsWith("?"),
       type: { kind: "scalar", name: name === "decidedAt" ? "number" : type },
     })),
+  };
+}
+
+/** Declares that an instance releases a title, which `text` holds here. */
+function titled(text: string) {
+  return {
+    kind: "title",
+    name: text,
+    id: 20,
+    parameters: [],
+    rows: record(["title"]),
   };
 }
 
@@ -180,15 +223,49 @@ function shop() {
   };
 }
 
-/** Shows one proposal in Home for the listed instances. */
+/** How the bakery's server answers. */
+interface Targets {
+  /** Answers instead of a resolved instance. */
+  resolve?: (address: string) => unknown;
+  shop?: (instance: string) => object;
+
+  /** Gives the title of the space, if its root has one. */
+  title?: () => string;
+}
+
+/** The result for an address that names an instance. */
+function found(entity = "shop", canonical = shopAddress("host")) {
+  return {
+    kind: "found",
+    space: "bakery",
+    entity,
+    canonical,
+    target: { kind: "instance" },
+  };
+}
+
+/** Shows proposals in Home for the listed instances. */
 async function show(
   installed: Installed[],
-  row: Partial<typeof proposal> = {},
-  targets: { resolved?: string; shop?: () => object } = {},
+  rows: Partial<Row> | Partial<Row>[] = {},
+  targets: Targets = {},
 ) {
   const signed: Record<string, unknown>[] = [];
-  const confirmed: string[] = [];
+  const confirmed: string[][] = [];
   const sent: EventMessage[] = [];
+  const frames = new Set<(frame: object) => void>();
+  const requests = { open: 0, most: 0, resolved: [] as string[] };
+  let list = complete(rows);
+  /** Counts a request about a target until it is answered. */
+  async function counted(answer: () => unknown) {
+    requests.most = Math.max(requests.most, ++requests.open);
+    try {
+      await Promise.resolve();
+      return await answer();
+    } finally {
+      requests.open--;
+    }
+  }
   const find = (instance?: string) => {
     const found = installed.find((item) => item.instance === instance);
     if (!found) throw new Error("Unknown instance");
@@ -209,7 +286,9 @@ async function show(
       ...home,
       exports: [
         { kind: "output", name: "proposals", id: view, rows },
-        ...verbs.map(({ inputs, ...verb }) => ({
+        ...verbs.filter(({ name }) => !home.earlier || name !== "cancel").map((
+          { inputs, ...verb },
+        ) => ({
           ...verb,
           kind: "verb",
           event: record(
@@ -223,43 +302,57 @@ async function show(
       ],
     };
   };
+  const describeTarget = (instance: string) =>
+    instance === "root"
+      ? { exports: [titled(targets.title!())] }
+      : (targets.shop ?? shop)(instance);
   const driver = {
     spaceInstance: () => Promise.resolve("space"),
     resolve: (address: string) =>
-      Promise.resolve(
-        address.endsWith("/~root") ? { kind: "notFound" } : {
-          kind: targets.resolved ?? "found",
-          space: "bakery",
-          entity: "shop",
-          target: { kind: "instance" },
-        },
-      ),
-    describe: async (instance: string, { space }: { space?: string } = {}) =>
-      await Promise.resolve(
-        space === "bakery"
-          ? (targets.shop ?? shop)()
-          : instance === "space"
-          ? {}
-          : describeHome(instance),
-      ),
-    read: () =>
-      Promise.resolve({
-        edits: installed.map((item) => ({
-          kind: "update",
-          id: item.instance,
-          fields: new Map(
-            [item.instance, item.lineage ?? lineage].map((hex, i) => [
-              i + 1,
-              { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
-            ]),
-          ),
-        })),
+      counted(() => {
+        if (address.endsWith("/~root")) {
+          return targets.title === undefined
+            ? { kind: "notFound" }
+            : { ...found("root"), space: spaceDigest(bakery) };
+        }
+        requests.resolved.push(address);
+        return targets.resolve ? targets.resolve(address) : found();
       }),
+    describe: async (instance: string, { space }: { space?: string } = {}) =>
+      await (space !== undefined
+        ? counted(() => describeTarget(instance))
+        : Promise.resolve(instance === "space" ? {} : describeHome(instance))),
+    read: (id: number, _: unknown, api: object) =>
+      id === 20
+        ? counted(() => {
+          const { exports } = api as { exports: ReturnType<typeof titled>[] };
+          const { name } = exports.find((e) => e.id === id)!;
+          const value = { kind: "text", value: name };
+          return {
+            edits: [
+              { kind: "update", id: "r", fields: new Map([[0, { value }]]) },
+              { kind: "place", id: "r", at: 0 },
+            ],
+          };
+        })
+        : Promise.resolve({
+          edits: installed.map((item) => ({
+            kind: "update",
+            id: item.instance,
+            fields: new Map(
+              [item.instance, item.lineage ?? lineage].map((hex, i) => [
+                i + 1,
+                { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
+              ]),
+            ),
+          })),
+        }),
     subscribe: (subId: number, _: unknown, options: { instance: string }) =>
-      Promise.resolve(
-        delivery(subId, find(options.instance), { ...proposal, ...row }),
-      ),
-    onFrame: () => () => {},
+      Promise.resolve(delivery(subId, find(options.instance), list)),
+    onFrame(listener: (frame: object) => void) {
+      frames.add(listener);
+      return () => frames.delete(listener);
+    },
     event: (handler: number, args: Bytes, id: string, options: object) => ({
       handler,
       arguments: args,
@@ -275,7 +368,11 @@ async function show(
     async reviewPattern(fetch: () => Promise<Record<string, unknown>>) {
       const { decision, disclosed_bindings: _, inputs: __, ...review } =
         await fetch() as {
-          decision: { values: Record<string, string>; details: string };
+          decision: {
+            title: string;
+            values: Record<string, string>;
+            details: { label: string; values: string[] }[];
+          };
         } & Record<string, unknown>;
       const payload = {
         ...review,
@@ -283,37 +380,89 @@ async function show(
         gesture_time: 1,
       };
       signed.push(payload);
-      confirmed.push(decision.details);
+      confirmed.push([
+        decision.title,
+        ...decision.details.flatMap(({ label, values }) => [label, ...values]),
+      ]);
       return { payload: JSON.stringify(payload) };
     },
   };
   const restore = installGlobals({
-    document: { createElement: () => new FakeElement() },
+    document: { createElement: (tag: string) => new FakeElement(tag) },
     location: { host: "host" },
   });
   const page = new FakeElement();
+  const socket = new EventTarget();
   await proposalsPanel(
     page as unknown as HTMLElement,
     device as unknown as DeviceIdentity,
-    { driver, socket: new EventTarget() } as unknown as DeviceConnection,
+    { driver, socket } as unknown as DeviceConnection,
   );
-  // The panel reads the targets after it has returned.
-  await new Promise((resolve) => setTimeout(resolve));
-  const texts = () =>
-    page.all().map((node) => node.textContent).filter(Boolean);
+  const texts = (within = page) =>
+    within.all().map((node) => node.textContent).filter(Boolean);
+  const cards = () => page.all().filter((node) => node.tag === "article");
   return {
+    cards: () => cards().map((card) => texts(card)),
     confirmed,
+    page,
+    requests,
     sent,
     signed,
-    texts,
-    async press(label: string) {
-      const button = page.all().find((node) => node.textContent === label);
+    socket,
+    texts: () => texts(),
+
+    /** Changes what the server has, without a delivery. */
+    change(rows: Partial<Row> | Partial<Row>[]) {
+      list = complete(rows);
+    },
+
+    /** Sends what the server has to the page. */
+    deliver() {
+      for (const listener of frames) {
+        const { rows: delta, ...frame } = delivery(
+          0x7fff_fff0,
+          installed.find((item) => item.system)!,
+          list,
+          true,
+        );
+        const { subId, positions } = frame;
+        listener({
+          ...frame,
+          kind: "frame",
+          deltas: [{ subId, positions, delta }],
+        });
+      }
+    },
+
+    /** Presses the first button with this label, which reports `message`. */
+    async press(label: string, message = "") {
+      const nodes = page.all();
+      const at = nodes.findIndex((node) => node.textContent === label);
+      const button = nodes[at];
       if (!button?.onclick) throw new Error("Missing button");
+      const status = nodes[at + 1];
+      expect(status.tag).toBe("output");
       await button.onclick({ isTrusted: true });
-      expect(texts()).not.toContain("Action failed");
+      expect(status.textContent).toBe(message);
     },
     [Symbol.dispose]: restore,
   };
+}
+
+function complete(rows: Partial<Row> | Partial<Row>[]): Row[] {
+  return [rows].flat().map((row) => ({ ...proposal, ...row }));
+}
+
+/** Lets every request that has an answer continue. */
+function settled() {
+  return new Promise((resolve) => setTimeout(resolve));
+}
+
+/** Shows proposals, and waits until the targets have answered. */
+async function showRead(...args: Parameters<typeof show>) {
+  const page = await show(...args);
+  await settled();
+  return page;
 }
 
 describe("proposalsPanel()", () => {
@@ -324,35 +473,123 @@ describe("proposalsPanel()", () => {
     system: true,
   };
 
+  const heading = "Proposals of your agents";
+  const wants = "Your agent wants to run an action";
+  const approvedTitle = "You approved an action for your agent";
+  const notRead = "The target has not been read yet.";
+  const cannotRead = "The target cannot be read now.";
+
   it("shows the action as the target's server describes it", async () => {
-    using page = await show([supplied], {
-      summary: "Look at the menu\nAction: \u202ewohs",
+    using page = await showRead([supplied], { summary: "Look at the menu" }, {
+      title: () => "Bakery",
+      shop: () => ({ ...shop(), exports: [...shop().exports, titled("Team")] }),
     });
     const details = [
-      "Space: " + bakery,
-      'Action: "order"',
-      'What the pattern says about it: "Orders loaves for tomorrow."',
-      '  "kind": "rye"',
-      '  "count": 2',
-      'Agent: "agent"',
-      "The agent's explanation: " +
-      '"Look at the menu\\nAction: \\u{202e}wohs"',
-    ].join("\n");
+      ...["Space", '"Bakery"', bakery],
+      ...["Runs on", '"Team"', shopAddress("host")],
+      ...["Action", '"order"'],
+      "What the pattern says about the action",
+      '"Orders loaves for tomorrow."',
+      ...["Values", '"kind": "rye"', '"count": 2'],
+      ...["Proposed by the agent", '"agent"'],
+      ...["Summary in the proposal", '"Look at the menu"'],
+    ];
     expect(page.texts()).toEqual([
-      "Proposals of your agents",
-      "Your agent wants to run an action in " + bakery,
-      details,
-      "Approve",
+      heading,
+      wants,
+      ...details,
       "Reject",
+      "Approve",
     ]);
     await page.press("Approve");
-    expect(page.confirmed).toEqual([details]);
+    expect(page.confirmed).toEqual([["Approve: " + wants, ...details]]);
+  });
+
+  it("draws each value alone and escapes what leaves no mark", async () => {
+    const line = "Action: " + '"cancel"';
+    using page = await showRead([supplied], {
+      args: JSON.stringify({
+        kind: "rye" + " ".repeat(600) + line,
+        count: "a\u3164b\u115fc\uffa0d\u034fe\u3000f\u2800g\u202eh\ni",
+      }),
+    });
+    const values = page.page.all().filter((node) => node.tag === "dd")
+      .map((node) => node.textContent);
+    expect(values).toContain(
+      '"kind": "rye ' + "\\u{20}".repeat(599) + 'Action: \\"cancel\\""',
+    );
+    expect(values).toContain(
+      '"count": "a\\u{3164}b\\u{115f}c\\u{ffa0}d\\u{34f}e\\u{3000}f' +
+        '\\u{2800}g\\u{202e}h\\ni"',
+    );
+  });
+
+  it("shows a number as it is stored", async () => {
+    using page = await showRead([supplied], {
+      args: '{"kind":[9007199254740993,-0],"count":1e400}',
+    });
+    expect(page.texts()).toContain('"kind": [9007199254740993,-0]');
+    expect(page.texts()).toContain('"count": 1e400');
+  });
+
+  it("names an optional value that the proposal leaves out", async () => {
+    using page = await showRead([supplied], {}, {
+      shop() {
+        const [order] = shop().exports;
+        const event = record(["kind", "count", "note?"]);
+        return { ...shop(), exports: [{ ...order, event }] };
+      },
+    });
+    expect(page.texts()).toContain('"note" not set');
+    expect(page.texts()).toContain("Approve");
+  });
+
+  it("tells two instances of one pattern apart", async () => {
+    const boards = [["0a", "Team"], ["0b", "Archive"]].map(([id, title]) => ({
+      title,
+      address: shopAddress("host", id.repeat(32)),
+    }));
+    using page = await showRead(
+      [supplied],
+      boards.map(({ address }, i) => ({
+        proposalId: "p" + i,
+        target: address,
+      })),
+      {
+        resolve: (address) => found(address, address),
+        shop(instance) {
+          const { title } = boards.find((b) => b.address === instance)!;
+          return { ...shop(), exports: [...shop().exports, titled(title)] };
+        },
+      },
+    );
+    expect(
+      page.cards().map((card) =>
+        card.slice(card.indexOf("Runs on")).slice(1, 3)
+      ),
+    ).toEqual(boards.map(({ title, address }) => [`"${title}"`, address]));
+  });
+
+  it("approves the plan of the instance that provides the action", async () => {
+    using page = await showRead([supplied], {}, {
+      shop() {
+        const [order] = shop().exports;
+        const origin = { instance: provider, planHash: hash("c5") };
+        return { ...shop(), exports: [{ ...order, origin }] };
+      },
+    });
+    const texts = page.texts();
+    expect(texts[texts.indexOf("Provided by") + 1]).toBe(
+      shopAddress("host", provider),
+    );
+    await page.press("Approve");
+    expect(page.signed).toMatchObject([{ user_inputs: { plan: hash("c5") } }]);
   });
 
   it("sends an approval that names both plans the person saw", async () => {
-    using page = await show([supplied]);
+    using page = await showRead([supplied]);
     await page.press("Approve");
-    const { settlement } = page.signed[0].user_inputs as typeof proposal;
+    const { settlement } = page.signed[0].user_inputs as Row;
     expect(page.signed).toMatchObject([{
       plan_hash: supplied.planHash,
       template_hash: supplied.planHash,
@@ -367,28 +604,225 @@ describe("proposalsPanel()", () => {
     }]);
   });
 
-  it("asks again when the target has another plan than it showed", async () => {
-    let planHash = plan;
-    using page = await show([supplied], {}, {
-      shop: () => ({ ...shop(), planHash }),
+  describe("with a target that changes before the approval", () => {
+    const changed = "The target changed. Review the proposal again.";
+
+    it("asks again for another plan", async () => {
+      let planHash = plan;
+      using page = await showRead([supplied], {}, {
+        shop: () => ({ ...shop(), planHash }),
+      });
+      planHash = hash("c4");
+      await page.press("Approve");
+      expect(page.sent).toEqual([]);
+      expect(page.texts()).toContain(changed);
+      await page.press("Approve");
+      expect(page.signed).toMatchObject([{ user_inputs: { plan: planHash } }]);
+      expect(page.sent.length).toBe(1);
     });
-    planHash = hash("c4");
-    await page.press("Approve");
+
+    it("asks again for another description under the same plan", async () => {
+      let description = "Orders loaves for tomorrow.";
+      using page = await showRead([supplied], {}, {
+        shop() {
+          const [order] = shop().exports;
+          return { ...shop(), exports: [{ ...order, description }] };
+        },
+      });
+      description = "Orders loaves for every day.";
+      await page.press("Approve");
+      expect(page.sent).toEqual([]);
+      expect(page.texts()).toContain(changed);
+      expect(page.texts()).toContain(JSON.stringify(description));
+    });
+
+    it("asks again when the name has another instance", async () => {
+      let id = "06".repeat(32);
+      using page = await showRead([supplied], {}, {
+        resolve: () => found(id, shopAddress("host", id)),
+      });
+      id = "0a".repeat(32);
+      await page.press("Approve");
+      expect(page.sent).toEqual([]);
+      expect(page.texts()).toContain(changed);
+      expect(page.texts()).toContain(shopAddress("host", id));
+    });
+
+    it("keeps the approval available while the server is busy", async () => {
+      using time = new FakeTime();
+      let busy = false;
+      const showing = show([supplied], {}, {
+        resolve() {
+          if (busy) throw new DirectoryBusy();
+          return found();
+        },
+      });
+      using page = await showing;
+      await time.runMicrotasks();
+      busy = true;
+      const pressed = page.press("Approve", cannotRead);
+      await time.tickAsync(15_000);
+      await pressed;
+      expect(page.sent).toEqual([]);
+      busy = false;
+      await page.press("Approve");
+      expect(page.sent.length).toBe(1);
+    });
+  });
+
+  it("sends nothing for a proposal that changed on the server", async () => {
+    using page = await showRead([supplied]);
+    page.change({ status: "rejected", settlement: hash("d1") });
+    await page.press("Approve", "Proposal changed");
+    await page.press("Reject", "Proposal changed");
+    expect(page.signed).toEqual([]);
     expect(page.sent).toEqual([]);
-    expect(page.texts()).toContain(
-      "The target changed. Review the proposal again.",
-    );
-    await page.press("Approve");
-    expect(page.signed).toMatchObject([{ user_inputs: { plan: planHash } }]);
+  });
+
+  describe("with many proposals", () => {
+    const slow = shopAddress("host", "0f".repeat(32));
+    const many = Array.from({ length: 40 }, (_, i) => ({
+      proposalId: "p" + i,
+      summary: "Order " + i,
+      target: i === 1 ? slow : proposal.target,
+    }));
+
+    it("reads four targets at a time and waits for none", async () => {
+      const answer = Promise.withResolvers<void>();
+      using page = await show([supplied], many, {
+        async resolve(address) {
+          await (address === slow ? new Promise(() => {}) : answer.promise);
+          return found();
+        },
+      });
+      // Every proposal can be refused before any target has answered.
+      expect(page.cards().length).toBe(40);
+      for (const card of page.cards()) {
+        expect(card).toContain(notRead);
+        expect(card).toContain("Reject");
+        expect(card).not.toContain("Approve");
+      }
+      expect(page.requests.open).toBe(4);
+      answer.resolve();
+      await settled();
+      expect(page.requests).toMatchObject({ open: 1, most: 4 });
+      const unread = page.cards().filter((card) => !card.includes("Approve"));
+      expect(unread.length).toBe(1);
+      expect(unread[0]).toContain('"Order 1"');
+      expect(unread[0]).toContain("Reject");
+    });
+
+    it("reads only the targets of the latest delivery", async () => {
+      const answers: (() => void)[] = [];
+      using page = await show([supplied], many, {
+        resolve: (address) =>
+          new Promise((resolve) => answers.push(() => resolve(found()))).then(
+            () => found("shop", address),
+          ),
+      });
+      const others = ["0b", "0c"].map((id, i) => ({
+        proposalId: "q" + i,
+        target: shopAddress("host", id.repeat(32)),
+      }));
+      // The first proposal stays, and its target is being read.
+      page.change([many[0], ...others]);
+      page.deliver();
+      await settled();
+      expect(page.requests).toMatchObject({ open: 4, most: 4 });
+      expect(page.cards().length).toBe(3);
+      while (answers.length) {
+        answers.splice(0).forEach((answer) => answer());
+        await settled();
+      }
+      expect(page.requests.most).toBe(4);
+      expect(page.requests.resolved.slice(4)).toEqual(
+        others.map(({ target }) => target),
+      );
+      for (const card of page.cards()) expect(card).toContain("Approve");
+    });
+
+    it("keeps what it read about an unchanged proposal", async () => {
+      using page = await showRead([supplied], many.slice(2, 4));
+      expect(page.requests.resolved.length).toBe(2);
+      page.change(many.slice(3, 4));
+      page.deliver();
+      expect(page.cards().length).toBe(1);
+      expect(page.cards()[0]).toContain("Approve");
+      await settled();
+      expect(page.requests.resolved.length).toBe(2);
+    });
+
+    it("starts no read after the connection has closed", async () => {
+      const answer = Promise.withResolvers<void>();
+      using page = await show([supplied], many, {
+        resolve: () => answer.promise.then(() => found()),
+      });
+      page.socket.dispatchEvent(new Event("close"));
+      answer.resolve();
+      await settled();
+      expect(page.requests.resolved.length).toBe(4);
+    });
+  });
+
+  it("waits while the target's space is not available", async () => {
+    using time = new FakeTime();
+    let waking = true;
+    const showing = show([supplied], {}, {
+      resolve: () =>
+        waking ? { kind: "unavailable", retryAfterMs: 100 } : found(),
+    });
+    using page = await showing;
+    await time.tickAsync(50);
+    expect(page.texts()).toContain(notRead);
+    waking = false;
+    await time.tickAsync(100);
+    await time.runMicrotasks();
+    expect(page.texts()).toContain("Approve");
+  });
+
+  it("reads a target again that was busy for long", async () => {
+    using time = new FakeTime();
+    let busy = true;
+    const showing = show([supplied], {}, {
+      resolve: () => busy ? { kind: "unavailable", retryAfterMs: 0 } : found(),
+    });
+    using page = await showing;
+    await time.tickAsync(15_000);
+    await time.runMicrotasks();
+    expect(page.texts()).toContain(cannotRead);
+    expect(page.texts()).toContain("Reject");
+    expect(page.texts()).not.toContain("Approve");
+    busy = false;
+    await page.press("Read the target again");
+    await time.runMicrotasks();
+    expect(page.texts()).not.toContain("Read the target again");
+    expect(page.texts()).toContain("Approve");
+  });
+
+  it("does not take a busy server for a space without a title", async () => {
+    let busy = true;
+    using page = await showRead([supplied], {}, {
+      title() {
+        if (busy) throw new DirectoryBusy();
+        return "Bakery";
+      },
+    });
+    expect(page.texts()).toContain(cannotRead);
+    busy = false;
+    await page.press("Read the target again");
+    await settled();
+    expect(page.texts()).toContain('"Bakery"');
+    expect(page.texts()).toContain("Approve");
   });
 
   const cannotOpen = "You cannot open the target.";
   const wrongValues = "The action does not take the proposed values.";
+  const noInstance = "The target address does not name a pattern's instance.";
   const refusals: {
     name: string;
     reason: string;
-    row?: Partial<typeof proposal>;
-    targets?: Parameters<typeof show>[2];
+    row?: Partial<Row>;
+    targets?: Targets;
   }[] = [
     {
       name: "a target that is not an address",
@@ -397,18 +831,19 @@ describe("proposalsPanel()", () => {
     },
     {
       name: "a target on another server",
-      reason: "The target is on another server.",
+      reason: "This page reads only targets on its own server.",
       row: { target: shopAddress("other") },
     },
     {
       name: "a target that the server does not find",
       reason: cannotOpen,
-      targets: { resolved: "notFound" },
+      targets: { resolve: () => ({ kind: "notFound" }) },
     },
     {
-      name: "a target that is busy",
-      reason: "The target cannot be read now.",
-      targets: { resolved: "unavailable" },
+      name: "an address that names the action",
+      reason: noInstance,
+      row: { target: proposal.target + "/order" },
+      targets: { resolve: () => ({ ...found(), target: { kind: "export" } }) },
     },
     {
       name: "a target whose description is refused",
@@ -449,52 +884,98 @@ describe("proposalsPanel()", () => {
       reason: wrongValues,
       row: { args: "rye" },
     },
+    {
+      name: "a number in place of the values",
+      reason: wrongValues,
+      row: { args: "2" },
+    },
   ];
   for (const { name, reason, row, targets } of refusals) {
     it("offers only a rejection for " + name, async () => {
-      using page = await show([supplied], row, targets);
-      const [, title, details, ...buttons] = page.texts();
-      expect(title).toBe("Your agent wants to run an action");
-      expect(details.split("\n")[0]).toBe(reason);
-      expect(buttons).toEqual(["Reject"]);
+      using page = await showRead([supplied], row, targets);
+      const { args, target, verb } = { ...proposal, ...row };
+      const details = [
+        reason,
+        ...["Proposed target", JSON.stringify(target)],
+        ...["Proposed action", JSON.stringify(verb)],
+        ...["Proposed values", JSON.stringify(args)],
+        ...["Proposed by the agent", '"agent"'],
+        ...["Summary in the proposal", '"Order bread"'],
+      ];
+      expect(page.texts()).toEqual([heading, wants, ...details, "Reject"]);
       await page.press("Reject");
+      expect(page.confirmed).toEqual([["Reject: " + wants, ...details]]);
       expect(page.sent).toMatchObject([{ handler: 12 }]);
     });
   }
 
-  it("withdraws an approval that can still be used", async () => {
+  describe("with an approved proposal", () => {
     const settlement = hash("d1");
-    const decidedAt = Math.floor(Date.now() / 1000) - 1;
-    using page = await show([supplied], {
-      status: "approved",
-      settlement,
-      decidedAt,
-      plan,
+    const approved = { status: "approved", settlement, decidedAt: 1000, plan };
+
+    it("cancels the approval at any later time", async () => {
+      using page = await showRead([supplied], approved);
+      expect(page.texts().slice(0, 2)).toEqual([heading, approvedTitle]);
+      expect(page.texts()).not.toContain("Approve");
+      expect(page.texts()).toContain(
+        "Approved " + new Date(1_000_000).toLocaleString(),
+      );
+      await page.press("Cancel approval");
+      expect(page.confirmed[0][0]).toBe("Cancel approval: " + approvedTitle);
+      expect(page.signed).toMatchObject([{
+        user_inputs: { proposalId: "p1", settlement },
+      }]);
+      expect(page.sent).toMatchObject([{ handler: 13 }]);
+      // The server would take the approval's ID as a retry of the approval.
+      expect(page.sent[0].clientEventId).not.toBe(settlement);
     });
-    expect(page.texts()).not.toContain("Approve");
-    expect(page.texts()).toContain(
-      "Approved " + new Date(decidedAt * 1000).toLocaleString(),
-    );
-    await page.press("Cancel approval");
-    expect(page.signed).toMatchObject([{
-      user_inputs: { proposalId: "p1", settlement },
-    }]);
-    expect(page.sent).toMatchObject([{ handler: 13 }]);
-    // The server would take the approval's ID as a retry of the approval.
-    expect(page.sent[0].clientEventId).not.toBe(settlement);
+
+    it("says when the target has another plan now", async () => {
+      const note = "The target's pattern changed after the approval.";
+      using page = await showRead([supplied], [
+        approved,
+        { ...approved, proposalId: "p2", plan: hash("c4") },
+        // An earlier release stored neither the plan nor the time.
+        { ...approved, proposalId: "p3", plan: "", decidedAt: 0 },
+      ]);
+      expect(page.cards().map((card) => card.includes(note))).toEqual([
+        false,
+        true,
+        false,
+      ]);
+      expect(page.cards()[2]).toContain("Approved");
+    });
+
+    it("lists it after the proposals that wait for a decision", async () => {
+      using page = await showRead([supplied], [
+        approved,
+        { proposalId: "p2" },
+      ]);
+      expect(page.cards().map(([title]) => title)).toEqual([
+        wants,
+        approvedTitle,
+      ]);
+    });
+
+    it("shows nothing in a release that cannot cancel it", async () => {
+      using page = await showRead([{ ...supplied, earlier: true }], approved);
+      expect(page.texts()).toEqual([]);
+    });
   });
 
-  it("no longer shows an approval after the retry window", async () => {
-    using page = await show([supplied], {
-      status: "approved",
-      settlement: hash("d1"),
-      decidedAt: Math.floor(Date.now() / 1000) - 24 * 60 * 60,
-    });
+  it("shows no proposal that is decided for good", async () => {
+    using page = await showRead(
+      [supplied],
+      ["rejected", "expired", "canceled"].map((status) => ({
+        proposalId: status,
+        status,
+      })),
+    );
     expect(page.texts()).toEqual([]);
   });
 
   it("decides in an earlier release without the later fields", async () => {
-    using page = await show([{ ...supplied, earlier: true }]);
+    using page = await showRead([{ ...supplied, earlier: true }]);
     await page.press("Approve");
     expect(Object.keys(page.signed[0].user_inputs as object)).toEqual([
       "proposalId",
@@ -504,7 +985,7 @@ describe("proposalsPanel()", () => {
   });
 
   it("numbers the arguments as the release does", async () => {
-    using page = await show([{
+    using page = await showRead([{
       ...supplied,
       inputs: ["settlement", "proposalId"],
     }]);
@@ -528,7 +1009,7 @@ describe("proposalsPanel()", () => {
     ] as const
   ) {
     it(`offers no decision that takes ${taken}`, async () => {
-      using page = await show([{ ...supplied, ...installed }]);
+      using page = await showRead([{ ...supplied, ...installed }]);
       expect(page.texts()).toContain("Proposals of your agents");
       expect(page.texts()).not.toContain("Approve");
       expect(page.texts()).not.toContain("Reject");
@@ -536,12 +1017,12 @@ describe("proposalsPanel()", () => {
   }
 
   it("shows nothing of a pattern with another lineage", async () => {
-    using page = await show([{ ...supplied, lineage: hash("c1") }]);
+    using page = await showRead([{ ...supplied, lineage: hash("c1") }]);
     expect(page.texts()).toEqual([]);
   });
 
   it("offers no decision in a pattern that the server does not supply", async () => {
-    using page = await show([{
+    using page = await showRead([{
       instance: hash("a2"),
       planHash: hash("b2"),
     }]);
@@ -549,7 +1030,7 @@ describe("proposalsPanel()", () => {
   });
 
   it("finds the server's pattern behind others of its lineage", async () => {
-    using page = await show([
+    using page = await showRead([
       { instance: hash("a2"), planHash: hash("b2") },
       { instance: hash("a3"), planHash: hash("b3"), removed: true },
       supplied,

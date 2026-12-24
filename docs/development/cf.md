@@ -57,7 +57,7 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows each pending agent
 proposal with the target's own description of the action, and asks for a signed
-decision. An approval can be canceled there for 24 hours.
+decision. An approval can be canceled there.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 

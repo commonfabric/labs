@@ -38,8 +38,8 @@ export const decisions = test("settles a pending proposal once", (t) => {
   ];
 });
 
-/** An approval keeps the plan the person saw until it is withdrawn. */
-export const approval = test("withdraws only the named approval", (t) => {
+/** An approval keeps the plan the person saw until it is canceled. */
+export const approval = test("cancels only the named approval", (t) => {
   const owner = t.owner("Owner");
   const other = t.writer("Other");
   const inbox = Proposals({ owner });
