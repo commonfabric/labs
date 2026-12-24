@@ -11,6 +11,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, SourceFiles, SourcePlan, Store},
+    history,
     instances::{Binding, Instance, Labeled, Link, Source},
     log::{EventOutcome, RefusalReason},
     schema::{
@@ -845,6 +846,51 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
 }
 
 #[test]
+fn a_deleted_row_with_a_retired_column_is_not_restored() {
+    let f = Fixture::new("retired");
+    let mut s = f.create();
+    grant(&mut s, WRITER, Role::Writer);
+    install(&mut s, 1, &with_note("first"), "note");
+    s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
+        .unwrap();
+    let mut store = s.into_store().unwrap();
+    submit(&mut store, |n| {
+        let mut change = edit(n);
+        change.upserts[0]
+            .1
+            .fields
+            .insert(3, Value::text(&Text::from("kept")));
+        if n == 20 {
+            change.deletes.push((REL, [10; 32]));
+            change.upserts.clear();
+        }
+        change
+    });
+    let mut s = SpaceInstance::open(store, false).unwrap();
+    save_with_lock(
+        &mut s,
+        session(OWNER),
+        request(&[2; 16], SaveCondition::None),
+        &plan(),
+        "retired",
+        &lock_with_fields(LINEAGE, Some("amount"), None),
+        || true,
+    )
+    .unwrap();
+    // The history refuses the row before the store checks its columns.
+    let result = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
+    assert!(
+        matches!(
+            &result,
+            Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+        ),
+        "{result:?}"
+    );
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
+    assert!(row.is_none());
+}
+
+#[test]
 fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
     let f = Fixture::new("blob-default");
     // Complete the setup checkpoint before comparing durable bytes.
@@ -1243,7 +1289,13 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
     s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
     let mut store = s.into_store().unwrap();
-    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    submit(&mut store, edit);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+/// Commits the change that `edit` makes for 10, then the one for 20.
+fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
+    let mut sequencer = Sequencer::open(store, BatchLimits::default()).unwrap();
     for n in [10, 20] {
         let options = BatchOptions {
             coarse_time_ms: 110,
@@ -1278,8 +1330,6 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
             )
             .unwrap();
     }
-    drop(sequencer);
-    SpaceInstance::open(store, false).unwrap()
 }
 
 fn main_value(store: &Store) -> Value {
@@ -2504,6 +2554,202 @@ fn branch_save_preserves_captures_after_main_deletes_the_owner() {
             ))
         ));
     }
+}
+
+/// A repeatable sequence of bounded choices.
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % bound as u64) as usize
+    }
+}
+
+/// Adds a type for plain content. The first kinds contain other types.
+fn plain_type(types: &mut Vec<TypeDef>, choices: &mut Choices, depth: usize) -> TypeId {
+    let first = if depth == 0 { 4 } else { 0 };
+    let ty = match first + choices.below(19 - first) {
+        0 => {
+            let fields = (0..=choices.below(3))
+                .map(|id| {
+                    let mut field = field(plain_type(types, choices, depth - 1));
+                    field.optional = choices.below(3) == 0;
+                    (id as u32, field)
+                })
+                .collect();
+            TypeDef::Record { fields }
+        }
+        1 => {
+            let cases = (0..=choices.below(3))
+                .map(|id| (id as u32, plain_type(types, choices, depth - 1)))
+                .collect();
+            TypeDef::Union { cases }
+        }
+        2 => TypeDef::Array {
+            element: plain_type(types, choices, depth - 1),
+        },
+        3 => {
+            let value = plain_type(types, choices, depth - 1);
+            if matches!(types[value.0 as usize], TypeDef::Optional { .. }) {
+                return value;
+            }
+            TypeDef::Optional { value }
+        }
+        4 => TypeDef::Unit,
+        5 => TypeDef::Bool,
+        6 => TypeDef::Int,
+        7 => TypeDef::Number,
+        8 => TypeDef::Decimal { scale: 2 },
+        9 => TypeDef::String,
+        10 => TypeDef::Bytes,
+        11 => TypeDef::Time,
+        12 => TypeDef::Date,
+        13 => TypeDef::Opaque,
+        14 => TypeDef::Principal,
+        15 => TypeDef::Blob,
+        16 => TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+        17 => TypeDef::Null,
+        _ => TypeDef::Enum {
+            cases: [(0, Text::from("a")), (3, Text::from("b"))].into(),
+        },
+    };
+    types.push(ty);
+    TypeId(types.len() as u32 - 1)
+}
+
+/// Makes a value that nearly always has the given type. `strict` is set when
+/// a caller may not supply the value although the store can hold it.
+fn plain_value(
+    types: &[TypeDef],
+    ty: TypeId,
+    choices: &mut Choices,
+    strict: &mut bool,
+) -> Option<Value> {
+    use commonfabric_core_store::schema::BlobRef;
+    let changed = choices.below(20);
+    if changed == 0 {
+        return None;
+    }
+    let ty = if changed == 1 {
+        let inner = match types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        // The store takes any bytes for an identity.
+        *strict |= matches!(types[inner.0 as usize], TypeDef::Principal);
+        TypeId(choices.below(types.len()) as u32)
+    } else {
+        ty
+    };
+    let mut child = |ty| plain_value(types, ty, choices, strict);
+    Some(match &types[ty.0 as usize] {
+        TypeDef::Record { fields } => {
+            let mut values: BTreeMap<_, _> = fields
+                .iter()
+                .filter_map(|(&id, field)| Some((id, child(field.ty)?)))
+                .collect();
+            if choices.below(20) == 0 {
+                values.insert(9, Value::Unit);
+            }
+            Value::Record(values)
+        }
+        TypeDef::Union { cases } => {
+            let tag = choices.below(cases.len()) as u32;
+            let payload = plain_value(types, cases[&tag], choices, strict);
+            let unknown = choices.below(20) == 0;
+            Value::Union(if unknown { 9 } else { tag }, payload.map(Box::new))
+        }
+        TypeDef::Array { element } => Value::Array((0..3).map(|_| child(*element)).collect()),
+        TypeDef::Optional { value } => return child(*value),
+        TypeDef::Bool => Value::Bool(true),
+        TypeDef::Int | TypeDef::Time | TypeDef::Date => Value::Int(7),
+        TypeDef::Number => Value::Number(0.5f64.to_bits()),
+        TypeDef::Decimal { scale } => Value::Decimal {
+            coefficient: 12,
+            scale: scale + u32::from(choices.below(10) == 0),
+        },
+        TypeDef::String => Value::text(&Text::from("text")),
+        TypeDef::Bytes => Value::Bytes(vec![1]),
+        TypeDef::Opaque => Value::Opaque(vec![2]),
+        TypeDef::Principal => {
+            use commonfabric_core_identity::MlDsa65Did;
+            let mut name = MlDsa65Did::from_digest([1; 32]).to_string().into_bytes();
+            if choices.below(10) == 0 {
+                name.truncate(9);
+                *strict = true;
+            }
+            if choices.below(2) == 0 {
+                Value::Text(name)
+            } else {
+                Value::Opaque(name)
+            }
+        }
+        TypeDef::Blob => Value::Blob(Box::new(BlobRef {
+            space: [9; 32],
+            hash: [1; 32],
+            media_type: "text/plain".into(),
+            size: 1,
+            upload: None,
+        })),
+        TypeDef::Vector { .. } => {
+            let part = if choices.below(10) == 0 {
+                *strict = true;
+                f32::NAN
+            } else {
+                1.0
+            };
+            Value::Vector(vec![part.to_bits()])
+        }
+        TypeDef::Enum { .. } => Value::Enum([0, 3, 0, 3, 1][choices.below(5)]),
+        _ => Value::Unit,
+    })
+}
+
+/// A value from a call reaches a row only in a form that the store accepts,
+/// and the call refuses only what the store refuses.
+#[test]
+fn a_supplied_value_is_accepted_exactly_when_the_store_accepts_it() {
+    let f = Fixture::new("supplied-values");
+    let mut choices = Choices(1);
+    let mut p = plan();
+    let mut fields = vec![(F, field(INT))];
+    for id in 10..90 {
+        let mut column = field(plain_type(&mut p.types, &mut choices, 3));
+        column.optional = true;
+        fields.push((FieldId(id), column));
+    }
+    stored(&mut p, &fields);
+    let mut store = f.store();
+    store.install_plan(&p).unwrap();
+    let mut row = edit(1).upserts.remove(0).1;
+    let mut accepts = |field: FieldId, value: &Value| {
+        row.fields = [(F.0, Value::Int(1)), (field.0, value.clone())].into();
+        store.write(|w| w.upsert(REL, &row)).is_ok()
+    };
+    let (mut kept, mut refused) = (0, 0);
+    for (field, column) in &fields[1..] {
+        for _ in 0..25 {
+            let mut strict = false;
+            let Some(value) = plain_value(&p.types, column.ty, &mut choices, &mut strict) else {
+                continue;
+            };
+            let ty = &p.types[column.ty.0 as usize];
+            if let Some(form) = stored_value(&p, column.ty, &value) {
+                kept += 1;
+                assert!(accepts(*field, &form), "{ty:?}: {value:?}");
+                assert_eq!(stored_value(&p, column.ty, &form), Some(form));
+            } else if !strict {
+                refused += 1;
+                assert!(!accepts(*field, &value), "{ty:?}: {value:?}");
+            }
+        }
+    }
+    assert!(kept > 500 && refused > 100, "{kept} {refused}");
 }
 
 const LARGE_ROWS: usize = 6_400;

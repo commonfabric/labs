@@ -695,8 +695,10 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
-                // Only a dialog has an input for its response. A lock that lists
-                // one for another request keeps it while the request is there.
+                // Only a dialog has an input for its response. A lock can list one
+                // for another request, made by an earlier compiler. Its number
+                // stays taken while the request is there, so that the author has
+                // no decision to make about a name that is not in the source.
                 let response = format!("response:{path}");
                 if name == "llmDialog"
                     || req
