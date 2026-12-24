@@ -15630,10 +15630,23 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, peer): (u8, &Arc<Peer>),
+            event: (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            assert!(self.commits(shared, turn, event, name, argument)?, "{name}");
+            Ok(())
+        }
+
+        /// Makes the same call, and returns whether the event was committed.
+        fn commits(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> HostResult<bool> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -15654,13 +15667,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 owning_row: None,
                 dependencies: vec![],
             };
+            let mut committed = false;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
                 let (live, outcome, publication) =
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
+                committed = publication.is_some();
+                if !committed {
+                    eprintln!("{name}: {outcome:?}");
+                }
                 Ok(live)
-            })
+            })?;
+            Ok(committed)
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -16640,11 +16658,17 @@ export const Relay=pattern((s:PatternState<State>)=>{
         /// How many events the first rule here has sent, with those that were
         /// refused.
         fn sent(&self, dir: &std::path::Path) -> HostResult<usize> {
-            let key = self.key(self.plan.rules.keys().next().unwrap().0);
+            Ok(self.sent_by_each(dir)?[0])
+        }
+
+        /// The same for every rule here.
+        fn sent_by_each(&self, dir: &std::path::Path) -> HostResult<Vec<usize>> {
             let file = super::super::sharded_path(&dir.join("data"), self.id);
             let rows =
                 commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
-            Ok(rows.snapshot().scan_relation(key)?.len())
+            let rules = self.plan.rules.keys();
+            let sent = rules.map(|rule| Ok(rows.snapshot().scan_relation(self.key(rule.0))?.len()));
+            sent.collect()
         }
     }
 
@@ -16936,6 +16960,63 @@ export const Relay=pattern((s:PatternState<State>)=>{
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        Ok(())
+    }
+
+    /// Reads the number of a board for an event, for a rule and for an agent.
+    const READER: &str = r#"
+import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{n:number}[],[]>; copies:Default<{copy:number}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const copy=handler<void,State>((_,s)=>{s.copies.push({copy:s.board===undefined?0:s.board.n});});
+const save=handler<{n:number},State>(({n},s)=>{s.saved.push({n});});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ return {connect:connect(s),copy:copy(s),send,
+ saved:once(send,board===undefined?undefined:{n:board.n},"first").pending,
+ asked:agent<string>(board===undefined?undefined:{prompt:`Look at ${board.n}`,key:"first"}).pending};
+});"#;
+
+    /// VIEW-84. A page shows a gap for a number that can still arrive. An event, a
+    /// rule and an agent do not run without the number. Here a relay reads it from
+    /// a space that is closed after a failure.
+    #[tokio::test]
+    async fn nothing_runs_with_a_number_that_can_still_arrive() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let reader = RuleSpace::install(&directory, &peer, READER, |_| {}).await?;
+        let relay = RuleSpace::install_seeded(&directory, &peer, 10, RELAY, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(relay.id).await.unwrap();
+        relay.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        // It would open again on its own after a moment.
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        turn.slot.fence(&std::fmt::Error);
+        drop(turn);
+
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&relay))?;
+        assert!(!reader.commits(shared, &mut turn, (3, &peer), "copy", None)?);
+        drop(turn);
+        assert_eq!(reader.sent_by_each(dir.path())?, [0, 0]);
+
+        shared.reopen_fenced(shared.turn(board.id).await.unwrap());
+        let mut turn = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut turn, (4, &peer), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(reader.sent_by_each(dir.path())?, [1, 1]);
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        assert!(reader.commits(shared, &mut turn, (5, &peer), "copy", None)?);
         Ok(())
     }
 

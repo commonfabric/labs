@@ -463,7 +463,7 @@ fn a_comparison_with_an_unavailable_value_fails() {
 
 // VIEW-80. A value that can still arrive leaves a gap, as one that failed does.
 // The failed one ranks first, also if it comes second. A refused one ends the
-// view.
+// view. A gap keeps the label of its reason (VIEW-83).
 #[test]
 fn a_value_that_can_still_arrive_leaves_a_gap_unless_another_one_failed() {
     use UnavailableReason::{Error, Refused, Syncing};
@@ -472,29 +472,50 @@ fn a_value_that_can_still_arrive_leaves_a_gap_unless_another_one_failed() {
         r#"
 import { type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";
 type Note = InstanceRef<{ title: string }>;
+const joined = (left: string, right: string): string => {
+  let out = left;
+  for (const one of [right]) out += one;
+  return out;
+};
 export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => ({
   both: s.left.title + s.right.title,
+  called: joined(s.left.title, s.right.title),
+  written: JSON.stringify({ left: s.left.title, right: s.right.title }),
 }));
 "#,
     );
     let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
     let plan = verify_plan(&plan).unwrap();
-    let query = plan.views.values().next().unwrap().query;
+    let queries: Vec<_> = plan.views.values().map(|view| view.query).collect();
+    assert_eq!(queries.len(), 3);
     let exports = &compiled.updated_lock.exports.active;
     let titles = ["left", "right"]
         .map(|name| InputId(exports[&format!("member:{}.{name}.title", compiled.root)]));
     let identity = SpaceIdentity::new(&[42; 32]);
     let (bindings, writers) = Default::default();
-    for (left, right, expected) in [
+    let cases = [
         (Some(Syncing), None, Some(Syncing)),
         (None, Some(Syncing), Some(Syncing)),
         (Some(Syncing), Some(Syncing), Some(Syncing)),
         (Some(Syncing), Some(Error), Some(Error)),
         (Some(Error), Some(Syncing), Some(Error)),
         (Some(Syncing), Some(Refused), None),
-    ] {
+    ];
+    let cases = cases.map(|case| queries.iter().map(move |&query| (query, case)));
+    let cases = cases.into_iter().flatten();
+    for ((query, (left, right, expected)), private) in
+        cases.flat_map(|case| [(case, false), (case, true)])
+    {
         let mut labels = LabelDictionary::new();
         let viewer = session(&labels, "reader", 0);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            integrity: vec![],
+        };
+        let label = match private {
+            true => labels.intern(label).unwrap(),
+            false => labels.public(),
+        };
         let mut world = World::default();
         for parameter in &plan.queries[&query].parameters {
             let ParameterSource::Input { input } = parameter.source else {
@@ -506,20 +527,28 @@ export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => 
                 None => continue,
             };
             let value = reason.map_or_else(|| Value::Text("title".into()), Value::Reason);
-            let value = Datum::new(value, labels.public());
-            world.query_parameters.insert((query, parameter.id), value);
+            let label = match reason {
+                Some(_) => label.clone(),
+                None => labels.public(),
+            };
+            world
+                .query_parameters
+                .insert((query, parameter.id), Datum::new(value, label));
         }
         let evaluator = Evaluator::new(&plan, &world, &viewer, &identity, &bindings, &writers);
         let mut counters = EvalCounters::default();
         let outcome = evaluator.available_query(query, &[], &mut labels, 10_000, &mut counters);
-        let case = format!("{left:?} and {right:?}");
+        let case = format!("{query:?}: {left:?} and {right:?}, private: {private}");
         match (outcome, expected) {
             (Ok(output), Some(reason)) => {
                 let Value::Record(fields) = &*output.rows[0].record.value else {
                     panic!("{case}: {:?}", output.rows[0].record)
                 };
-                let both = fields.values().next().unwrap();
-                assert_eq!(*both.value, Value::Reason(reason), "{case}");
+                let gap = fields.values().next().unwrap();
+                assert_eq!(*gap.value, Value::Reason(reason), "{case}");
+                let shown =
+                    commonfabric_core_exec::cfc::readable(gap, viewer.clearance(), &mut labels);
+                assert_eq!(shown.unwrap(), !private, "{case}");
             }
             (Err(unavailable), None) => assert_eq!(unavailable.reason, Reason::Refused, "{case}"),
             (outcome, _) => panic!("{case}: {:?}", outcome.map(|output| output.rows.len())),
