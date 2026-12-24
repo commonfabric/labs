@@ -180,18 +180,20 @@ check of 1. *Tests,* `event_paths.rs`, `member_delivery.rs`: two calls and a
 write commit together, also for an agent; if the caller may not read one
 receiver, nothing is committed.
 
-**4b. Calls and values of the tab.** (+300/-50) The browser adds the
-`PerSession` values of the mounted instances that have a verb with the called
-name. `session_key` contains the instance, so the event's format stays.
-`SessionResult` states the instance for each value, and gets the rows of
-`PerSession` lists, which it lacks today. A caller without a tab gets the
-defaults, and the changed values end with the event. *A person notices, and a
-test shows:* "Done" works in an embedded pattern, and in no other tab. The
-branch `claude/child-session-state-66b773` comes first: it keeps the
-`PerSession` state of a sub-pattern, and sends the values of the page along when
-a button of the sub-pattern calls a handler of the page around it, in one
-instance. What is left for this change are the values of the called instance,
-the name of the instance in `SessionResult`, and the rows of `PerSession` lists.
+**4b. Calls and values of the tab.** (+150/-50) A verb that a handler calls in
+the same space reads and writes the `PerSession` values of the calling tab, and
+`SessionResult` names the instance of each value. A caller without a tab gets the
+defaults, and the changed values end with the event. The server refuses a call as
+unavailable if the tab holds a value that the verb reads and that did not arrive.
+Three parts are left. `SessionResult` gets the rows of `PerSession` lists, which
+it lacks today. The values reach every receiver of an event with several calls,
+which 4a allows. The rule in `exec/src/across/page.rs` that lets a handler clear a
+draft together with its call changes with 4a too: it depends on the refusal of a
+call that a called verb makes. *A person notices, and a test shows:* a button on a
+page empties the unsent list of an instance that the page embeds, in this tab and
+in no other. The branch `claude/child-session-state-66b773` keeps the `PerSession`
+state of a sub-pattern, and sends the values of the page along when a button of
+the sub-pattern calls a handler of the page around it, in one instance.
 
 **5. Collaborative text.** (+300/-100) `EDIT` becomes an `Input` of the
 directory and uses `collaborative::durable::stage`. `collaborative_text.rs`
