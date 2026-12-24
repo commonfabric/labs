@@ -464,6 +464,15 @@ impl Frame<'_> {
                 self.slot_error(&address, old);
                 return Ok(());
             }
+            // Such an instance affects only its own place (CLIENT-41).
+            Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput)
+                if matches!(slot, Slot::Member(..)) =>
+            {
+                let text = Value::Text(crate::client::projected::UNAVAILABLE.into());
+                let text = Datum::new(text, self.labels.public());
+                self.text(address, old, key, text);
+                return Ok(());
+            }
             result => result?,
         };
         let verified = child.installed.verified();
@@ -566,14 +575,8 @@ impl Frame<'_> {
             {
                 return Err(Refusal::Refused);
             }
-            if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
-                self.clear(&address, old);
-                self.output.commands.push(Command::Minimum {
-                    parent: address.clone(),
-                    text: Some(text.clone()),
-                });
-            }
-            current.minimum = Some(text);
+            self.text(address, old, current.key, text);
+            return Ok(());
         } else {
             let previous = same.filter(|old| old.minimum.is_none());
             if previous.is_none() {
@@ -666,6 +669,24 @@ impl Frame<'_> {
         }
         self.children.push((address, current));
         Ok(())
+    }
+
+    /// Shows `text` in place of the child.
+    fn text(&mut self, address: SlotRef, previous: Option<&Child>, key: ChildKey, text: Datum) {
+        let same = previous.filter(|old| old.key == key);
+        if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
+            self.clear(&address, previous);
+            self.output.commands.push(Command::Minimum {
+                parent: address.clone(),
+                text: Some(text.clone()),
+            });
+        }
+        let child = Child {
+            key,
+            root: None,
+            minimum: Some(text),
+        };
+        self.children.push((address, child));
     }
 
     fn slot_error(&mut self, address: &SlotRef, previous: Option<&Child>) {

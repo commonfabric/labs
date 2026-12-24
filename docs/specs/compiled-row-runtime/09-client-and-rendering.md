@@ -607,7 +607,9 @@ instance of the sub-pattern's template per item.
   An instance that the server cannot draw for this viewer affects only its own
   place. The rest of the page is drawn, and the place shows a short text. The
   text is the same whether the instance is missing, refused or failed, and the
-  surrounding pattern cannot read it. The server also draws no instance inside
+  surrounding pattern cannot read it. A page with a part that keeps a field of
+  its own is composed by the browser, which has nothing of an instance that a row
+  names. Its place shows that text too. The server also draws no instance inside
   itself, at any depth, and at most 12 levels of instances and sub-patterns.
   The place where such a chain ends shows the same text.
 
