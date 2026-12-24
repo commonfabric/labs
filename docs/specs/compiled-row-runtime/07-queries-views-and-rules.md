@@ -681,9 +681,11 @@ computation never receives an unavailable value as if it were data.
   value for refused. A reason a viewer may not learn is delivered to that
   viewer as refused, with no kind and no message. A guard's answer carries
   the label of the value it asks about, whether or not there is a value.
-- **VIEW-84.** A handler whose event or state input is unavailable is not
-  run. Its event is refused, with the reason and the input named as
-  LABEL-50 allows. A derived relation stores no row for an unavailable
+- **VIEW-84.** A handler is not run while its event, or a state input that
+  its code uses, is unavailable. Its event is refused, with the reason and
+  the input named as LABEL-50 allows. An input that the handler's state type
+  lists and its code never uses decides nothing, except as LABEL-93 says for
+  required integrity. A derived relation stores no row for an unavailable
   result, except as VIEW-85 says for an interface relation, and keeps the
   reason beside the view, so a transient reason
   writes nothing durable.

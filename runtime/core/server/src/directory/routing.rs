@@ -6011,7 +6011,7 @@ pub(super) mod tests {
         connect_writer(host, AuthorityCase::Direct)
     }
 
-    fn connect_writer(
+    pub(in crate::directory) fn connect_writer(
         host: &Deployment,
         case: AuthorityCase,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
@@ -6069,6 +6069,12 @@ pub(super) mod tests {
                     .unwrap(),
                 ),
             )
+        } else if let AuthorityCase::Within(space) = case {
+            let scope = Scope {
+                spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else {
             (vec![], None)
         };
@@ -6143,7 +6149,7 @@ pub(super) mod tests {
         create_seeded(directory, peer, 3)
     }
 
-    fn create_seeded(
+    pub(in crate::directory) fn create_seeded(
         directory: &super::super::Directory,
         peer: &Peer,
         seed: u8,
@@ -16354,13 +16360,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[derive(Clone, Copy)]
-    enum AuthorityCase {
+    pub(in crate::directory) enum AuthorityCase {
         Direct,
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
         Narrowed,
+        /// A session that covers one space.
+        Within(SpaceId),
         Revoked,
         Independent,
         Deferred,
@@ -16377,7 +16385,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[derive(Clone, Copy)]
-    enum EngineCase {
+    pub(in crate::directory) enum EngineCase {
         Publish,
         Panic,
         Fail(&'static str),
