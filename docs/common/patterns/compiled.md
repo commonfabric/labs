@@ -672,9 +672,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. These types and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
