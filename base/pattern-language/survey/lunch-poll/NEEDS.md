@@ -40,9 +40,9 @@ can see the results before joining.
   below.
 - Use the context's UTC day for vote selection. The actor, vote timestamp and
   visit's `loggedAt` come from the handler context.
-- Require a live option on cast and accept a restricted set of HTTP, HTTPS and
-  raster data URLs. The original permits legacy dangling option identifiers and
-  uses platform URL parsing and normalization.
+- Require a live option on cast and accept only HTTP and HTTPS URLs for a
+  picture, which an option shows as a link. The original permits legacy dangling
+  option identifiers and uses platform URL parsing and normalization.
 
 ## Specification problems found
 

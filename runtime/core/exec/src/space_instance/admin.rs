@@ -1348,11 +1348,16 @@ impl SpaceInstance {
             || compiled.plans.iter().any(|item| {
                 item.export.is_empty() || !compiled.files.modules.contains_key(item.entry)
             })
-            || imports.iter().any(|item| verify_plan(item.plan).is_err())
+            || imports.iter().any(|item| {
+                verify_plan(item.plan)
+                    .and_then(|plan| plan.admit_new())
+                    .is_err()
+            })
         {
             return Err(ReasonClass::Invalid.into());
         }
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
+        candidate.admit_new().map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
         if !request.check && self.store.is_lineage_followed(lineage.0)? {
             return Err(ReasonClass::Guard.into());

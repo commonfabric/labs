@@ -14,7 +14,10 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id as RowId;
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write};
-use commonfabric_core_server::connectors::{AgentPayload, agent_bytes};
+use commonfabric_core_server::{
+    connectors::{AgentPayload, agent_bytes},
+    exec_core::reads_call,
+};
 use commonfabric_core_store::{
     binding::Row as Stored,
     events::{EventTarget, PrincipalId},
@@ -186,9 +189,7 @@ fn caused(plan: &ExecutablePlan, view: Option<ViewId>) -> Vec<RuleId> {
         let RulePrincipal::Writer { scope, .. } = rule.principal else {
             return false;
         };
-        view.is_none_or(|view| {
-            scope == Scope::PerUser && plan.queries[&plan.views[&view].query].issues(plan, id)
-        })
+        view.is_none_or(|view| scope == Scope::PerUser && reads_call(plan, view, id))
     });
     rules.map(|(&id, _)| id).collect()
 }
@@ -488,9 +489,9 @@ impl Runner<'_> {
     ) -> Result<()> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
-        // An answer can be for a reader whose first look asked for it. It starts
-        // no event of theirs and refuses none of the creator.
-        let writes = view.is_some() || self.role(cause).is_some_and(space::Role::can_write);
+        // An answer or a first look can be for a reader. It starts no event of
+        // theirs and refuses none of the creator.
+        let writes = self.role(cause).is_some_and(space::Role::can_write);
         let runner = self.runner(cause, index, principal);
         let Some(actor) = runner
             .filter(|_| writes || !personal)

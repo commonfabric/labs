@@ -296,4 +296,42 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       ).toBe(false);
     });
   });
+
+  it("shows a picture held in an optional field to another member", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    await build(
+      fromFileUrl(new URL("patterns/examples/image/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      undefined,
+      undefined,
+      uploads,
+    );
+    const svg = join(dir, "picture.svg");
+    await Deno.writeFile(svg, image);
+    await chrome(async (writer) => {
+      const viewer = await writer.context().newPage();
+      const origin = child.native;
+      for (const [index, page] of [writer, viewer].entries()) {
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      await writer.locator("cf-file input").setInputFiles([svg]);
+      const picture = viewer.locator("img[src^='blob:']");
+      await picture.waitFor();
+      expect(
+        await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return el.naturalWidth;
+        }),
+      ).toBe(12);
+    });
+  });
 });

@@ -29,6 +29,10 @@ T-CLIENT-37
 # runtime/lib-shell/test/row-shell.test.ts, outside any package.
 T-CLIENT-38
 
+# Client and rendering: attribute lists. Its tests are in
+# runtime/client/test, runtime/core/verify and runtime/core/exec.
+T-CLIENT-39
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-45
 
