@@ -1576,7 +1576,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   _expected type_ flows down from a written type, a parameter's type, a
   function's result type, or a field's type, into an object literal, an
   array literal, a conditional expression, the parameters of an arrow
-  function, and a literal. A literal has its literal type where its
+  function, and a literal. The left side of `??` and `||` gives an expected
+  type to a literal on the right side that has an empty array where the left
+  side has an array. A literal has its literal type where its
   expected type is a literal union or where it is the whole initializer of
   a `const`, and its base type elsewhere. The type of an array literal's
   elements, of a conditional expression, and of a function with several

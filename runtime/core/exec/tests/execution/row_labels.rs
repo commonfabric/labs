@@ -31,7 +31,7 @@ impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isUnavailable, once, pattern, principalOf, searchText, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
@@ -638,6 +638,32 @@ fn a_fault_has_the_label_of_every_row_read() {
             }
         }
         assert_eq!(private, [true; 2]);
+    }
+}
+
+/// The texts of a computed row are parts of an array that the plan fills.
+#[test]
+fn a_search_over_computed_rows_reads_their_texts() {
+    for options in ["", ", weights: [2, 1]"] {
+        let functions = format!(
+            r#"
+function found(text: string, query: string): string {{
+  const rows = [{{ name: "blue", note: text }}, {{ name: "red", note: "hat" }}];
+  return searchText(rows, query, {{ fields: (r) => [r.name, r.note]{options} }}).map((hit) => hit.row.name).join(" ");
+}}"#
+        );
+        let list = r#"{ list: s.tasks.map((t) => ({ a: found(t.text, "scarf"), b: found(t.text, "hat") })) }"#;
+        let mut tasks = Tasks::with_functions(&functions, list);
+        tasks.insert(1, private(), "long scarf", None);
+        let output = tasks.list().unwrap();
+        let Value::Record(fields) = &*output.rows[0].record.value else {
+            panic!("{:?}", output.rows[0].record);
+        };
+        let own = tasks.labels.intern(private()).unwrap();
+        let fields: Vec<_> = fields.values().collect();
+        assert_eq!(*fields[0].value, Value::Text("blue".into()));
+        assert_eq!(*fields[1].value, Value::Text("red".into()));
+        assert!(fields.iter().all(|field| field.label == own));
     }
 }
 

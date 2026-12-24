@@ -184,6 +184,8 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    /// Not meaningful in a part of a container that has an `alias`: the
+    /// collection behind the alias has the data (`held`).
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -300,7 +302,9 @@ impl Datum {
     /// change of the collection copy all of it.
     pub(super) fn held(mut self) -> Self {
         if self.alias.is_some() && !matches!(*self.value, Value::Reason(_)) {
-            self.value = Rc::new(Value::Array(Vec::new()));
+            // All parts share one value, since no budget counts it.
+            thread_local!(static EMPTY: Rc<Value> = Rc::new(Value::Array(Vec::new())));
+            self.value = EMPTY.with(Rc::clone);
         }
         self
     }

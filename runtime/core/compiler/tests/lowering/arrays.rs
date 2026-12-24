@@ -55,6 +55,11 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const [a, [b, c]] = [t, [1, true]]; s.text = c ? a : `${b}`;",
         r#"s["size"] += 1; s["size"]++;"#,
         "const a = ns.slice(); a.forEach((x) => { if (x === i) a.splice(0, 0, 9); }); s.nums = a;",
+        "const m = new Map<string, number[]>(); const g = m.get(t) || []; g.push(i); s.nums = g;",
+        "const m = new Map<string, { n: number; l: number[] }>(); const g = m.get(t) ?? { n: 0, l: [] }; g.l.push(i); s.nums = g.l;",
+        "const m = new Map<string, number[][]>(); const g = m.get(t) ?? [[]]; g.push(ns); s.nums = g[0] ?? [];",
+        // The other side of `??` types no list that has a type of its own.
+        "const m = new Map<string, { l: number[] }>(); const g = m.get(t) ?? { l: [] as number[], fresh: true }; s.nums = g.l;",
         "const g: number[][] = JSON.parse(t); g.push(ns); const f = (g[0] ?? []).slice(); f.push(1); s.nums = f;",
     ] {
         accepted(&source(body));

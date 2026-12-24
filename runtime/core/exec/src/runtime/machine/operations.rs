@@ -447,6 +447,8 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
+            let left = self.freeze(left, 0)?;
+            let right = self.freeze(right, 0)?;
             self.inspect(&left, false)?;
             self.inspect(&right, false)?;
             if let Distance { metric, .. } = op {
@@ -1216,7 +1218,8 @@ impl Machine<'_, '_, '_> {
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
             }
             SearchRanks { keys, target, spec } => {
-                let (keys, target) = self.pair(frame, *keys, *target)?;
+                let keys = self.frozen_arg(frame, *keys)?;
+                let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(Failure::invalid_plan()),
@@ -1607,7 +1610,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let mut target = Datum::new(target, label);
+        if target.has_aliases() {
+            // Only now are the labels of what a local collection holds seen.
+            target = self.freeze(target, 0)?;
+            self.inspect(&target, false)?;
+        }
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());

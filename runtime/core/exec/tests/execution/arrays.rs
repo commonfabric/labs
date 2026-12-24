@@ -6,10 +6,10 @@ use super::{json::App, *};
 fn app(body: &str) -> App {
     App::new(&format!(
         r#"import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
-        type State = {{ written: Default<string, "">; kept: Default<number[], []> }};
+        type State = {{ written: Default<string, "">; kept: Default<number[], []>; boxed: Default<{{ list: number[] }}[], []> }};
         function drop(list: number[]) {{ list.pop(); list[0] = 5; }}
         const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ {body} }});
-        export default pattern((s: PatternState<State>) => ({{ written: s.written, kept: s.kept, load: load(s) }}));"#
+        export default pattern((s: PatternState<State>) => ({{ written: s.written, kept: s.kept, boxed: s.boxed, load: load(s) }}));"#
     ))
 }
 
@@ -157,11 +157,39 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
 #[test]
 fn an_array_can_change_after_it_was_stored() {
     let mut app = app("const a = [3, 1, 2]; s.kept = a; a.push(4); a[0] = 5;
-        s.kept = [...a, ...s.kept]; a.pop();
-        s.written = `${JSON.stringify(s.kept)} ${JSON.stringify(a)}`;");
+        s.kept = [...a, ...s.kept]; s.boxed = [{ list: a }]; a.pop();
+        s.written = `${JSON.stringify(s.kept)} ${JSON.stringify(s.boxed)} ${JSON.stringify(a)}`;");
     let run = app.load_as_reference("", 1_000_000);
-    let expected = "[5,1,2,4,3,1,2] [5,1,2]";
+    let expected = "[5,1,2,4,3,1,2] [{\"list\":[5,1,2,4]}] [5,1,2]";
     assert_eq!(app.written(&run, "written"), json::text(expected));
+}
+
+/// Who can see an instance also sees that it was made. So its creation has the
+/// labels of everything in its argument.
+#[test]
+fn an_instance_has_the_label_of_a_list_inside_its_argument() {
+    let mut app = App::new(
+        r#"import { handler, type InstanceRef, pattern, type Default, type PatternState } from '@commonfabric/pattern-language';
+        interface Shown { total: number }
+        export const Child = pattern((s: PatternState<{ data: { items: string[] } }>) => ({ total: s.data.items.length }));
+        type State = { made: Default<{ child: InstanceRef<Shown> }[], []> };
+        const load = handler<{ text: string }, State>(({ text }, s) => {
+          const child: InstanceRef<Shown> = Child({ data: { items: [text] } });
+          s.made.push({ child });
+        });
+        export default pattern((s: PatternState<State>) => ({ load: load(s), made: s.made.length }));"#,
+    );
+    let own = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        ..Label::default()
+    };
+    let own = app.labels.intern(own).unwrap();
+    let event = Datum::new(json::text("a"), own.clone());
+    let (run, _) = app.send("load", Value::Record([(0, event)].into()), "alice");
+    let mut made = run.changes.iter();
+    let made = made.find(|staged| matches!(staged.change, Edit::CreateInstance { .. }));
+    let made = made.unwrap_or_else(|| panic!("no instance: {:?}", run.result));
+    assert_eq!(made.label, own);
 }
 
 /// The limit is the one of an array. The refusal names it.

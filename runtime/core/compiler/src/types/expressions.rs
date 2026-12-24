@@ -1551,12 +1551,8 @@ impl<'a> Checker<'a, '_> {
                 // An empty list has the type of the list that it stands for,
                 // also inside of a record.
                 let other = a.present();
-                let expected = match (expected, &other) {
-                    (None, T::Array(..) | T::Record(_)) if op != "&&" && empty_list(&l.right) => {
-                        Some(&other)
-                    }
-                    _ => expected,
-                };
+                let typed = expected.is_none() && op != "&&" && types_a_list(&l.right, &other);
+                let expected = if typed { Some(&other) } else { expected };
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
@@ -1774,22 +1770,27 @@ pub(crate) fn is_const(t: &TSType) -> bool {
         && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
 }
 
-/// Whether a literal has an empty list, whose elements have no type of their own.
-fn empty_list(e: &Expression) -> bool {
-    match e.get_inner_expression() {
-        Expression::ArrayExpression(list) => {
-            list.elements.is_empty()
-                || list
-                    .elements
-                    .iter()
+/// Whether `ty` gives a type to an empty list in a literal. A literal with
+/// other fields keeps a type of its own.
+fn types_a_list(e: &Expression, ty: &T) -> bool {
+    match (e.without_parentheses(), ty.present()) {
+        (Expression::ArrayExpression(list), T::Array(element, _)) => {
+            let mut elements = list.elements.iter();
+            elements.len() == 0
+                || elements
                     .filter_map(ArrayExpressionElement::as_expression)
-                    .any(empty_list)
+                    .any(|e| types_a_list(e, &element))
         }
-        Expression::ObjectExpression(record) => {
-            record.properties.iter().any(|property| match property {
-                ObjectPropertyKind::ObjectProperty(p) => empty_list(&p.value),
-                ObjectPropertyKind::SpreadProperty(_) => false,
-            })
+        (Expression::ObjectExpression(record), T::Record(fields)) => {
+            let field = |property: &ObjectPropertyKind| match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let field = fields.get(p.key.static_name()?.as_ref())?;
+                    Some(types_a_list(&p.value, &field.ty))
+                }
+                ObjectPropertyKind::SpreadProperty(_) => Some(false),
+            };
+            let found: Option<Vec<_>> = record.properties.iter().map(field).collect();
+            found.is_some_and(|found| found.contains(&true))
         }
         _ => false,
     }

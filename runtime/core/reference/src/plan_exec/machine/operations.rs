@@ -108,8 +108,8 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(left == right)
             }
             RefEq { left, right } => {
-                let left = self.arg(frame, *left)?;
-                let right = self.arg(frame, *right)?;
+                let left = self.frozen_arg(frame, *left)?;
+                let right = self.frozen_arg(frame, *right)?;
                 self.inspect(&left, true)?;
                 self.inspect(&right, true)?;
                 Value::Bool(match (Self::reference(&left)?, Self::reference(&right)?) {
@@ -681,7 +681,7 @@ impl Machine<'_, '_, '_> {
             }
             ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
             SearchRanks { keys, target, spec } => {
-                let keys = self.arg(frame, *keys)?;
+                let keys = self.frozen_arg(frame, *keys)?;
                 let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
@@ -986,7 +986,12 @@ impl Machine<'_, '_, '_> {
             .site;
         let target = self.pattern_bind(frame, reference, bindings)?;
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let mut target = Datum::new(target, label);
+        if target.has_aliases() {
+            // Only now are the labels of what a local collection holds seen.
+            target = self.freeze(target, 0)?;
+            self.inspect(&target, true)?;
+        }
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());
