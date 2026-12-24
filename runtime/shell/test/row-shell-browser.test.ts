@@ -13,7 +13,11 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, type Page } from "../../client/integration/browser.ts";
+import {
+  chrome,
+  type Page,
+  type WebSocketRoute,
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -355,6 +359,76 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await draft.inputValue()).toBe("");
         await save.click();
         await page.locator('p:text-is("No draft")').waitFor();
+      },
+    );
+  });
+  it("keeps the tab's draft and the page when the connection drops", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        // The page has stored the identity once it shows the pattern.
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        const kept = page.locator("span[data-drawn=once]");
+        const save = page.getByRole("button", { name: "Save draft" });
+        const interruption = page.getByText("Connection interrupted.");
+        const drop = async () => {
+          const before = sockets.length;
+          await Promise.all(sockets.splice(0, before).map((s) => s.close()));
+          return before;
+        };
+
+        // A press waits for the connection, and the server gets the draft.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        expect(await kept.textContent()).toBe("Milk");
+        expect(await draft.inputValue()).toBe("Milk");
+        await save.click();
+        back.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await interruption.waitFor({ state: "detached" });
+        await kept.and(page.locator('span:text-is("")')).waitFor({
+          state: "attached",
+        });
+
+        // The same view follows the next connection too, and the panels
+        // around it read from the new connection.
+        await draft.pressSequentially("Bread");
+        await page.locator('span:text-is("Bread")').waitFor();
+        const again = Promise.withResolvers<void>();
+        online = again.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        again.resolve();
+        await interruption.waitFor({ state: "detached" });
+        await page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+        expect(await kept.textContent()).toBe("Bread");
+        expect(await draft.inputValue()).toBe("Bread");
+        await save.click();
+        await page.locator('p:text-is("Bread")').waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+        expect(await kept.count()).toBe(1);
+        await page.reload();
+        await page.locator('p:text-is("Bread")').waitFor();
       },
     );
   });

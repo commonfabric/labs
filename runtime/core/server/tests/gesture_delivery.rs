@@ -1257,6 +1257,105 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
     app.shutdown().await;
 }
 
+/// A page that saves a draft, first delivered by the engine and then, because
+/// it can show an answer, by the directory.
+fn draft_pages() -> [String; 2] {
+    let drafts = include_str!("../../../shell/test/optional-draft.fixture.tsx");
+    let answers = drafts
+        .replace("  handler,\n", "  generateText,\n  handler,\n")
+        .replace(
+            "<p>{s.saved}</p>",
+            r#"<p>{s.saved}</p><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+        );
+    assert_ne!(answers, drafts);
+    [drafts.into(), answers]
+}
+
+/// CLIENT-7: the server computes the texts from the tab's own field, and a new
+/// session starts without it.
+#[tokio::test]
+async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
+    for source in draft_pages() {
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        let shows = |app: &Harness, draft: &str| {
+            assert_eq!(app.view(0).one("span").text, draft);
+            assert_eq!(app.view(0).one("cf-input").value, draft);
+        };
+        app.fire(0, edit("Bread")).await;
+        shows(&app, "Bread");
+        app.reconnect(0).await;
+        shows(&app, "Bread");
+
+        // The session has the value from now on, and the tab can change it.
+        app.fire(0, edit("Rolls")).await;
+        shows(&app, "Rolls");
+        app.reconnect(0).await;
+        shows(&app, "Rolls");
+        let saved = app.fire(0, click("Save draft")).await;
+        assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "Rolls");
+        shows(&app, "");
+        app.reconnect(0).await;
+        shows(&app, "");
+
+        // A new page has no draft.
+        app.fire(0, edit("Bread")).await;
+        app.reload(0).await;
+        shows(&app, "");
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-7: the server can have saved and cleared the draft before the
+/// connection dropped.
+#[tokio::test]
+async fn a_draft_that_an_unsettled_event_can_clear_is_not_given_to_a_new_session() {
+    for source in draft_pages() {
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        app.fire(0, edit("Bread")).await;
+        let save = app.submit(0, click("Save draft"));
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("span").text, "");
+        let saved = app.settle(save).await;
+        assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "Bread");
+        assert_eq!(app.view(0).one("span").text, "");
+
+        // A later draft belongs to the tab again.
+        app.fire(0, edit("Rolls")).await;
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("span").text, "Rolls");
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-7: the browser learns only from the receipt that the draft was saved.
+#[tokio::test]
+async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
+    let [_, source] = draft_pages();
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    let save = app.submit(0, click("Save draft"));
+    app.lose_reply(&save).await;
+    assert_eq!(app.view(0).one("span").text, "");
+    let saved = app.settle(save).await;
+    assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "Bread");
+    assert_eq!(app.resumed_values(0), Some(vec![]));
+    app.shutdown().await;
+}
+
+/// CLIENT-7: another plan can use the same field for something else.
+#[tokio::test]
+async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
+    let [_, source] = draft_pages();
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    app.reconnect_holding(0, vec![]).await;
+    assert_eq!(app.view(0).one("span").text, "");
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]
@@ -2160,6 +2259,7 @@ async fn reviewed_commit(case: Reception) {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: true,
+                    session_values: vec![],
                 });
                 let reply = exchange(&mut ws, subscribe.encode().unwrap()).await;
                 let first = ServerMessage::decode(&reply).unwrap();
@@ -2881,6 +2981,7 @@ async fn exercise_generation(source: &str) {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         browser
             .send(Message::Binary(second.encode().unwrap().into()))
@@ -3520,6 +3621,7 @@ async fn subscribed_answer(
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         ws.send(tokio_tungstenite::tungstenite::Message::Binary(
             subscribe.encode().unwrap().into(),

@@ -764,18 +764,8 @@ async fn a_limited_session_gets_no_private_value_before_a_homes_first_shared_row
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let modules = [("main.tsx", OWN_TITLE)];
-    let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
-    let title = [(input(&lock, "title"), text("first title"))];
-    let setup = [
-        (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
-        (2, Value::Record(title.into())),
-        (3, Value::Bool(true)),
-        // `cf home setup` also names the texts of the first rows.
-        (4, Value::Bytes(b"[]".to_vec())),
-    ];
-    let setup = arguments(&setup.into()).unwrap();
-    let setup = event(space, 2, SpaceVerbId::Instantiate, setup, None);
-    let frame = invoke(&mut owner, setup).await;
+    let bindings = |lock: &PlanLock| [(input(lock, "title"), text("first title"))].into();
+    let (frame, lock, space) = set_up_home(&server, &modules, bindings).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };

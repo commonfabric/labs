@@ -571,6 +571,25 @@ describe("protocol", () => {
   });
 });
 
+describe("CLIENT-7", () => {
+  it("subscribes with the values of the tab", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+      sessionValues: Uint8Array.of(0, 0xff),
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+  });
+});
+
 describe("CLIENT-88", () => {
   it("subscribes to a space without naming an instance", () => {
     const message = {
