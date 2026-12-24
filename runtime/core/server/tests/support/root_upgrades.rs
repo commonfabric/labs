@@ -863,8 +863,8 @@ fn add_photo(dir: &Path, home: Space) {
 }
 
 /// The title that setup binds and the collection beside it have separate
-/// state. A session that may not read the collection reads the title. The page
-/// is refused to it with the same bytes, whether the collection is empty or not.
+/// state. A session that may not read a member of the collection reads the
+/// title. The page opens for it only while the collection is empty (LABEL-39).
 #[tokio::test]
 async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     let dir = tempfile::tempdir().unwrap();
@@ -877,7 +877,16 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     };
     let home: Space = (space.0, root.as_slice().try_into().unwrap());
     let page = [("page", home, view(&lock, "[UI]"))];
+    let title = Secret {
+        views: &[("export", home, view(&lock, "title"))],
+        values: &[wide("bound title")],
+    };
+    let opens = |answers: [Vec<u8>; 2]| {
+        answers.map(|bytes| matches!(ServerMessage::decode(&bytes), Ok(ServerMessage::First(_))))
+    };
     let empty = Reader::Limited.opens(&server, home, page[0].2).await;
+    assert_eq!(opens(empty), [true; 2]);
+    title.check(&server, Reader::Limited, true, "Empty").await;
     shows(&server, 1, home, page[0].2, &["bound title", "none"]).await;
     server.stop().await;
 
@@ -886,13 +895,10 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
         views: &page,
         values: &[wide("private photo")],
     };
-    let title = Secret {
-        views: &[("export", home, view(&lock, "title"))],
-        values: &[wide("bound title")],
-    };
     let server = Server::start(dir.path(), 99).await;
     let filled = Reader::Limited.opens(&server, home, page[0].2).await;
-    assert_eq!(filled, empty);
+    assert_eq!(opens(filled), [false; 2]);
+    title.check(&server, Reader::Limited, true, "Filled").await;
     photo
         .check_all((dir.path(), server), home, (Reader::Limited, false))
         .await;
@@ -1027,4 +1033,100 @@ async fn a_private_link_bound_for_each_person_stays_with_its_reader() {
     for public in [true, false] {
         check_link("PerUser<InstanceRef<{title:string}>>", public).await;
     }
+}
+
+const LISTS: &str = r#"
+import {pattern,type PatternState,type Default,type InstanceRef,type Members,UI} from "@commonfabric/pattern-language";
+interface Photo { name:string }
+export const Page = pattern((s:PatternState<{title:Default<string,"board">; FIELDS}>)=>({
+    title:s.title, [UI]: <main><p>{s.title}</p>LISTS</main>
+}));
+"#;
+
+/// The server evaluates each list of a page for a client that has no engine.
+#[tokio::test]
+async fn a_client_without_the_engine_opens_a_page_with_any_list() {
+    let members = (
+        "photos:Members<Photo>;",
+        "{s.photos.map(photo=><i>{photo.name}</i>)}",
+    );
+    let cards = (
+        "cards:InstanceRef<Photo>[];",
+        "{s.cards.map(card=><em>{card.name}</em>)}",
+    );
+    let texts = (
+        "tags:Default<string[],[]>;",
+        "{s.tags.map(tag=><b>{tag}</b>)}",
+    );
+    let rows = (
+        "rows:Default<{name:string}[],[]>;",
+        "{s.rows.map(row=><b>{row.name}</b>)}",
+    );
+    for (lists, home) in [
+        (&[members][..], false),
+        (&[cards], false),
+        (&[texts], false),
+        (&[members, texts, rows], false),
+        (&[members, texts, rows], true),
+    ] {
+        let (fields, lists): (String, String) = lists.iter().copied().unzip();
+        let source = LISTS.replace("FIELDS", &fields).replace("LISTS", &lists);
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        // A list of instances has no default. The other lists start empty.
+        let bindings = |lock: &PlanLock| {
+            let cards = lock.exports.active.get("input:entry#Page.cards");
+            let empty = |&input| (input, Value::Array(vec![]));
+            cards.map(empty).into_iter().collect()
+        };
+        let (frame, lock, space) = match home {
+            true => set_up_home(&server, &modules, bindings).await,
+            false => install_instance(&server, 10, "main.tsx", &modules, bindings, true).await,
+        };
+        let Value::Bytes(root) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let app: Space = (space.0, root.as_slice().try_into().unwrap());
+        opens_for_each_client(&server, app, view(&lock, "[UI]"), &fields).await;
+        server.stop().await;
+    }
+}
+
+async fn opens_for_each_client(server: &Server, app: Space, page: u32, case: &str) {
+    for (client, kind) in [("Browser", socket::browser()), ("Row", ClientKind::Row)] {
+        let url = format!("ws://{}/ws", server.addr);
+        let (mut tab, _) = socket::open_kind(url, 1, kind).await;
+        let answers = [
+            read_bytes(&mut tab, app, page, vec![], None).await,
+            exchange(&mut tab, subscription(app.0, app.1, page)).await,
+        ];
+        for answer in answers {
+            let answer = ServerMessage::decode(&answer).unwrap();
+            assert!(
+                matches!(answer, ServerMessage::First(_)),
+                "{case} {client}: {answer:?}"
+            );
+        }
+    }
+}
+
+/// The room holds collections of instances beside its messages.
+#[tokio::test]
+async fn a_client_without_the_engine_opens_a_fabrichat_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let bindings = |lock: &PlanLock| {
+        let attachments = lock.exports.active["input:entry#FabriChat.attachments"];
+        [(attachments, Value::Array(vec![]))].into()
+    };
+    let (path, modules) = ("fabrichat/main.tsx", fabrichat_modules());
+    let (frame, lock, space) = install_instance(&server, 10, path, modules, bindings, true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let page = lock.views.active["entry#FabriChat.[UI]"];
+    opens_for_each_client(&server, app, page, "FabriChat").await;
+    server.stop().await;
 }
