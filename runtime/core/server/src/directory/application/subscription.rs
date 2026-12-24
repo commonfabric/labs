@@ -6,6 +6,7 @@ use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
     exec_core::window::{Rendered, Window},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow, call},
 };
 use commonfabric_core_exec::{
@@ -415,7 +416,7 @@ impl Subscription {
         Some(Preview {
             membership_position: live.core.membership_position(),
             reader: peer.reader(live),
-            checked: live.application.checked(&installed)?,
+            checked: installed.checked()?,
             classes,
             rows,
             policy: base.policy,
@@ -500,7 +501,7 @@ impl Subscription {
         let verified = if let Some(assets) = &assets {
             assets.root(installed.hash)?.installed.verified()
         } else {
-            checked = live.application.checked(&installed)?;
+            checked = installed.checked()?;
             checked.verified()
         };
         let request = self.subscription(live, demand, sub)?;
@@ -510,10 +511,7 @@ impl Subscription {
         let names = if installed.branch.is_some() {
             None
         } else {
-            let cached = live.application.executable.borrow();
-            let windows = cached.get(&self.hash).map(|code| &code.windows);
-            self.window
-                .sources(&request, windows.unwrap_or(&BTreeMap::new()))
+            self.window.sources(&request, installed.plan.windows())
         };
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
@@ -680,7 +678,7 @@ impl Subscription {
             && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
         {
-            let checked = live.application.checked(&installed)?;
+            let checked = installed.checked()?;
             let mut browser = self.browser.take()?;
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
@@ -874,7 +872,7 @@ impl PreviewRows {
 pub(in crate::directory) struct Preview {
     membership_position: u64,
     reader: Option<commonfabric_core_store::events::PrincipalId>,
-    checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
+    checked: std::sync::Arc<PlanAsset>,
     classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
     rows: PreviewRows,
     policy: client::BrowserPolicy,
@@ -1216,10 +1214,7 @@ pub(in crate::directory) struct Fanout {
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
-type PublicationPlan = (
-    std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
-    Option<Vec<u8>>,
-);
+type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
 impl Fanout {
     // Only immutable code and its lock are common to this publication.
