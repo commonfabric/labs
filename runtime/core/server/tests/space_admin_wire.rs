@@ -6636,6 +6636,18 @@ export const Page = pattern((s: PatternState<State>) => ({
     seen.push(("the description", exchange(&mut member, describe).await));
 
     let mut random = vec![target.1, hidden.1, page.1];
+    // The instance gives the row that holds a list its identifier. A page is
+    // told the identifier of its session first.
+    random.extend(ids(&held_list.rows));
+    for (what, bytes) in &seen {
+        if what.contains("page") {
+            let first = first(bytes);
+            let (length, rest) = first.dictionaries.identifiers.split_first_chunk().unwrap();
+            assert_eq!(u32::from_le_bytes(*length), 32);
+            random.push(rest[..32].try_into().unwrap());
+            random.extend(ids(&first.rows));
+        }
+    }
     let mut minted = |frame: &FrameMessage| {
         for reply in &frame.replies {
             if let Outcome::Receipt(receipt) = &reply.kind
@@ -6692,7 +6704,20 @@ async fn hidden_writes_change_nothing_that_a_member_is_sent() {
         let no = sent_beside_a_hidden_event("no", act, &mut locks).await;
         assert_eq!(yes.len(), no.len());
         for ((what, yes), (_, no)) in yes.iter().zip(&no) {
-            assert_eq!(yes, no, "{act}: {what}");
+            if let Some(at) = (0..yes.len().max(no.len())).find(|&at| yes.get(at) != no.get(at)) {
+                let near = |bytes: &[u8]| {
+                    bytes[at.saturating_sub(24)..]
+                        .iter()
+                        .take(72)
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                panic!(
+                    "{act}: {what} differs at {at}:\n{:?}\n{:?}",
+                    near(yes),
+                    near(no)
+                );
+            }
         }
     }
 }

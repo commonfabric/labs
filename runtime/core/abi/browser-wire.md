@@ -139,9 +139,8 @@ canonical envelopes.
   gave to its own fields. The host puts the blob, which is encoded as the
   session values of an event, into the `subscribe` of the new session and names
   no positions there. The blob is empty if none of the values can be sent. Each
-  subscription must resume through a catch-up or a fresh baseline before a live
-  resync can reuse its confirmed request. The first accepted baseline names the
-  new session.
+  subscription must get a new baseline before a live resync can reuse its
+  confirmed request. The first accepted baseline names the new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
   of named payload fields, and a u32 with the number of Baseline commands that

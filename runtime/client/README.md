@@ -260,16 +260,13 @@ without sending the gesture. Disconnecting invalidates the review.
 
 Each authenticated session has its own mapping from class numbers to exposed
 labels. A fresh baseline can therefore redact a principal whose delegation
-expired. Each subscription retains the classes its confirmed rows need across
-incremental catch-up. A live replacement keeps the session mapping and rebuilds
-the review labels from the complete baseline without completing an outstanding
-request.
+expired. A live replacement keeps the session mapping and rebuilds the review
+labels from the complete baseline without completing an outstanding request.
 
 When a new authenticated session opens, the host queues a
 [reconnect control](../core/abi/browser-wire.md#requests-and-replies) before
-delivering any views to the retained core. A catch-up resumes only its own
-subscription. A sequence gap or a position reset on the same connection keeps
-the session binding.
+delivering any views to the retained core. Each subscription then gets a new
+baseline. A sequence gap on the same connection keeps the session binding.
 
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.

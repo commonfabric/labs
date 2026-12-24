@@ -1605,7 +1605,10 @@ export class RowClientHost {
       sub?.opened === reply.requestId;
   }
 
-  /** Matches a subscribe reply that continues a held image (SERVER-18). */
+  /**
+   * Matches a subscribe reply with only the changes since the stated positions,
+   * which a server of an earlier version sends.
+   */
   #catchUp(delta: SubscriptionDelta): boolean {
     const request = this.#subscriptions.get(delta.subId)?.request;
     return request?.kind === "subscribe" && request.positions !== undefined &&

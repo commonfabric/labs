@@ -1161,6 +1161,83 @@ async fn newly_granted_reader_sees_the_space_wish() {
     server.stop().await;
 }
 
+/// T-LABEL-25. An empty update would tell a member that something was written
+/// which the member may not see.
+#[tokio::test]
+async fn a_hidden_write_of_the_root_sends_nothing_to_a_page_that_wishes_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let root = r#"
+import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string; marks:Confidential<Default<number,0>,Owner>};
+const mark = handler<void,State>((_,s)=>{s.marks=1;});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,mark:mark(s)}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (frame, _, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &root)], |lock| {
+            let title = lock.exports.active["input:entry#Page.title"];
+            [(title, text("shared"))].into()
+        })
+        .await;
+    let Value::Bytes(instance_id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = (target.0, instance_id.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, target, &page, 13, &[]).await;
+    let mut reader = watch(&server, 2, app, &page, "shared").await;
+
+    let mark = unit_event(&mut owner, root, "mark", 14).await;
+    let frame = invoke(&mut owner, mark).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    sends_nothing(&mut reader).await;
+    server.stop().await;
+}
+
+/// T-LABEL-25. Only the owner knows of a private branch.
+#[tokio::test]
+async fn a_private_branch_sends_nothing_to_the_lists_of_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 3, grant).await;
+    let card = pattern(&mut owner, target, CARD, 4).await;
+    instance(&mut owner, target, &card, 5, &[("title", text("shared"))]).await;
+    let mut member = server.connect(2).await;
+    for view in 1..=3 {
+        subscribe(&mut member, target, view).await;
+    }
+
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let batch = installed::batch(&data.join("space.sqlite")).to_le_bytes();
+    let batch = arguments(&[(1, Value::Bytes(batch.into()))].into()).unwrap();
+    let forked = invoke(
+        &mut owner,
+        event(target, 6, SpaceVerbId::Branch, batch, None),
+    )
+    .await;
+    let Value::Bytes(branch) = result(&forked) else {
+        panic!("{forked:?}")
+    };
+    let branch = arguments(&[(1, Value::Bytes(branch.clone()))].into()).unwrap();
+    let discard = event(target, 7, SpaceVerbId::Discard, branch, None);
+    assert!(matches!(
+        invoke(&mut owner, discard).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    sends_nothing(&mut member).await;
+    server.stop().await;
+}
+
+async fn sends_nothing(socket: &mut Socket) {
+    let pushed = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next()).await;
+    assert!(pushed.is_err(), "{pushed:?}");
+}
+
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
     track_home(false, false).await;

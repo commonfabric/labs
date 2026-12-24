@@ -16,7 +16,6 @@ import { chrome, unitOnly, withShell } from "./browser.ts";
 /** Observes traffic across reloads, including the scope of every UI action. */
 function observe(page: Page, errors: string[]) {
   const subscriptions: (bigint | undefined)[] = [];
-  const positions: bigint[] = [];
   const events: (bigint | undefined)[] = [];
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());

@@ -1077,8 +1077,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in
   confidential writes, a less-cleared viewer receives the same messages
-  with the same bytes, apart from random identifiers. This includes the kind
-  of answer after connecting again.
+  with the same bytes, apart from random identifiers and the time. This
+  includes the kind of answer after connecting again.
 - **T-LABEL-26. The gate.** A kernel function with no correspondence claim,
   a call to the kernel from a crate outside the governed set, and a citation
   of a section the snapshot lacks each fail
@@ -1473,6 +1473,11 @@ proposed.
   them depending on a value that the client may not read, the number tells the
   client so, against LABEL-81. An open client refuses a smaller number, so the
   server cannot simply send 0.
+- **Numbers of label classes and of rows in a list.** The space numbers its
+  label classes in the order in which it first stores them, and the rows of an
+  owner in a list in the order in which they are added. A client gets both
+  numbers. A gap can show that there is a class or a row which the client may
+  not see. CLIENT-20 wants class numbers that are local to the session.
 - **The source of a plan with no instance.** LABEL-96 lets a session read
   a plan's source when it may receive the plan. A plan that was saved and
   has no instance is sent to no session.

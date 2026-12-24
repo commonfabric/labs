@@ -581,7 +581,7 @@ export class RowDriver {
     });
   }
 
-  /** Subscribes from a baseline or resumes using retained positions. */
+  /** Subscribes to a view. The first answer is its whole window. */
   async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<
       SubscribeMessage,
