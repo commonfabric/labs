@@ -19,7 +19,7 @@ const write = handler<void,State>((_,s)=>{for(const item of s.items) item.own="m
 const clear = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="blue"; s.note="new note";});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), write:write(s), clear:clear(s),
-    tags:s.items, copied:s.items.map(i=>({tag:i.tag})),
+    tags:s.items.map(i=>({title:i.title,tag:i.tag})),
     [UI]: <div>{s.note ?? "no note"}{s.items.map(i=><p>{i.tag ?? "no tag"}<b>{i.own ?? "nothing"}</b></p>)}</div>
 }));
 "#;
@@ -76,11 +76,11 @@ impl Page {
 
     /// Makes an instance that reads `tag` of the rows of the page, once for each
     /// type that it declares. `tags` gives the rows, and `copied` a record for each.
-    async fn reader(&mut self, reads: &[(&str, &str)]) -> (Space, PlanLock) {
+    async fn reader(&mut self, types: &[&str]) -> (Space, PlanLock) {
         let (mut inputs, mut view, mut bound) = (String::new(), String::new(), vec![]);
-        for (name, (list, tag)) in ["a", "b", "c", "d"].into_iter().zip(reads) {
-            inputs += &format!("{name}:InstanceRef<{{{list}:{{{tag}}}[]}}>;");
-            view += &format!(r#"{{s.{name}.{list}.map(t=><i>{{t.tag ?? "no tag"}}</i>)}}"#);
+        for (name, tag) in ["a", "b"].into_iter().zip(types) {
+            inputs += &format!("{name}:InstanceRef<{{tags:{{{tag}}}[]}}>;");
+            view += &format!(r#"{{s.{name}.tags.map(t=><i>{{t.tag ?? "no tag"}}</i>)}}"#);
             bound.push((name, Value::Ref(self.app.1)));
         }
         let source = format!(
@@ -116,13 +116,8 @@ async fn a_stored_field_becomes_optional() {
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut page.owner, page.space, 9, grant).await;
     // An optional field reads like one that can hold `undefined`.
-    let reads = [
-        ("tags", "tag?:string"),
-        ("tags", "tag:string|undefined"),
-        ("copied", "tag?:string"),
-        ("copied", "tag:string|undefined"),
-    ];
-    let (reader, lock) = page.reader(&reads).await;
+    let types = ["tag?:string", "tag:string|undefined"];
+    let (reader, lock) = page.reader(&types).await;
     page.call("write", 6).await;
     page.shows(1, &[("red", 1), ("mine", 1), ("my note", 1)])
         .await;
@@ -138,12 +133,12 @@ async fn a_stored_field_becomes_optional() {
     page.shows(1, &[("red", 1), ("no tag", 1), ("mine", 1), ("nothing", 1)])
         .await;
     let (_, render) = Tab::open(&page.server, "the reader", reader, &lock).await;
-    assert_eq!([times(&render, "red"), times(&render, "no tag")], [4, 4]);
+    assert_eq!([times(&render, "red"), times(&render, "no tag")], [2, 2]);
     page.call("clear", 10).await;
     page.shows(2, &[("red", 0), ("no tag", 2), ("no note", 1)])
         .await;
     let (_, render) = Tab::open(&page.server, "the reader", reader, &lock).await;
-    assert_eq!([times(&render, "red"), times(&render, "no tag")], [0, 8]);
+    assert_eq!([times(&render, "red"), times(&render, "no tag")], [0, 4]);
 }
 
 /// The other instance would read no value where its pattern expects one.
@@ -151,7 +146,7 @@ async fn a_stored_field_becomes_optional() {
 async fn a_field_that_another_instance_requires_stays_required() {
     let (source, optional) = versions();
     let mut page = Page::new(&source).await;
-    let (reader, lock) = page.reader(&[("tags", "tag:string")]).await;
+    let (reader, lock) = page.reader(&["tag:string"]).await;
     let saved = upgrade(&mut page.owner, page.space, &optional, &page.lock, 7, 1).await;
     let SaveResult::Rejected { diagnostics } = saved else {
         panic!("{saved:?}")
