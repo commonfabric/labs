@@ -632,6 +632,8 @@ impl Sweeper {
         shared.adopt_runtime();
         let thread = thread::Builder::new()
             .name("directory-parking".into())
+            // Opening a space evaluates the calls that were due when it closed.
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .spawn(move || {
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
