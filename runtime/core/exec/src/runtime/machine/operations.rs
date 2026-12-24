@@ -592,6 +592,9 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
                 }
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
+                    return self.choose_elements(frame, *op, from, arguments);
+                }
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
@@ -664,13 +667,19 @@ impl Machine<'_, '_, '_> {
                                     .get(&slot)
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
-                                    // VIEW-83. The refusal carries the label of the reason.
-                                    if kind == LibraryOpId::MEMBER_WINDOW
-                                        && let Some(reason) = world.member_unavailable.get(&slot)
-                                    {
-                                        self.use_label(&reason.label)?;
-                                    }
-                                    return Err(Failure::read_refused());
+                                    // An instance without values has no queries either.
+                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
+                                    let slot = (handle, interface, window.then_some(field));
+                                    let name = if window {
+                                        contract.outputs.get(&field).map(|o| &o.name)
+                                    } else {
+                                        let query = contract.queries.get(&ExportQueryId(field.0));
+                                        query.map(|q| &q.name)
+                                    };
+                                    return self.missing_member(
+                                        world.member_unavailable.get(&slot),
+                                        name.map(|name| &name.current),
+                                    );
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -728,6 +737,7 @@ impl Machine<'_, '_, '_> {
                         let answer = match *status.value {
                             Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
                             Value::Reason(UnavailableReason::Syncing) => true,
+                            Value::Reason(_) => kind != LibraryOpId::MEMBER_SYNCING,
                             _ => return Err(Failure::invalid_value()),
                         };
                         let plain = world.plain_members.contains(&member);
@@ -745,11 +755,12 @@ impl Machine<'_, '_, '_> {
                     let plain = world.plain_members.contains(&slot);
                     self.overlay.reads.read_member(handle, plain);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
-                        // VIEW-83. The refusal carries the label of the reason.
-                        if let Some(reason) = world.member_unavailable.get(&slot) {
-                            self.use_label(&reason.label)?;
-                        }
-                        return Err(Failure::read_refused());
+                        let contract = self.plan.interface.requires.get(&interface);
+                        let output = contract.and_then(|c| c.outputs.get(&field));
+                        return self.missing_member(
+                            world.member_unavailable.get(&slot),
+                            output.map(|output| &output.name.current),
+                        );
                     };
                     self.use_label(&value.label)?;
                     self.whole(&value)?;

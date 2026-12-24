@@ -1134,7 +1134,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                arguments.extend(reader.project_input(
+                let projected = reader.project_input(
                     name,
                     site,
                     provider,
@@ -1144,7 +1144,26 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                )?);
+                );
+                match projected {
+                    Ok(projected) => arguments.extend(projected),
+                    Err(error) => {
+                        let Some(unfit) = error.downcast_ref() else {
+                            return Err(error);
+                        };
+                        // The other providers of a spread do not count then.
+                        diagnostics::unfit(unfit);
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            mark.clone(),
+                            UnavailableReason::Error,
+                        );
+                        break;
+                    }
+                }
             }
             // Members withheld above still need their reasons.
             reader
