@@ -221,6 +221,9 @@ impl<'a> Lower<'a, '_> {
             array.trace.extend(value.trace.iter().cloned());
         }
         f.collection_write(&mut array, self.graph.budget)?;
+        if matches!(name, "pop" | "shift" | "splice") {
+            f.array_removal(&array);
+        }
         let id = array.id;
         let insert = values.iter().map(|(value, _)| value.id).collect();
         let bound = |i: usize| bounds.get(i).map(|v| v.id);

@@ -1819,12 +1819,25 @@ declarations. Compiling a pattern requires no TypeScript type check.
     can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
   - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
     costs little more, so a loop can use an array as a queue. The cost of the
-    other methods grows with the length of the array.
+    other methods grows with the length of the array. The first change after
+    the array went into a record, another array or a `Map` copies the elements,
+    so a loop that puts it back after each `push` pays for its length each time.
+  - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
+    or `list.values()`, sees every change that the body makes. A method such as
+    `forEach` or `map` goes through as many elements as there were at the call,
+    and it is a compile error if its callback takes elements out of that array.
+  - A default in `const [a = first(), b] = list` cannot change `list`. That is a
+    compile error.
+  - The body of a pattern changes no array. A function at module scope makes the
+    array, changes it and returns it.
+  - An array inside the result of `JSON.parse` is copied before it is changed.
   - `push`, `Math.min` and `Math.max` take a list as `...list`. No other call
     does.
 - **LANG-155.** A local record is not changed. The author makes a new one, as in
   `{ ...record, count: 2 }`. A later field replaces an earlier one with the same
-  name. A field that a spread record leaves out keeps its earlier value.
+  name. A field that a spread record leaves out keeps its earlier value, and so
+  does one that is `undefined` there, because a record does not tell the two
+  apart. JavaScript would set the field to `undefined`.
   - `const { title = "none", ...others } = record` takes the default if the
     field is absent. A `null` stays `null`.
   - `Object.keys`, `Object.values` and `Object.entries` list the fields that the

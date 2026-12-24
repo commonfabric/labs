@@ -31,7 +31,16 @@ impl<'a> Lower<'a, '_> {
         method: &str,
         ty: TypeId,
     ) -> Result<Value> {
-        let Ty::Record(fields) = self.graph.checked(&f.file, argument.span())?.clone() else {
+        let checked = self.graph.checked(&f.file, argument.span())?.clone();
+        let record = self.expr(f, argument)?;
+        // An interface is the type of a stored row and of a local record.
+        let local = matches!(checked, Ty::Record(_) | Ty::Row(..))
+            && !self.is_row(&record)
+            && matches!(
+                self.plan.types[record.ty.0 as usize],
+                TypeDef::Record { .. }
+            );
+        let Some(fields) = checked.fields().filter(|_| local) else {
             return Err(self.plan_error(
                 &f.file,
                 argument.span(),
@@ -45,7 +54,6 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected a list of fields"));
         };
         self.graph.budget.charge(&f.file, 64 * fields.len())?;
-        let record = self.expr(f, argument)?;
         let index = |name: &str| {
             let index = name.parse::<u32>().ok().filter(|i| i.to_string() == name);
             index.unwrap_or(u32::MAX)

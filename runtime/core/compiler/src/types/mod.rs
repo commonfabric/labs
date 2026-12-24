@@ -700,6 +700,8 @@ pub(crate) struct Facts<'a> {
     pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
+    /// The calls of `map` over groups that each have a first row (LANG-128).
+    pub group_maps: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
 }
 

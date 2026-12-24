@@ -44,8 +44,9 @@ export default pattern((state: PatternState<State>) => ({
 Keep views and derived values pure. Read fields directly and derive lists
 with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
 Sorting stored rows requires a comparator.
-`.sort()`, `.reverse()`, `.splice()` and `.push()` change their array, so they
-take only one that the code made itself
+`.sort()`, `.reverse()`, `.splice()` and `.push()` change their array. Use them
+in a handler or in a function at module scope, on an array that this code made
+itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
 
 If a function that computes a displayed value throws, that value shows nothing

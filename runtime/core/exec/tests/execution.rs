@@ -4824,6 +4824,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))

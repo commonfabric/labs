@@ -45,6 +45,35 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
             "[1,2,3]",
         ),
         ("while (a.length > 0) a.shift(); a.pop(); a[0] = 4;", "[4]"),
+        (
+            "for (const [i, x] of a.entries()) if (i < 2) a[i + 1] = (a[i + 1] ?? 0) + x;",
+            "[3,4,6]",
+        ),
+        (
+            "for (const x of a.values()) { a[2] = 9; a[0] = x; }",
+            "[9,1,9]",
+        ),
+        (
+            "for (const i of a.keys()) { if (i === 0) a.pop(); a[0] = i; }",
+            "[1,1]",
+        ),
+        (
+            "a.forEach((x) => { if (x > 1) a.push(x); });",
+            "[3,1,2,3,2]",
+        ),
+        (
+            "const r: { n?: number; k: number } = { k: 1 }; const w = { ...r, n: 4 }; a.push(w.n);",
+            "[3,1,2,4]",
+        ),
+        (
+            "const r: { n?: number } = {}; const w = { ...r, ...{ n: 5 } }; a.push(w.n);",
+            "[3,1,2,5]",
+        ),
+        (
+            "const w = { ...{ n: 6, k: 7 }, k: \"x\" }; a.push(w.n, w.k.length);",
+            "[3,1,2,6,1]",
+        ),
+        ("(a.length > 2 ? a : [0]).push(8);", "[3,1,2,8]"),
     ] {
         let body = format!("const a = [3, 1, 2]; {body} s.written = JSON.stringify(a);");
         let mut app = app(&body);
@@ -70,7 +99,8 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
     for (take, growth) in [("pop", 4.5), ("shift", 8.)] {
         let body = format!(
             "const rest: number[] = [];
-             for (let i = 0; i < text.length; i++) rest.push(i);
+             const length = text.length;
+             for (let i = 0; i < length; i++) rest.push(i);
              let sum = 0;
              while (rest.length > 0) {{ sum += rest.{take}() ?? 0; }}
              s.written = JSON.stringify(sum);"

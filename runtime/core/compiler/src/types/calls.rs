@@ -788,8 +788,9 @@ impl<'a> Checker<'a, '_> {
             _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
-                "A view or derived value cannot call a function that writes state. \
-                 Move the call to a handler.",
+                "A view or derived value cannot call a function that writes state, or that \
+                 changes an array inside one of its parameters. Move the call to a handler, or \
+                 pass that array as a parameter of its own.",
             ),
         }
     }
@@ -1341,10 +1342,13 @@ impl<'a> Checker<'a, '_> {
             let place = (self.file.clone(), first);
             // A change of the rows can take the last row of a group away. A
             // later round of a loop can find one that the first did not.
+            let map = (self.file.clone(), s.start);
             if self.flow.effect.is_none() {
                 self.first_rows.insert(place);
+                self.facts.group_maps.insert(map);
             } else {
                 self.first_rows.remove(&place);
+                self.facts.group_maps.remove(&map);
             }
         }
         let result = match (obj, n, args) {

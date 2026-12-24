@@ -929,7 +929,16 @@ impl<'a> Lower<'a, '_> {
                         self.tuple_field(f, &v, i as u32)
                     }
                     .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    let before = f.writes_so_far();
                     self.bind_value(f, pat, value)?;
+                    let more = i + 1 < a.elements.len() || a.rest.is_some();
+                    if list && more && f.array_changed(&v, before) {
+                        let error = f.fail(
+                            "This default changes the array that the pattern takes apart. Change \
+                             the array in a statement before or after this one",
+                        );
+                        return Err(self.locate(&f.file, pat.span(), error));
+                    }
                 }
                 if let Some(rest) = &a.rest {
                     let rest_of = self.copied(f, v, a.elements.len());
@@ -1000,6 +1009,37 @@ impl<'a> Lower<'a, '_> {
             no: Box::new(no.arm(ty, Some(other.id))),
         };
         Ok(f.push(ty, result, trace).with_allocations(allocations))
+    }
+
+    /// The fields that `o` sets whatever stands before, each with the last place
+    /// that does. An earlier spread need not read them, and its field can have
+    /// another type.
+    fn replaced_fields(
+        &mut self,
+        f: &Frame,
+        o: &'a ObjectExpression<'a>,
+    ) -> Result<Map<String, usize>> {
+        let mut replaced = Map::new();
+        for (place, property) in o.properties.iter().enumerate() {
+            match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    replaced.extend(p.key.static_name().map(|name| (name.into_owned(), place)));
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let span = spread.argument.get_inner_expression().span();
+                    let Some(given) = self.graph.checked(&f.file, span)?.fields() else {
+                        continue;
+                    };
+                    let given = given.clone();
+                    self.graph.budget.charge(&f.file, 64 * given.len())?;
+                    let set = given
+                        .into_iter()
+                        .filter(|(_, field)| !matches!(field.ty, Ty::Optional(_) | Ty::Undefined));
+                    replaced.extend(set.map(|(name, _)| (name, place)));
+                }
+            }
+        }
+        Ok(replaced)
     }
 
     /// Sets in `fields` what the spread of `source` gives to a record of type
@@ -1162,7 +1202,8 @@ impl<'a> Lower<'a, '_> {
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut values = vec![];
-                for p in &o.properties {
+                let replaced = self.replaced_fields(f, o)?;
+                for (place, p) in o.properties.iter().enumerate() {
                     let p = match p {
                         ObjectPropertyKind::ObjectProperty(p) => p,
                         ObjectPropertyKind::SpreadProperty(spread) => {
@@ -1175,10 +1216,16 @@ impl<'a> Lower<'a, '_> {
                                 .graph
                                 .checked(&f.file, from.get_inner_expression().span())?
                                 .clone();
-                            let given = checked
+                            let mut given = checked
                                 .fields()
-                                .ok_or_else(|| f.fail("expected a record to spread"))?;
-                            self.spread(f, &mut values, (&source, given), ty, spread.span)?;
+                                .ok_or_else(|| f.fail("expected a record to spread"))?
+                                .clone();
+                            given.retain(|name, _| {
+                                replaced
+                                    .get(name.as_str())
+                                    .is_none_or(|&last| last <= place)
+                            });
+                            self.spread(f, &mut values, (&source, &given), ty, spread.span)?;
                             continue;
                         }
                     };

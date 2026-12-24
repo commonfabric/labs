@@ -263,6 +263,7 @@ impl<'a> Lower<'a, '_> {
             || !inner.project(&array.allocations, Element).ids.is_empty();
         let row = item.id;
         let entry = &*f;
+        let source = array.clone();
         let (mut inner, reads, update) = self.settle(
             entry,
             inner,
@@ -289,6 +290,13 @@ impl<'a> Lower<'a, '_> {
                 Ok(result)
             },
         )?;
+        // JavaScript skips the positions that are gone.
+        if !statement && inner.removed_since(&source, f.writes_so_far()) {
+            return Err(f.fail(
+                "This callback takes elements out of the array that the method goes through. Use \
+                 a `for` loop, or go through a copy, as in `list.slice().forEach(...)`",
+            ));
+        }
         let mut trace = array.trace;
         trace.extend(reads);
         if let Some(v) = &carried {
@@ -588,8 +596,14 @@ impl<'a> Lower<'a, '_> {
         let ForStatementLeft::VariableDeclaration(decl) = &st.left else {
             return Err(f.fail("use a loop binding"));
         };
-        let rows = self.expr(f, &st.right)?;
+        let live = self.live_iterator(f, &st.right)?;
+        let (source, read) = live.unwrap_or((&st.right, "values"));
+        let rows = self.expr(f, source)?;
         let rows = self.iterated(f, rows)?;
+        let element = match self.plan.types[rows.ty.0 as usize] {
+            TypeDef::Array { element } => Some(element),
+            _ => None,
+        };
         self.walk(
             f,
             rows,
@@ -598,13 +612,44 @@ impl<'a> Lower<'a, '_> {
                 statement: true,
                 ..Default::default()
             },
-            |this, inner, v, _, _| {
+            |this, inner, mut v, index, _| {
+                if read != "values" {
+                    let position = this.index_number(inner, index, v.trace.clone());
+                    v = match element.filter(|_| read == "entries") {
+                        Some(element) => {
+                            let entry = this.layout(&[position.ty, element]);
+                            this.value_record(inner, entry, &[position, v])
+                        }
+                        None => position,
+                    };
+                }
                 this.bind_value(inner, &decl.declarations[0].id, v)?;
                 this.loop_body(inner, &st.body)?;
                 Ok((inner.branch.clone(), None))
             },
         )?;
         Ok(())
+    }
+
+    /// The array of `list.entries()`, `list.keys()` or `list.values()`, and
+    /// which of them `e` calls. Each reads the array while the loop runs.
+    fn live_iterator(
+        &self,
+        f: &Frame,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<(&'a Expression<'a>, &'a str)>> {
+        let Expression::CallExpression(call) = e.get_inner_expression() else {
+            return Ok(None);
+        };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else {
+            return Ok(None);
+        };
+        let name = m.property.name.as_str();
+        let array = matches!(
+            self.graph.operation(&f.file, call)?,
+            Ty::Method(of, _) if matches!(**of, Ty::Array(_, Mode::Mutable | Mode::Readonly))
+        );
+        Ok((array && matches!(name, "entries" | "keys" | "values")).then_some((&m.object, name)))
     }
 
     /// Snapshots membership while keeping the identities of the stored elements.
@@ -1841,6 +1886,22 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => {}
             }
+        }
+        if name == "map"
+            && self
+                .graph
+                .facts
+                .group_maps
+                .contains(&(f.file.clone(), c.span.start))
+            && f.array_changed(&array, 0)
+        {
+            return Err(self.graph.error(
+                &f.file,
+                c.span,
+                "LANG-128",
+                "The list of groups changed after it was made, so a group can have no row. Read \
+                 the first row with `.at(0)`, which can be `undefined`",
+            ));
         }
         if changes_array(name) && matches!(receiver.as_ref(), Ty::Array(_, Mode::Mutable)) {
             return self.change_array(f, c, &receiver, name, array);
