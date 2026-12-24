@@ -277,7 +277,7 @@ mod tests {
     /// The layout of the table of `installed` for a writer on another plan.
     fn layout(installed: &ExecutablePlan, writer: &ExecutablePlan) -> Layout {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("space")).unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
         store.install_plan(installed).unwrap();
         let key = RelationKey {
             lineage: installed.header.lineage,
