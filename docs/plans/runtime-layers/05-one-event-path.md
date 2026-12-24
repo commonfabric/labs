@@ -109,25 +109,26 @@ enum RowOwner { Instance, Author }
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
 present choice until 7, so each change leaves `main` working. 1 needs the change
-of plan 1 that adds the reasons, 2 to 9 are in order, and 10 and 11 come later:
-10 at the end, because no person notices it, and 11 after a trial. Open pull
-requests that come first: labs#11002, #10959, #11019 and #10886 before 2, #10985
-and #11089 before 4a, #11053, #11056 and #11099 before 8, #10901 before 10.
+of plan 1 that adds the reasons, 2 to 4a are in order, 5 needs 2, 6 needs 4a and
+5, 7 to 9 are in order, and 10 and 11 come later: 10 at the end, because no
+person notices it, and 11 after a trial. Open pull requests that come first:
+labs#11002, #10959 and #11019 before 2, #10985 and #11089 before 4a, #11053 and
+#11056 before 8, #10901 before 10.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
 that role, or for `reader`; an event in a branch still needs the owner. Remove
 `page_role` and `only_calls`; the test of labs#11113 stays green. The queue
-commits only the events of writers, so `invocation` (`directory/engine.rs`)
-sends every event of somebody who may not write to the directory, where it asks
-`page_role` today. In `prepare`, the loop over the changed rows calls
-`needed_role` after its present check that a `PerUser` row belongs to the
-person: nothing for `PerSession`, a reader for `PerUser`, a writer for
-`PerSpace` and for a new instance. The result replaces `required` in
-`check_sender_commit`. `replay`, `receive_call` and the test runner call the
-same function. A write counts even if the value stays the same, so that the
-answer does not depend on a hidden value. An event that changes no row and sends
-nothing commits nothing.
+commits only the events of writers. So `invocation` (`directory/engine.rs`)
+sends an event to the directory whenever the session's role is below `writer`;
+today it does so only if `page_role` is below `writer` too. In `prepare`, the
+loop over the changed rows calls `needed_role` after its present check that a
+`PerUser` row belongs to the person: nothing for `PerSession`, a reader for
+`PerUser`, a writer for `PerSpace` and for a new instance. The result replaces
+`required` in `check_sender_commit`. `replay`, `receive_call` and the test
+runner call the same function. A write counts even if the value stays the same,
+so that the answer does not depend on a hidden value. An event that changes no
+row and sends nothing commits nothing.
 
 Each write of a rule's event gets the same check, and rules also run after a
 reader's act. A request that a reader's act causes is not sent until plan 6 has

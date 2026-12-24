@@ -89,13 +89,14 @@ send events in its name, or get a press for it. An author who does not trust a
 part wraps it in an element with `contain: paint`, so that it cannot draw
 outside. Only a popover of a library component still can.
 
-**Whether the address may go there.** The address that is opened is a value. In
-`release_links`, where the server already asks the kernel about a link that
-leads outside, it asks whether the recipients above may have this value:
-`admits_server` for the operators, `may_open` for the people. The labels are
-those of the reference, of its row and of the condition that chose it. The same
-is asked in one space. If the answer is no, the place shows "Open", and pressing
-it is the person's own act.
+**Whether the address may go there.** The address that is opened is a value.
+`admits_server` (plan 9) says whether this server talks to that one at all. If
+not, the place says that the server is blocked. In `release_links`, where the
+server already asks the kernel about a link that leads outside, `may_open` asks
+whether the people who may see who opened the instance may have this value. The
+labels are those of the reference, of its row and of the condition that chose
+it. The same is asked in one space. If the answer is no, the place shows "Open",
+and pressing it is the person's own act.
 
 **Parts far from the screen are not opened.** The page opens a part when its
 place is within one screen of the visible area, or gets the focus. A place that
@@ -204,7 +205,7 @@ are far away.
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
 | The outer pattern covers "Share with everyone" with a drawing of "Next" | Change 3 of plan 3: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
-| The server that delivers the page also delivers its script, which can press at the part's server | Plan 9 decides this for every use of a person's session, in `admits_server` |
+| The server that delivers the page also delivers its script, which can press at the part's server | Plan 9 accepts this in its first assumption and names it under its risks. `admits_server` only blocks a whole server |
 | A component around a part puts its text into an event of the outer pattern | Change 5 of plan 3 gives such an event the limits of every element inside the component. That has to include parts, whose labels are in their own subscription |
 | Page and part show different moments for a short time | Only if they are in different spaces, or one is evaluated in the background. A pattern that needs one moment reads an export |
 

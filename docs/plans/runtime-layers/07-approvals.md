@@ -92,15 +92,17 @@ type Asking = {
 };
 ```
 
-Home refuses nobody, and draws `why` as the words of the asker. It says "Your
-agent asks" if an agent wrote the row, and "A page you used asks" otherwise. The
-label of `why` says which: from change 3 of plan 11 on, the server attaches
-`AuthoredFor { principal, delegate }` to what an agent writes. A component
-`cf-author` of the library draws who wrote a value that it is given, from the
-value's label, so no handler copies this into a field and no text can imitate
-it. Any pattern can use it, for example beside a message. Every pattern that
-satisfies `Asking` can take questions, and gets no right by it. The harness uses
-the root of the person's own space, unless its caller names another address.
+Home refuses nobody, and draws `why` as the words of the asker. Beside it, a
+component `cf-author` draws who wrote the row, from the row's label: "Your
+agent" if the label has `AuthoredFor` with the viewer as `principal`, "Ben's
+agent" for another principal, and the person otherwise. From change 3 of plan 11
+on, the server attaches `AuthoredFor { principal, delegate }` to what an agent
+writes. No handler copies this into a field, and no text can imitate it.
+`cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
+supplies with the label and has no control in `runtime/ui`. Any pattern can use
+it, for example beside a message. Every pattern that satisfies `Asking` can take
+questions, and gets no right by it. The harness uses the root of the person's
+own space, unless its caller names another address.
 
 **What the person sees while Home shows a link.** One entry for each question:
 
@@ -135,10 +137,9 @@ feature that every pattern needs, and not part of this plan.
 not through Home or its server. Then `done` becomes true, and the harness reads
 the instance as the agent. The agent cannot press: `verify_gesture` refuses
 evidence from an `acts-for` session. The control shows the act and every
-argument that it takes from rows (plan 3). Plan 3 also signs the audience and
-has a component that draws the readers of the receiving field. Whether a control
-has to show them is a question for all controls alike. The reason is the asker's
-text. It is drawn outside the card and is never evidence.
+argument that it takes from rows (plan 3). Plan 3 also signs the audience.
+Whether a control has to show it is a question for all controls alike. The
+reason is the asker's text. It is drawn outside the card and is never evidence.
 
 **When something changed in between.** The card shows the new values. A press on
 the old ones is refused with "The page changed while you pressed", and after an
@@ -150,7 +151,7 @@ it cannot be reached. The other questions work.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. Home takes questions | plan 11, change 3 | +390 | `asks.test.tsx`: the owner sees "Your agent asks" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
+| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
 | 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person reads no prepared value before the press, and reads it after. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
@@ -158,10 +159,13 @@ it cannot be reached. The other questions work.
 | 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
-   Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`;
-   the browser's core gives it the authors in the label. Home draws the newest
-   20 and a count, with "Dismiss all from this asker". Give `patterns/examples/`
-   one pattern that prepares and confirms.
+   Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
+   `compiler/src/table.rs`, `verify/src/plan/sections.rs` and
+   `client/src/render/sinks.ts` in place of `cf-cfc-authorship`, and convert
+   `patterns/examples/cfc-authorship-chat`. The browser's core gives it the
+   authors in the label. Home draws the newest 20 and a count, with "Dismiss all
+   from this asker". Give `patterns/examples/` one pattern that prepares and
+   confirms.
 2. **The harness asks.** A tool `fabric_ask` takes an instance and a reason. A
    call to a verb with `needs_person` returns the class `evidence` and says:
    prepare the act with another verb of the pattern, then ask. `asks.rs`

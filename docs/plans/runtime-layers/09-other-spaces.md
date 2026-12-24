@@ -203,14 +203,17 @@ change 6 of plan 13.
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
-10. Following needs only the releases and their source from `peers/`. First move
-    `Failure`, `Missing`, `Key` and `Outcome` from `exec/src/remote/` to
-    `peers/`, which use them. Then delete `directory/federation.rs`,
-    `exec/src/remote/`, `exec/src/mirror/`, `exec/src/across/read.rs`, in
-    `peers/` the files `membership`, `topology`, `watch`, `proxy` and
-    `federation`, `RuleWatch` in `directory/catalog.rs`, their arms in
-    `follow/exchange.rs`, the fence check (`application/event.rs:3418`), and
-    their tests `server/tests/two_servers.rs`, `d51_cross_server.rs` and
+10. Following needs only the releases and their source from `peers/`. First
+    decide about `peers/client.rs` and `peers/node.rs`, which also use the
+    leases, stages and subscriptions of `exec/src/remote/` and
+    `exec/src/mirror/`: delete each file if following does not need it, or move
+    what it uses to `peers/`, together with `Failure`, `Missing`, `Key` and
+    `Outcome`. Then delete `directory/federation.rs`, `exec/src/remote/`,
+    `exec/src/mirror/`, `exec/src/across/read.rs`, in `peers/` the files
+    `membership`, `topology`, `watch`, `proxy` and `federation`, `RuleWatch` in
+    `directory/catalog.rs`, their arms in `follow/exchange.rs`, the fence check
+    (`application/event.rs:3418`), and their tests
+    `server/tests/two_servers.rs`, `d51_cross_server.rs` and
     `exec/tests/remote_mirror.rs`.
 11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
     and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which

@@ -154,9 +154,9 @@ four functions for nested values.
    result has the same stored encoding as its source. A record that
    `canonical_distinct` rebuilds is a new record; its fields keep theirs. Remove
    the repair of direct copies, and the code that takes the mark from a value of
-   another server (`resolve` and `remote_ingest` in `exec/src/remote/`; if
-   change 10 of plan 9 has landed, the function of `peer_protocol/` that does
-   it), so that a typed link opens there too. Tests:
+   another server (`resolve` and `remote_ingest` in `exec/src/remote/`, which
+   change 10 of plan 9 deletes; first find what drops or keeps the mark on the
+   path of `cf-peer/1`), so that a typed link opens there too. Tests:
    `exec/tests/execution/authorship.rs` gets a table of operations, each with
    one author, two authors, and a private choice that must keep the text from a
    second person; `workloads/tests/pattern_test.rs` shows a text of another
@@ -180,11 +180,10 @@ four functions for nested values.
    stays closed; a text that the pattern put into the input has no mark; an
    agent's copy names Ada and not the agent; Ada's private text pinned by Ada
    stays unreadable for Bea. *A person notices:* a pinned message says who wrote
-   it. About +350, −420. Depends on 1; on the change of plan 3 in which the
-   server takes the label of an argument from the delivered view, because a
-   click would otherwise store Ada's text as Bea's in every field; and on the
-   change of plan 2 that gives each write its own label, which itself needs only
-   change 1 of this plan.
+   it. About +350, −420. Depends on 1; on change 5 of plan 3, because a click
+   would otherwise store Ada's text as Bea's in every field; and on the change
+   of plan 2 that gives each write its own label, which itself needs only change
+   1 of this plan.
 4. **One read.** This and change 5 can wait until everything else has landed: no
    refusal and no leak depends on them. Replace the rows "read" of the table by
    `cfc::read`, one file for each commit. `first_rows` uses `cfc::write`; its

@@ -201,9 +201,9 @@ condition, before a `throw`, or beside `note.repeat(n)` with a short and a long
 `note`. `mine = draft` beside a shared write is stored if `draft` declares Ana.
 A query that does not read the price stays on the index
 (`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. _Person:_ the
-private price. +500 −250. Depends on 2, 5a, plan 1 and change 1 of plan 4. Merge
-on the same day as plan 3, change 5: until then a button stores a private value
-that it passes on without its limits. Change 3 of plan 4 follows.
+private price. +500 −250. Depends on 2, 5a, change 5 of plan 1 and change 1 of
+plan 4. Merge on the same day as plan 3, change 5: until then a button stores a
+private value that it passes on without its limits. Change 3 of plan 4 follows.
 
 ## Later
 

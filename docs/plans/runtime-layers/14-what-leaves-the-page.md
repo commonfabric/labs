@@ -94,8 +94,8 @@ chat is `Typed`, and so is Ana's private bookmark. One that a model wrote into
 Ana's notes is `Shown`. An agent's web tool asks `may_send` instead (plan 6).
 
 No longer present: `can_release`, `LinkAudience`, `constant_column`,
-`avatarSource`, `safe_preview_url`, and the list of properties in change 5 of
-plan 3.
+`avatarSource`, `safe_preview_url`, and the public-only rule that change 5 of
+plan 3 keeps for two properties.
 
 ## Changes
 
@@ -144,8 +144,8 @@ address is covered, transparent, clipped or 100 ms old; no host is looked up
 before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
 visible; one test in the guide's four places. _A person notices:_ links with
-private data open. +500 −400. Depends on 1, on changes 1 and 2 of plan 2, and on
-changes 2 and 3 of plan 3.
+private data open. +500 −400. Depends on 1, on the first commit of change 3 of
+plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
 
 **4. A private map draws no background.** The map site must not learn a private
 area. The core also makes a `Value::Outbound` of each hole of `cf-map`.

@@ -136,30 +136,33 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    `workloads/chat-extensions`: with `skip` the other entries appear; without
    it, or without it at the provider, the list says why it fails. _A person
    notices:_ one incomplete entry no longer hides the chat. +60 −150.
-5. **Links and senders without a switch.** Three steps. (a) The code acts as
-   with `true`, ignores both keys, and logs one line for each. (b) When every
-   host runs (a), `commonfabric/infra` removes the keys. (c) When (b) is applied
-   on every host, the fields and the flag of `SpaceInstance::open` go, the error
-   for an unknown key says "remove this key", and (a) is the oldest build to go
-   back to. `check_sender_write_owner_readable` goes with (a). _Tests:_
+5. **Links and senders without a switch.** Three steps, 11.5a to 11.5c in the
+   overview. (a) The code acts as with `true`, ignores both keys, and logs one
+   line for each. (b) When every host runs (a), `commonfabric/infra` removes the
+   keys. (c) When (b) is applied on every host, the fields and the flag of
+   `SpaceInstance::open` go, the error for an unknown key says "remove this
+   key", and (a) is the oldest build to go back to.
+   `check_sender_write_owner_readable` goes with (a). _Tests:_
    `store/tests/invitations.rs`, `space_admin_wire.rs`: a link lets one person
    in; the second person and an expired link are refused; a person with only an
    entry `sender` sends to a verb that admits senders and nowhere else, and
    reads nothing. _A person notices:_ links work on a server started with
    `bin/cf start`. +120 −350.
-6. **The operator names no plan and no control.** First remove
-   `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and their
-   lookups in `surface` and at the calls between instances (labs#11123).
+6. **The operator names no plan and no control.** First (11.6a in the overview)
+   remove `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and
+   their lookups in `surface` and at the calls between instances (labs#11123).
    `reviews` and the lookup of `Supplied::proposals` stay until plan 7, change
-   3, or its decisions would need no press. Then remove them with `Surface`,
-   `SurfaceKind`, `EndorsedSurface`, `ReviewNonce::kind`, the branch of
-   `Live::review_pattern` without a template, `ReviewState::endorsements` and
+   3, or its decisions would need no press. Then (11.6b) remove them with
+   `Surface`, `SurfaceKind`, `EndorsedSurface`, `ReviewNonce::kind`, the branch
+   of `Live::review_pattern` without a template, `ReviewState::endorsements` and
    `Refusal::Endorsement`. _Tests:_ `reviewed_surfaces.rs`,
    `gesture_delivery.rs`, `t_tgt_15.rs`: a declared control works on a server
    without settings; changed values, another person's press and a control of
    another plan are refused. _A person notices:_ nothing. +200 −900.
 7. **One function decides who reads source.** First take over the text of the
-   rulings of 2026-12-22 into `docs/plans/`: it is on a local branch. Then
+   rulings of 2026-12-22 into `docs/plans/`: it is on the local branch
+   `claude/pattern-source-labels-a50efd`, in
+   `docs/plans/pattern-source-labels.md`, and its author has to push it. Then
    `readable_revision`, with every revision `Unknown`: the answers stay as
    today, except that a visible instance of the pattern replaces "the page has
    loaded the plan". Remove both arms in `routing.rs`, `current_delivery` and

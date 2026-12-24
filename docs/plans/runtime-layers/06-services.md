@@ -113,7 +113,8 @@ service is identified by a hash of its name, kind and response headers, so a new
 address repeats no paid request. All tests of labels stay, with an empty
 `ceiling`. In `connectors/model.rs`, `ModelRequest` becomes a chat completions
 request, with `response_format` for `generateObject`, and `launch/services.rs`
-accepts `https`.
+accepts `https`. The field `sinks` is still accepted and ignored, with one line
+in the log.
 
 **Until ordinary data has the clause of its space,** an `everyone` service takes
 requests only from a space that everybody may read: the test on
@@ -185,13 +186,13 @@ Without a limit, the run reads what its person may read, and each write carries
 the limits of the conversation (plan 3), also `fabric_save`, whose `Save` has no
 label today. Between plan 2, change 2 and this change, the default ceiling
 (`init.rs`) names the person, because an empty one admits only what everyone may
-read. What the agent writes is then theirs alone. _Tests:_
-`cf-harness/tests/worker/`: only its person reads a summary of a private note in
-a shared list; with the limit "members of this space" the note is withheld and
-all members read the summary; the two-person test of plan 7, change 2. _A person
-notices:_ an agent can use private notes with no setup. +400 −900. Depends on 5,
-labs#11075, plan 2, change 2, and plan 3, change 5, which puts the limit on what
-is stored.
+read. What the agent writes is then theirs alone, unless everything that it read
+fits the target space (plan 2, change 2). _Tests:_ `cf-harness/tests/worker/`:
+only its person reads a summary of a private note in a shared list; with the
+limit "members of this space" the note is withheld and all members read the
+summary; the two-person test of plan 7, change 2. _A person notices:_ an agent
+can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
+2, change 2, and plan 3, change 5, which puts the limit on what is stored.
 
 **7. The agent queue is the outbox.** Three steps:
 
@@ -202,10 +203,10 @@ is stored.
   states (before plan 3, `write_bound`) to the label of the request. It and
   `claim-request` go through `restore::mirror`, as attempts do.
 - The worker and `cf agent` use them. The worker follows one list for each
-  server and records a run in Home by an ordinary verb. - The connector stops
-  writing pattern rows. `progress_marker` and `finish_agent` in
-  `event/issues.rs` read the outbox. _Removed:_ `Harness`, `register_harness`,
-  `open_request`, `announce`, `stage_notice`,
+  server and records a run in Home by an ordinary verb.
+- The connector stops writing pattern rows. `progress_marker` and `finish_agent`
+  in `event/issues.rs` read the outbox. _Removed:_ `Harness`,
+  `register_harness`, `open_request`, `announce`, `stage_notice`,
   `patterns/system/harness-requests/`, Home's `agentNotices`.
 
 _Tests:_ `server/tests/support/request_queue.rs` and `harness_delivery.rs` with

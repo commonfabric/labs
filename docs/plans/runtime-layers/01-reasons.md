@@ -9,9 +9,9 @@ the [guide](../../development/runtime-layers.md) and "What a refusal may say".
 
 - A list with a row whose existence the person may not know, and without `skip`,
   shows one line "Not shown to you" in the place of the list. If the row is to
-  be left out silently, pull request 6 changes the scan and not the page. A
-  pattern that keeps such rows in a shared list has to declare `skip`. Otherwise
-  one member's private row blanks the list for the others, and `cf test` says so
+  be left out silently, change 6 changes the scan and not the page. A pattern
+  that keeps such rows in a shared list has to declare `skip`. Otherwise one
+  member's private row blanks the list for the others, and `cf test` says so
   (plan 13).
 - A missing role is a reason of its own. If not, `Role` becomes a case of
   `Label`, and only the names change.
@@ -170,10 +170,10 @@ against its boolean form on the existing vectors;
 `exec/tests/execution/handler_admission.rs`;
 `server/tests/engine_verb_routing.rs` (the text of an inner `throw` reaches the
 person, or `Undisclosed` if that text is private to somebody else). *A person
-notices:* "Enter a title". The first commit adds `Denied` and the three checks
-to the kernel, with no caller, and depends on nothing. Change 1 of plan 2
-(`Access::Unknown`) and change 2a of plan 6 need only this commit. Then `exec`,
-then the server, which depend on 1. +1,200 −1,100.
+notices:* "Enter a title". The first commit (1.3a in the overview) adds `Denied`
+and the three checks to the kernel, with no caller, and depends on nothing.
+Change 1 of plan 2 (`Access::Unknown`) and change 2a of plan 6 need only this
+commit. Then `exec`, then the server, which depend on 1. +1,200 −1,100.
 
 **4. A write that is refused says why.** `Machine::admit`
 (`exec/src/runtime/machine/state.rs`) has the field and both labels, and fills

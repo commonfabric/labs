@@ -16,6 +16,10 @@ of the guide.
   in `SpaceInstance::check`, `issue`, `preview` and `redeem_digest` stay. They
   go only after changes 1 and 1b of plan 13: until then, a second reader could
   read the thirteen lists that Home declares as private.
+- If everyone may write in a space and one person is set to "can read", that
+  person can still write, and the control says so: "Everyone can write here. To
+  stop Ben, change what everyone can do." Otherwise `can_access` lets the
+  person's own entry decide before the entry for everyone.
 
 ## Today
 
@@ -101,7 +105,8 @@ again. It ends after one day, because a call may wait that long (plan 9).
 **What the control shows.** One component of the library, `cf-access`, draws one
 act, on a background of its own with readable colors. The compiler and the
 verifier require that each disclosed value of the type `Access` is the `value`
-of one `cf-access` inside the control.
+of one `cf-access` inside the control. This is a rule about a type: the runtime
+draws such a value, and not the pattern.
 
 | Part | How it is drawn | Not enough |
 | --- | --- | --- |
@@ -159,7 +164,7 @@ Home's `protocolRuns` stay.
 | 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
 | 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, changes 1 and 1b of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory reads their own offer and not Ben's, nor a count; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist | An invitation by name arrives |
 
-1, 2 and 5 can run at the same time.
+1, 2 and 5 do not need each other.
 
 1. **Draw.** `cf-access` in `runtime/ui`, `compiler/src/table.rs` and
    `verify/src/plan/sections.rs`. The shell gives the `people` option of

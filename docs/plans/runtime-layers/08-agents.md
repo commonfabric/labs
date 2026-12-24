@@ -108,7 +108,7 @@ decides from labels, declared writers and roles. For a call that leaves, one
 function makes both tests, for tools and for model requests:
 
 ```rust
-struct Leaving { to: Recipient, changes: bool }  // None: the call stays inside
+struct Leaving { to: Recipient, changes: bool }
 fn may_leave(asking: &Clearance, known: &Label, to: &Leaving,
     commands: &[PromptEvidence]) -> Result<Access, KernelFault>
 ```
@@ -178,7 +178,7 @@ of a tool:
    covers all spaces creates one, redeems an invitation and withdraws one;
    nobody, person or agent, deletes an unshared space without evidence. _A
    person notices:_ `cf space delete` asks "Type yes" for an empty space too.
-   +100 −250. Depends on plan 1 and change 2 of plan 10.
+   +100 −250. Depends on change 1 of plan 1 and change 2 of plan 10.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric
@@ -194,16 +194,15 @@ of a tool:
    `base/pattern-language/src/authoring.ts`,
    `compiler/src/types/annotations.rs`, `compiler/src/table.rs` and
    `verify/src/plan/sections.rs`. `prepare` in `application/event.rs` attaches
-   the atom, where plan 3 releases an argument. `exec/src/remote/wire.rs` and
-   `protocol/src/payload/evidence.rs` accept it from a server, not from a
-   client. `RuleWriter` in `routing.rs` gets the event that began the chain,
-   which nothing records today. `agent_bytes` sends the atom of a command only
-   if it names that event, so a rule that reads the text next week sends
-   context. It sends a standing instruction only if the row that the atom names
-   still holds the text. _Tests,_ `server/tests/gesture_delivery.rs`: shown text
-   is a command; joined text, another person's press, an agent, a rule, a
-   removed instruction and a client that states the atom give none. +850 −150.
-   Depends on changes 1, 3 and 4 of plan 3.
+   the atom, where plan 3 releases an argument.
+   `protocol/src/payload/evidence.rs`, and `exec/src/remote/wire.rs` if change
+   10 of plan 9 has not deleted it, accept it from a server, not from a client.
+   `RuleWriter` in `routing.rs` gets the event that began the chain, which
+   nothing records today. `agent_bytes` sends the atom of a command only if it
+   names that event, so a rule that reads the text next week sends context.
+   _Tests,_ `server/tests/gesture_delivery.rs`: shown text is a command; joined
+   text, another person's press, an agent, a rule and a client that states the
+   atom give none. +850 −150. Depends on changes 1, 3 and 4 of plan 3.
 6. **The harness accepts it.** `role` and `parts` in `worker.rs` build
    `PromptEvidence` from the atom. Remove `surfaces`, `command_line` and the
    lists `commands` in `configuration.rs`, and the match in `surfaces.rs`. The
@@ -224,17 +223,17 @@ of a tool:
    are refused with `label`; with public text both work. The agent then adds a
    row to a shared list: the row exists, and a member who may not read the note
    sees no text of it. _A person notices:_ an agent that a rule started can sort
-   a list. +350 −750. Depends on labs#11075 and change 5 of plan 6. The last
-   assertion, that a member who may not read the note sees no text of it,
-   belongs to change 6 of plan 6, which needs change 5 of plan 2 and change 5 of
-   plan 3. Until then the write is refused with the reason `label`, and this
-   change tests that.
-8. **Standing instructions.** `StandingByAction`, in the places of change 5. An
-   example, and a list in Home of what the person's agents keep doing, with
-   "Stop", which removes the row and cancels its runs (`cancel-request`, plan
-   6). _Tests:_ a run on a schedule sends the report; after "Stop" the next one
-   prepares it and asks. _A person notices:_ "Every Friday, send the report to
-   the team" works. +300. Depends on 6 and 7.
+   a list. +350 −750. Depends on labs#11075 and change 5 of plan 6. Until change
+   5 of plan 2, the write is refused with the reason `label`, and this change
+   tests that. From then on only the agent's person reads the row. Change 6 of
+   plan 6 gives the row the limits of the note in place of `User(person)`.
+8. **Standing instructions.** `StandingByAction`, in the places of change 5.
+   `agent_bytes` sends a standing instruction only if the row that the atom
+   names still holds the text. An example, and a list in Home of what the
+   person's agents keep doing, with "Stop", which removes the row and cancels
+   its runs (`cancel-request`, plan 6). _Tests:_ a run on a schedule sends the
+   report; after "Stop" the next one prepares it and asks. _A person notices:_
+   "Every Friday, send the report to the team" works. +300. Depends on 6 and 7.
 
 ## Stored data and running clients
 

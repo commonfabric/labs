@@ -21,6 +21,9 @@ of the guide, for events.
 - The audience is part of the signed record. No control has to show it, and `cf`
   tells the author when no part of the control names it. Otherwise that notice
   becomes an error.
+- A guest frame gets private data only where the browser cannot look up a host
+  name that the frame chose. If everywhere, the second commit of change 7 needs
+  no test of lookups.
 - Typed text has no limit of its own. Otherwise `typed` adds the labels of what
   the person was looking at.
 
@@ -237,18 +240,20 @@ plan 5 lands first, `exec_core.rs` drops out.
    are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs` and
    `workloads/src/pattern_test/execution.rs`. Set `trigger`. Return every tab
    value with its limits. A private argument must not decide by its size whether
-   the event runs. So each private argument that is not `typed` may use an equal
-   share of what the public ones leave of an event's 9 MiB (`event-bytes`). For
-   a larger one the browser's core sends its provenance and a mark, and the
-   server puts `Value::Reason(Limit)` with the argument's label in its place. A
-   handler that only stores the argument stores the reason. One that computes
-   with it fails as change 5 of plan 2 says, on every branch alike. Typed text
-   above the limit is refused with `limit` before it is sent, because the person
-   who typed it may know its size. Change 2 of plan 14 lands first, so avatars,
-   link previews and pictures in Markdown need no rule. Keep the public-only
-   rule for two properties, each until the change that replaces it: the `href`
-   of an outside link (plan 14, change 3), and the position and markers of
-   `cf-map` (plan 14, change 4).
+   the event runs. So the arguments that are typed or carry limits share equally
+   what the other arguments, provenance, evidence and the signed proof leave of
+   an event's 9 MiB (`event-bytes`). The share depends on no size that is typed
+   or private. For an argument that is not `typed` and is larger than its share,
+   the browser's core sends its provenance and a mark, and the server puts
+   `Value::Reason(Limit)` with the argument's label in its place. A handler that
+   only stores the argument stores the reason. One that computes with it fails
+   as change 5 of plan 2 says, on every branch alike. Typed text above its share
+   is refused with `limit` before it is sent, because the person who typed it
+   may know its size. The server applies the same shares. Change 2 of plan 14
+   lands first, so avatars, link previews and pictures in Markdown need no rule.
+   Keep the public-only rule for two properties, each until the change that
+   replaces it: the `href` of an outside link (plan 14, change 3), and the
+   position and markers of `cf-map` (plan 14, change 4).
 6. **Remove the page analysis.** `outgoing` in `event/calls.rs` packs the labels
    that the values have. `receivers` stays: it finds the target of a call.
 7. **Guest frames.** The host keeps one label per frame (CLIENT-75, LABEL-107),

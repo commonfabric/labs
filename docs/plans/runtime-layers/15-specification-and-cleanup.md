@@ -1,8 +1,7 @@
 # Each rule about labels is written once, and each check runs once
 
 The CFC specification says what a label means, and the runtime's specification
-cites it. One check decides which rows reach a browser. This carries out step 6
-and the section "Specifications" of the [plan](README.md), and collects what
+cites it. One check decides which rows reach a browser. This plan collects what
 plans 1 to 14 ask of both. "3.4" means change 4 of plan 3.
 
 **Assumes** (likelihood medium; the owner is asked): marked code that carries
@@ -13,7 +12,11 @@ procedure](../../development/cfc-spec-correspondence.md) does not allow this
 today: code that admits more waits for the merge. Until the owner has answered,
 change 1 leaves step 4 as it is, and no change in the column "Carried out by"
 merges. _Otherwise:_ see [If code waits for the
-merge](#if-code-waits-for-the-merge).
+merge](#if-code-waits-for-the-merge). While a question about labels has no
+answer, code adds no new refusal, and people keep doing what they can do; the
+procedure on this branch says so already. Otherwise that sentence of the
+procedure changes back, and a change that adds a refusal waits for the owner's
+yes or lands at once, as the owner decides.
 
 ## Today
 
@@ -52,7 +55,7 @@ and the declared label and required integrity of each field (`project_field`).
 ### Changes to the CFC specification, in order
 
 L and A to E are new. "Wait too" names changes that need one of the changes to
-their left. The first five serve the changes that give people the most. The
+their left. The first six serve the changes that give people the most. The
 others are written when their plan starts.
 
 | | Pull request | What it has to say | Carried out by | Wait too |
@@ -83,7 +86,9 @@ when specs#126 has merged.
 
 Plans 1 to 14 have 99 changes, without those marked "later". Then 48 wait: 18 in
 the column "Carried out by", 28 that need one of them, and 2.4 and 13.7. Parts
-of 1.5, 4.2, 6.1, 11.6 and 14.1 wait too.
+of 1.5, 4.2, 6.1, 11.6 and 14.1 wait too. 2.4 waits for A because somebody who
+joins Family later would read a copy that was made before. Today the copy lists
+the readers of that day.
 
 These 51 go ahead in either case: 1.1 to 1.5; 2.1, 2.2, 2.3a, 2.5a; 3.1, 3.3;
 4.1, 4.2; 5.1 to 5.9; 6.1, 6.7; 7.1, 7.5; 8.1, 8.2; 9.1 to 9.4, 9.10; 10.1; 11.1
@@ -95,9 +100,7 @@ to 11.7; 12.1 to 12.5; 13.2, 13.6; 14.1, 14.2. Five conditions:
 - 6.1 sends a request only from a space that everybody may read, until specs#166
   has merged. Otherwise text of a private space reaches the operator's model
   before the specification says so.
-- 2.4 waits for A, because somebody who joins Family later then reads a copy
-  that was made before. Today the copy lists the readers of that day. 11.6 goes
-  ahead without its second part, which needs 7.3.
+- 11.6 goes ahead without its second part, which needs 7.3.
 - 9.2 to 9.4 go ahead without signed acts, which need 10.2.
 - 11.4 lets `skip` leave out a row that lacks a certificate. §8.17.2 speaks only
   of readers. If it does not cover this, E says it, and 11.4 waits as a 49th.

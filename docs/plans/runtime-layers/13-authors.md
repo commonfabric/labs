@@ -122,11 +122,11 @@ An ordinary pattern needs only these declarations:
    place, the source of the value and the kernel's answer, and returns the
    sentence and the fix. `flow.rs`, `explanation/diagnostics.rs` and change 5
    use it. A rejection by the verifier says "The compiler produced a plan that
-   it cannot check" and where. The check for a wished collection goes, since an
-   unhandled refusal shows in its place (plan 1, change 6). _Tests:_
-   `compiler/tests/advice.rs` compiles a pattern for each row and its fixed
-   version. _Person:_ an agent repairs a pattern in one attempt. +380 −210. The
-   first text waits for `ReleasedByAction` (plan 3, change 4).
+   it cannot check" and where. When change 6 of plan 1 has landed, the check for
+   a wished collection goes, since an unhandled refusal then shows in its place.
+   _Tests:_ `compiler/tests/advice.rs` compiles a pattern for each row and its
+   fixed version. _Person:_ an agent repairs a pattern in one attempt. +380
+   −210. The first text waits for `ReleasedByAction` (plan 3, change 4).
 
    | Cause | Text |
    | --- | --- |
