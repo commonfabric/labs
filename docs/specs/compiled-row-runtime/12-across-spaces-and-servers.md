@@ -455,7 +455,8 @@ over authenticated peer connections as follows:
   exports of other instances, create an instance, and store a pattern with
   arguments.
   A call waits without an outcome while the called space cannot run it, or if
-  that space leaves this server after the call is recorded.
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
