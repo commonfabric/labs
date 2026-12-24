@@ -120,6 +120,7 @@ fn decode_with_generation<T>(
         &mut None,
         &mut None,
         &mut Vec::new(),
+        &mut Vec::new(),
     )
     .map(|(m, o)| (m, o.generation))
 }
@@ -131,6 +132,7 @@ fn decode_extended<T>(
     branch: &mut Option<u64>,
     gap: &mut Option<u64>,
     live: &mut Vec<LiveChange>,
+    session_values: &mut Vec<u8>,
 ) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
@@ -218,6 +220,11 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid row delivery flag").into());
                 }
                 options.rows = true;
+            } else if kind == 0 && tag == 10 {
+                if !session_values.is_empty() || value.is_empty() {
+                    return Err(CodecError("Invalid session values").into());
+                }
+                *session_values = value;
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -346,6 +353,9 @@ pub struct SubscribeMessage {
     pub held_plan_hashes: Vec<[u8; 32]>,
     pub positions: Option<Positions>,
     pub include_changes: bool,
+    /// The tab's values of the fields that the view reads, encoded as in an
+    /// event. A new session starts without them (CLIENT-7).
+    pub session_values: Vec<u8>,
 }
 
 /// Changes the requested window of a live subscription.
@@ -590,7 +600,9 @@ impl SubscribeMessage {
     }
 
     pub fn encode_scoped(&self, options: &ReadOptions, branch: Option<u64>) -> Result<Vec<u8>> {
-        let mut bytes = ClientMessage::Subscribe(self.clone()).encode()?;
+        let mut base = self.clone();
+        let session_values = std::mem::take(&mut base.session_values);
+        let mut bytes = ClientMessage::Subscribe(base).encode()?;
         let mut fields = Vec::new();
         if let Some(g) = options.generation {
             if self.positions.is_none() {
@@ -618,6 +630,9 @@ impl SubscribeMessage {
         if options.rows {
             fields.push((9, vec![1]));
         }
+        if !session_values.is_empty() {
+            fields.push((10, session_values));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -641,13 +656,13 @@ impl ClientMessage {
     }
 
     pub fn encode_scoped(&self, branch: Option<u64>) -> Result<Vec<u8>> {
-        if let Some(id) = branch {
-            if let Self::Subscribe(m) = self {
-                return m.encode_scoped(&ReadOptions::default(), Some(id));
-            }
-            if !matches!(self, Self::Event(_)) {
-                return Err(CodecError("Unexpected branch"));
-            }
+        if let Self::Subscribe(m) = self
+            && (branch.is_some() || !m.session_values.is_empty())
+        {
+            return m.encode_scoped(&ReadOptions::default(), branch);
+        }
+        if branch.is_some() && !matches!(self, Self::Event(_)) {
+            return Err(CodecError("Unexpected branch"));
         }
         let mut w = Writer::new();
         match self {
@@ -736,13 +751,15 @@ impl ClientMessage {
     ) -> std::result::Result<(Self, ReadOptions, Option<u64>), DecodeError> {
         let mut event_branch = None;
         let mut branch = None;
-        let (message, options) = decode_extended(
+        let mut session_values = Vec::new();
+        let (mut message, options) = decode_extended(
             bytes,
             |r, k| read_client_scoped(r, k, &mut event_branch),
             &mut Vec::new(),
             &mut branch,
             &mut None,
             &mut Vec::new(),
+            &mut session_values,
         )?;
         if options.generation.is_some()
             && matches!(
@@ -754,6 +771,9 @@ impl ClientMessage {
             )
         {
             return Err(CodecError("Missing generation positions").into());
+        }
+        if let Self::Subscribe(m) = &mut message {
+            m.session_values = session_values;
         }
         Ok((message, options, branch.or(event_branch)))
     }
@@ -822,6 +842,7 @@ impl FrameMessage {
             &mut None,
             &mut None,
             &mut live,
+            &mut Vec::new(),
         )?
         else {
             return Err(CodecError("Expected live frame").into());
@@ -848,6 +869,7 @@ impl FrameMessage {
             &mut ended,
             &mut None,
             &mut None,
+            &mut Vec::new(),
             &mut Vec::new(),
         )?
         else {
@@ -955,6 +977,7 @@ impl ServerMessage {
             &mut None,
             &mut journal_gap_gen,
             &mut Vec::new(),
+            &mut Vec::new(),
         )?;
         if !matches!(message, Self::First(_)) {
             return Err(CodecError("Expected first").into());
@@ -988,11 +1011,25 @@ impl ServerMessage {
 impl RowMessage {
     /// Decodes a complete message in either direction, skipping unknown kinds.
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
-        match decode(bytes, |r, kind| match kind {
-            0..=3 | 12 => read_client(r, kind).map(Self::Client),
-            _ => read_server(r, kind).map(Self::Server),
-        }) {
-            Ok(message) => Ok(Some(message)),
+        let mut session_values = Vec::new();
+        match decode_extended(
+            bytes,
+            |r, kind| match kind {
+                0..=3 | 12 => read_client(r, kind).map(Self::Client),
+                _ => read_server(r, kind).map(Self::Server),
+            },
+            &mut Vec::new(),
+            &mut None,
+            &mut None,
+            &mut Vec::new(),
+            &mut session_values,
+        ) {
+            Ok((mut message, _)) => {
+                if let Self::Client(ClientMessage::Subscribe(m)) = &mut message {
+                    m.session_values = session_values;
+                }
+                Ok(Some(message))
+            }
             Err(DecodeError::Unknown { .. }) => Ok(None),
             Err(DecodeError::Invalid(error)) => Err(error),
         }
@@ -1042,6 +1079,7 @@ fn read_client_scoped(
             held_plan_hashes: read_hashes(r)?,
             positions: r.optional(read_positions)?,
             include_changes: r.bool()?,
+            session_values: vec![],
         }),
         1 => ClientMessage::Window(WindowMessage {
             sub_id: r.u32()?,
@@ -1391,6 +1429,48 @@ fn event_time(ms: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subscription_carries_the_values_of_its_tab() {
+        let mut message = SubscribeMessage {
+            sub_id: 1,
+            request_id: 2,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            view: 3,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: true,
+            session_values: vec![],
+        };
+        let plain = ClientMessage::Subscribe(message.clone()).encode().unwrap();
+        message.session_values = vec![7, 8, 9];
+        let options = ReadOptions {
+            rows: true,
+            ..Default::default()
+        };
+        let bytes = message.encode_scoped(&options, Some(4)).unwrap();
+        assert_eq!(
+            ClientMessage::decode_scoped(&bytes).unwrap(),
+            (ClientMessage::Subscribe(message.clone()), options, Some(4))
+        );
+        let subscribe = ClientMessage::Subscribe(message);
+        let bytes = subscribe.encode().unwrap();
+        assert_eq!(ClientMessage::decode(&bytes).unwrap(), subscribe);
+        assert_eq!(
+            RowMessage::decode(&bytes).unwrap(),
+            Some(RowMessage::Client(subscribe))
+        );
+        // Without values the message is the one that an older server knows.
+        // With them it has a single field more: a tag, a length and 3 bytes.
+        assert_eq!(bytes.len(), plain.len() + 8);
+        assert_eq!(bytes[bytes.len() - 8..], [10, 3, 0, 0, 0, 7, 8, 9]);
+    }
 
     #[test]
     fn frame_rejects_a_summary_that_disagrees_with_its_reply() {
