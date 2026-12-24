@@ -9,7 +9,7 @@ use commonfabric_core_ir::{
     plan::{ExecutablePlan, PlanHash, decode_executable, encode_executable},
 };
 use commonfabric_core_store::{
-    binding::{SourceFiles, Store, StoredSourceBundle},
+    binding::{Snapshot, SourceFiles, Store, StoredSourceBundle},
     instances::Instance,
 };
 use commonfabric_core_verify::VerifiedPlan;
@@ -49,12 +49,25 @@ fn generation(
 
 /// Returns canonical release bytes to the executor and offline inspector.
 pub fn release_bytes(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-    let Some(mut row) = generation(store, hash)? else {
+    store.read(|s| release_bytes_in(s, hash))
+}
+
+fn release_bytes_in(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let Some(mut row) = projection::get_in(s, GENERATIONS, hash.0)? else {
         return Ok(None);
     };
     match row.fields.remove(&1) {
         Some(Value::Bytes(bytes)) if content_hash(&bytes) == hash.0 => Ok(Some(bytes)),
         _ => Err(INVALID),
+    }
+}
+
+/// The bytes of a plan that the space holds. A part of a release can be stored
+/// with the release alone.
+pub fn executable_bytes(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    match s.plan_bytes(hash)? {
+        Some(bytes) => Ok(Some(bytes)),
+        None => release_bytes_in(s, hash),
     }
 }
 
@@ -233,10 +246,7 @@ impl SpaceInstance {
     }
 
     pub fn executable_bytes(&self, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-        match self.store.read(|s| s.plan_bytes(hash))? {
-            Some(bytes) => Ok(Some(bytes)),
-            None => release_bytes(&self.store, hash),
-        }
+        self.store.read(|s| executable_bytes(s, hash))
     }
 
     pub(in crate::space_instance) fn release_files(
