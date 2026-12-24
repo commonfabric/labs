@@ -54,10 +54,13 @@ export type Mount = (
   { close(): Promise<void>; whenSettled(): Promise<void> } | undefined
 >;
 
-/** Resolves the pattern again at each position, including across upgrades. */
+/**
+ * Resolves the pattern again at each position, including across upgrades.
+ * `connected` returns the driver of the connection that is open now.
+ */
 export async function mountWithHistory(
   app: HTMLElement,
-  driver: RowDriver,
+  connected: () => RowDriver,
   address: string,
   initial: ViewSubscription,
   mount: Mount,
@@ -85,7 +88,7 @@ export async function mountWithHistory(
   }
 
   let first = true;
-  const controller = new HistoryScrubberController(driver, {
+  const controller = new HistoryScrubberController(connected, {
     close,
     async withSettledView(move) {
       app.inert = true;
@@ -108,6 +111,7 @@ export async function mountWithHistory(
       title(undefined);
       app.replaceChildren();
       app.classList.remove("row-panel");
+      const driver = connected();
       const target = await driver.resolve(address, { branch });
       if (target.kind === "unavailable") throw new Error("Server unavailable");
       if (target.kind === "found") {

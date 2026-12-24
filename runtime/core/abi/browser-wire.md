@@ -134,9 +134,14 @@ canonical envelopes.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
-  number and returns an empty success payload. Each subscription must resume
-  through a catch-up or a fresh baseline before a live resync can reuse its
-  confirmed request. The first accepted baseline names the new session.
+  number. Its success payload is empty, or it is a list with a u32 subscription
+  number and a blob for each subscription whose view reads values that the tab
+  gave to its own fields. The host puts the blob, which is encoded as the
+  session values of an event, into the `subscribe` of the new session and names
+  no positions there. The blob is empty if none of the values can be sent. Each
+  subscription must resume through a catch-up or a fresh baseline before a live
+  resync can reuse its confirmed request. The first accepted baseline names the
+  new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
   list of named payload fields. Each entry is text then a value. Payload values

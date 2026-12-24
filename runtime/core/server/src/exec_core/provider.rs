@@ -1202,7 +1202,8 @@ pub(crate) fn wished_handles(
     Ok(())
 }
 
-/// Projects cross-space `InstanceRef` handles stored in rows or returned by Home wishes.
+/// Projects cross-space `InstanceRef` handles stored in rows or returned by the
+/// wishes for which `is_read` holds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
@@ -1217,6 +1218,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
+    is_read: &dyn Fn(InputId) -> bool,
     read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
@@ -1244,12 +1246,12 @@ pub(super) fn resolve_external_handles(
     let bindings = BTreeMap::new();
     let authority = BTreeMap::new();
     let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
-    let unbound = |id: &InputId| !world.inputs.contains_key(id);
+    let selected = |id: &InputId| !world.inputs.contains_key(id) && is_read(*id);
     checked(wished_handles(
         &eval,
         supplied,
         labels,
-        unbound,
+        selected,
         &mut handles,
     ))?;
     project_handles(

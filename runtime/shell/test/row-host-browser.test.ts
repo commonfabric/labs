@@ -223,6 +223,15 @@ function detached(delegation: string) {
   return detachDelegation(Uint8Array.fromHex(delegation)).statement.toHex();
 }
 
+/** Whether the page's new session sockets close before they reach the server. */
+interface Network {
+  /** Set while the server cannot be reached. */
+  down: boolean;
+
+  /** Called for each socket that closed for that reason. */
+  onRefused?: () => void;
+}
+
 /** One session socket of the page, as its route saw it. */
 interface Session {
   /** The client kind in the opening message. */
@@ -243,11 +252,16 @@ interface Session {
  * recording how each opened, and marks `body[data-closed]` with the number
  * of sessions that have closed, so a wait on the page sees each close.
  */
-async function routeSessions(page: Page, server: string) {
+async function routeSessions(page: Page, server: string, network: Network) {
   const sessions: Session[] = [];
   const socket = new URL("/ws", server);
   socket.protocol = "ws:";
   await page.routeWebSocket(socket.href, (route) => {
+    if (network.down) {
+      route.close();
+      network.onRefused?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -359,7 +373,8 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const sessions = await routeSessions(page, deployment.url);
+        const network: Network = { down: false };
+        const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
         const closedAt = (count: number) =>
@@ -379,16 +394,19 @@ async function drive(page: Page) {
           Promise.all(
             ["first", "second"].map((id) => counter(id, count).waitFor()),
           );
-        // Waits for both views drawn again, then marks what they drew.
-        const redrawn = async (count: number) => {
-          await Promise.all(
+        // Waits for the count in both views, on the elements marked before.
+        const kept = (count: number) =>
+          Promise.all(
             ["first", "second"].map((id) =>
-              counter(id, count).and(page.locator(":not([data-stale])"))
+              counter(id, count).and(page.locator("[data-stale=true]"))
                 .waitFor()
             ),
           );
-          await stale(count);
-        };
+        const focusKept = () =>
+          page.evaluate(() =>
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement.dataset.stale === "true"
+          );
         const stale = async (count: number) => {
           for (const id of ["first", "second"]) {
             await counter(id, count).evaluate((button) => {
@@ -474,27 +492,34 @@ async function drive(page: Page) {
           )
             .toEqual(["engine", "engine"]);
           expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
-          expect(
-            await page.evaluate(() =>
-              document.activeElement instanceof HTMLElement
-                ? document.activeElement.dataset.stale
-                : undefined
-            ),
-          ).toBe("true");
+          expect(await focusKept()).toBe(true);
           previous = newer;
         }
         await counter("second", 2).click();
         await both(3);
 
-        // A lost connection opens the address again and draws it again.
+        // A lost connection moves each view to a new session and keeps what
+        // it has drawn, also when the first attempts do not reach the server.
+        // A click before that is sent once the view is there.
         await stale(3);
+        await counter("first", 3).focus();
         const lost = sessions.filter((s) => s.open);
         expect(lost.map((s) => s.kind)).toEqual(["engine", "engine"]);
+        const retried = Promise.withResolvers<void>();
+        let refusals = 0;
+        network.down = true;
+        // Two views make three attempts only when one of them tries again.
+        network.onRefused = () => {
+          if (++refusals === 3) retried.resolve();
+        };
         for (const session of lost) session.page.close();
-        await redrawn(3);
-        await counter("first", 3).click();
-        await both(4);
-        await stale(4);
+        await retried.promise;
+        await counter("second", 3).click();
+        await counter("first", 3).focus();
+        network.down = false;
+        await kept(4);
+        expect(sessions.filter((s) => s.open).length).toBe(2);
+        expect(await focusKept()).toBe(true);
 
         // So does the server's notice of a restart, after the interval it
         // states.
@@ -506,9 +531,8 @@ async function drive(page: Page) {
           })));
           session.page.close();
         }
-        await redrawn(4);
-        await counter("second", 4).click();
-        await both(5);
+        await counter("first", 4).click();
+        await kept(5);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
