@@ -6134,6 +6134,8 @@ mod part_lookups;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/refused_plans.rs"]
+mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]

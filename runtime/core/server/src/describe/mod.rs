@@ -344,10 +344,7 @@ fn assemble(
     let mut origins = std::collections::BTreeMap::new();
     let mut reserved = std::collections::BTreeSet::new();
     let mut hash = result.plan_hash;
-    loop {
-        let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? else {
-            break;
-        };
+    while let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? {
         let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
         crate::resolve::lock::names(&plan, &reservations, |name, _, _, _| {
             reserved.insert(name.to_owned());
