@@ -107,6 +107,10 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
 /// instance can have any plan, and the browser does not get it. The plans of the
 /// items of a `Members` input are installed with the page, so the browser draws
 /// those items itself.
+///
+/// `window::mounts_instances` asks a wider question: whether the page can mount
+/// any instance. It also counts these items and a pattern that a value chooses,
+/// whose plans the browser does get.
 fn shows_members(plan: &ExecutablePlan) -> bool {
     let installed = |view| {
         let inputs = dependencies(plan, [ViewInput::View { view }]);
