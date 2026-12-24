@@ -13,7 +13,9 @@ import {
   run,
   serve,
   unitOnly,
+  webkit,
 } from "../../integration/browser.ts";
+import { playwrightInstalled } from "../../integration/playwright.ts";
 import type { BrowserGuest } from "./browser-guest.ts";
 import type * as Guest from "./mod.ts";
 
@@ -49,6 +51,7 @@ const picture =
 async function exercise(
   test: (page: Page, requests: string[]) => Promise<void>,
   held = false,
+  browser: (visit: (page: Page) => Promise<void>) => Promise<void> = chrome,
 ) {
   const bundle = (entry: string) =>
     run(Deno.execPath(), [
@@ -101,7 +104,7 @@ async function exercise(
     ) return new Response(file);
     return new Response(null, { status: 404 });
   }, (origin) =>
-    chrome(async (page) => {
+    browser(async (page) => {
       await page.goto(origin);
       await page.evaluate(recordBlocked);
       await page.evaluate(setup, {
@@ -483,15 +486,18 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
             ? [...new Set(result!.violations)]
             : result!.violations;
           expect(refused.sort()).toEqual(
-            held ? ["connect-src", "frame-src", "script-src-elem"] : [
-              "connect-src",
-              "connect-src",
-              "connect-src",
-              "connect-src",
-              "frame-src",
-              "script-src-elem",
-              "script-src-elem",
-            ],
+            held
+              ? ["connect-src", "default-src", "frame-src", "script-src-elem"]
+              : [
+                "connect-src",
+                "connect-src",
+                "connect-src",
+                "connect-src",
+                "default-src",
+                "frame-src",
+                "script-src-elem",
+                "script-src-elem",
+              ],
           );
           expect(
             await page.locator("iframe").evaluateAll((frames) =>
@@ -573,6 +579,29 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
           expect(blocked).toEqual(expected);
         }, held),
     );
+
+    describe("WebRTC" + where, () => {
+      // No supported browser enforces the policy's `webrtc` directive yet, so
+      // the constructors have to be missing wherever the guest's script runs.
+
+      const withoutRtc = async (page: Page) => {
+        const guest = await open(page, [], held);
+        expect(await guest.evaluate(() => self.fixture.rtc())).toEqual([]);
+        expect(await guest.evaluate(() => self.fixture.nestedRtc())).toEqual(
+          [],
+        );
+        expect(await page.evaluate(() => "RTCPeerConnection" in self)).toBe(
+          true,
+        );
+      };
+
+      it("gives a guest and its nested frame no constructor in Chrome", () =>
+        exercise(withoutRtc, held));
+
+      it("gives a guest and its nested frame no constructor in WebKit", {
+        ignore: !playwrightInstalled("webkit"),
+      }, () => exercise(withoutRtc, held, webkit));
+    });
   }
 
   it("ignores extra window messages and keeps the original port", () =>

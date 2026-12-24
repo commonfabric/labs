@@ -192,27 +192,29 @@ const WASM = ["--target", "wasm32-unknown-unknown"];
 type Built = (...packages: string[]) => string[];
 
 /**
- * The runtime's checks that need Cargo. Its formatting and its lints,
- * like Deno's, are reached by no path and chosen by their history; its
- * builds, like the type check, by the crates they build. The size
- * budget's and the two builds' bytes are a function of the lockfile and
- * the toolchain as well as of the code, so those reach them too.
+ * The runtime's checks that need Cargo. Its formatting, like Deno's, is
+ * reached by no path and chosen by its history; its lints by the Rust
+ * files and manifests they read; its builds, like the type check, by the
+ * crates they build. The lints' findings, and the size budget's and the
+ * two builds' bytes, are a function of the lockfile and the toolchain as
+ * well as of the code, so those reach them too.
  */
 function cargoChecks(built: Built): Check[] {
-  const bytes = [`${CORE}/Cargo.lock`, `${CORE}/rust-toolchain.toml`];
+  const pins = [`${CORE}/Cargo.lock`, `${CORE}/rust-toolchain.toml`];
+  const linted = [`${CORE}/**/*.rs`, `${CORE}/**/Cargo.toml`, ...pins];
   return [
     inCore("cargo-fmt", "format", ["cargo", "fmt", "--all", "--check"], []),
     inCore(
       "cargo-clippy",
       "lint",
       clippy("--workspace", "--all-targets"),
-      [],
+      linted,
     ),
     inCore(
       "cargo-clippy-wasm",
       "lint",
       clippy("--workspace", ...WASM, "--all-targets"),
-      [],
+      linted,
     ),
     inCore(
       "cargo-clippy-abi-wasm",
@@ -224,7 +226,7 @@ function cargoChecks(built: Built): Check[] {
         ...WASM,
         "--all-targets",
       ),
-      [],
+      [...built("commonfabric-core-abi"), `${CORE}/Cargo.toml`, ...pins],
     ),
     // The mutant build copies the Unicode data and the tokenizer beside it.
     inCore("abi-two-builds", "gate", ["bash", "tests/two_builds/run.sh"], [
@@ -233,7 +235,7 @@ function cargoChecks(built: Built): Check[] {
         "commonfabric-core-workloads",
         "commonfabric-core-wasm",
       ),
-      ...bytes,
+      ...pins,
       `${CORE}/tests/two_builds/`,
       UNICODE_DATA,
       "base/pattern-language/src/tokenizer.ts",
@@ -330,7 +332,7 @@ function cargoChecks(built: Built): Check[] {
       "wasm/check-browser-budget.sh",
     ], [
       ...built("commonfabric-core-wasm"),
-      ...bytes,
+      ...pins,
       `${CORE}/wasm/`,
       `${CORE}/check-wasm-size.sh`,
       `${CORE}/wasm-size-ceiling.txt`,

@@ -16,7 +16,8 @@ use crate::{
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, HandlerId, PlanHash, RulePrincipal, UnavailableReason, VerbId,
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
+    UnavailableReason, VerbId,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -952,7 +953,7 @@ pub(super) fn invocation(
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
-        || super::system::standalone(installed.hash)
+        || live.application.supplied.contains(installed.hash)
     {
         return Some(export);
     }
@@ -1000,11 +1001,13 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests and evaluates `once` and `agent` calls.
+    // stages requests, calls the instances that stored references name and
+    // evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
+                || calls_references(&installed.plan, h)
                 || installed
                     .plan
                     .rules
@@ -1028,6 +1031,24 @@ pub(super) fn invocation(
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
+}
+
+/// Whether a handler calls an instance through an interface that none of the
+/// plan's `Members` inputs lists. The queue finds a called instance only in the
+/// collection of such an input.
+fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    handler.effects.sends.iter().any(|target| {
+        let EventTarget::Member { interface, .. } = *target else {
+            return false;
+        };
+        let members = TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        };
+        !plan
+            .inputs
+            .values()
+            .any(|input| plan.types[input.ty.0 as usize] == members)
+    })
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an
