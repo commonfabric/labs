@@ -234,10 +234,23 @@ group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Their property bindings require public
-values. A preview URL must also pass the HTTP or HTTPS destination check.
-Component registration does not add a browser control implementation or extend
-the event payload types the verifier accepts.
+`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
+property takes public data only, unless `viewer_property` in the
+[verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
+viewer's page. The compiler refuses a `Confidential` value for any other
+property, even where the page shows it only under a condition or for some rows.
+It leaves a case to the server when it cannot be sure, such as:
+
+- a reference to a row or an instance, whose label is known only at run time;
+- a private `value` of a text control, which follows CLIENT-62;
+- a private list of an editor's decorations, for which the server sends an empty
+  one;
+- a part of a record or list that the pattern makes from public and private
+  values, and a result of a pattern called with both.
+
+A preview URL must also pass the HTTP or HTTPS destination check. Component
+registration does not add a browser control implementation or extend the event
+payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
