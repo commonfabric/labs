@@ -1,7 +1,7 @@
 //! Rows of a table that a later plan laid out than the one the instance runs.
 //! All instances of a lineage share its tables, and a save gives them the
-//! fields of the installed plan. An instance that stays on an earlier plan
-//! reads and writes these rows with its own fields.
+//! fields and the indexes of the installed plan. An instance that stays on an
+//! earlier plan reads and writes these rows with its own fields.
 
 use crate::{
     plans::verified::{Declared, SpacePlans},
@@ -22,14 +22,14 @@ use std::{
 };
 
 /// The installed plan, if its table for `relation` does not have the fields
-/// that `def` declares.
+/// and the indexes that `def` declares.
 pub(super) fn installed_plan(
     plans: &SpacePlans,
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     def: &RelationDef,
 ) -> Result<Option<(PlanHash, Declared)>> {
-    if snapshot.other_fields(relation, def).is_none() {
+    if snapshot.follows(relation, def) {
         return Ok(None);
     }
     let Some(hash) = snapshot.active_plan(relation.lineage)? else {
@@ -48,7 +48,8 @@ pub(super) fn installed_plan(
 pub(super) struct Layout {
     pub indexes: Vec<Index>,
     relation: RelationKey,
-    /// The installed plan, if its fields are not the writer's.
+    /// The installed plan, if it lays the table out in another way than the
+    /// writer's.
     later: Option<Later>,
 }
 
