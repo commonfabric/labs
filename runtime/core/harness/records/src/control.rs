@@ -380,7 +380,9 @@ pub struct SessionState {
     /// The name of its profile, where it was opened from a named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileName>,
-    /// The session's ceiling, which its profile states.
+    /// The session's ceiling: its profile's, with every atom its mediators
+    /// have listed in it so far (AGENT-60), such as a page's caveats that a
+    /// value it was shown carries.
     pub ceiling: Label,
     /// The session's enforcement mode.
     pub mode: EnforcementMode,

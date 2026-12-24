@@ -7302,7 +7302,7 @@
         },
         "ceiling": {
           "$ref": "#/$defs/Label",
-          "description": "The session's ceiling, which its profile states."
+          "description": "The session's ceiling: its profile's, with every atom its mediators have listed in it so far (AGENT-60), such as a page's caveats that a value it was shown carries."
         },
         "mode": {
           "$ref": "#/$defs/EnforcementMode",

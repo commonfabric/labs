@@ -1973,6 +1973,20 @@ impl Harness {
         }
     }
 
+    /// The ceiling of `stored`: its profile's, with every atom its mediators
+    /// have listed in it (AGENT-60), as a session this process holds lists
+    /// them now, or else as its last event recorded them.
+    pub fn ceiling(&self, stored: &StoredSession) -> Result<Label, StoreError> {
+        if let Ok(live) = self.live(&stored.id) {
+            return Ok(live.ceiling());
+        }
+        let last = self.stored_labels(stored)?;
+        Ok(labels::listed(
+            &stored.snapshot.profile.ceiling,
+            last.listed.iter().map(|atom| &atom.0),
+        ))
+    }
+
     /// The conversation's label of a session this process holds (AGENT-28).
     pub fn conversation(&self, session: &SessionId) -> Option<Label> {
         Some(lock(&self.live(session).ok()?.conversation).clone())

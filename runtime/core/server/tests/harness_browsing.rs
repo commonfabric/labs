@@ -300,7 +300,7 @@ fn browse(ends: Vec<Value>, observes: bool, declared: bool) -> (World, Row, Temp
 
 /// Runs the job on the person's command, exports it, checks that the audit
 /// passes on the export, and returns the passages its result cites.
-fn cited(world: &World) -> Vec<harness_audit::CitedResult> {
+fn cited(world: &World) -> (Vec<harness_audit::CitedResult>, harness_records::Label) {
     let mut serving = world.serve();
     let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
@@ -316,8 +316,17 @@ fn cited(world: &World) -> Vec<harness_audit::CitedResult> {
         "run-completed",
         "{events:#?}"
     );
+    let ceiling = client.get(&session).unwrap().ceiling;
     let dir = audited(world, serving, &session);
-    harness_audit::cited_passages(&dir, None).unwrap()
+    (harness_audit::cited_passages(&dir, None).unwrap(), ceiling)
+}
+
+/// Whether `ceiling` lists a caveat of the bakery's page.
+fn lists_the_bakerys_caveats(ceiling: &harness_records::Label) -> bool {
+    ceiling.0.confidentiality.iter().flatten().any(|atom| {
+        matches!(atom, commonfabric_core_kernel::Atom::Caveat { source, .. }
+            if *source == commonfabric_core_kernel::CaveatSource::WebPage("https://bakery.test".into()))
+    })
 }
 
 /// Exports `session`, ends `serving`, checks that the audit passes on the
@@ -355,7 +364,8 @@ fn a_job_that_declares_its_prompts_label_browses_all_the_same() {
 #[test]
 fn a_job_that_observes_no_page_caveat_holds_its_runs_answer_by_reference() {
     let (world, _row, _dir) = browse(vec![says("Done.")], false, false);
-    let cited = cited(&world);
+    let (cited, ceiling) = cited(&world);
+    assert!(!lists_the_bakerys_caveats(&ceiling), "{ceiling:?}");
     assert_eq!(cited.iter().filter(|r| !r.passages.is_empty()).count(), 1);
     let job = asked(&world, 8);
     assert!(job.contains("withheld"), "{job}");
@@ -385,7 +395,10 @@ fn found() -> Value {
 /// answer cites the passage its research agent selected, and that the job's
 /// model was shown that answer.
 fn answered(world: &World) {
-    let cited = cited(world);
+    let (cited, ceiling) = cited(world);
+    // What stores the job's result labels it with its session's ceiling,
+    // which lists the page caveats of the answer it observed.
+    assert!(lists_the_bakerys_caveats(&ceiling), "{ceiling:?}");
     // The run's answer is the answer to the person, and the job passes it on
     // whole (BD34): both cite the passage the research agent selected.
     let texts = |result: &harness_audit::CitedResult| -> Vec<Value> {

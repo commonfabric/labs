@@ -1097,13 +1097,17 @@ impl Service {
     pub(crate) fn state(&self, session: &SessionId) -> Refused<SessionState> {
         let stored = self.stored(session)?;
         let run = self.run_state(&stored)?;
+        let ceiling = self
+            .harness
+            .ceiling(&stored)
+            .map_err(|e| host_failed(e.to_string()))?;
         let snapshot = stored.snapshot;
         Ok(SessionState {
             session: stored.id,
             status: stored.status,
             opened: snapshot.opened,
             profile: snapshot.profile_name,
-            ceiling: snapshot.profile.ceiling,
+            ceiling,
             mode: snapshot.profile.enforcement,
             reduced_assurance: snapshot.reduced_assurance,
             caller: snapshot.caller,

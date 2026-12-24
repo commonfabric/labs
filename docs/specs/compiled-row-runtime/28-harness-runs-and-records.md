@@ -160,8 +160,10 @@ agent's work
   TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
   is found, and it holds a failure's class, boundary, and message and not the
   operator's detail (AGENT-14). A session's state as `session.get` returns it
-  holds the session's ceiling, which the profile states, and no other label. Raw
-  records are reached by `export` alone.
+  holds the session's ceiling, the profile's with every atom its mediators have
+  listed in it so far (AGENT-60), and no other label. So a caller that keeps
+  what the session returned may label it with that ceiling, which bounds all
+  the session read. Raw records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
