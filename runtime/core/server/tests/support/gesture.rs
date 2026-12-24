@@ -222,7 +222,8 @@ struct Viewer {
     request: u32,
     subscription: u32,
     positions: Positions,
-    reviews: u64,
+    // The core numbers its deliveries across sessions.
+    delivered: u64,
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -257,9 +258,9 @@ impl Viewer {
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
-            reviews: 0,
+            delivered: 0,
         };
-        viewer.deliver(&ServerMessage::First(first));
+        viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
@@ -275,8 +276,14 @@ impl Viewer {
         Some(event)
     }
 
-    fn deliver(&mut self, message: &ServerMessage) {
-        success(&self.core.deliver(&message.encode().unwrap()));
+    /// Hands a message to the core with its delivery number, which counts
+    /// neither a nonce nor a new session. `mode` is the tag's high nibble.
+    fn deliver(&mut self, message: &ServerMessage, mode: u8) {
+        self.delivered += 1;
+        let mut bytes = message.encode().unwrap();
+        bytes[5] |= mode << 4;
+        bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
+        success(&self.core.deliver(&bytes));
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
     }
@@ -289,14 +296,10 @@ impl Viewer {
     }
 
     async fn frame(&mut self) -> FrameMessage {
-        let mut message = timeout(LIMIT, receive(&mut self.socket))
+        let message = timeout(LIMIT, receive(&mut self.socket))
             .await
             .expect("Missing server frame");
-        // A nonce consumes a directory sequence number but no core ordinal.
-        if let ServerMessage::Frame(frame) = &mut message {
-            frame.seq -= self.reviews;
-        }
-        self.deliver(&message);
+        self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
         };
@@ -680,7 +683,6 @@ impl Harness {
         let viewer = &mut self.viewers[actor];
         let target = viewer.renderer.request(b'R', &[]);
         let target = serde_json::from_slice::<Option<Value>>(&target).unwrap()?;
-        viewer.reviews += 1;
         Some((target, viewer.positions, &mut viewer.socket))
     }
 
@@ -783,6 +785,76 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
+    /// Returns what the page would bring to a new session, or nothing if it
+    /// reads no value of its own.
+    #[allow(dead_code)]
+    pub fn resumed_values(&mut self, index: usize) -> Option<Vec<u8>> {
+        let viewer = &mut self.viewers[index];
+        let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
+        match success(&reply) {
+            [] => None,
+            // A count of one, the subscription's number, and a blob.
+            edits => {
+                assert_eq!(edits[..4], 1u32.to_le_bytes());
+                assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
+                Some(edits[12..].to_vec())
+            }
+        }
+    }
+
+    /// Sends an event and loses the connection with the reply to it.
+    #[allow(dead_code)]
+    pub async fn lose_reply(&mut self, submission: &Submission) {
+        let viewer = &mut self.viewers[submission.actor];
+        let event = submission.event.clone().unwrap();
+        viewer.send(ClientMessage::Event(event)).await;
+        receive(&mut viewer.socket).await;
+        self.reconnect(submission.actor).await;
+    }
+
+    /// Continues the same page on a new session of its person.
+    #[allow(dead_code)]
+    pub async fn reconnect(&mut self, index: usize) {
+        self.reconnect_holding(index, vec![self.hash.0]).await;
+    }
+
+    /// Continues the same page and names the plans that it holds.
+    #[allow(dead_code)]
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
+        let values = self.resumed_values(index);
+        let viewer = &mut self.viewers[index];
+        viewer.socket.close(None).await.unwrap();
+        let positions = values.is_none().then_some(viewer.positions);
+        let session_values = values.unwrap_or_default();
+        let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
+        socket.instance = viewer.socket.instance;
+        viewer.socket = socket;
+        viewer.request += 1;
+        let request = SubscribeMessage {
+            sub_id: viewer.subscription,
+            request_id: viewer.request,
+            space: installed::id(SPACE).to_vec(),
+            instance: viewer.socket.instance.to_vec(),
+            view: self.root,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: plans,
+            positions,
+            include_changes: false,
+            session_values,
+        };
+        viewer.send(ClientMessage::Subscribe(request)).await;
+        let message = receive(&mut viewer.socket).await;
+        let ServerMessage::First(first) = &message else {
+            panic!("Expected a page, got {message:?}")
+        };
+        viewer.positions = first.positions;
+        viewer.deliver(&message, 1);
+    }
+
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
         let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
@@ -815,6 +887,7 @@ impl Harness {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         socket
             .send(Message::Binary(request.encode().unwrap().into()))

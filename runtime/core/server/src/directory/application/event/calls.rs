@@ -870,7 +870,7 @@ impl Live {
         source: Source,
     ) -> Option<Vec<Id>> {
         use commonfabric_core_abi::Core;
-        let labels = LabelDictionary::new();
+        let mut labels = LabelDictionary::new();
         let public = labels.public();
         if let Source::Event(field) = source {
             let arguments = Core::pending_arguments(&event.arguments, &public)?;
@@ -889,7 +889,7 @@ impl Live {
             instance,
             installed,
             false,
-            labels,
+            &mut labels,
             Some(super::super::cursor::Named::rows(relations)),
         )?;
         let column = match source {
@@ -1221,12 +1221,7 @@ impl Live {
         }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
-            let class = if required == Role::Owner && role.is_some_and(Role::can_write) {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::NotFound
-            };
-            return Ok((self, Delivered::refused(class)));
+            return Ok((self, Delivered::refused(missing_role(required, role))));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
@@ -1300,7 +1295,6 @@ impl Live {
             self.application.homes.prepare_labels(
                 actor,
                 session.map(|peer| &peer.verified),
-                &installed.plan,
                 &mut store,
             )?;
             self.core = resume(store)?;
