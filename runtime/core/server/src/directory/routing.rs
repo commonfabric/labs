@@ -16552,7 +16552,10 @@ export const Relay=pattern((s:PatternState<State>)=>{
             }
             turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
             self.edit(shared, turn, |store| {
-                LabelStore::open(store)?.write(store, |tx| {
+                let mut labels = LabelStore::open(store)?;
+                // The space keeps its grants over a restart, but not its services.
+                grants.retain(|grant| labels.grant(&grant.id).is_none());
+                labels.write(store, |tx| {
                     grants
                         .into_iter()
                         .try_for_each(|grant| tx.record_grant(grant))
@@ -17152,9 +17155,23 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// What happens between a request and its answer.
+    #[derive(Clone, Copy, Debug)]
+    enum Meanwhile {
+        Nothing,
+        /// The session ends. The server can hold its connection longer.
+        Ended,
+        /// The person takes back what they delegated to the session.
+        TakenBack,
+        /// The server stops and starts again.
+        Restart,
+        /// The server has a record of the person alone, which does not tell
+        /// whether their session had limits.
+        PersonAlone,
+    }
+
     /// The answer of a model makes an agent's call due. A session with limits
-    /// lends its authority to the call, and only while it is open. The server can
-    /// hold its connection longer.
+    /// lends its authority to the call, and only while it is open.
     #[tokio::test]
     async fn an_answer_starts_an_agent_within_the_limits_of_the_session() -> HostResult<()> {
         let code = r#"
@@ -17169,35 +17186,69 @@ export const Reader=pattern((s:PatternState<State>)=>{
  saved:once(send,kind?{kind}:undefined,s.text??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
-        for (limits, ends, agents) in [
-            (AuthorityCase::Direct, false, 1),
-            (AuthorityCase::Direct, true, 1),
-            (AuthorityCase::Device, false, 1),
-            (AuthorityCase::Device, true, 1),
-            (AuthorityCase::DelegateWriter, false, 1),
-            (AuthorityCase::DelegateWriter, true, 0),
+        use AuthorityCase::{DelegateWriter, Device, Direct};
+        for (limits, meanwhile, agents) in [
+            (Direct, Meanwhile::Nothing, 1),
+            (Direct, Meanwhile::Ended, 1),
+            (Direct, Meanwhile::Restart, 1),
+            (Direct, Meanwhile::PersonAlone, 0),
+            (Device, Meanwhile::Nothing, 1),
+            (Device, Meanwhile::Ended, 1),
+            (Device, Meanwhile::TakenBack, 1),
+            (DelegateWriter, Meanwhile::Nothing, 1),
+            (DelegateWriter, Meanwhile::Ended, 0),
+            (DelegateWriter, Meanwhile::TakenBack, 0),
+            (DelegateWriter, Meanwhile::Restart, 0),
         ] {
-            let case = format!("{limits:?}, ends: {ends}");
-            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let case = format!("{limits:?}, meanwhile: {meanwhile:?}");
+            let config = crate::lifecycle::SessionConfig::default();
+            let revocations = config.delegations.as_ref().unwrap().revocations.clone();
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
             let (_lease, creator, _out) = connect(&host);
             let (lease, peer, _output) = connect_as(&host, limits, 2);
+            let mut lease = Some(lease);
             let dir = tempfile::tempdir()?;
-            let directory = open_watched(dir.path())?;
-            let shared = &directory.shared;
-            shared.open_session(&peer);
+            let mut directory = open_watched(dir.path())?;
+            directory.shared.open_session(&peer);
             let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
             let asked = Arc::new(Mutex::new(vec![]));
-            let mut turn = shared.turn(space.id).await.unwrap();
-            turn.slot.wake(shared, space.id)?;
             let services = [(7, "model")];
-            space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
-            space.submit(shared, &mut turn, 1, &peer, "add")?;
-            if ends {
-                drop(lease);
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+            space.connect_services(&directory.shared, &mut turn, &creator, &services, &asked)?;
+            space.submit(&directory.shared, &mut turn, 1, &peer, "add")?;
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::Ended => drop(lease.take()),
+                Meanwhile::TakenBack => {
+                    use commonfabric_core_identity::Target;
+                    let [person, delegate] = [2, 4].map(|n| SigningKey::from_seed(&[n; 32]));
+                    let delegate = Target::Delegate(delegate.did().clone());
+                    revocations.record(person.did(), &delegate)?;
+                    assert!(!peer.active());
+                }
+                Meanwhile::PersonAlone => {
+                    let store = turn.slot.live.as_ref().unwrap().core.store();
+                    let person = peer.session.principal.0;
+                    let changed = rusqlite::Connection::open(store.path())?
+                        .execute("UPDATE request_causes SET person=?", [person])?;
+                    assert_eq!(changed, 1);
+                }
+                Meanwhile::Restart => {
+                    drop(turn);
+                    directory.shutdown().await;
+                    drop(directory);
+                    directory = open_watched(dir.path())?;
+                    let shared = &directory.shared;
+                    turn = shared.turn(space.id).await.unwrap();
+                    turn.slot.wake(shared, space.id)?;
+                    space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
+                }
             }
+            assert!(asked.lock().unwrap().is_empty(), "{case}");
             // The answer arrives in a task of its own.
-            shared.deliver(turn);
-            rules_have_run(shared).await?;
+            directory.shared.deliver(turn);
+            rules_have_run(&directory.shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7], "{case}");
             assert_eq!(space.events(dir.path())?, [1, agents], "{case}");
         }
