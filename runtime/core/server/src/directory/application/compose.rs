@@ -2833,7 +2833,7 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>,{time})
 "#;
     // An attempt that starts late in a minute can miss its end. The next one
     // needs more time, so it waits for the next minute.
-    let mut end = 0;
+    let mut end = 0u64;
     for margin in [1000, 4000, 16_000] {
         let left = std::time::Duration::from_millis(end.saturating_sub(now()));
         tokio::time::sleep(left).await;
