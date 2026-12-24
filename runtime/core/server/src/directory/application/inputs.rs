@@ -6,7 +6,7 @@ use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,

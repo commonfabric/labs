@@ -2,7 +2,7 @@
 
 use crate::{
     Datum, Refusal, Value, VerifiedPlan, World, cfc,
-    eval::{Evaluator, QueryOutput, types},
+    eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
@@ -34,6 +34,8 @@ pub enum Unavailable {
     Export,
     Shape,
     Refused,
+    /// The root offers a value that the reader may not read.
+    Withheld,
     Integrity,
 }
 
@@ -179,6 +181,7 @@ impl Evaluator<'_> {
                 labels,
             )
             .map_err(|_| Unavailable::Refused)?;
+        let mut counters = EvalCounters::default();
         let mut output = Evaluator::new(
             &provider,
             &world,
@@ -192,9 +195,15 @@ impl Evaluator<'_> {
             &[],
             labels,
             1_048_576,
-            &mut Default::default(),
+            &mut counters,
         )
-        .map_err(|_| Unavailable::Refused)?;
+        .map_err(|_| {
+            if counters.clearance_denied {
+                Unavailable::Withheld
+            } else {
+                Unavailable::Refused
+            }
+        })?;
         let declared = match provider.interface.outputs[&shape.view].label {
             LabelExpr::Declared { policy } => world
                 .policies
@@ -218,7 +227,7 @@ impl Evaluator<'_> {
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let optional = matches!(self.plan.types[def.ty.0 as usize], TypeDef::Optional { .. });
         let (shape, mut output) = match self.offer(id, labels) {
-            Err(Unavailable::Export | Unavailable::Root) if optional => {
+            Err(Unavailable::Export | Unavailable::Root | Unavailable::Withheld) if optional => {
                 return Ok(Datum::new(Value::Undefined, labels.public()));
             }
             result => result?,

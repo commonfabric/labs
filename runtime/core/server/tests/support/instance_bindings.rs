@@ -1964,13 +1964,13 @@ async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
     shows(ServerMessage::decode(&bytes).unwrap(), "original");
     let private = Value::Record([(1, text("hidden")), (2, Value::Int(class.into()))].into());
     bind_title(&mut owner, target, provider.1, &card, 13, private).await;
-    assert_both_pages(&mut reader, view, |delta| {
+    assert_both_pages(&mut reader, view, |_, delta| {
         assert_withdrawn(delta);
         assert!(!contains_value(delta, text("hidden")));
     })
     .await;
     bind_title(&mut owner, target, provider.1, &card, 14, text("restored")).await;
-    assert_both_pages(&mut reader, view, |delta| {
+    assert_both_pages(&mut reader, view, |_, delta| {
         assert_value(delta, text("restored"));
     })
     .await;
@@ -1981,11 +1981,19 @@ async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
         )
         .await,
     );
-    assert_both_pages(&mut reader, view, assert_removed).await;
+    // The provider's own page is gone. The other page goes on without its value.
+    assert_both_pages(&mut reader, view, |page, delta| {
+        if page == view {
+            assert_removed(delta);
+        } else {
+            assert_withdrawn(delta);
+        }
+    })
+    .await;
     server.stop().await;
 }
 
-async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: impl Fn(&[u8])) {
+async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: impl Fn(u32, &[u8])) {
     let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(reader).await).unwrap() else {
         panic!("Expected both subscriptions to update")
     };
@@ -1993,7 +2001,7 @@ async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: impl Fn
     subscriptions.sort_unstable();
     assert_eq!(subscriptions, [1, provider]);
     for delta in frame.deltas {
-        expected(&delta.delta);
+        expected(delta.sub_id, &delta.delta);
     }
 }
 
