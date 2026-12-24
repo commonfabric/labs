@@ -80,9 +80,9 @@ export function refusalMessage(reason: Reason): string {
     case "role":
       return holders[reason.case ?? "sender"];
     case "session":
-      return reason.case === "scope"
-        ? "The access that this session was given does not cover this action."
-        : "You were signed out. Sign in to continue.";
+      return reason.case === "ended"
+        ? "You were signed out. Sign in to continue."
+        : "The access that this session was given does not cover this action.";
     case "unsupported":
       return "This action is not supported yet.";
     case "not-found":
