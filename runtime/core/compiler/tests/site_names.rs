@@ -1158,15 +1158,15 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post("`/items/${text.length - 1}/done`"),
-            "fetch:POST:%2Fitems%2F{}?2d16aac79234d141",
+            "fetch:POST:%2Fitems%2F{}?94b7f11ef143d54c",
         ),
         (
             post(r#"["/a", "/secret"].join("")"#),
-            "fetch:POST:{join()}?20366d8d7b3fccbf",
+            "fetch:POST:{join()}?59d2773560a03de1",
         ),
         (
             format!("const url = s.hook.trim(); {}", post("url")),
-            "fetch:POST:{hook}?cd768520945c0030",
+            "fetch:POST:{hook}?e3a52c858d414114",
         ),
         (
             post("`/items/${s.item}/done`"),
@@ -1252,8 +1252,8 @@ fn a_fetch_to_another_address_is_another_call() {
     assert_eq!(same.updated_lock, base);
 }
 
-/// The name keeps the operators and functions of an address. It does not hold
-/// the value that they give.
+/// The name keeps the operators, the functions, the lists and the records in an
+/// address with what they are given. It does not hold the value that they give.
 #[test]
 fn fetches_to_different_addresses_have_different_names() {
     let numbers = |one: &str, two: &str| [one, two].map(|n| format!("`/p/${{{n}}}`"));
@@ -1275,9 +1275,21 @@ fn fetches_to_different_addresses_have_different_names() {
         ["s.hook.trim()", "s.hook.toLowerCase()"].map(String::from),
         ["item()", "s.item"].map(String::from),
         ["`/${text}`.slice(1)", "`/${text}`.slice(2)"].map(String::from),
+        ["page({of: text, at: 1})", "page({of: text, at: 2})"].map(String::from),
+        ["page({of: text, at: 1})", "page({of: s.item, at: 1})"].map(String::from),
+        [r#"[text, "/a"].join("")"#, r#"[text, "/b"].join("")"#].map(String::from),
+        [r#"["/a", "b"].join("")"#, r#"["/a b"].join("")"#].map(String::from),
+        [0, 1].map(|n| format!(r#"[{{to: text}}, {{to: "/b"}}].at({n})?.to ?? SAVE"#)),
+        ["/a", "/b"].map(|to| format!(r#"[{{to: "{to}"}}].at(0)?.to ?? SAVE"#)),
+        [
+            r#"[{to: text, or: "/a"}].at(0)?.to ?? SAVE"#,
+            r#"[{to: text, or: "/a"}].at(0)?.or ?? SAVE"#,
+        ]
+        .map(String::from),
     ] {
         let body = [&*one, &two].map(post).concat();
-        let body = format!("const item = () => \"/a\"; {body}");
+        let page = "const page = (q: {of: string; at: number}) => `/${q.of}/${q.at}`;";
+        let body = format!("const item = () => \"/a\"; {page} {body}");
         let lock = first(&saves(&body)).updated_lock;
         let sites = lock.derived_sites.active.into_keys();
         let names = sites.filter(|site| site.contains("/fetch:"));

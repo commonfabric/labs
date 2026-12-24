@@ -123,9 +123,11 @@ an address while it runs. Treat such a binding as permission to send every
 request that the entry allows, with its credential. For `http` that is each path
 of its `url` with each of its methods.
 
-The lock of a pattern shows the path that a `fetch` in a handler sends to. If
-that path has a key, as some webhooks do, write the key into a field of the
-pattern and not into its source. The lock then shows only the field's name.
+The lock names a `fetch` in a handler by its address as the source has it, and
+shows the start of that address. An operator can read a key there that stands in
+a constant path, as in the address of some webhooks. Keep the whole address in a
+field of the pattern instead, and send to that field, as in `url: s.hook`. The
+lock then shows only the field's name.
 
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or

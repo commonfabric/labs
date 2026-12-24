@@ -259,13 +259,21 @@ impl Address {
         }
     }
 
-    /// A value that an operator or a function computes.
+    /// A value that an operator, a function or a member gives. An operand that
+    /// is a text begins with a quote, so that it differs from a number. A comma
+    /// separates the operands, because [`escaped`] leaves none in a text.
     fn computed(operation: &str, operands: &[Self], shown: String) -> Self {
         let mut whole = operation.to_owned();
         for operand in operands {
-            whole += &format!(" {}", operand.whole());
+            whole += if operand.text { ",\"" } else { "," };
+            whole += &operand.whole();
         }
         Self::value(format!("{{{whole}}}"), shown)
+    }
+
+    /// The values that `...` takes from this list or record.
+    fn spread(self) -> Self {
+        Self::computed("...", &[self], "{}".into())
     }
 
     /// The text of this value and then of `next`.
@@ -327,9 +335,23 @@ impl Address {
     }
 }
 
+/// The name of the property that a member selects, or the expression that gives
+/// the name.
+fn property<'a>(
+    member: &'a MemberExpression<'a>,
+) -> std::result::Result<String, &'a Expression<'a>> {
+    match (member.static_property_name(), member) {
+        (None, MemberExpression::ComputedMemberExpression(member)) => Err(&member.expression),
+        (name, _) => Ok(coded(
+            &escaped(name.unwrap_or_default()),
+            &['{', '}', '|', '?'],
+        )),
+    }
+}
+
 /// Reads the address that `expr` gives. A constant counts by what it holds, an
-/// operator or a function also by its operands, and any other value by its name.
-/// `known` has the constants so far.
+/// operator, a function, a member, a list or a record also by its operands, and
+/// any other value by its name. `known` has the constants so far.
 fn read_address<'a>(
     graph: &mut Graph<'a, '_>,
     owner: &Owner,
@@ -341,11 +363,12 @@ fn read_address<'a>(
     let expr = expr.get_inner_expression();
     // The state is a parameter of the handler, so only its file has it.
     let state = owner.state.filter(|_| file == owner.file);
-    let name = |graph: &Graph<'a, '_>| {
+    let name_of = |graph: &Graph<'a, '_>, expr| {
         let name = last_name(graph, file, state, expr).unwrap_or_default();
         let name = format!("{{{}}}", coded(&name, &['{', '}', '|', '?']));
         Address::value(name.clone(), name)
     };
+    let name = |graph: &Graph<'a, '_>| name_of(graph, expr);
     let mut read = |graph: &mut Graph<'a, '_>, expr| read_address(graph, owner, file, expr, known);
     let address = match expr {
         E::StringLiteral(text) => Address::fixed(&text.value),
@@ -393,26 +416,63 @@ fn read_address<'a>(
             Address::computed(e.operator.as_str(), &[operand], "{}".into())
         }
         E::CallExpression(call) => {
-            let member = call.callee.get_member_expr();
-            let function = match &call.callee {
-                E::Identifier(id) => id.name.as_str(),
-                _ => member
-                    .and_then(MemberExpression::static_property_name)
-                    .unwrap_or_default(),
+            let mut operands = vec![];
+            let function = if let E::Identifier(id) = &call.callee {
+                format!("{}()", id.name)
+            } else if let Some(member) = call.callee.get_member_expr() {
+                operands.push(read(graph, member.object())?);
+                match property(member) {
+                    Ok(property) => format!("{property}()"),
+                    Err(computed) => {
+                        operands.push(read(graph, computed)?);
+                        "[]()".into()
+                    }
+                }
+            } else {
+                operands.push(read(graph, &call.callee)?);
+                "()".into()
             };
-            let function = format!("{function}()");
-            let object = member.map(|member| member.object());
-            let arguments = call.arguments.iter().filter_map(Argument::as_expression);
-            let operands: Vec<_> = object
-                .into_iter()
-                .chain(arguments)
-                .map(|operand| read(graph, operand))
-                .collect::<Result<_>>()?;
+            for argument in &call.arguments {
+                operands.push(match argument {
+                    Argument::SpreadElement(e) => read(graph, &e.argument)?.spread(),
+                    argument => read(graph, argument.to_expression())?,
+                });
+            }
             let shown = match name(graph).shown() {
                 none if none == "{}" => format!("{{{function}}}"),
                 shown => shown,
             };
             Address::computed(&function, &operands, shown)
+        }
+        E::ArrayExpression(array) => {
+            let mut operands = vec![];
+            for element in &array.elements {
+                operands.push(match element {
+                    ArrayExpressionElement::SpreadElement(e) => read(graph, &e.argument)?.spread(),
+                    ArrayExpressionElement::Elision(_) => Address::default(),
+                    element => read(graph, element.to_expression())?,
+                });
+            }
+            Address::computed("[]", &operands, name(graph).shown())
+        }
+        E::ObjectExpression(object) => {
+            let mut operands = vec![];
+            for property in &object.properties {
+                match property {
+                    ObjectPropertyKind::SpreadProperty(e) => {
+                        operands.push(read(graph, &e.argument)?.spread());
+                    }
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        operands.push(match (p.key.static_name(), p.key.as_expression()) {
+                            (Some(key), _) => Address::fixed(&key),
+                            (None, Some(key)) => read(graph, key)?,
+                            (None, None) => Address::default(),
+                        });
+                        operands.push(read(graph, &p.value)?);
+                    }
+                }
+            }
+            Address::computed("{}", &operands, name(graph).shown())
         }
         E::Identifier(id) => {
             let key = graph.target(file, id);
@@ -429,6 +489,8 @@ fn read_address<'a>(
                     | E::BinaryExpression(_)
                     | E::UnaryExpression(_)
                     | E::CallExpression(_)
+                    | E::ChainExpression(_)
+                    | E::ComputedMemberExpression(_)
                     | E::StaticMemberExpression(_)
                     | E::Identifier(_)),
                 ) = graph.initializer(&key)
@@ -441,7 +503,25 @@ fn read_address<'a>(
                 name(graph)
             }
         }
-        _ => name(graph),
+        _ => match expr.get_member_expr() {
+            Some(member) => {
+                let mut operands = vec![read(graph, member.object())?];
+                let property = property(member);
+                // The name of a member shows its object if that has only a name.
+                let named = operands[0].whole() == name_of(graph, member.object()).whole();
+                match property {
+                    Ok(_) if named => name(graph),
+                    Ok(property) => {
+                        Address::computed(&format!(".{property}"), &operands, name(graph).shown())
+                    }
+                    Err(computed) => {
+                        operands.push(read(graph, computed)?);
+                        Address::computed("[]", &operands, name(graph).shown())
+                    }
+                }
+            }
+            None => name(graph),
+        },
     };
     let whole = address.whole();
     graph.budget.charge(file, 1 + whole.len())?;
