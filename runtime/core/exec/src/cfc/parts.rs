@@ -102,19 +102,19 @@ pub fn meets_requirements(
 }
 
 impl Session {
-    fn name(&self) -> Result<&str, Refusal> {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
         let Value::Principal(name) = &*self.principal.value else {
             unreachable!()
         };
-        std::str::from_utf8(name.index_key()).map_err(|_| Refusal::Refused)
+        String::from_utf8_lossy(name.index_key())
     }
 
     /// The integrity that each policy of `plan` requires of a value.
     pub(crate) fn floors(&self, plan: &ir::ExecutablePlan) -> Result<Floors, Refusal> {
-        let name = self.name()?;
+        let name = self.name();
         let mut floors = Floors::new();
         for (&id, def) in &plan.policies {
-            let floor = integrity_floor(&def.integrity, name)?;
+            let floor = integrity_floor(&def.integrity, &name)?;
             if !floor.is_empty() {
                 floors.insert(id, floor);
             }
@@ -133,32 +133,40 @@ pub struct PartPolicies {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PartPolicies {
+    /// Leaves out what does not resolve. A read, a function or a sink that
+    /// needs it is then refused.
     pub fn new(
         part: &ir::ExecutablePlan,
         session: &Session,
         space: [u8; 32],
         labels: &mut LabelDictionary,
-    ) -> Result<Self, Refusal> {
+    ) -> Self {
+        let name = session.name();
         let mut ceilings = ir::PlanTable::new();
+        let mut floors = ir::PlanTable::new();
         for (&id, def) in &part.policies {
-            let readers = super::space_readers(part, &def.confidentiality, session.name()?, space);
-            // Whatever needs a policy that does not resolve is refused.
-            let Ok(confidentiality) = readers else {
+            // A sink checks only a floor that is there, so a policy without its
+            // floor must have no ceiling either.
+            let Ok(floor) = integrity_floor(&def.integrity, &name) else {
                 continue;
             };
-            let label = Label {
-                confidentiality,
-                integrity: vec![],
-            };
-            let label = labels.intern(label).map_err(|_| Refusal::Refused)?;
-            ceilings.insert(id, label);
+            if !floor.is_empty() {
+                floors.insert(id, session.clearance.requiring(&floor));
+            }
+            let readers = super::space_readers(part, &def.confidentiality, &name, space);
+            let ceiling = readers.ok().and_then(|confidentiality| {
+                let label = Label {
+                    confidentiality,
+                    integrity: vec![],
+                };
+                labels.intern(label).ok()
+            });
+            ceilings.extend(ceiling.map(|label| (id, label)));
         }
-        let floors = session.floors(part)?;
-        let require = |(id, floor): (_, Vec<_>)| (id, session.clearance.requiring(&floor));
-        Ok(Self {
+        Self {
             ceilings: ceilings.into_iter().collect(),
-            floors: floors.into_iter().map(require).collect(),
-        })
+            floors: floors.into_iter().collect(),
+        }
     }
 
     pub fn floors(&self) -> &ir::PlanTable<ir::PolicyId, Clearance> {

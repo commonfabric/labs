@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use std::collections::btree_map::Entry;
+use std::{cell::Cell, collections::btree_map::Entry, rc::Rc};
 
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
@@ -128,6 +128,40 @@ pub(crate) struct Member {
     )>,
 }
 
+/// The parts of one page by plan and by the wishes that the page leaves open.
+/// A lookup depends on nothing that a page binds, so all rows of a list share
+/// what their part looks up.
+#[derive(Default)]
+pub(crate) struct SharedParts {
+    parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
+    policies: BTreeMap<PlanHash, PartPolicies>,
+    /// How many contexts the page keeps, including those of the parts of its
+    /// parts.
+    contexts: Rc<Cell<usize>>,
+}
+
+impl SharedParts {
+    /// Rows can choose their parts at run time, so a page can use any number of
+    /// them, and a context can be as large as the state of the page. A part
+    /// beyond this limit looks its values up for each use.
+    const MAX_CONTEXTS: usize = 32;
+}
+
+struct SharedPart {
+    found: Found,
+    /// The parts of this part.
+    parts: SharedParts,
+}
+
+/// The result of what a part looks up.
+enum Found {
+    /// The page binds every wish of the part.
+    Nothing,
+    Failed,
+    /// The context of the part, without the rows and values that its page binds.
+    Context(Box<World>),
+}
+
 /// Supplies authenticated provider state and destination checks at one cut.
 pub(crate) trait Source {
     fn checked_owners(&mut self) -> Option<Vec<(TemplateId, OutputRow)>> {
@@ -182,6 +216,7 @@ pub(crate) fn collect<'a>(
     depth: usize,
     audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    parts: &mut SharedParts,
 ) -> Option<()> {
     let host = eval.plan();
     if !host
@@ -199,7 +234,6 @@ pub(crate) fn collect<'a>(
         None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
     };
     let mut audiences = BTreeMap::new();
-    let mut policies = BTreeMap::new();
     for (template, row) in owners {
         let selected = *audiences.entry(template).or_insert_with(|| {
             let path = crate::directory::application::review_path(host, request.view, template);
@@ -212,6 +246,9 @@ pub(crate) fn collect<'a>(
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let mut context = None;
             let mut looks_up = false;
+            let mut member_parts = SharedParts::default();
+            let mut unshared = None;
+            let nested;
             let (hash, instance, view, world, assets) = match node {
                 TemplateNode::MemberView {
                     member,
@@ -238,6 +275,7 @@ pub(crate) fn collect<'a>(
                         return None;
                     }
                     let view = web_view(&provider).or(provider.interface.delegate_mount)?;
+                    nested = &mut member_parts;
                     (hash, id, view, member.world, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
@@ -334,13 +372,11 @@ pub(crate) fn collect<'a>(
                     };
                     // A position whose child has a failed input shows nothing (LANG-92).
                     // A value below what the child requires is one (LABEL-92).
-                    let own = match policies.entry(hash) {
+                    let own = match parts.policies.entry(hash) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let space = request.space.as_slice().try_into().ok()?;
-                            entry.insert(
-                                PartPolicies::new(&child, eval.session, space, labels).ok()?,
-                            )
+                            entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                         }
                     };
                     if values.values().any(|value| value.reason().is_some())
@@ -353,22 +389,64 @@ pub(crate) fn collect<'a>(
                     })
                     .map(|(id, _)| id)
                     .collect::<BTreeSet<_>>();
-                    let world = application(eval, &child, row.id, (values, relations), own, labels);
-                    let Some(mut world) = world else {
+                    let part = match parts.parts.entry((hash, open)) {
+                        Entry::Occupied(part) => part.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let open = &entry.key().1;
+                            let found = if open.is_empty() {
+                                Found::Nothing
+                            } else {
+                                let mut world = captured_world(eval.world, &Default::default());
+                                own.enter(&mut world);
+                                match source.look_up(&child, open, eval, &mut world, labels) {
+                                    None => Found::Failed,
+                                    Some(()) => {
+                                        let session = if child.reads_space_members() {
+                                            with_members(labels)?
+                                        } else {
+                                            eval.session
+                                        };
+                                        read_lookups(
+                                            &child, open, eval, session, &mut world, labels,
+                                        );
+                                        Found::Context(world.into())
+                                    }
+                                }
+                            };
+                            let contexts = parts.contexts.clone();
+                            let part = SharedPart {
+                                parts: SharedParts {
+                                    contexts: contexts.clone(),
+                                    ..Default::default()
+                                },
+                                found,
+                            };
+                            let kept = contexts.get();
+                            if !matches!(part.found, Found::Context(_)) {
+                                entry.insert(part)
+                            } else if kept < SharedParts::MAX_CONTEXTS {
+                                contexts.set(kept + 1);
+                                entry.insert(part)
+                            } else {
+                                unshared.insert(part)
+                            }
+                        }
+                    };
+                    looks_up = !matches!(part.found, Found::Nothing);
+                    let captured = (values, relations);
+                    let world =
+                        application(eval, (&part.found, own), &child, row.id, captured, labels);
+                    let Some(world) = world else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
                         }
                         return None;
                     };
-                    looks_up = !open.is_empty();
                     // A lookup that fails empties only its own part (LANG-92).
-                    if looks_up
-                        && source
-                            .look_up(&child, &open, eval, &mut world, labels)
-                            .is_none()
-                    {
+                    if matches!(part.found, Found::Failed) {
                         continue;
                     }
+                    nested = &mut part.parts;
                     let view = if host.interface.ref_outputs.contains_key(sub_plan) {
                         let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
                             continue;
@@ -524,10 +602,47 @@ pub(crate) fn collect<'a>(
                 depth + 1,
                 selected,
                 with_members,
+                nested,
             )?;
         }
     }
     Some(())
+}
+
+/// Reads each value that a query of a part takes from the lookups `open`, so that
+/// no row has to read it again.
+fn read_lookups(
+    part: &VerifiedPlan,
+    open: &BTreeSet<InputId>,
+    page: &Evaluator,
+    session: &commonfabric_core_exec::cfc::Session,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) {
+    let mut parameters = vec![];
+    {
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(part, world, session, page.identity, &bindings, &authority);
+        let mut values = BTreeMap::new();
+        for (&query, def) in &part.queries {
+            for parameter in &def.parameters {
+                let key = (query, parameter.id);
+                let ParameterSource::Input { input } = parameter.source else {
+                    continue;
+                };
+                if !open.contains(&input) || world.query_parameters.contains_key(&key) {
+                    continue;
+                }
+                let ty = &part.types[parameter.ty.0 as usize];
+                let optional = matches!(ty, TypeDef::Optional { .. });
+                let value = values
+                    .entry((input, optional))
+                    .or_insert_with(|| eval.looked_up(input, optional, labels));
+                parameters.push((key, value.clone()));
+            }
+        }
+    }
+    world.query_parameters.extend(parameters);
 }
 
 fn window(
@@ -633,12 +748,14 @@ fn captured(
     Some((values, relations))
 }
 
+/// Gives a part the rows and values that `row` binds. A part that looks nothing
+/// up has the context of its page.
 fn application(
     eval: &Evaluator,
+    (found, own): (&Found, &PartPolicies),
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
-    own: &PartPolicies,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -702,10 +819,20 @@ fn application(
     }
     relations.retain(|id| child.relations.contains_key(id));
     crate::exec_core::demand::include_targets(child, &mut relations);
-    let mut world = captured_world(eval.world, &relations);
-    own.enter(&mut world);
-    world.query_parameters = parameters;
-    world.member_arrays = arrays;
+    let mut world = match found {
+        Found::Context(context) => {
+            let mut world = World::clone(context);
+            capture_rows(eval.world, &relations, &mut world);
+            world
+        }
+        Found::Nothing | Found::Failed => {
+            let mut world = captured_world(eval.world, &relations);
+            own.enter(&mut world);
+            world
+        }
+    };
+    world.query_parameters.extend(parameters);
+    world.member_arrays.extend(arrays);
     for (input, source) in withheld {
         world.withheld.input(input, source);
         for (&q, query) in &child.queries {
@@ -719,9 +846,8 @@ fn application(
     Some(world)
 }
 
-/// A mounted child inherits the authenticated context, but none of the policies
-/// of its parent. Copy row values and occurrence labels, and name the omitted
-/// rows, only for relations selected by its bindings.
+/// A mounted child inherits the authenticated context of `parent`, but none of
+/// its policies, and of its rows only those of `relations`.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -770,6 +896,17 @@ pub(crate) fn captured_world(
         destinations: parent.destinations.clone(),
         integrity: Default::default(),
     };
+    capture_rows(parent, relations, &mut world);
+    world
+}
+
+/// Copies row values and occurrence labels, and names the omitted rows, for the
+/// relations that the bindings of a mounted child select.
+fn capture_rows(
+    parent: &World,
+    relations: &std::collections::BTreeSet<RelationId>,
+    world: &mut World,
+) {
     for &relation in relations {
         let start = commonfabric_core_exec::RowKey {
             relation,
@@ -797,7 +934,6 @@ pub(crate) fn captured_world(
             world.row_order.insert(key.clone(), order.clone());
         }
     }
-    world
 }
 
 /// Projects children at their parent's image position. Only the released
@@ -1016,8 +1152,277 @@ impl Source for Windows<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_exec::{Refusal, Row, RowKey, cfc::Session, wish::Root};
     use commonfabric_core_kernel::{MemoPosition, make_principal};
     use commonfabric_core_store::schema::Value as Stored;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The root of a space that offers a title. Counts how often it is read.
+    struct Offer {
+        assets: Arc<PlanAssets>,
+        identity: SpaceIdentity,
+        reads: AtomicUsize,
+    }
+
+    impl Root for Offer {
+        fn plan(&self) -> VerifiedPlan<'_> {
+            let (_, asset) = self.assets.roots().next().unwrap();
+            asset.installed.verified()
+        }
+
+        fn identity(&self) -> &SpaceIdentity {
+            &self.identity
+        }
+
+        fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(public_world(&self.plan(), labels))
+        }
+    }
+
+    /// Supplies the parts of a page.
+    struct Host {
+        assets: Arc<PlanAssets>,
+        /// Without a root, every lookup fails.
+        root: Option<Arc<Offer>>,
+        lookups: usize,
+        mounts: Vec<views::Mount>,
+    }
+
+    impl Source for Host {
+        fn assets(&mut self, _: PlanHash) -> Option<Arc<PlanAssets>> {
+            Some(self.assets.clone())
+        }
+
+        fn member(&mut self, _: Id, _: &mut LabelDictionary, _: usize) -> Option<Member> {
+            None
+        }
+
+        fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<([u8; 32], Program)> {
+            None
+        }
+
+        fn look_up(
+            &mut self,
+            _: &VerifiedPlan,
+            _: &BTreeSet<InputId>,
+            _: &Evaluator,
+            world: &mut World,
+            _: &mut LabelDictionary,
+        ) -> Option<()> {
+            self.lookups += 1;
+            let space = [2; 32];
+            world.wishes.reset(space);
+            world.wishes.designate(space, self.root.clone()?);
+            Some(())
+        }
+
+        fn observe(&mut self, _: [u8; 32]) {}
+
+        fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
+
+        fn release(&mut self, _: &ExecutablePlan, _: views::LinkAudience, _: &mut views::Image) {}
+
+        fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
+            Some(())
+        }
+
+        fn mounts(&mut self) -> &mut Vec<views::Mount> {
+            &mut self.mounts
+        }
+    }
+
+    /// The snapshot of an instance without rows, which everyone may read.
+    fn public_world(plan: &ExecutablePlan, labels: &LabelDictionary) -> World {
+        let mut world = World::default();
+        for (&id, relation) in &plan.relations {
+            world.existence.insert(id, labels.public());
+            for &field in relation.fields.keys() {
+                world.field_labels.insert((id, field), labels.public());
+            }
+        }
+        world
+    }
+
+    fn compiled(source: &str) -> (Arc<PlanAssets>, PlanLock) {
+        let (_, plan) = crate::directory::remote::tests::compile(source);
+        let dir = tempfile::tempdir().unwrap();
+        let parts = plan.links.iter().map(|l| (l.plan_hash, &l.plan_bytes));
+        for (hash, bytes) in parts.chain([(plan.plan_hash, &plan.plan_bytes)]) {
+            let name = format!("{}.plan", crate::auth::hex(&hash));
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let assets = PlanAssets::catalog(dir.path(), PlanHash(plan.plan_hash), &[]).unwrap();
+        (Arc::new(assets), plan.updated_lock)
+    }
+
+    /// The texts that a mounted part shows, sorted.
+    fn texts(mount: &views::Mount) -> Vec<String> {
+        let edits = mount.changes.values().flatten();
+        let fields = edits.filter_map(|edit| match edit {
+            views::Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let values = fields.flat_map(|fields| fields.values().flatten());
+        let texts = values.filter_map(|field| match &field.value {
+            Some(Stored::Text(text)) => Some(String::from_utf8(text.clone()).unwrap()),
+            _ => None,
+        });
+        let mut texts: Vec<_> = texts.collect();
+        texts.sort();
+        texts
+    }
+
+    /// Composes a page that shows a list of `rows` rows. Its space has a root
+    /// that offers the title "Ada", or none.
+    fn composed(source: &str, rows: u8, has_root: bool) -> Host {
+        const OFFERS: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
+"#;
+        let (assets, lock) = compiled(source);
+        let page = assets.roots().next().unwrap().1.installed.verified();
+        let texts = lock.fields.values().filter_map(|f| f.active.get("text"));
+        let texts: BTreeSet<_> = texts.map(|&id| FieldId(id)).collect();
+        let mut fields = page
+            .relations
+            .iter()
+            .flat_map(|(&id, r)| r.fields.keys().map(move |&field| (id, field)));
+        let (relation, text) = fields.find(|(_, field)| texts.contains(field)).unwrap();
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let mut world = public_world(&page, &labels);
+        for n in 0..rows {
+            let id = Id::from_bytes([n + 1; 32]);
+            let value = Datum::new(
+                Value::Text(format!("row {n}").as_str().into()),
+                public.clone(),
+            );
+            let row = Row {
+                existence: public.clone(),
+                fields: [(text, value)].into(),
+            };
+            let key = RowKey { relation, id };
+            world
+                .row_order
+                .insert(key.clone(), (n.into(), public.clone()));
+            world.rows.insert(key, row);
+        }
+        let facts = [Atom::User("viewer".into())];
+        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let session =
+            Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&page, &world, &session, &identity, &bindings, &authority);
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![2; 32],
+            instance: vec![3; 32],
+            plan: page.hash(),
+            view: ViewId(lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let image = window(&eval, &request, &display, &mut labels).unwrap();
+        let root = has_root.then(|| {
+            Arc::new(Offer {
+                assets: compiled(OFFERS).0,
+                identity: SpaceIdentity::new(&[4; 32]),
+                reads: Default::default(),
+            })
+        });
+        let mut host = Host {
+            assets: assets.clone(),
+            root,
+            lookups: 0,
+            mounts: vec![],
+        };
+        let collected = collect(
+            &mut host,
+            &eval,
+            &request,
+            &display,
+            &image,
+            &mut labels,
+            0,
+            0,
+            Default::default(),
+            &|_: &LabelDictionary| None,
+            &mut Default::default(),
+        );
+        assert!(collected.is_some());
+        host
+    }
+
+    #[test]
+    fn the_rows_of_a_page_share_what_their_parts_look_up() {
+        const PAGE: &str = r#"
+import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type Name = {name?:Wish<string,"space","title">};
+const Inner = pattern((s:PatternState<Name>)=>({[UI]:<b>{s.name ?? "nobody"}</b>}));
+const Row = pattern((s:PatternState<Name & {text:string}>)=>({
+    [UI]:<li>{s.text}<i>{s.name ?? "nobody"}</i><Inner/></li>
+}));
+const Plain = pattern((s:PatternState<{text:string}>)=>({[UI]:<li>{s.text}<Inner/></li>}));
+export const Page = pattern((s:PatternState<{rows:Default<{text:string}[],[]>}>)=>({
+    [UI]:<ul>{s.rows.map(row=><p><Row text={row.text}/><Plain text={row.text}/></p>)}
+        <Row text="last" name="Grace"/></ul>
+}));
+"#;
+        for (rows, has_root) in [(1, true), (3, true), (3, false)] {
+            let host = composed(PAGE, rows, has_root);
+            let mut shown: Vec<_> = host.mounts.iter().map(texts).collect();
+            shown.sort();
+            // A failed lookup leaves out the part that needs it.
+            let mut expected = vec![vec!["Grace".into(), "last".into()]];
+            for row in (0..rows).map(|n| format!("row {n}")) {
+                expected.push(vec![row.clone()]);
+                if has_root {
+                    expected.extend([vec!["Ada".into(), row], vec!["Ada".into()]]);
+                    expected.push(vec!["Ada".into()]);
+                }
+            }
+            if has_root {
+                expected.push(vec!["Ada".into()]);
+            }
+            expected.sort();
+            assert_eq!(shown, expected);
+            // One lookup for the part of a row, and one for `Inner` in each of
+            // the three parts that contain it.
+            let reads = host.root.map(|root| root.reads.load(Ordering::Relaxed));
+            let expected = if has_root { (4, Some(4)) } else { (3, None) };
+            assert_eq!((host.lookups, reads), expected, "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn a_page_keeps_what_a_limited_number_of_parts_look_up() {
+        let count = SharedParts::MAX_CONTEXTS + 2;
+        let mut source = String::from(
+            r#"
+import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type Named = {text:string;name?:Wish<string,"space","title">};
+"#,
+        );
+        let mut content = String::new();
+        for n in 0..count {
+            source += &format!(
+                "const P{n} = pattern((s:PatternState<Named>)=>({{[UI]:<b>{{s.text}}{{s.name}}{n}</b>}}));\n"
+            );
+            content += &format!("<P{n} text={{row.text}}/>");
+        }
+        source += &format!(
+            "export const Page = pattern((s:PatternState<{{rows:Default<{{text:string}}[],[]>}}>)=>({{\
+             [UI]:<ul>{{s.rows.map(row=><li>{content}</li>)}}</ul>}}));"
+        );
+        let host = composed(&source, 3, true);
+        let named = |mount: &&views::Mount| texts(mount).contains(&"Ada".to_owned());
+        assert_eq!(host.mounts.iter().filter(named).count(), 3 * count);
+        // The two parts beyond the limit look the name up in every row.
+        assert_eq!(host.lookups, SharedParts::MAX_CONTEXTS + 2 * 3);
+    }
 
     #[test]
     fn leaf_reuse_requires_the_same_authority_and_every_input_label() {
