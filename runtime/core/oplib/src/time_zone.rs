@@ -69,7 +69,7 @@ impl Column {
 fn zones() -> &'static Zones {
     static ZONES: OnceLock<Zones> = OnceLock::new();
     ZONES.get_or_init(|| {
-        let mut sizes = TABLE.chunks_exact(4);
+        let mut sizes = TABLE.as_chunks::<4>().0.iter();
         let mut data = &TABLE[9 * 4..];
         let [
             mut counts,
@@ -82,8 +82,7 @@ fn zones() -> &'static Zones {
             mut indexes,
             mut rules,
         ] = std::array::from_fn(|_| {
-            let size = sizes.next().expect("nine columns");
-            let size = u32::from_le_bytes(size.try_into().expect("four bytes"));
+            let size = u32::from_le_bytes(*sizes.next().expect("nine columns"));
             let (column, after) = data.split_at(size as usize);
             data = after;
             Column(column)
