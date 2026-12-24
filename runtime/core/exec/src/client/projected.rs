@@ -199,15 +199,23 @@ pub fn requires_server_projection(plan: &ExecutablePlan) -> bool {
     plan.reads_membership()
         || !plan.interface.opened_handlers.is_empty()
         || checked_destinations(plan)
+        || plan.inputs.values().any(|input| {
+            matches!(
+                plan.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Verb { .. }
+                }
+            )
+        })
 }
 
 /// Returns true when a static child plan owns its own state (for example
-/// child-owned `PerUser`/`PerSession` relations or defaulted/scoped/wish
-/// inputs) and neither it nor any of its static descendants require
-/// server-side projection (membership reads, opened handlers, checked display
-/// destinations, member views, or dynamic reference slots). Such children stay
-/// on the browser's local composition path even when sibling or ancestor mounts
-/// are server-projected.
+/// child-owned `PerUser`/`PerSession` relations or defaulted/scoped inputs)
+/// and neither it nor any of its static descendants require server-side
+/// projection (membership reads, opened handlers, checked display
+/// destinations, verb inputs, wishes, member views, or dynamic reference
+/// slots). Such children stay on the browser's local composition path even
+/// when sibling or ancestor mounts are server-projected.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn local_child<'a>(
     hash: PlanHash,
@@ -451,6 +459,7 @@ struct Entry {
     id: u32,
     parent: SlotRef,
     instance: Id,
+    host_instance: Id,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
 }
@@ -702,7 +711,7 @@ impl Windows {
                 *slots::explicit(&mut parent_slot.instance) |= slots::CHILD;
             }
             let mut verbs = PlanTable::new();
-            let key = match site {
+            let (key, host_instance) = match site {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
                     if let Some(field) = reference {
@@ -746,12 +755,31 @@ impl Windows {
                             verbs.insert(input, route);
                         }
                     }
-                    ChildKey::Application {
-                        instance: root.instance.clone(),
-                        site: site.site,
-                        owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
-                        target: SubPlanTarget::Plan { hash: m.plan },
-                    }
+                    let parent_instance = owner_entry
+                        .map_or(root.instance.as_slice(), |e| e.host_instance.as_bytes());
+                    let owner = matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row);
+                    let root_id = root
+                        .instance
+                        .as_slice()
+                        .try_into()
+                        .map(Id::from_bytes)
+                        .unwrap_or(m.instance);
+                    let host_instance = slots::application_id(
+                        evaluator.identity,
+                        root_id,
+                        parent_instance,
+                        site.site,
+                        owner,
+                    );
+                    (
+                        ChildKey::Application {
+                            instance: parent_instance.to_vec(),
+                            site: site.site,
+                            owner,
+                            target: SubPlanTarget::Plan { hash: m.plan },
+                        },
+                        host_instance,
+                    )
                 }
                 TemplateNode::MemberView {
                     interface, member, ..
@@ -763,10 +791,13 @@ impl Windows {
                     if self::member(value) != Some(m.instance) {
                         return Err(Refusal::Refused);
                     }
-                    ChildKey::Member {
-                        interface: *interface,
-                        instance: m.instance,
-                    }
+                    (
+                        ChildKey::Member {
+                            interface: *interface,
+                            instance: m.instance,
+                        },
+                        m.instance,
+                    )
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
@@ -813,7 +844,10 @@ impl Windows {
                 result => result?,
             };
             let local = if let Some(pos) = old.iter().position(|e| {
-                e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
+                e.parent == parent_slot
+                    && e.instance == m.instance
+                    && e.host_instance == host_instance
+                    && e.plan == m.plan
             }) && !replaced(&regions, &parent_slot.instance)
             {
                 old.swap_remove(pos).id
@@ -854,7 +888,7 @@ impl Windows {
                 hosts.push(ProjectedHost {
                     entry: local,
                     plan: m.plan,
-                    instance: m.instance,
+                    instance: host_instance,
                     view: m.view,
                     image,
                     delivered: delivered.clone(),
@@ -868,6 +902,7 @@ impl Windows {
                 id: local,
                 parent: parent_slot,
                 instance: m.instance,
+                host_instance,
                 plan: m.plan,
                 verbs,
             });

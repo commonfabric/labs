@@ -5292,3 +5292,193 @@ export default pattern((s: PatternState<Reader>) => ({
     assert_eq!(app.view(1).one("span").text, "local:closed");
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn child_verb_with_defaulted_input_invokes_parent_handler_bound_and_omitted() {
+    for (binding, expected_button) in [(r#" caption="OpenNow""#, "OpenNow"), ("", "Open")] {
+        let source = format!(
+            r#"
+import {{
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+}} from "@commonfabric/pattern-language";
+
+type Change = {{ stepId: string; status: "open" | "done"; note?: string }};
+type State = {{ message: Default<string, ""> }};
+
+const change = handler<Change, State>(({{ stepId, status, note }}, s) => {{
+  s.message = stepId + " " + status + " " + (note ?? "none");
+}});
+
+export const Controls = pattern(
+  (s: PatternState<{{ set: Verb<Change>; caption: Default<string, "Open"> }}>) => ({{
+    [UI]: (
+      <div>
+        <button
+          type="button"
+          onClick={{() => s.set({{ stepId: "s1", status: "open" }})}}
+        >
+          {{s.caption}}
+        </button>
+        <button
+          type="button"
+          onClick={{() => s.set({{ stepId: "s2", status: "done", note: "ok" }})}}
+        >
+          Done
+        </button>
+      </div>
+    ),
+  }}),
+);
+
+export default pattern((s: PatternState<State>) => ({{
+  [UI]: (
+    <section>
+      <Controls set={{change(s)}}{binding} />
+      <p>{{s.message}}</p>
+    </section>
+  ),
+}}));
+"#
+        );
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        assert!(!app.view(0).refused);
+        assert_eq!(app.view(0).one("p").text, "");
+        let open = app.fire(0, click(expected_button)).await;
+        assert!(matches!(open.outcome, Some(Outcome::Committed { .. })));
+        for viewer in [0, 1] {
+            assert_eq!(app.view(viewer).one("p").text, "s1 open none");
+        }
+        let done = app.fire(1, click("Done")).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in [0, 1] {
+            assert_eq!(app.view(viewer).one("p").text, "s2 done ok");
+        }
+        app.reload(0).await;
+        assert_eq!(app.view(0).one("p").text, "s2 done ok");
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn projected_only_root_isolates_local_child_state_across_mapped_projected_wrapper_rows() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Item {
+  text: string;
+}
+
+const Plain = pattern((s: PatternState<{ items: Item[]; add: Verb<{ kind: string }> }>) => ({
+  [UI]: (
+    <header>
+      <p>count:{s.items.length}</p>
+      <button type="button" onClick={() => s.add({ kind: "next" })}>Add</button>
+    </header>
+  ),
+}));
+
+interface SessionInput {
+  text: string;
+  open: PerSession<Default<boolean, false>>;
+}
+const flip = handler<void, Pick<SessionInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const SessionChild = pattern((s: PatternState<SessionInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.text}:{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={flip(s)}>Toggle {s.text}</button>
+    </div>
+  ),
+}));
+
+const Wrapper = pattern((s: PatternState<{ text: string }>) => ({
+  [UI]: (
+    <section>
+      <SessionChild text={s.text} />
+    </section>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Item[], []>>;
+}
+
+const addItem = handler<{ kind: string }, Pick<Root, "items">>((_, s) => {
+  const next = s.items.length === 0 ? "first" : "second";
+  s.items.push({ text: next });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Plain items={s.items} add={addItem(s)} />
+      {s.items.map((item) => <Wrapper text={item.text} />)}
+    </main>
+  ),
+}));
+"#;
+    fn states(view: &View) -> Vec<&str> {
+        view.all("span").map(|s| s.text.as_str()).collect()
+    }
+
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "count:0");
+    assert!(states(app.view(0)).is_empty());
+
+    // Add first item and toggle it open on viewer 0 only.
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(states(app.view(0)), ["first:closed"]);
+    assert_eq!(states(app.view(1)), ["first:closed"]);
+
+    let opened_first = app.fire(0, click("Toggle first")).await;
+    assert!(opened_first.submission.event.is_none());
+    assert_eq!(states(app.view(0)), ["first:open"]);
+    assert_eq!(states(app.view(1)), ["first:closed"]);
+
+    // Adding second item must NOT inherit first's open state through Wrapper.
+    let added_second = app.fire(0, click("Add")).await;
+    assert!(matches!(
+        added_second.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(states(app.view(0)), ["first:open", "second:closed"]);
+    assert_eq!(states(app.view(1)), ["first:closed", "second:closed"]);
+
+    // Toggle second independently, then toggle first back closed.
+    let opened_second = app.fire(0, click("Toggle second")).await;
+    assert!(opened_second.submission.event.is_none());
+    assert_eq!(states(app.view(0)), ["first:open", "second:open"]);
+    assert_eq!(states(app.view(1)), ["first:closed", "second:closed"]);
+
+    let closed_first = app.fire(0, click("Toggle first")).await;
+    assert!(closed_first.submission.event.is_none());
+    assert_eq!(states(app.view(0)), ["first:closed", "second:open"]);
+    assert_eq!(states(app.view(1)), ["first:closed", "second:closed"]);
+
+    app.reload(0).await;
+    assert_eq!(states(app.view(0)), ["first:closed", "second:closed"]);
+    app.shutdown().await;
+}

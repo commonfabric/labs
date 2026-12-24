@@ -927,6 +927,22 @@ fn application(
         }
         values.entry(id).or_insert(value);
     }
+    for (&id, def) in &child.inputs {
+        if values.contains_key(&id) || def.wish.is_some() || withheld.contains_key(&id) {
+            continue;
+        }
+        if let Some(constant) = def.default {
+            let commonfabric_core_ir::plan::Constant::Value { value, .. } =
+                child.constants.get(constant.0 as usize)?
+            else {
+                return None;
+            };
+            values.insert(
+                id,
+                commonfabric_core_exec::eval::constant_datum(value, &labels.public()),
+            );
+        }
+    }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         let mut pending = vec![&value];

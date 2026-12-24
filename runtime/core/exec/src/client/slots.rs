@@ -119,6 +119,43 @@ pub(super) struct EventSource {
 
 // An independently installed child sends its session inputs to the same
 // durable instance that receives its events. Local mounts own their own rows.
+/// Derives a stable, deterministic instance ID for a mounted sub-plan
+/// application from its root instance, immediate parent instance, call site,
+/// and per-row owner (when mapped).
+pub(super) fn application_id(
+    identity: &SpaceIdentity,
+    root_instance: Id,
+    parent_instance: &[u8],
+    site: SiteId,
+    owner: Option<Id>,
+) -> Id {
+    let partition = crate::map_vec(parent_instance, |&b| u16::from(b));
+    let parent = mint(
+        identity,
+        &Cause::State {
+            owner: root_instance,
+            site,
+            partition: Partition::Session(&partition),
+        },
+    );
+    let scope = mint(
+        identity,
+        &Cause::State {
+            owner: parent,
+            site,
+            partition: Partition::Space,
+        },
+    );
+    mint(
+        identity,
+        &Cause::State {
+            owner: scope,
+            site: SiteId(*owner.unwrap_or(scope).as_bytes()),
+            partition: Partition::Space,
+        },
+    )
+}
+
 pub(super) fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
     *policy.targets.get(&plan).unwrap_or(&mount).as_bytes()
 }
@@ -752,30 +789,12 @@ impl render::Snapshot for Library<'_> {
                     SubPlanTarget::Plan { hash } => *hash,
                     SubPlanTarget::Reference { interface } => self.provider(*interface)?,
                 };
-                let partition = crate::map_vec(instance, |&b| u16::from(b));
-                let parent = mint(
+                let id = application_id(
                     self.identity,
-                    &Cause::State {
-                        owner: Id::from_bytes(self.policy.instance),
-                        site: *site,
-                        partition: Partition::Session(&partition),
-                    },
-                );
-                let scope = mint(
-                    self.identity,
-                    &Cause::State {
-                        owner: parent,
-                        site: *site,
-                        partition: Partition::Space,
-                    },
-                );
-                let id = mint(
-                    self.identity,
-                    &Cause::State {
-                        owner: scope,
-                        site: SiteId(*owner.unwrap_or(scope).as_bytes()),
-                        partition: Partition::Space,
-                    },
+                    Id::from_bytes(self.policy.instance),
+                    instance,
+                    *site,
+                    *owner,
                 );
                 (hash, id)
             }
