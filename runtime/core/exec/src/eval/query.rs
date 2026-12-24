@@ -2245,18 +2245,6 @@ impl Read<'_, '_> {
         })
     }
 
-    /// Whether a row lacks a value that this plan requires. A later save can
-    /// have removed the field. Only what a view does with it then fails
-    /// (VIEW-79).
-    fn lost(&self, ty: &FieldType, stored: Option<&Datum>) -> bool {
-        stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
-            && !ty.optional
-            && !matches!(
-                self.evaluator.plan().types[ty.ty.0 as usize],
-                TypeDef::Optional { .. } | TypeDef::Unit
-            )
-    }
-
     fn row_fields(&mut self, key: &RowKey, row: &crate::Row) -> Result<Value, Refusal> {
         let definition = self
             .evaluator
@@ -2268,7 +2256,7 @@ impl Read<'_, '_> {
         for (field, column) in &definition.fields {
             self.charge(1)?;
             let stored = row.fields.get(field);
-            if self.evaluator.isolated && self.lost(&column.ty, stored) {
+            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), &column.ty, stored) {
                 let slot = (key.relation, *field);
                 let label = self.evaluator.world.field_labels.get(&slot);
                 let label = label.ok_or(Refusal::Refused)?.clone();

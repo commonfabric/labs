@@ -2544,6 +2544,21 @@ impl Snapshot<'_> {
         })
     }
 
+    /// Whether the table has the fields and the indexes that `def` declares, and
+    /// no others. The writer of a row gives each index of the table a class.
+    pub fn follows(&self, key: RelationKey, def: &commonfabric_core_ir::plan::RelationDef) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        let stored = schema.indexes.keys();
+        let stored = stored.filter(|name| matches!(index_id(name), Index::Declared(_)));
+        let declared = def.indexes.values();
+        let declared = declared.filter(|i| crate::schema::Access::declared(def, i).is_some());
+        self.other_fields(key, def).is_none()
+            && stored.count() == declared.count()
+            && self.has_indexes(key, def)
+    }
+
     /// The executable of this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(self.db, lineage)

@@ -276,6 +276,10 @@ with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
+You can add a field to that `interface` later if the field is optional or has a
+default. An instance that exists does not see the new field. While an instance
+shares the list, a save that removes a field or changes its type is refused.
+
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
 `interface`, and the child gives it no default. To share the rows, neither list

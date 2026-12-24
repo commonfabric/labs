@@ -61,24 +61,24 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
 }
 
 /// A card that a page made, and the page that a save changes under it.
-struct Older {
+pub(super) struct Older {
     dir: tempfile::TempDir,
-    server: Server,
-    owner: Socket,
+    pub server: Server,
+    pub owner: Socket,
     target: Space,
-    lock: PlanLock,
+    pub lock: PlanLock,
     revision: u64,
-    page: Space,
-    card: Space,
+    pub page: Space,
+    pub card: Space,
 }
 
 impl Older {
     /// The card has a list of its own.
-    async fn new(source: &str) -> Self {
+    pub async fn new(source: &str) -> Self {
         Self::made_by("keep", source).await
     }
 
-    async fn made_by(verb: &str, source: &str) -> Self {
+    pub async fn made_by(verb: &str, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
@@ -102,7 +102,7 @@ impl Older {
         }
     }
 
-    async fn save(&mut self, source: String) {
+    pub async fn save(&mut self, source: String) {
         let saved = self.try_save(source).await;
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?}")
@@ -135,11 +135,11 @@ impl Older {
     }
 
     /// Fails if the space was closed, because the call then has no outcome.
-    async fn call(&mut self, verb: &str, nonce: u8) {
+    pub async fn call(&mut self, verb: &str, nonce: u8) {
         invoke_unit(&mut self.owner, self.card, verb, nonce).await;
     }
 
-    async fn shows(&mut self, view: &str, value: Value) {
+    pub async fn shows(&mut self, view: &str, value: Value) {
         let view = self.lock.views.active[&format!("entry#Card.{view}")];
         let rows = super::rows(&mut self.owner, self.card, view, None).await;
         let shown = contains_value(&rows, value.clone());
@@ -157,11 +157,12 @@ impl Older {
             other => panic!("{other:?}"),
         };
         for value in texts {
-            assert_value(&first.rows, text(value));
+            let shown = contains_value(&first.rows, text(value));
+            assert!(shown, "no {value:?} of {texts:?} in {:?}", first.rows);
         }
     }
 
-    async fn restart(self) -> Self {
+    pub async fn restart(self) -> Self {
         self.server.stop().await;
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
@@ -173,7 +174,7 @@ impl Older {
     }
 
     /// Stops the server, which holds the store as long as it runs.
-    async fn stop(self) -> Stopped {
+    pub async fn stop(self) -> Stopped {
         self.server.stop().await;
         Stopped {
             space: sharded_path(&self.dir.path().join("directory/data"), self.target.0),
@@ -185,17 +186,17 @@ impl Older {
 }
 
 /// The files of a space without a server.
-struct Stopped {
-    space: std::path::PathBuf,
+pub(super) struct Stopped {
+    pub space: std::path::PathBuf,
     _dir: tempfile::TempDir,
-    lock: PlanLock,
-    card: [u8; 32],
+    pub lock: PlanLock,
+    pub card: [u8; 32],
 }
 
 impl Stopped {
     /// The stored rows that the card has in `relation`, in their order, and
     /// the fields that the installed plan gives them.
-    fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+    pub fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         self.stored_by(self.card, relation)
     }
 
@@ -215,7 +216,7 @@ impl Stopped {
     }
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::text(&value.into())
 }
 

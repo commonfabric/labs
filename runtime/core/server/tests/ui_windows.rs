@@ -13,7 +13,9 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{auth::hex, http::PlanAssets, protocol::Refusal};
@@ -438,12 +440,23 @@ fn projection(bytes: &[u8], rank: Option<u64>) -> (Vec<u64>, std::collections::B
 }
 
 fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    compile_later(source, None)
+}
+
+/// Compiles a source that follows the one of `lock`.
+fn compile_later(
+    source: &str,
+    lock: Option<PlanLock>,
+) -> Box<commonfabric_core_compiler::CompiledPlan> {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
+        lock_mode: match lock {
+            Some(_) => LockMode::Update,
+            None => LockMode::Init,
+        },
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -645,6 +658,164 @@ export const Inbox=pattern((s:PatternState<State>)=>({
                     author == viewer,
                     "viewer {viewer}, {review}\n{case}"
                 );
+            }
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+/// What a viewer gets from a view: the rows and their labels, or a refusal.
+type Reply = Result<
+    (
+        Vec<u8>,
+        commonfabric_core_server::protocol::Dictionaries,
+        Vec<u8>,
+    ),
+    Refusal,
+>;
+
+/// The replies to two viewers for each view of an instance.
+async fn replies(
+    addr: std::net::SocketAddr,
+    instance: [u8; 32],
+    lock: &PlanLock,
+) -> Vec<(String, Reply)> {
+    use commonfabric_core_server::protocol::ServerMessage;
+
+    let mut replies = vec![];
+    for viewer in [1, 2] {
+        for name in ["top", "all", "best", "empty", "[UI]"] {
+            let mut tab = socket::authenticate(addr, 7, viewer).await;
+            tab.instance = instance;
+            let view = lock.views.active[&format!("entry#Page.{name}")];
+            let reply = match subscribe(&mut tab, view, vec![]).await {
+                ServerMessage::First(first) => {
+                    Ok((first.rows, first.dictionaries, first.support_rows))
+                }
+                ServerMessage::Refusal(refused) => Err(refused.reason),
+                other => panic!("{other:?}"),
+            };
+            replies.push((format!("{name} for {viewer}"), reply));
+        }
+    }
+    replies
+}
+
+/// An instance that stays on its plan reads the whole list if a later plan has
+/// changed the index that it used. Each viewer then gets the same rows in the
+/// same order, with the same labels, or the same refusal. The rows of other
+/// instances, which share the table, change nothing.
+#[tokio::test]
+async fn a_list_that_lost_its_index_keeps_its_rows_and_labels() {
+    use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
+    use commonfabric_core_server::protocol::{Outcome, ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LINES: &str = r#"
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Line { text:string; group:string; rank:number }
+interface State { lines:AllowListingSkip<Confidential<Default<Line[], []>,Own>> }
+const add=handler<void,State>((_,s)=>{
+  for (const text of ["one","two","three","four"])
+    s.lines.push({text, group:text==="four"?"b":"a", rank:text==="three"?3:2});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+  add:add(s),
+  top:s.linesSELECT.slice(0,2).map(line=>({text:line.text})),
+  all:s.linesSELECT.map(line=>({text:line.text})),
+  best:s.linesSELECT.at(0)?.text??"nothing",
+  empty:s.linesSELECT.length===0,
+  [UI]:<ul>{listWithSkip(s.lines)SELECT.slice(0,2).map(line=><li>{line.text}</li>)}</ul>
+}));
+"#;
+    let indexed = r#".filter(line=>line.group==="a").toSorted((a,b)=>b.rank-a.rank)"#;
+    let other = r#".filter(line=>line.text==="a").toSorted((a,b)=>a.rank-b.rank)"#;
+    let compiled = compile(&LINES.replace("SELECT", indexed));
+    let lock = &compiled.updated_lock;
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    for later in ["", other] {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        installed::synthetic(dir, 7, &fixture::fixture());
+        installed::writer(dir, 7, 2);
+        let mut store = Store::open(installed::path(dir, 7)).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut space = SpaceInstance::open(store, false).unwrap();
+        let owner = PrincipalId(installed::id(1));
+        let session = Session {
+            principal: owner,
+            session_signing_key: owner.0,
+            acts_for: false,
+        };
+        let [empty, first, second, both] = [8, 9, 10, 11].map(|now| {
+            let lineage = plan.header.lineage;
+            let made = space.instantiate(session, lineage, &Default::default(), false, now);
+            *made.unwrap().instance_id.as_bytes()
+        });
+        drop(space);
+
+        let (addr, stop, task) = installed::serve(dir).await;
+        let mut alone = vec![];
+        for (nonce, (author, instance)) in [(1, first), (2, second), (1, both), (2, both)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tab = socket::authenticate(addr, 7, author).await;
+            tab.instance = instance;
+            let mut event = socket::browser_event(&tab, 7, hash, &[50 + nonce as u8; 32]);
+            event.handler = HandlerId(lock.handlers.active["entry#add"]);
+            event.arguments.clear();
+            let event = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+            tab.send(Message::Binary(event.into())).await.unwrap();
+            let outcome = loop {
+                if let ServerMessage::Frame(frame) = socket::receive(&mut tab).await
+                    && let Some(outcome) = frame.outcomes.into_iter().next()
+                {
+                    break outcome.kind;
+                }
+            };
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+            if nonce == 0 {
+                alone = replies(addr, first, lock).await;
+            }
+        }
+        let mut before = vec![];
+        for instance in [empty, first, second, both] {
+            before.push(replies(addr, instance, lock).await);
+        }
+        assert!(alone == before[1], "Other instances changed a reply");
+        // The second author may not read the lines of the first.
+        let refused = |replies: &[(String, Reply)]| {
+            let refused = replies.iter().filter(|(_, reply)| reply.is_err());
+            refused.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(refused(&before[0]), Vec::<String>::new());
+        assert_eq!(
+            refused(&before[1]),
+            ["top for 2", "all for 2", "best for 2", "empty for 2"]
+        );
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+
+        let next = compile_later(&LINES.replace("SELECT", later), Some(lock.clone()));
+        let (next, installed) = decode_hashed_executable(&next.plan_bytes).unwrap();
+        let mut store = Store::open(installed::path(dir, 7)).unwrap();
+        store
+            .install_plan_with_visibility(&next, |_, _, row| Ok(row.labels.existence))
+            .unwrap();
+        assert_eq!(
+            store.active_plan(plan.header.lineage).unwrap(),
+            Some(installed)
+        );
+        drop(store);
+        let (addr, stop, task) = installed::serve(dir).await;
+        for (instance, before) in [empty, first, second, both].into_iter().zip(before) {
+            let after = replies(addr, instance, lock).await;
+            for ((name, before), (_, after)) in before.into_iter().zip(after) {
+                assert_eq!(before, after, "{name}, later {later:?}");
             }
         }
         stop.send(()).unwrap();
