@@ -285,10 +285,12 @@ describe("connection", () => {
         0,
         1,
       ]);
-      sessions[2].reads[0].resolve({ status: "first" });
+      expect(reports.length).toBe(2);
       sessions[2].requests[0].resolve({ status: "committed" });
-      expect(await read).toEqual({ status: "first" });
       expect(await later).toEqual({ status: "committed" });
+      expect(reports.slice(2)).toEqual([undefined]);
+      sessions[2].reads[0].resolve({ status: "first" });
+      expect(await read).toEqual({ status: "first" });
     });
 
     it("goes on from the new session when an older one fails late", async () => {

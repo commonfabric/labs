@@ -3298,6 +3298,8 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
     let lost = session.receive();
     assert_eq!(lost["failed"], true, "{lost}");
     assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    let connected = session.fail(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["status"], "unreachable", "{connected}");
     session.close();
 
     relay.discard(false);

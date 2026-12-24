@@ -229,7 +229,11 @@ impl Session {
                     self.reached();
                     lease.client
                 } else {
-                    self.lease().await?.client
+                    let client = self.lease().await?.client;
+                    if !client.is_connected() {
+                        return Err(ClientError::Unreachable("Session ended".into()).into());
+                    }
+                    client
                 };
                 return Ok(json!({
                     "status":"connected","principal":client.principal().as_str(),

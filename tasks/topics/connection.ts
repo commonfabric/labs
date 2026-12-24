@@ -105,7 +105,9 @@ export class Connection {
   async request(request: Record<string, unknown>) {
     const session = await this.#connected();
     try {
-      return await session.request(request);
+      const reply = await session.request(request);
+      this.#answered(session);
+      return reply;
     } catch (error) {
       this.#replace(session, error).catch(() => {});
       throw error;

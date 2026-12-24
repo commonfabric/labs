@@ -1782,6 +1782,24 @@ async fn discovery_through_a_proxy_reports_a_deployment_it_cannot_reach() -> Res
 }
 
 #[tokio::test]
+async fn a_refusal_of_any_other_request_is_not_a_lost_connection() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let authority = listener.local_addr()?.to_string();
+    let config = ClientConfig::default();
+    let request = Request::post("/api/upload")
+        .header("host", &authority)
+        .body(Full::default())?;
+    let (result, served) = tokio::join!(
+        http(&authority, false, &config, request),
+        serve(&listener, "503 Service Unavailable", "")
+    );
+    served?;
+    let error = result.unwrap_err();
+    assert!(!ClientError::is_lost_connection(error.as_ref()), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn discovery_rejects_a_description_without_its_requirements() -> Result<()> {
     let server = SigningKey::from_seed(&[3; 32]);
     let error = discovered(|authority| {

@@ -94,7 +94,7 @@ describe("Session", () => {
     );
   });
 
-  it("sends writes once cf says it has a connection, asking once", async () => {
+  it("sends each write once cf says it has a connection", async () => {
     const session = await open(CONNECTED);
     const connection = new Connection(() => session, () => {});
     for (const event of ["a", "b"]) {
@@ -104,7 +104,7 @@ describe("Session", () => {
     await connection[Symbol.asyncDispose]();
     const sent = (await Deno.readTextFile(join(root, "sent"))).trim()
       .split("\n").map((line) => JSON.parse(line).op);
-    expect(sent).toEqual(["connect", "call", "call"]);
+    expect(sent).toEqual(["connect", "call", "connect", "call"]);
   });
 
   it("sends a write on a new session when the last one was lost unnoticed", async () => {

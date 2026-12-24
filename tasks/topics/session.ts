@@ -97,7 +97,6 @@ export class Session implements AsyncDisposable {
 
   /** Whether cf has answered a request, and so has had a connection. */
   #answered = false;
-  #connected?: Promise<unknown>;
   #id = 0;
   constructor(board: Board) {
     this.board = board;
@@ -181,12 +180,11 @@ export class Session implements AsyncDisposable {
   }
 
   /**
-   * Returns once cf has a connection. It takes requests before then, and fails
-   * them all if it cannot connect.
+   * Returns once cf says that it has a connection. It takes requests before
+   * then, and fails them all if it cannot connect.
    */
   async connected() {
-    await (this.#connected ??= this.request({ op: "connect" }));
-    if (this.#error) throw this.#error;
+    await this.request({ op: "connect" });
   }
 
   read(view: string, value?: Parameter) {

@@ -664,9 +664,10 @@ can be sent back unchanged. The Rust client returns such text as
   - A `question` has a `kind`, a `challenge` and `terms`. Answer it with
     `{"id":ID,"op":"answer","challenge":"CHALLENGE","confirmed":true}`, using the
     ID of the request. Any other answer declines, and so does closing stdin.
-  - `connect` returns the `principal` and `deployment` of the connection. The
-    session reads no input until it has one, so the reply shows that later
-    requests can be sent.
+  - `connect` returns the `principal` and `deployment` of the connection, or the
+    status `unreachable` once it is lost. A session that cannot connect ends
+    without replying, so a reply shows that later requests can be sent. With
+    `--recover`, `connect` opens a connection, as described below.
   - Closing stdin or sending a malformed line or invalid request ID ends
     subscriptions and drains outstanding requests before exit.
     If the connection fails, start a new session, reopen views and check
