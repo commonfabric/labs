@@ -457,6 +457,13 @@ fn shows(frame: &FrameMessage, text: &str) -> bool {
     deltas.any(|d| d.delta.windows(text.len()).any(|w| w == text))
 }
 
+/// Whether a frame brings a page the values that an event left in its tab. They
+/// name the event.
+fn returns(frame: &FrameMessage, event: &[u8]) -> bool {
+    let mut deltas = frame.deltas.iter();
+    deltas.any(|d| d.delta.windows(event.len()).any(|w| w == event))
+}
+
 /// The class of a refusal, or `None` for a call that committed.
 fn refused(outcome: &Outcome) -> Option<ReasonClass> {
     match outcome {
@@ -585,26 +592,37 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
 }
 
 /// A page sends what the person typed with its event. The handler's change to
-/// the draft takes effect only if the board accepts the call.
+/// the draft takes effect only if the board accepts the call. The answer brings
+/// the change, since the browser does not run this handler (CLIENT-54).
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
-    let mut spaces = Spaces::new(&drafting()).await;
-    let mut page = spaces.page(2).await;
-    let press = spaces.submit(&page, "send", 13.0);
-    let (frame, called) = answer(&mut page, press).await;
-    assert!(refused(&called).is_some(), "{called:?}");
-    assert!(!shows(&frame, "Sent"), "{frame:?}");
-    spaces.count(0.0).await;
+    // A page that shows what the board exports reads it in a window of its
+    // own. The other page gets its rows from the engine of the view's space.
+    let shown = drafting();
+    let hidden = shown
+        .replace("seen:board?.n, ", "")
+        .replace("by:board.n", "by:2");
+    assert!(!hidden.contains("board.n") && !hidden.contains("board?.n"));
+    for source in [shown, hidden] {
+        let mut spaces = Spaces::new(&source).await;
+        let mut page = spaces.page(2).await;
+        let press = spaces.submit(&page, "send", 13.0);
+        let event = press.client_event_id.clone();
+        let (frame, called) = answer(&mut page, press).await;
+        assert!(refused(&called).is_some(), "{called:?}");
+        assert!(!shows(&frame, "Sent"), "{frame:?}");
+        assert!(!returns(&frame, &event), "{frame:?}");
+        spaces.count(0.0).await;
 
-    let press = spaces.submit(&page, "send", 4.0);
-    let (mut frame, called) = answer(&mut page, press).await;
-    assert_eq!(refused(&called), None, "{called:?}");
-    while !shows(&frame, "Sent") {
-        let bytes = receive(&mut page).await;
-        frame = FrameMessage::decode_batch(&bytes).unwrap().0;
+        let press = spaces.submit(&page, "send", 4.0);
+        let event = press.client_event_id.clone();
+        let (frame, called) = answer(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        assert!(shows(&frame, "Sent"), "{frame:?}");
+        assert!(returns(&frame, &event), "{frame:?}");
+        spaces.count(4.0).await;
+        spaces.stop().await;
     }
-    spaces.count(4.0).await;
-    spaces.stop().await;
 }
 
 #[tokio::test]

@@ -7,7 +7,9 @@
 use super::*;
 use crate::{
     directory::{
+        application::{Controls, bindings},
         create::Shared,
+        engine::BrowserFrames,
         follow,
         routing::{RuleCause, RuleWriter},
         views::members_label,
@@ -67,23 +69,45 @@ struct Caller {
 /// Changes to a view's session state by a handler that made a call. They
 /// apply when the call commits.
 pub(super) struct Edits {
-    controls: super::super::bindings::State,
-    values: super::super::Controls,
+    controls: bindings::State,
+    values: Controls,
+    /// What the run leaves in the tab, if the browser cannot compute it.
+    returned: Option<client::SessionResult>,
     plan: PlanHash,
 }
 
 impl Edits {
+    /// Takes the changes that the run of `event` left in `ui`.
     pub(super) fn new(
-        controls: super::super::bindings::State,
-        values: super::super::Controls,
+        ui: &bindings::Ui,
+        controls: bindings::State,
         plan: PlanHash,
+        event: &EventMessage,
     ) -> Self {
+        let returned = ui.returned.take().map(|values| client::SessionResult {
+            event: event.client_event_id.clone(),
+            plan,
+            values,
+        });
         Self {
             controls,
-            values,
+            values: ui.edits.take(),
+            returned,
             plan,
         }
     }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.returned.is_none()
+    }
+}
+
+/// The session whose event made a call, and the changes that take effect with
+/// the outcome.
+struct Author {
+    peer: Arc<Peer>,
+    message: EventMessage,
+    edits: Edits,
 }
 
 /// A checked call that an event makes into another space.
@@ -500,7 +524,7 @@ impl Execution<'_> {
             .and_then(|label| labels.join_ids(&label, &event.label))
             .map_err(|_| ReasonClass::Policy)?;
         let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
-        let label = super::super::bindings::portable(label).ok_or(ReasonClass::Policy)?;
+        let label = bindings::portable(label).ok_or(ReasonClass::Policy)?;
         Ok(Some(Outgoing {
             to,
             interface: *interface,
@@ -1333,11 +1357,12 @@ impl Live {
             issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         }
         let report;
-        (self, report) = self.commit_alone(
+        (self, report, _) = self.commit_alone(
             Some(&installed.plan),
             queued,
             (overlay, requests, effects),
             settings,
+            None,
         )?;
         // The queue of an agent's harness reads the new request itself.
         self.application.pending |=
@@ -1419,7 +1444,28 @@ impl Live {
                 call.admitted_at_ms,
             )?
             .ok_or("Missing ingress reservation")?;
-        let mut batch = None;
+        let mut callers = Vec::new();
+        let mut author = None;
+        for caller in self
+            .application
+            .calls
+            .callers
+            .remove(&sequence)
+            .unwrap_or_default()
+        {
+            let Some(peer) = caller.peer.upgrade() else {
+                continue;
+            };
+            if let Some(edits) = caller.edits.filter(|edits| !edits.is_empty()) {
+                author = Some(Author {
+                    peer: peer.clone(),
+                    message: caller.message.clone(),
+                    edits,
+                });
+            }
+            callers.push((peer, caller.message));
+        }
+        let mut frames = BTreeMap::new();
         let outcome = match admission {
             Admission::New(entry) => {
                 let signed = call.signed();
@@ -1437,6 +1483,9 @@ impl Live {
                         .borrow_mut()
                         .read(|s| Ok(s.image_positions()?.space_position))?;
                 }
+                if !matches!(receipt.disposition, Disposition::Committed { .. }) {
+                    author = None;
+                }
                 let made = receipt.observation.take().map(|o| o.label);
                 outcome.record_observation(join(made, answer.observation)?);
                 let queued = entry.queue(call.plan, call.arguments, None, time, call.seed);
@@ -1445,16 +1494,17 @@ impl Live {
                 effects.settles = Some(Settled { sequence, signed });
                 effects.writer = call.provenance;
                 let report;
-                (self, report) = self.commit_alone(
+                (self, report, frames) = self.commit_alone(
                     None,
                     queued,
                     (EventOverlay::new(outcome), vec![], effects),
                     settings,
+                    author.as_mut(),
                 )?;
-                batch = Some(report.durable.batch);
                 report.outcomes.into_iter().last().map(|(_, o)| o)
             }
             Admission::Redelivery { outcome, .. } => {
+                author = None;
                 let (mut store, resume) = self.core.pause_rows()?;
                 store.write(|w| table::remove(w, sequence))?;
                 self.core = resume(store)?;
@@ -1471,76 +1521,50 @@ impl Live {
         self.application.calls.makers.remove(&sequence);
         let routes = self.reader.borrow_mut().read(table::routes)?;
         self.application.calls.routes = routes.into_iter().collect();
-        let committed = matches!(receipt.disposition, Disposition::Committed { .. });
-        let mut origin = DeliveryOrigin::Other;
-        let mut edited = false;
         let mut replies = Vec::new();
-        for caller in self
-            .application
-            .calls
-            .callers
-            .remove(&sequence)
-            .unwrap_or_default()
-        {
-            let Some(peer) = caller.peer.upgrade() else {
-                continue;
-            };
-            if committed
-                && let Some(batch) = batch
-                && let Some(edits) = caller.edits
-                && !edits.values.is_empty()
-            {
-                if let Some(engine) = &mut self.engine {
-                    engine.commit_controls(
-                        &peer,
-                        call.caller,
-                        edits.plan,
-                        batch,
-                        Some(&edits.values),
-                        false,
-                    );
-                }
-                edits
-                    .controls
-                    .lock()
-                    .expect("live controls")
-                    .extend(edits.values);
-                origin = peer.verified.delivery_origin(&caller.message, true);
-                edited = true;
-            }
+        for (peer, message) in callers {
             let mut outcome = Outcome::Receipt(receipt.clone());
-            self.application.filter_receipt(
-                self.core.store(),
-                &peer,
-                &caller.message,
-                &mut outcome,
-            )?;
+            self.application
+                .filter_receipt(self.core.store(), &peer, &message, &mut outcome)?;
             let reply = crate::protocol::EventOutcome {
-                client_event_id: caller.message.client_event_id,
+                client_event_id: message.client_event_id,
                 kind: outcome,
             };
             replies.push((peer, reply));
         }
-        let publication = if edited {
-            Publication::Session(call.caller, origin)
-        } else {
-            Publication::Private
+        let edited = author.is_some();
+        let publication = match author {
+            Some(Author {
+                peer,
+                message,
+                edits,
+            }) => {
+                let mut mount = edits.controls.lock().expect("live controls");
+                mount.controls.extend(edits.values);
+                mount.returned.extend(edits.returned);
+                let origin = peer.verified.delivery_origin(&message, true);
+                Publication::Session(call.caller, origin)
+            }
+            None => Publication::Private,
         };
         let replies = replies
             .iter()
             .map(|(peer, reply)| (peer.as_ref(), reply.clone()));
-        self.release_frames(replies, BTreeMap::new(), edited, None, publication)?;
+        self.release_frames(replies, frames, edited, None, publication)?;
         Ok(self)
     }
 
-    /// Commits one event in which no session takes part.
+    /// Commits one event in which no session takes part. The changes of
+    /// `author` take effect with it. Returns the rows that the space's engine
+    /// releases to the author's page, to be sent with the outcome.
     fn commit_alone(
         mut self,
         plan: Option<&ExecutablePlan>,
         queued: QueuedEvent,
         (overlay, requests, effects): Prepared,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, BatchReport)> {
+        author: Option<&mut Author>,
+    ) -> HostResult<(Self, BatchReport, BrowserFrames)> {
         let registry = self.application.effects.clone();
         let rows_alone = effects.removed_owners.is_empty()
             && effects.external.is_empty()
@@ -1568,8 +1592,39 @@ impl Live {
             }
             report => report?,
         };
-        let mut store =
-            Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+        let mut combine = BTreeSet::new();
+        let mut origin = DeliveryOrigin::Other;
+        if let Some(Author {
+            peer,
+            message,
+            edits,
+        }) = author
+        {
+            if !self.application.receipts.always_shown(&store, message)? {
+                edits.returned = None;
+            }
+            if let Some(engine) = &mut self.engine {
+                engine.commit_controls(
+                    peer,
+                    message.instance.as_slice().try_into()?,
+                    edits.plan,
+                    report.durable.batch,
+                    Some(&edits.values),
+                    edits.returned.clone(),
+                    false,
+                );
+            }
+            combine.insert(peer.id);
+            origin = peer.verified.delivery_origin(message, true);
+        }
+        let (mut store, frames) = Self::install_batch_for(
+            &mut self.engine,
+            &mut self.application,
+            store,
+            &report,
+            combine,
+            origin,
+        )?;
         self.application.replenish(&mut store)?;
         if rows_alone {
             self.core = resume(store)?;
@@ -1579,7 +1634,7 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
-        Ok((self, report))
+        Ok((self, report, frames))
     }
 }
 
@@ -1593,7 +1648,7 @@ fn join(first: Option<Label>, second: Option<Label>) -> HostResult<Option<Label>
     let second = labels.intern(second.clone())?;
     let joined = labels.join_ids(&first, &second)?;
     let shape = labels.resolve(&joined)?;
-    Ok(super::super::bindings::portable(shape))
+    Ok(bindings::portable(shape))
 }
 
 impl Shared {

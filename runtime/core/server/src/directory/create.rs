@@ -14,7 +14,7 @@ use std::{
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
+use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store, is_unused};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
@@ -1224,9 +1224,13 @@ impl Directory {
             .write(true)
             .open(root.join("writer.lock"))?;
         let lock = WriterLock::acquire(file)?;
-        let import = root.join("records").try_exists()?;
-        if root.join("data").try_exists()? && !root.join("records").try_exists()? {
-            return Err("Missing directory records".into());
+        let records = root.join("records").try_exists()?;
+        let data = root.join("data").try_exists()?;
+        if data
+            && !records
+            && let Some(message) = super::catalog::unregistered(&root)?
+        {
+            return Err(message.into());
         }
         for name in ["records", "data", "restore"] {
             let dir = root.join(name);
@@ -1235,7 +1239,7 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
-        let catalog = Catalog::open(&root, import)?;
+        let catalog = Catalog::open(&root, records || data)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1470,12 +1474,15 @@ fn reconcile(
             publish(root, id, &Registration::Deleted)?.sync_all()?;
         }
         Registration::Deleted => (),
-        Registration::Unknown if active.creating => {
+        Registration::Unknown if active.creating && unfinished(root, id)? => {
             abandon_creation(root, id)?;
             catalog.release(id)?;
             return Ok(false);
         }
-        _ => return Err("Missing or inconsistent active registration".into()),
+        Registration::Unknown => {
+            return Err(super::catalog::missing_registrations(root, &[id]).into());
+        }
+        _ => return Err("Inconsistent active registration".into()),
     }
     remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
@@ -1515,24 +1522,97 @@ fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> 
     persist(&path, &serde_json::to_vec(record)?)
 }
 
-pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
-    remove_data(root, id)?;
-    let path = layout::locate(&root.join("restore"), id)?;
-    if path.try_exists()? {
-        fs::remove_file(&path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
+/// The database that a creation writes, and the files that SQLite and the store
+/// keep beside it.
+const CREATION_FILES: [&str; 5] = [
+    "space.sqlite",
+    "space.sqlite-journal",
+    "space.sqlite-wal",
+    "space.sqlite-shm",
+    "space.sqlite-synced",
+];
+
+/// Whether an unregistered space has only the files that its creation writes
+/// before it registers the space. The genesis key is kept once the creation
+/// has finished, the journal's entries begin with the first event, and the
+/// first batch moves the store's positions. A store that cannot be read is
+/// taken for a space in use.
+pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
+    let journal = layout::locate(&root.join("restore"), id)?;
+    for later in ["pub", "entries"] {
+        if journal.with_extension(later).try_exists()? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    let path = layout::locate(&root.join("data"), id)?;
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    let mut files = 0;
+    for file in fs::read_dir(&path)? {
+        let file = file?;
+        let name = file.file_name();
+        if !CREATION_FILES.iter().any(|known| name == *known) || !file.file_type()?.is_file() {
+            return Ok(false);
+        }
+        files += 1;
+    }
+    let file = path.join("space.sqlite");
+    if !file.try_exists()? {
+        return Ok(files == 0);
+    }
+    Ok(is_unused(&file).unwrap_or(false))
 }
 
-/// Removes every file of a space whose creation did not finish. Only the
-/// catalog's mark or the creation itself can tell that. A missing registration
+/// Removes every file of a space whose creation did not finish. The creation
+/// itself can tell that, and so can [`unfinished`]. A missing registration
 /// alone can also be a loss.
-fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
-    // Without the checkpoint, a flat journal can no longer be located.
+pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    eprintln!(
+        "Removing the files of a creation that did not finish: space={}",
+        crate::auth::redacted_space(&id)
+    );
+    // The database goes last. Until then, the next start can tell that these
+    // files belong to an unfinished creation, and finishes the removal.
     let journal = layout::locate(&root.join("restore"), id)?;
-    remove_unpublished(root, id)?;
-    super::restore::remove_entries(&journal)
+    super::restore::remove_entries(&journal)?;
+    if journal.try_exists()? {
+        fs::remove_file(&journal)?;
+        File::open(journal.parent().unwrap())?.sync_all()?;
+    }
+    let path = layout::locate(&root.join("data"), id)?;
+    if path.try_exists()? {
+        for file in creation_files(&path)? {
+            if file.ends_with("space.sqlite") {
+                File::open(&path)?.sync_all()?;
+            }
+            fs::remove_file(file)?;
+        }
+    }
+    remove_data(root, id)
+}
+
+/// The files in the directory of an unfinished creation, in the order of their
+/// removal. The log goes first, because without the `-synced` file nothing shows
+/// that a damaged commit at its end was never acknowledged.
+fn creation_files(path: &Path) -> HostResult<Vec<PathBuf>> {
+    let mut files = vec![];
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            files.push(file.path());
+        }
+    }
+    files.sort_by_key(|file| {
+        if file.ends_with("space.sqlite-wal") {
+            0
+        } else if file.ends_with("space.sqlite") {
+            2
+        } else {
+            1
+        }
+    });
+    Ok(files)
 }
 
 /// Removes the files of a space whose record says that it is deleted, after
@@ -2412,7 +2492,7 @@ impl Shared {
             || journal.try_exists()?
             || journal.with_extension("entries").try_exists()?
         {
-            return Err("Unregistered space data".into());
+            return Err(super::catalog::missing_registrations(&root, &[id]).into());
         }
         if i64::try_from(g.created_at_ms).is_err() || !self.catalog.reserve(id, actor.0, limit)? {
             return Ok(Refused);
@@ -3018,5 +3098,44 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         shared.settlement_blocked(BTreeSet::new(), ancestors),
         [subscriber, hub].into()
     );
+    Ok(())
+}
+
+#[test]
+fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult<()> {
+    let id = [7; 32];
+    for removed in 0..=4 {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("data"))?;
+        let data = layout::prepare(&dir.path().join("data"), id)?;
+        fs::create_dir(&data)?;
+        // A process that stops leaves the sidecars of an open store.
+        let store = Store::open(data.join("space.sqlite"))?;
+        let left = dir.path().join("left");
+        fs::create_dir(&left)?;
+        for file in creation_files(&data)? {
+            fs::copy(&file, left.join(file.file_name().unwrap()))?;
+        }
+        drop(store);
+        fs::remove_dir_all(&data)?;
+        fs::rename(&left, &data)?;
+        // It can also leave a commit that never reached the disk whole.
+        let log = data.join("space.sqlite-wal");
+        let mut frames = fs::read(&log)?;
+        let page = u32::from_be_bytes(frames[8..12].try_into()?) as usize;
+        let mut torn = frames[frames.len() - page - 24..].to_vec();
+        *torn.last_mut().unwrap() ^= 1;
+        frames.append(&mut torn);
+        fs::write(&log, frames)?;
+
+        let files = creation_files(&data)?;
+        assert_eq!(files.len(), 4, "{files:?}");
+        for file in &files[..removed] {
+            fs::remove_file(file)?;
+        }
+        assert!(unfinished(dir.path(), id)?, "{removed}");
+        abandon_creation(dir.path(), id)?;
+        assert!(!data.exists());
+    }
     Ok(())
 }
