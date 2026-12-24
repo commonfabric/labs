@@ -901,12 +901,7 @@ pub fn language() -> Table {
         (
             "cf-avatar",
             "CFAvatar",
-            vec![
-                ("src", "?string"),
-                ("name", "?string"),
-                ("alt", "?string"),
-                ("size", "?string"),
-            ],
+            vec![("name", "?string"), ("alt", "?string"), ("size", "?string")],
         ),
         (
             "cf-profile-badge",
