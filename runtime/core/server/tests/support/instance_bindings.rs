@@ -7243,8 +7243,8 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
 }
 
 // DATA-12. A page opens for a person who may not read its private input, or that of
-// an instance on it, whether or not they may read the instance that the input names.
-// Their role in the space of the instance on the page does not depend on that either.
+// an instance on it, wherever the input leads. Their role in the space of the
+// instance on the page does not depend on that either.
 #[tokio::test]
 async fn a_page_does_not_tell_what_a_private_input_leads_to() {
     // Nobody may open a note without a team, because its secret has no reader.
@@ -7252,6 +7252,10 @@ async fn a_page_does_not_tell_what_a_private_input_leads_to() {
 import {pattern,type Confidential,type PatternState,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
 type State = {team:Principal[];title:string;secret:Confidential<string,readonly [UserRole<"team">]>};
 export const Page = pattern((s:PatternState<State>)=>({title:s.title,[UI]:<p>{s.secret}</p>}));
+"#;
+    let link = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<{title:string}>}>)=>({title:card.title}));
 "#;
     let reads = r#"
 import {isUnavailable,myRole,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
@@ -7272,38 +7276,74 @@ export const Page = pattern((s:PatternState<State>)=>({
         commit(&mut owner, space, next(), writer).await;
     }
     let lock = pattern(&mut owner, near, note, next()).await;
-    let passes = pattern(&mut owner, near, &wrapping("{title:string}", true), next()).await;
-    let mut wrong = vec![];
-    for (readable, team) in [(true, team(2)), (false, Value::Array(vec![]))] {
+    let mut leads = vec![];
+    for (name, team) in [
+        ("an open note", team(2)),
+        ("a closed note", Value::Array(vec![])),
+    ] {
         let bound = [
             ("team", team),
             ("title", text("first")),
             ("secret", text("secret")),
         ];
         let note = instance(&mut owner, near, &lock, next(), &bound).await;
-        let bound = [("card", Value::Ref(note.1))];
-        let middle = instance(&mut owner, near, &passes, next(), &bound).await;
-        for editing in [false, true] {
-            let editor = if editing {
-                "<cf-code-editor $value={s.body}/>"
-            } else {
-                ""
-            };
-            let reads = reads.replace("EDITOR", editor);
-            let holds = owned_page(state, "<p>open</p>", editing);
-            for (source, space, card, expected) in [
-                (&holds, near, Value::Ref(note.1), &["open"][..]),
-                (&reads, near, Value::Ref(middle.1), &["gone", "writes"]),
-                (&reads, far, address(&server, middle), &["gone", "writes"]),
+        leads.push((name, note));
+    }
+    // No page follows this many references.
+    let lock = pattern(&mut owner, near, link, next()).await;
+    let mut last = leads[0].1;
+    for _ in 0..13 {
+        let bound = [("card", Value::Ref(last.1))];
+        last = instance(&mut owner, near, &lock, next(), &bound).await;
+    }
+    leads.push(("a long chain", last));
+
+    let passes = pattern(&mut owner, near, &wrapping("{title:string}", true), next()).await;
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let editor = if editing {
+            "<cf-code-editor $value={s.body}/>"
+        } else {
+            ""
+        };
+        let reads = reads.replace("EDITOR", editor);
+        let holds = owned_page(state, "<p>{s.log}</p>", editing);
+        let holds = pattern(&mut owner, near, &holds, next()).await;
+        let beside = pattern(&mut owner, near, &reads, next()).await;
+        let across = pattern(&mut owner, far, &reads, next()).await;
+        for &(name, lead) in &leads {
+            let bound = [("card", Value::Ref(lead.1))];
+            let middle = instance(&mut owner, near, &passes, next(), &bound).await;
+            for (place, page, space, card, expected) in [
+                (
+                    "own input",
+                    &holds,
+                    near,
+                    Value::Ref(lead.1),
+                    &["empty"][..],
+                ),
+                (
+                    "wrapper",
+                    &beside,
+                    near,
+                    Value::Ref(middle.1),
+                    &["gone", "writes"],
+                ),
+                (
+                    "wrapper elsewhere",
+                    &across,
+                    far,
+                    address(&server, middle),
+                    &["gone", "writes"],
+                ),
             ] {
-                let page = pattern(&mut owner, space, source, next()).await;
-                let app = instance(&mut owner, space, &page, next(), &[("card", card)]).await;
-                let reply = open(&server, 2, app, &page).await;
+                let app = instance(&mut owner, space, page, next(), &[("card", card)]).await;
+                let reply = open(&server, 2, app, page).await;
                 let shown = matches!(&reply, ServerMessage::First(first)
                     if expected.iter().all(|t| contains_value(&first.rows, text(t))));
                 if !shown {
-                    let elsewhere = space == far;
-                    wrong.push((readable, editing, elsewhere, expected, format!("{reply:?}")));
+                    let reply = format!("{reply:?}").chars().take(300).collect::<String>();
+                    wrong.push((name, editing, place, reply));
                 }
             }
         }

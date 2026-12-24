@@ -1597,6 +1597,24 @@ pub(crate) fn unavailable_instance(
     }
 }
 
+/// Marks an instance that this reader may not learn of through one reference.
+/// Another reference or a wish can have supplied it already.
+pub(crate) fn withhold_instance(
+    world: &mut World,
+    plan: &ExecutablePlan,
+    id: Id,
+    interface: InterfaceId,
+    public: commonfabric_core_kernel::TimedLabel,
+) {
+    if !world
+        .member_unavailable
+        .contains_key(&(id, interface, None))
+    {
+        let reason = UnavailableReason::Refused;
+        unavailable_instance(world, plan, id, interface, public, reason);
+    }
+}
+
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
     /// read tries it again, because the failure can belong to the host.
@@ -1762,38 +1780,30 @@ impl Live {
         for (id, edges) in targets {
             // Whether the page opens must not depend on where a reference leads
             // that this person may not read.
-            let mut readable = false;
-            for (row, field, _) in &edges {
-                let mark = host.world.stored_label(row, *field, &mut current.labels);
-                readable |= mark.ok()?.is_none_or(|mark| {
-                    current
-                        .labels
-                        .can_access_id(host.session.clearance(), &mark)
-                        == Ok(true)
-                });
-            }
-            if !readable {
-                for (_, _, interface) in edges {
-                    // A wish can have supplied the instance already.
-                    let view = (id, interface, None);
-                    if !host.world.member_unavailable.contains_key(&view) {
-                        let reason = UnavailableReason::Refused;
-                        let public = current.labels.public();
-                        unavailable_instance(
-                            &mut host.world,
-                            &d.plan,
-                            id,
-                            interface,
-                            public,
-                            reason,
-                        );
-                    }
-                    current.home_inputs.extend(
-                        program
-                            .external_arguments(id, interface, &mut current.labels, &mut host.world)
-                            .ok()?,
-                    );
+            let mut followed = Vec::with_capacity(edges.len());
+            for edge in edges {
+                let (row, field, interface) = &edge;
+                let mark = host
+                    .world
+                    .stored_label(row, *field, &mut current.labels)
+                    .ok()?;
+                let clearance = host.session.clearance();
+                if mark
+                    .is_none_or(|mark| current.labels.can_access_id(clearance, &mark) == Ok(true))
+                {
+                    followed.push(edge);
+                    continue;
                 }
+                let public = current.labels.public();
+                withhold_instance(&mut host.world, &d.plan, id, *interface, public);
+                current.home_inputs.extend(
+                    program
+                        .external_arguments(id, *interface, &mut current.labels, &mut host.world)
+                        .ok()?,
+                );
+            }
+            let edges = followed;
+            if edges.is_empty() {
                 continue;
             }
             current.dependencies.insert(*id.as_bytes());
