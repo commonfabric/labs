@@ -434,17 +434,18 @@ fn rendered(
 
 /// Returns only a slice matching both signed digests, including the labels
 /// and provenance that distinguish otherwise identical displayed values.
+/// A decision on a Home proposal has no template and discloses no binding.
 fn signed_slice(
     review: &trusted::interaction::Review,
     plan: [u8; 32],
-    current: &super::application::TemplateAction,
+    current: Option<&super::application::TemplateAction>,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest, snapshot_bytes};
     let disclosed = current
-        .disclosed
-        .iter()
-        .map(|(name, value)| {
+        .into_iter()
+        .flat_map(|current| current.disclosed.iter().map(move |shown| (current, shown)))
+        .map(|(current, (name, value))| {
             let (label, provenance) = current.bindings.get(name)?;
             Some(Binding {
                 name: name.as_bytes(),
@@ -468,17 +469,23 @@ pub(super) fn original_slice(
     action: &super::application::TemplateAction,
 ) -> Option<Vec<u8>> {
     let (review, _) = rendered(peer, message)?;
-    signed_slice(&review, message.plan?, action)
+    signed_slice(&review, message.plan?, Some(action))
 }
 
+/// Reads the evidence signed with the event. `shown` names the view it must
+/// come from when no template contains the action.
 fn confirmation(
     peer: &Peer,
     message: &EventMessage,
-    current: &super::application::TemplateAction,
+    current: Option<&super::application::TemplateAction>,
+    shown: Option<u32>,
 ) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest};
     let (review, render) = rendered(peer, message)?;
+    if shown.is_some_and(|view| view != render.view) {
+        return None;
+    }
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
@@ -526,7 +533,7 @@ fn confirmation(
         template_hash: hex(&review.template_hash),
         action_node: review.action_node.to_string(),
         positions,
-        disclosed_bindings: current.disclosed.clone(),
+        disclosed_bindings: current.map(|c| c.disclosed.clone()).unwrap_or_default(),
     };
     Some((proof, record, slice))
 }
@@ -637,12 +644,16 @@ pub(super) fn verify_gesture(
     {
         (signed, None, None)
     } else {
+        let shown = match template {
+            Some(_) => None,
+            None => Some(super::system::decision_view(surface).ok_or(Refusal::Missing)?),
+        };
         let (signed, record, slice) =
-            confirmation(peer, m, template.ok_or(Refusal::Missing)?.0).ok_or(Refusal::Binding)?;
+            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
         (
             signed,
             Some(ReviewNonce {
-                kind: SurfaceKind::Template,
+                kind: surface.kind,
                 record,
             }),
             Some(slice.ok_or(Refusal::Digest)?),
@@ -684,11 +695,11 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
+    let crypto = GestureCrypto {
+        verified: tx.direct.as_ref().map(|_| &signed),
+        principal: peer.session.session_signing_key,
+    };
     if let Some((state, binding, plan, handler, ingress)) = template {
-        let crypto = GestureCrypto {
-            verified: tx.direct.as_ref().map(|_| &signed),
-            principal: peer.session.session_signing_key,
-        };
         session.verify_template(
             &crypto,
             &mut tx,
@@ -712,7 +723,7 @@ pub(super) fn verify_gesture(
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {
-        trusted::commit(&ReviewCrypto, &mut tx, request)?;
+        trusted::commit(&crypto, &mut tx, request)?;
     }
     Ok(Some(ApprovalEvidence {
         id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,

@@ -3,6 +3,8 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 use super::*;
 
 mod golden;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod wire;
 
 const ROW: TypeId = TypeId(7);
@@ -1196,9 +1198,10 @@ fn a_member_read_another_way_needs_more_than_its_window() {
         assert!(window_only(&plan), "{i}");
     }
 
-    let complete: [Change; 5] = [
+    let complete: [Change; 6] = [
         |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 0),
         |plan| read_member(plan, LibraryOpId::MEMBER_UNAVAILABLE, 0),
+        |plan| read_member(plan, LibraryOpId::MEMBER_SYNCING, 0),
         |plan| {
             let query = plan.queries.get_mut(&QUERY).unwrap();
             query.nodes[0].operator = Operator::Input {
@@ -1379,7 +1382,7 @@ fn a_function_reads_nothing_only_if_every_part_of_its_summary_is_empty() {
 
 #[test]
 fn member_operations_name_their_kind_contract_and_field() {
-    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_WINDOW {
+    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_SYNCING {
         let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();
         assert_eq!(
             operation.member_parts(),
@@ -1387,7 +1390,7 @@ fn member_operations_name_their_kind_contract_and_field() {
         );
     }
     for (kind, interface, field) in [
-        (LibraryOpId::MEMBER_WINDOW + 1, 0, 0),
+        (LibraryOpId::MEMBER_SYNCING + 1, 0, 0),
         (LibraryOpId::MEMBER_WINDOW, 4096, 0),
         (LibraryOpId::MEMBER_WINDOW, 0, 4096),
     ] {
@@ -3179,4 +3182,16 @@ fn only_a_module_policy_atom_refers_to_a_module() {
     let mut short = atom;
     short.parameters.pop();
     assert_eq!(short.module_reference(), None);
+}
+
+#[test]
+fn only_the_date_and_a_time_bucket_have_a_period() {
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    assert_eq!(ViewInput::CurrentDate.period(), Some(86_400));
+    assert_eq!(bucket(3600).period(), Some(3600));
+    // The verifier refuses this bucket. Without a length it never ends.
+    assert_eq!(bucket(0).period(), None);
+    assert_eq!(ViewInput::Viewer.period(), None);
+    let expiry = ViewInput::NextExpiry { relation: RELATION };
+    assert_eq!(expiry.period(), None);
 }

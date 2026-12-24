@@ -131,6 +131,8 @@ pub(super) enum Registration {
 pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
+    /// The revision of each lineage whose source was last looked at.
+    pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
@@ -185,6 +187,7 @@ impl Live {
             generation,
             journal_gap_gen: 0,
             stages: Default::default(),
+            compared: Default::default(),
             consumers: vec![],
             engine: None,
             position: 1,
@@ -437,7 +440,9 @@ struct Resident {
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
-/// The last lease drops after its guard, even on cancellation.
+/// The last lease drops after its guard, even on cancellation. The sweeper
+/// parks a space only if nobody else holds a lease on it, so work of several
+/// turns holds one between them.
 pub(super) struct Lease {
     maintenance: bool,
     id: SpaceId,
@@ -615,6 +620,8 @@ impl Sweeper {
         shared.adopt_runtime();
         let thread = thread::Builder::new()
             .name("directory-parking".into())
+            // Opening a space evaluates the calls that were due when it closed.
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .spawn(move || {
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -866,7 +873,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
-    weak: std::sync::Weak<Self>,
+    pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
@@ -903,6 +910,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
+    /// Spaces whose files this process has read for revocations and kept
+    /// since. Empty at a start, for the files can have changed before it.
+    revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// The peer streams that read each space.
@@ -914,6 +924,9 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    pub(super) view_timers: Mutex<super::clock::Timers>,
+    /// Limits the spaces that wait for `deliveries` at the end of a period.
+    pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1193,6 +1206,7 @@ impl Directory {
             failed_effects: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
+            revocations_read: Default::default(),
             weak: weak.clone(),
             gate,
             remote,
@@ -1226,6 +1240,8 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            view_timers: Default::default(),
+            view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1279,14 +1295,19 @@ impl Directory {
         Ok(Self { shared, sweeper })
     }
 
+    /// Makes `policy` read this directory's revocations first. One that a
+    /// space brings later ends each of the `sessions` that uses its
+    /// delegation.
     pub(crate) fn install_revocations(
         &self,
         policy: &mut crate::lifecycle::chain::Policy,
+        sessions: &crate::lifecycle::Sessions,
     ) -> HostResult<()> {
-        policy.revocations = self
-            .shared
-            .catalog
-            .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
+        policy.revocations = self.shared.catalog.provider(
+            policy.revocations.clone(),
+            Arc::downgrade(&self.shared),
+            sessions,
+        )?;
         Ok(())
     }
 
@@ -1392,6 +1413,7 @@ fn reconcile(
                 }
                 let journal = layout::locate(&root.join("restore"), id)?;
                 catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                shared.revocations_read.lock().unwrap().insert(id);
                 deadlines.extend(
                     live.application
                         .issue_deadlines
@@ -1712,13 +1734,30 @@ impl Shared {
         self.effects.select(id)
     }
 
+    /// Whether this host answers for the revocations of `id`'s home. The first
+    /// answer after a start, an eviction or an unmount puts the revocations in
+    /// the home's files on record.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
         };
-        if !matches!(read_registration(&self.space_root(id), id), Ok(Registration::Active {owner,..}) if owner == id)
+        let root = self.space_root(id);
+        if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
         {
             return false;
+        }
+        if !self.revocations_read.lock().unwrap().contains(&id) {
+            let indexed = super::restore::recorded_revocations(&root, id)
+                .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
+            if let Err(error) = indexed {
+                crate::auth::log_error("Cannot read the revocations of a home", error);
+                return false;
+            }
+            let mut read = self.revocations_read.lock().unwrap();
+            // An unmount does not wait for this permit.
+            if self.space_root(id) == root {
+                read.insert(id);
+            }
         }
         !self.fenced(id)
     }
@@ -2544,8 +2583,10 @@ impl Shared {
 
     /// Keeps `id`'s files under `root`, an existing directory and not a
     /// symlink, from now on, creating its `records`, `data` and `restore`
-    /// trees if they are missing. Mounting a space at the root it has is a
-    /// no-op; at another, an error, as is mounting a space that is open.
+    /// trees if they are missing. Mounting a space at the root it has reads
+    /// the revocations in its files again, ends the sessions whose delegation
+    /// they revoke and changes nothing else; at another, it is an error, as is
+    /// mounting a space that is open.
     pub(crate) async fn mount(self: &Arc<Self>, id: SpaceId, root: &Path) -> HostResult<()> {
         if !root.symlink_metadata()?.is_dir() {
             return Err("A space root must be a directory, not a symlink".into());
@@ -2566,27 +2607,26 @@ impl Shared {
             }
         }
         let mut turn = self.stoppable_turn(id).await?;
-        if let Some(current) = self.space_roots.read().unwrap().get(&id) {
-            return if *current == root {
-                self.clear_departed(id);
-                Ok(())
-            } else {
-                Err("The space has another root: unmount it first".into())
-            };
-        }
-        if turn.slot.holds_files() {
+        let mounted = match self.space_roots.read().unwrap().get(&id) {
+            Some(current) if *current != root => {
+                return Err("The space has another root: unmount it first".into());
+            }
+            current => current.is_some(),
+        };
+        if !turn.slot.holds_files() {
+            // The home can bring revocations that another host recorded. They
+            // hold before the gate admits it.
+            let proofs = super::restore::recorded_revocations(&root, id)?;
+            self.catalog.recover_revocations(id, &proofs)?;
+            self.revocations_read.lock().unwrap().insert(id);
+        } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
-        // Index any revocations already recorded in the mounted space's
-        // restore journal so they are honoured locally (LABS-6).
-        let journal = layout::locate(&root.join("restore"), id)?;
-        if journal.try_exists()? {
-            self.catalog
-                .index_revocations(id, &read_restore(&journal)?.revocations)?;
+        if !mounted {
+            // Read again from the new root.
+            turn.slot.record = Registration::Unknown;
+            self.space_roots.write().unwrap().insert(id, root);
         }
-        // Read again from the new root.
-        turn.slot.record = Registration::Unknown;
-        self.space_roots.write().unwrap().insert(id, root);
         self.clear_departed(id);
         Ok(())
     }
@@ -2613,6 +2653,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
+        self.revocations_read.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -2636,6 +2677,7 @@ impl Shared {
 
     fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
+        self.revocations_read.lock().unwrap().remove(&id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {

@@ -68,8 +68,8 @@ pub(super) use subscription::{Fanout, Preview, Released};
 
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
-/// A rule of an instance, its writer, and whether the writer's own session
-/// ran it. Work without that session can load less.
+/// A rule of an instance, the principal it runs as, and whether that
+/// principal's own session ran it. Work without that session can load less.
 pub(super) type RuleRun = (
     [u8; 32],
     RuleId,
@@ -90,11 +90,15 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The server's own session for each creator whose rules have run.
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
-    pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
+    /// Who caused the changes of a commit that no connected session makes, for
+    /// the spaces that read this one.
+    pub(super) response_writer: Option<super::routing::RuleWriter>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
@@ -454,6 +458,7 @@ impl Worker {
             response_writer: None,
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
@@ -509,11 +514,71 @@ struct MountedSearch {
 
 /// Last whole second for which every input of a projection is current.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ProviderExpiry(Option<i64>);
+pub(crate) struct ProviderExpiry(pub(crate) Option<i64>);
 
 impl ProviderExpiry {
-    fn include(&mut self, other: Self) {
+    pub(crate) fn include(&mut self, other: Self) {
         self.0 = self.0.into_iter().chain(other.0).min();
+    }
+
+    /// Whether an input changed before `time`.
+    pub(crate) fn passed(self, time: i64) -> bool {
+        self.0.is_some_and(|end| end < time)
+    }
+
+    /// The expiry of a row that an evaluation at `time` reads. A row that
+    /// expired earlier is not part of it and sets no end.
+    pub(crate) fn row(end: Option<i64>, time: u64) -> Self {
+        Self(end.filter(|&end| u64::try_from(end).is_ok_and(|end| end >= time)))
+    }
+
+    /// The end of the current date or time bucket that `views` read. A view
+    /// declares the inputs of its queries.
+    pub(crate) fn views<'a>(
+        plan: &ExecutablePlan,
+        views: impl IntoIterator<Item = &'a ViewId>,
+        time: u64,
+    ) -> Self {
+        let mut expiry = Self::default();
+        for view in views.into_iter().filter_map(|id| plan.views.get(id)) {
+            expiry.include(Self::clock(&view.inputs, time));
+        }
+        expiry
+    }
+
+    /// As `views`, for `view` and every view that its template can show.
+    pub(crate) fn shown(plan: &ExecutablePlan, view: ViewId, time: u64) -> Self {
+        match cursor::mounted(plan, view, false) {
+            Some((mut views, _)) => {
+                views.insert(view);
+                Self::views(plan, &views, time)
+            }
+            None => Self::plan(plan, time),
+        }
+    }
+
+    /// The end of the current date or time bucket that any view or query of
+    /// `plan` reads. A provider does not know which of its exports are used.
+    pub(crate) fn plan(plan: &ExecutablePlan, time: u64) -> Self {
+        let mut expiry = Self::views(plan, plan.views.keys(), time);
+        for query in plan.queries.values() {
+            expiry.include(Self::clock(&query.inputs, time));
+        }
+        expiry
+    }
+
+    /// The end of the current date or time bucket in `inputs`, whichever comes
+    /// first (LANG-47).
+    pub(crate) fn clock<'a>(inputs: impl IntoIterator<Item = &'a ViewInput>, time: u64) -> Self {
+        Self(
+            inputs
+                .into_iter()
+                .filter_map(ViewInput::period)
+                .filter_map(|period| {
+                    i64::try_from((time - time % period).saturating_add(period - 1)).ok()
+                })
+                .min(),
+        )
     }
 }
 
@@ -1638,9 +1703,14 @@ impl Execution<'_> {
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
-        let mut provider_expiry = ProviderExpiry::default();
+        // A window adds the periods of the views that its template can show.
+        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window)) {
+            ProviderExpiry::default()
+        } else {
+            ProviderExpiry::plan(plan, policy.time)
+        };
         for row in &rows {
-            provider_expiry.include(ProviderExpiry(row.row.expiry));
+            provider_expiry.include(ProviderExpiry::row(row.row.expiry, policy.time));
             // Class validation already visits the loaded rows. Record only
             // candidates for typed edge resolution on this same pass.
             let indexed = self
@@ -1909,6 +1979,7 @@ impl Execution<'_> {
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
+            provider_expiry.include(fallback.expiry(plan, &policy));
             if plan.inputs.iter().any(|(input, slot)| {
                 !policy.inputs.contains_key(input)
                     && slot

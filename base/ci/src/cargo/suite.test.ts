@@ -171,7 +171,7 @@ describe("cargoSuite()", () => {
 
   it("throws for a build or a preparation for a unit it does not hold", () => {
     expect(() =>
-      suiteOf({ builds: [{ args: ["-p", "tools"], for: ["core/gone.rs"] }] })
+      suiteOf({ builds: [{ bins: ["tools"], for: ["core/gone.rs"] }] })
     ).toThrow("prepares for core/gone.rs, which it does not run");
     expect(() =>
       suiteOf({ prepares: [{ command: ["true"], for: ["core/gone.rs"] }] })
@@ -205,7 +205,6 @@ describe("cargoSuite()", () => {
         expect(parsePlan(await Deno.readTextFile(planFile))).toEqual({
           root: "/repository",
           workspace: "/repository/core",
-          packages: ["other", "sums"],
           cargoArgs: ["--locked"],
           features: [],
           env: { CARGO_PROFILE_DEV_DEBUG: "0" },
@@ -252,8 +251,8 @@ describe("cargoSuite()", () => {
         const suite = suiteOf({
           targets: [target(LIB), target(OTHER)],
           builds: [
-            { args: ["-p", "tools", "--bin", "helper"], for: [OTHER] },
-            { args: ["-p", "tools", "--bin", "other"], for: [LIB] },
+            { bins: ["helper"], for: [OTHER] },
+            { bins: ["other"], for: [LIB] },
           ],
           prepares: [
             { command: ["deno", "run", "fixtures.ts"], for: [OTHER, LIB] },
@@ -270,7 +269,7 @@ describe("cargoSuite()", () => {
           await Deno.readTextFile(invocation!.command.at(-1)!),
         );
         expect(plan.builds).toEqual([
-          { args: ["-p", "tools", "--bin", "helper"], units: [OTHER] },
+          { bins: ["helper"], units: [OTHER] },
         ]);
         expect(plan.prepares).toEqual([
           { program: "deno", args: ["run", "fixtures.ts"] },

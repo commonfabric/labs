@@ -26,8 +26,6 @@ syntax-42	fixture.tsx	1	1	write a synchronous function
 syntax-44	fixture.tsx	1	22	write a concrete type or narrow the value
 syntax-45	fixture.tsx	1	40	write a concrete type or narrow the value
 syntax-46	fixture.tsx	1	27	array hole
-syntax-48	fixture.tsx	1	41	unsupported statement
-syntax-50	fixture.tsx	1	19	unsupported statement
 syntax-51	fixture.tsx	1	19	unsupported statement
 syntax-52	fixture.tsx	1	19	unsupported statement
 syntax-53	fixture.tsx	1	1	write a record or function declaration
@@ -261,10 +259,10 @@ Uint8Array.toString	fixture.tsx	1	44	unsupported member toString for Bytes
 Uint8Array.valueOf	fixture.tsx	1	44	unsupported member valueOf for Bytes
 Uint8Array.values	fixture.tsx	1	44	unsupported member values for Bytes
 Uint8Array.with	fixture.tsx	1	44	unsupported member with for Bytes
-Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.from	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.of	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.prototype	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	51	unsupported member BYTES_PER_ELEMENT for Binding
+Uint8ArrayConstructor.from	fixture.tsx	1	51	unsupported member from for Binding
+Uint8ArrayConstructor.of	fixture.tsx	1	51	unsupported member of for Binding
+Uint8ArrayConstructor.prototype	fixture.tsx	1	51	unsupported member prototype for Binding
 Date.[Symbol.toPrimitive]	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDay	fixture.tsx	1	23	unsupported type Date; write a concrete type

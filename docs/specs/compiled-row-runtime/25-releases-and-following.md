@@ -237,7 +237,13 @@ following space has none in the publisher's.
   One server process holds one such consumer for each source lineage and
   issuer, shared by its following spaces. A parked space holds none, and
   no release by itself wakes a space. The operator's command of FOLLOW-54
-  does.
+  does. A space does not park between an occasion and the end of the look
+  that it asks for, nor while a migration of FOLLOW-23 runs or a further
+  release can be installed at once. A release that waits for its hold or
+  for an owner does not keep a space loaded, and neither does a source
+  that cannot be read. A migration that a crash ends starts again at the
+  next occasion, and until its event commits every instance runs the plan
+  it ran.
 - **FOLLOW-54.** Parking writes to the directory, beside the space's
   `next_due` ([SERVER-31](11-server-host.md#the-directory)), the source
   and the lineage of each follow of the space that holds. An operator's
@@ -250,7 +256,11 @@ following space has none in the publisher's.
   to install parks again. The owner ruled that an operator may do this.
   The command reaches the spaces of one server. The operator of a
   source's server learns no follower on another server (FOLLOW-43), so
-  each server's operator runs it for its own spaces.
+  each server's operator runs it for its own spaces. The reply counts the
+  followers on this server in each state of FOLLOW-51 and names no space.
+  It reports success only if every one of them is `current`, and it counts
+  apart those whose upgrades had not ended and those the server could not
+  open. A space that moved to another host is not counted.
 - **FOLLOW-18.** When a space wakes, the reads for all its follows are
   issued together
   ([XSPACE-8](12-across-spaces-and-servers.md#reads-across-spaces)), one
@@ -320,6 +330,8 @@ following space has none in the publisher's.
   ([LIFE-62](13-lifecycle-and-migration.md#saving-a-pattern)), and writes
   the upgrade record of FOLLOW-29. Where the follow keeps source and the
   statement names a bundle, the bundle is stored with its source record.
+  The server compares the two afterwards
+  ([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)).
   Otherwise the plan is installed with no bundle (LIFE-58), and its source
   is requested from the source space.
 
@@ -747,7 +759,9 @@ claim that a follower is safe from a publisher it chose to follow.
   with a record that names no operator, and a space with nothing to
   install parks again. While the space is in memory, a release published
   at the source is staged with no client message (FOLLOW-15 to FOLLOW-19,
-  FOLLOW-23, FOLLOW-54).
+  FOLLOW-23, FOLLOW-54). With an idle limit shorter than one migration,
+  one wake still brings the space to the newest release, and the space
+  then parks.
 - **T-FOLLOW-6. One event, no sender.** Ten sessions of ten principals,
   among them a `reader` and a `sender`, wake a space together. One upgrade
   event commits. Its record names none of them, none is sent an outcome
@@ -829,12 +843,13 @@ claim that a follower is safe from a publisher it chose to follow.
   FOLLOW-43).
 - **T-FOLLOW-12. A source that is gone.** With the source unreachable,
   deleted, and refusing the issuer in turn, the following space opens,
-  runs its plan, and commits events, the state is `unavailable`, and a
-  request for the source of a plan with no bundle is unavailable. A follow
-  that keeps source returns the bundle. A follow recorded again with a
-  second space that holds copies of the same statements and material
-  installs the next release, and one whose statements another principal
-  signed installs nothing (FOLLOW-44, FOLLOW-26).
+  runs its plan, and commits events, the state is `unavailable`, the space
+  parks when idle, and a request for the source of a plan with no bundle
+  is unavailable. A follow that keeps source returns the bundle. A follow
+  recorded again with a second space that holds copies of the same
+  statements and material installs the next release, and one whose
+  statements another principal signed installs nothing (FOLLOW-44,
+  FOLLOW-26).
 - **T-FOLLOW-13. Crashes and restores.** A kill at each step of staging,
   at each migration batch, and at the cutover recovers to one plan or the
   other, and the next occasion completes the upgrade once. After a restore

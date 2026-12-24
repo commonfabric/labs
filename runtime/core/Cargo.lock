@@ -472,6 +472,7 @@ dependencies = [
  "commonfabric-core-reference",
  "commonfabric-core-store",
  "commonfabric-core-verify",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -539,6 +540,7 @@ dependencies = [
  "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]
@@ -573,6 +575,7 @@ dependencies = [
 name = "commonfabric-core-server"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64",
  "commonfabric-core-abi",
@@ -600,7 +603,6 @@ dependencies = [
  "quinn",
  "rayon-core",
  "rcgen",
- "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",
@@ -682,6 +684,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
  "commonfabric-core-protocol",
  "commonfabric-core-reference",
  "commonfabric-core-server",

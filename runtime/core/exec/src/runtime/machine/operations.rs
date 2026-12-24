@@ -8,6 +8,15 @@ use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
+/// Operations of the library that convert the text in their first argument. An
+/// event pays for that text if it carries it (CORE-111).
+const CONVERTS_TEXT: [u32; 4] = [
+    BootstrapLibraryOp::BytesFromBase64 as u32,
+    BootstrapLibraryOp::BytesFromHex as u32,
+    BootstrapLibraryOp::BytesFromText as u32,
+    BootstrapLibraryOp::HtmlToMarkdown as u32,
+];
+
 // The compiled member loop pairs each handle with its exported fields.
 // It copies even unused columns. Forward a refused leaf through that copy
 // only when no other instruction or branch can inspect this slot. A later
@@ -149,9 +158,28 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Gives an optional field of a record the form that storage, an event and
+    /// decoded JSON have: the value itself, or no value. The label of its
+    /// presence moves to the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let plan = self.plan;
+        let ty = ty.and_then(|ty| plan.types.get(ty.0 as usize));
+        let Some(TypeDef::Record { fields }) = ty else {
+            return Ok(value);
+        };
+        let field = fields.get(&id).ok_or_else(Failure::invalid_plan)?;
+        let Some(content) = crate::eval::types::content(plan, field, &value) else {
+            return Ok(value);
+        };
+        let mut content = self.child(&value, content)?;
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn literal_fields(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         entries: &[RecordEntry],
         base: Option<ValueId>,
     ) -> Step<Value> {
@@ -174,7 +202,8 @@ impl Machine<'_, '_, '_> {
         let shape = self.operands.clone();
         for entry in entries {
             // A failed property leaves the others available (VIEW-79).
-            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
+            let value = self.datum(frame.slot(entry.value)?)?;
+            fields.push((entry.field, self.record_field(ty, entry.field, value)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -188,11 +217,9 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(Vec<Datum>, u64)> {
         let arguments = self.frozen_args(frame, ids)?;
         self.branch_on()?;
-        let unspent = match arguments.as_slice() {
-            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
-                self.parses(text)
-            }
-            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+        let unspent = match (op, arguments.first()) {
+            (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, Some(text)) => self.parses(text),
+            (_, Some(text)) if CONVERTS_TEXT.contains(&op.0) => {
                 self.parses(text);
                 0
             }
@@ -663,23 +690,28 @@ impl Machine<'_, '_, '_> {
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         let member = (
                             handle,
                             interface,
-                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            (kind != LibraryOpId::VIEW_UNAVAILABLE).then_some(field),
                         );
                         world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
                             .get(&member)
                             .ok_or_else(Failure::read_refused)?;
-                        if !matches!(*status.value, Value::Bool(_)) {
-                            return Err(Failure::invalid_value());
-                        }
+                        let answer = match *status.value {
+                            Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
+                            Value::Reason(UnavailableReason::Syncing) => true,
+                            _ => return Err(Failure::invalid_value()),
+                        };
                         self.use_read_label(&status.label)?;
-                        return self.select(&arguments[0], status);
+                        let answer = Datum::new(Value::Bool(answer), status.label.clone());
+                        return self.select(&arguments[0], &answer);
                     }
                     let slot = (
                         handle,
@@ -910,8 +942,10 @@ impl Machine<'_, '_, '_> {
             RowGet { row, field } => {
                 return self.project(frame, *row, *field);
             }
-            RecordNew { fields } => self.literal_fields(frame, fields, None)?,
-            RecordWith { record, fields } => self.literal_fields(frame, fields, Some(*record))?,
+            RecordNew { fields } => self.literal_fields(frame, instruction.result, fields, None)?,
+            RecordWith { record, fields } => {
+                self.literal_fields(frame, instruction.result, fields, Some(*record))?
+            }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
                 let shape = self.operands.clone();
@@ -1484,7 +1518,7 @@ impl Machine<'_, '_, '_> {
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
                         if !matches!(reply, Reply::Settled(Ok(_))) {
-                            host.unsettled(asked);
+                            host.unsettled(asked, matches!(reply, Reply::Pending));
                         }
                         reply
                     } else {

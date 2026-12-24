@@ -192,10 +192,12 @@ Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
 `acts_for_ms` and `reads_for_ms`. Each has the same environment override
 convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`. The
-`represents_ms` and `reads_for_ms` caps each default to 2,592,000,000 ms (30
-days). The browser shell issues device and profile read grants for that
-lifetime. A lower cap rejects the corresponding grants. `lifetime_ms` controls
-the session renewal schedule separately.
+`represents_ms`, `acts_for_ms` and `reads_for_ms` caps each default to
+2,592,000,000 ms (30 days). The browser shell issues device and profile read
+grants for that lifetime, and `cf delegation issue --acts-for` issues agent
+links for it. A lower cap rejects the corresponding grants. A person who revokes
+a delegation ends its sessions at once, whatever its remaining lifetime.
+`lifetime_ms` controls the session renewal schedule separately.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
@@ -238,6 +240,26 @@ before building a fresh page. An edit to an inspected relation invalidates the
 projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
+
+Each release to a subscriber records the last second of the periods that its
+page or export read. A period is a date, a time bucket, a freshness interval, or
+the budget interval of a request that was refused. A freshness interval shorter
+than a minute counts as one minute. The periods of the child patterns that a
+page shows count too, and so do those of the patterns whose exports it uses. The
+next expiry among the stored rows of the collections that the server loads for
+the page or export counts in the same way, to the second. It does not count for
+a wish that reads another space, a search, or a list that an index supplies. The
+rows of those may expire only once their plans declare `NextExpiry`. A space
+with subscribers keeps one timer for the earliest of these times. When the timer
+ends, the server evaluates the views whose time has passed and sends what
+changed, with no write to the space. An open page therefore issues a demanded
+request again when its freshness interval ends, or when the date that its query
+reads ends. A page that reconnects after the end of a period gets its whole
+window again instead of the changes. So does every page whose pattern demands a
+request, and a page for which the server loads a collection in which a row that
+its reader may read has expired since. The browser evaluates its own views again
+at the end of a period. If it evaluates every view of a page, the server keeps
+no timer for that page.
 
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
@@ -385,6 +407,17 @@ session cannot see. The router renews the client's session, so a renewal on a
 stream ends it. A session that ends for another reason ends the stream without a
 CRAB `closing`, since the router's client session goes on.
 
+A revoked delegation is the exception. The router knows no revocations, so when
+the server ends or refuses a session and has the revocation of one of its
+delegations on record, the stream's last frame is the CRAB message `closing`
+with the reason `authority`, and the router ends the client's session for good.
+When the gate refuses the space of such a session, this `closing` takes the
+place of the refusal. The server does not send it when the revocation records
+are unavailable. It then resets a new stream and ends an open one without a
+`closing`, and the client can open its session again once the records are back.
+A delegation that has expired and is not revoked gets no `closing` either,
+because the router ends the client's session at that time itself.
+
 A client may name only an identifier the server has sent to its session
 ([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
 The router splits one client session into a stream for each space, so the server
@@ -403,8 +436,8 @@ there is one. It logs at most 32 for each client session.
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
 whenever the gate reports a change for the space, so an idle stream is refused
-too. A refused stream receives the refusal and ends; other streams on the
-connection carry on.
+too. A refused stream receives the refusal, or the `closing` of a revoked
+delegation in its place, and ends; other streams on the connection carry on.
 
 Every other path to a space answers to the same gate, at whatever epoch the host
 serves the space: the session socket, uploads and downloads, followers'
