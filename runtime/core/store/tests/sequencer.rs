@@ -2650,12 +2650,14 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = installed(&dir.path().join("space.sqlite"));
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let mut ingress = 0;
     let mut submit = |overlay: EventOverlay| {
+        ingress += 1;
         let mut overlay = Some(overlay);
         let mut handler =
             |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().expect("one event"));
         sequencer
-            .submit(vec![event(1)], &mut handler, BatchOptions::default())
+            .submit(vec![event(ingress)], &mut handler, BatchOptions::default())
             .unwrap();
         sequencer.store().reader().unwrap()
     };
