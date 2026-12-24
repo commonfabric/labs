@@ -73,7 +73,7 @@ def main():
         "contexts": contexts,
     }
     output = Path(__file__).with_name("casing.json")
-    output.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+    output.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

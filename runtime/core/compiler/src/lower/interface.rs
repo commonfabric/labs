@@ -38,8 +38,8 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Numeric(n) => format!("number{n}"),
         Ty::Boolean(b) => b.to_string(),
         Ty::Function(args, result, effect) => format!(
-            "function({:?},{})->{}",
-            args.iter().map(contract_shape).collect::<Vec<_>>(),
+            "function({},{})->{}",
+            list(&args.iter().map(contract_shape).collect::<Vec<_>>()),
             *effect != crate::types::Effect::PURE,
             contract_shape(result)
         ),
@@ -629,5 +629,28 @@ mod tests {
         // control character takes JSON's escape.
         assert_eq!(shape("a\u{558}"), format!("{{\"a\u{558}\":[]{number}}}"));
         assert_eq!(shape("a\u{1}"), format!("{{\"a\\u0001\":[]{number}}}"));
+    }
+
+    #[test]
+    fn function_shapes_quote_arguments_whatever_the_toolchain() {
+        let function = |name| {
+            let args = Rc::new(vec![Ty::record([(name, Ty::Number)])]);
+            contract_shape(&Ty::Function(
+                args,
+                Rc::new(Ty::Number),
+                crate::types::Effect::PURE,
+            ))
+        };
+        let number = contract_shape(&Ty::Number);
+        assert_eq!(
+            function("count"),
+            format!("function({:?},false)->{number}", [shape("count")])
+        );
+        // The argument's shape is quoted again. U+0378 is unassigned, and
+        // stays unescaped.
+        assert_eq!(
+            function("a\u{378}"),
+            format!("function([\"{{\\\"a\u{378}\\\":[]{number}}}\"],false)->{number}")
+        );
     }
 }
