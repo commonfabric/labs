@@ -6,7 +6,7 @@ use crate::{exec_core, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
+use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -1077,8 +1077,9 @@ fn validate_target(
             {
                 continue;
             }
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &field.name)?
+                .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
@@ -1094,8 +1095,9 @@ fn validate_target(
             if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
                 continue;
             }
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &query.name)?
+                .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
@@ -1103,8 +1105,9 @@ fn validate_target(
             crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
         for verb in expected.verbs.values() {
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &verb.name)?
+                .owner
                 .ok_or_else(invalid)?;
             if !owner
                 .plan
