@@ -784,7 +784,19 @@ impl ExecSpaceCore {
             && before != report.durable.batch
             && !self.bindings.root_required()
         {
-            return self.publish_effect(report, vec![]);
+            let head = &report.durable;
+            image.sequence(image::DeltaBatch {
+                positions: image::PositionDelta {
+                    generation: head.generation,
+                    batch: head.batch,
+                    space_position: head.space_position,
+                    partitions: head.partition_positions.clone(),
+                },
+                changes: vec![],
+            })?;
+            image.publish_durable();
+            self.bindings.publish(image.sequenced());
+            return Ok(());
         }
         install_synced(image, store, report)?;
         let state = &mut self.bindings.publication;
@@ -1139,7 +1151,7 @@ impl ExecSpaceCore {
 
 /// Applies a post-sync report from a writer that committed through the
 /// sequencer without staging its changes in the open image.
-pub(super) fn install_report(
+fn install_report(
     image: &mut MemoryImage,
     sequencer: &Sequencer,
     report: &BatchReport,
