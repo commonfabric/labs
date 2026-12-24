@@ -651,10 +651,10 @@ impl Machine<'_, '_, '_> {
                                     &mut remaining,
                                 );
                                 world.withheld.record(source.withheld_read());
-                                result.map(|answer| {
-                                    self.overlay.reads.read_member(handle, answer.plain);
-                                    (answer.value, answer.bytes)
-                                })
+                                // A failed read can have any label.
+                                let plain = result.as_ref().is_ok_and(|answer| answer.plain);
+                                self.overlay.reads.read_member(handle, plain);
+                                result.map(|answer| (answer.value, answer.bytes))
                             } else {
                                 let slot = (handle, interface, Some(field));
                                 let plain = world.plain_members.contains(&slot);
@@ -679,13 +679,32 @@ impl Machine<'_, '_, '_> {
                                     &mut remaining,
                                 )
                             };
-                            let (value, bytes) = result.map_err(|err| match err {
-                                crate::Refusal::Limit => Failure::limit(),
-                                _ => Failure::read_refused(),
-                            })?;
                             self.charge(budget - remaining)?;
-                            self.allocate(bytes)?;
+                            let (value, bytes) = match result {
+                                Ok(answer) => answer,
+                                Err(failed) => {
+                                    // A run cannot go on without a label.
+                                    let label = failed
+                                        .label
+                                        .map_err(|_| Failure(Box::new(FailureKind::Policy)))?;
+                                    if let Some(label) = label {
+                                        self.use_label(&label)?;
+                                    }
+                                    return Err(match failed.refusal {
+                                        crate::Refusal::Limit => Failure::limit(),
+                                        _ => Failure::read_refused(),
+                                    });
+                                }
+                            };
                             self.use_label(&value.label)?;
+                            if let Err(error) = self.allocate(bytes) {
+                                // The size depends on the nested values too.
+                                // The answer to a compiled query has their
+                                // labels already.
+                                let label = value.joined_label(self.labels)?;
+                                self.use_label(&label)?;
+                                return Err(error);
+                            }
                             self.whole(&value)?;
                             return self.select(&value);
                         }
