@@ -10,19 +10,27 @@ pub(in crate::directory::follow) enum Destination<'a> {
     Replay(&'a mut SpaceInstance, &'a mut BTreeMap<Hash, Stage>),
     /// The turn is `None` while other writers run. The lease keeps the space
     /// from parking then, which would abandon the migration.
-    Automatic(Option<Turn>, Lease),
+    Automatic {
+        turn: Option<Turn>,
+        _awake: Lease,
+    },
 }
 
 impl Destination<'_> {
     pub(super) fn automatic(dir: &Shared, turn: Turn) -> Self {
-        let awake = dir.lease(turn.id);
-        Self::Automatic(Some(turn), awake)
+        Self::Automatic {
+            _awake: dir.lease(turn.id),
+            turn: Some(turn),
+        }
     }
 
     /// Starts the space's idle time again, because another attempt or the next
     /// release can follow, and the space holds no lease until that begins.
     pub(super) fn active(&mut self) {
-        if let Self::Automatic(Some(turn), _) = self {
+        if let Self::Automatic {
+            turn: Some(turn), ..
+        } = self
+        {
             turn.slot.last_activity = std::time::Instant::now();
         }
     }
@@ -31,7 +39,7 @@ impl Destination<'_> {
         match self {
             Self::Held(live) => Ok(live),
             Self::Replay(..) => Err("Merge owns the space writer".into()),
-            Self::Automatic(turn, _) => turn
+            Self::Automatic { turn, .. } => turn
                 .as_mut()
                 .and_then(|t| t.slot.live.as_deref_mut())
                 .ok_or_else(|| "Space closed during migration".into()),
@@ -49,12 +57,12 @@ impl Destination<'_> {
         match self {
             Self::Held(live) => Some(live.core.space_id()),
             Self::Replay(core, _) => Some(core.space_id()),
-            Self::Automatic(..) => None,
+            Self::Automatic { .. } => None,
         }
     }
 
     fn interleave<T>(&mut self, dir: &Shared, work: impl FnOnce() -> T) -> HostResult<T> {
-        if let Self::Automatic(turn, _) = self {
+        if let Self::Automatic { turn, .. } = self {
             let id = turn.take().ok_or("Missing migration turn")?.id;
             let result = work();
             *turn = Some(acquire_turn(dir, id)?);
@@ -74,7 +82,7 @@ impl Destination<'_> {
     }
 
     fn validate(&mut self, f: Follow, revision: u64, generation: u64) -> HostResult<()> {
-        if matches!(self, Self::Automatic(..)) {
+        if matches!(self, Self::Automatic { .. }) {
             let live = self.live()?;
             if live.generation != generation
                 || !live.core.store().list_follows()?.contains(&f)
@@ -98,7 +106,7 @@ impl Destination<'_> {
         input: &UpgradeCheckInput<'_>,
         source: Option<&Source<'_>>,
     ) -> HostResult<Option<ReleaseMigration>> {
-        let generation = if matches!(self, Self::Automatic(..)) {
+        let generation = if matches!(self, Self::Automatic { .. }) {
             self.live()?.generation
         } else {
             0

@@ -804,10 +804,13 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     assert_ne!(first["plan_hash"], next["plan_hash"]);
     s.call(1, &["publish", &source, lineage, "--base", "1"]);
     let open = |app: &str| s.call(3, &["describe", &s.address(app)])["plan_hash"].clone();
-    // Opening a space need not wait for the release. Drain the host work
-    // before asserting which plan it installed (FOLLOW-18).
-    open(&auto.1);
-    open(&review.1);
+    // Opening a space need not wait for the release, so its plan can change
+    // between the two reads of `describe`, which then fails. Drain the host
+    // work before asserting which plan it installed (FOLLOW-18).
+    for (_, app) in [&auto, &review] {
+        let app = s.address(app);
+        s.command(3, &["describe", &app]).output().unwrap();
+    }
     s.call(1, &["wake-followers", &source, lineage]);
     assert_eq!(open(&auto.1), next["plan_hash"]);
     assert_eq!(open(&review.1), first["plan_hash"]);

@@ -771,7 +771,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
             live.publication_changed(installed)?;
         }
         compare::start(dir, live);
-        if installed && matches!(&dest, Destination::Automatic(Some(_), _)) {
+        if installed && matches!(&dest, Destination::Automatic { turn: Some(_), .. }) {
             dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
