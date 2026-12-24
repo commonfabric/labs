@@ -2547,7 +2547,7 @@ pub(super) struct Effects {
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
-        commonfabric_core_store::schema::Value,
+        Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
