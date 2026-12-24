@@ -177,12 +177,15 @@ bytes from outside keep the label they arrived with.
     headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
@@ -386,16 +389,23 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
-- **Held events after a failed retry.** The server tries an event of `once` that
-  the rate limit held again after the interval (VIEW-69). If the whole trigger
-  query fails in that retry, the event stays held and is never sent, also when
-  the query succeeds later. The pattern shows the call as pending. The operator
-  sees "Rule did not run for a writer" in the log, and the store's
-  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
-  lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed (VIEW-110). Release the event
-  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
-  second case, and count the events that stay held.
+- **Held events after a failed retry.** The server tries an event that the rate
+  limit held again after the interval (VIEW-69). If the whole trigger query
+  fails in that retry, an event that runs as a person stays held and is never
+  sent, also when the query succeeds later. So does an event of `once` that was
+  held for a change in another space, where that space is removed before the
+  retry. The pattern shows the call as pending. The operator sees "Rule did not
+  run for a writer" in the log, and the store's `issue_sources` table keeps a
+  row that no entry of `deferred_issue_scans` lists. An event held for a change
+  in another space is refused when a retry does not find it, also when only its
+  row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
+  one row of a list, change VIEW-110 for the second case, and count the events
+  that stay held.
+- **Tool calls of a dialog.** An answer to a request reaches an author's code
+  only through a view or a rule, so what it causes runs as the creator of the
+  instance, or as a person with `PerUser` (VIEW-90). A tool of `llmDialog` that
+  is a verb gets an event, and one that is a view is read. Both have to follow
+  the same rule once the server runs dialogs. Today only tests run them.
 
 ## Not in this plan
 

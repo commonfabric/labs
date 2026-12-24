@@ -379,6 +379,99 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Read and compute with dates
+
+Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
+`Temporal.PlainDate` a day without a time or a zone, `Temporal.PlainDateTime` a
+day and a time without a zone, and `Temporal.ZonedDateTime` an instant with the
+time zone in which to read it.
+Declare a field with one of them, and compute with `add`, `until` and the other
+methods. `decode` reads a text that may not be a date, such as the `Date` header
+of a mail:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Mail {
+  subject: string;
+  sent: Temporal.Instant;
+}
+
+type State = {
+  zone: Default<string, "Europe/Zurich">;
+  mails: Default<Mail[], []>;
+  problem: Default<string, "">;
+};
+
+const receive = handler<{ subject: string; date: string }, State>(
+  ({ subject, date }, s) => {
+    const sent = decode<Temporal.Instant>(date);
+    if (sent.status === "fulfilled") {
+      s.mails.push({ subject, sent: sent.value });
+    } else {
+      s.problem = sent.reason;
+    }
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  problem: s.problem,
+  mails: s.mails
+    .toSorted((a, b) => Temporal.Instant.compare(b.sent, a.sent))
+    .slice(0, 50)
+    .map((mail) => {
+      const local = mail.sent.toZonedDateTimeISO(s.zone);
+      return {
+        subject: mail.subject,
+        day: local.toPlainDate().toString(),
+        answerBy: local.toPlainDate().add({ days: 3 }).toString(),
+      };
+    }),
+}));
+```
+
+`decode<Temporal.Instant>` reads ISO 8601 with an offset, such as
+`2026-12-23T10:00:00+01:00`, and the dates of mail, such as
+`Wed, 23 Dec 2026 10:00:00 +0100 (CET)`. It reads no other form. A mail that
+names its zone by letters other than `GMT`, `UT` and the North American ones is
+read as UTC, as RFC 5322 suggests, because such letters are ambiguous. An
+unreadable text gives a `reason` that does not repeat it. `from`, for example
+`Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
+texts that you wrote yourself.
+
+- A pattern cannot ask for the present time. A handler gets the time of its event
+  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
+  since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
+  date.
+- Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
+  `if (date)` are compile errors. Test a date that can be absent with
+  `date !== undefined`.
+- Write `date.toString()`, or a text of its parts, to show a date in a view.
+- Instants keep milliseconds.
+- One event can read the dates of about 100 mails, and has little budget left
+  after that. Send a longer page in several events.
+- A time zone that the runtime does not know fails: the view above would be
+  unavailable. A handler that stores the name of a zone from outside can call
+  `toZonedDateTimeISO` with it first, which refuses the event.
+- A caller outside a pattern, such as the command line, sends and gets an instant
+  as its milliseconds since 1970, a plain date as its days since 1970, and a
+  zoned date and time as `{ instant, zone }`.
+- Instants, plain dates, and plain dates with a time are stored as numbers that
+  count different things. When a new version of a pattern changes a field from
+  one of these types to another, the stored numbers stay and mean another date,
+  and nothing reports it. Add a new field instead.
+
+LANG-165 lists the members that a pattern has.
+
 ## Convert bytes and text
 
 Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
@@ -954,20 +1047,35 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one. To run a call
+as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
+own change or first look then sends that person's event, and the event may read
+fields in `PerUser`.
+
+A creator who can no longer write to the space, or read the instance, stops
+these calls for everyone. An event that becomes due then is not sent. Its call
+has the `error` `creator-lost-access` and keeps it, because an event that was
+refused is not tried again. Other events are sent once the creator has access. A
+creator who can no longer write to the space also stops the `agent` calls of the
+instance and the calls in the scope of a person, with the error `policy`. To go
+on without the creator, another person makes a new instance.
+
+An order can be private to some members, so that the creator may not read it.
+Write the callback so that this does not stop the other rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
-  its own. An order that the person may not read, or whose text cannot be
+  its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event, as
-  the person who made that change.
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
-  person may not read then stops every event, and each event has the readers of
+  creator may not read then stops every event, and each event has the readers of
   the whole list. Where each row needs a text made from another list, let the
   handler that changes that list also store the text in a single field, and read
   the field.

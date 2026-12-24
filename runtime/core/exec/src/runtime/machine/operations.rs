@@ -1497,7 +1497,7 @@ impl Machine<'_, '_, '_> {
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
                         if !matches!(reply, Reply::Settled(Ok(_))) {
-                            host.unsettled(asked);
+                            host.unsettled(asked, matches!(reply, Reply::Pending));
                         }
                         reply
                     } else {

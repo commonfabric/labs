@@ -1321,8 +1321,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
-  nothing. The event runs as the principal whose act caused it, which is the
-  writer in the space scope and that user in the user scope
+  nothing. In the space scope the event runs as the creator of the instance,
+  whoever's change made it due, and it reads what the creator may read. What a
+  person who may not write makes due waits, at the latest until the next
+  change of one who may. An author who wants the event to run as a person puts
+  the call into the user scope, where it runs as that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
@@ -1330,10 +1333,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   result carries that of what the verb returned. A row of a list that cannot
   be evaluated does not hold back the events of the other rows where each
   callback reads only its own row
-  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
-  event that reads a session-scope or a presence field is a compile error
-  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
-  calling it (LANG-41). The spelling is a placeholder.
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
+  session-scope or a presence field is a compile error (CLIENT-56). So is
+  `once` in a handler, which sends a verb an event by calling it (LANG-41).
+  The spelling is a placeholder.
 - **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A
@@ -1369,8 +1372,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   repeatable, so a call in a derived position is issued as `once` issues an
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
-  call site, row, and key, started by the write that first gives the request a
-  value, as that writer, and one result that each reader is shown where its
+  call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
@@ -1861,6 +1863,73 @@ declarations. Compiling a pattern requires no TypeScript type check.
     server alone runs such a handler, and the browser shows the result when that
     arrives. The server keeps no `PerSession` state, so it is also a compile
     error if such a handler changes any.
+- **LANG-165.** A pattern has a part of the standard `Temporal` object, with the
+  names, the arguments and the results of the standard. It counts whole
+  milliseconds, so finer digits of a text are dropped, and its calendar is that
+  of ISO 8601. Any other member is a compile error that names it.
+
+  | Type | Members |
+  | --- | --- |
+  | `Temporal.Instant` | `from`, `fromEpochMilliseconds`, `compare`; `epochMilliseconds`, `equals`, `add`, `subtract`, `toString`, `toZonedDateTimeISO` |
+  | `Temporal.PlainDate` | `new` with year, month and day, `from`, `compare`; `year`, `month`, `day`, `dayOfWeek`, `daysInMonth`, `equals`, `add`, `subtract`, `until`, `since`, `toString`, `toPlainDateTime`, `toZonedDateTime` |
+  | `Temporal.PlainDateTime` | `new` with the parts from year to millisecond, `from`, `compare`; the properties of a date, `hour`, `minute`, `second`, `millisecond`, `equals`, `add`, `subtract`, `toString`, `toPlainDate`, `toZonedDateTime` |
+  | `Temporal.ZonedDateTime` | `from`, `compare`; the properties of a date and time, `epochMilliseconds`, `timeZoneId`, `offset`, `add`, `subtract`, `startOfDay`, `withTimeZone`, `toString`, `toInstant`, `toPlainDate`, `toPlainDateTime` |
+
+  - A duration is a record of `years`, `months`, `weeks`, `days`, `hours`,
+    `minutes`, `seconds` and `milliseconds`, all optional. A part that would have
+    no effect, such as `days` for an instant, is a compile error, and so is a
+    duration without parts. `until` and `since` give `{ days }`.
+  - `from` takes a string, and a text that it cannot read ends the event as a
+    `throw` does. It does not read an offset with a fraction of a second. There
+    are no options: a day that a month does not have becomes its last day, and a
+    local time that a zone skips or repeats is resolved as `"compatible"` says.
+  - There is no `Temporal.Now`. A handler reads the time of its event from its
+    context.
+- **LANG-166.** The four types can be the type of a field, an event, an input, an
+  output or a local value. A plan and a stored row hold the plain value: a
+  number of milliseconds since 1970 for an instant, a number of days since 1970
+  for a plain date, the milliseconds that UTC would show for a plain date and
+  time, and `{ instant, zone }` for a date and time in a zone. A caller outside
+  a pattern sends and receives these values.
+  - A field that held milliseconds can become a `Temporal.Instant` in the next
+    version of a pattern without a change to its rows.
+  - The plan does not record which of the four types a number stands for. When
+    the next version changes a plain date to a plain date and time or to an
+    instant, or back, the stored numbers stay and mean another date. The
+    compiler cannot see this. Such a change needs a new field.
+  - A number from outside can stand for no date, such as 0.5 or one beyond the
+    years that the standard covers. Reading its text, its date or its zone ends
+    the event as a `throw` does.
+  - The compiler refuses each use in which the plain value would act unlike the
+    object of the standard: arithmetic, `===` and `<` between two values, a value
+    as a condition, `includes`, `indexOf`, `join`, `sort` without a comparator,
+    `String`, a template literal, `JSON.stringify`, a child of an element in a
+    view, and a key of a `Map` or `Set`.
+  - A sort whose comparator returns `Temporal.Instant.compare(a.at, b.at)`, or
+    the same for a plain date or a plain date and time, reads an index as
+    `a.at - b.at` does.
+- **LANG-167.** `decode<T>(text)`, where `T` is one of the four types, reads a
+  text that may not be a date. The result has the form of LANG-142.
+  - It reads the texts that `T.from` reads, with an annotation for the zone and
+    one for the ISO calendar.
+  - For `Temporal.Instant` it also reads the dates of mail (RFC 5322), in the
+    current and the obsolete forms: without a weekday or seconds, with a day of
+    one digit, a year of two or three digits, comments, folded white space, and
+    `GMT`, `UT` or one of the North American zones by its letters. The RFC lets
+    a reader treat any other letters as `-0000`, a time in UTC whose zone is not
+    known, and so they are read here.
+  - No other form is read, and no text of more than 200 characters.
+  - There are three reasons: the text is no date of the type, it names an
+    unknown time zone, or the zone does not have the offset of the text at that
+    time. A reason does not repeat the text. It carries the text's label.
+- **LANG-168.** Time zones come from the snapshot of the time zone database that
+  the operation library pins ([Core execution](04-core-execution.md)), never
+  from the host. A zone is named by its identifier, such as `Europe/Zurich`, in
+  any case, or by an offset, such as `+05:30`. `timeZoneId` gives the name as
+  the database writes it. An unknown name ends the event as a `throw` does, or
+  gives the second reason of LANG-167. The snapshot follows the rules of each
+  zone for all later years. It adds about 16 KB to the compressed browser build
+  (CORE-82), for clocks in the zone of a reader or of a sender.
 
 ### The standard library
 
@@ -1884,7 +1953,7 @@ not in this table is a compile error that names the method.
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
-| Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2164,20 +2233,19 @@ implementation plan sets out.
   contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
   `once` with a verb that stamps the task, and `agent` with the task's text.
-  Adding three tasks sends three events and starts three
-  runs, with no view read. Changing a task's text sends nothing and starts
-  nothing. Changing a task's key sends one more. A task whose event is
-  `undefined` sends nothing until a write makes it a value. The value of each
-  call reads pending and then the result, and a refused event reads as an
-  error and is not sent again. Each of these fails to compile: `once` in a
-  handler, an event that reads a session-scope field, an event that reads a
-  presence field, a verb argument that is not a verb reference, and a key that
-  holds a collection. The plan of the pattern holds, for each call, a derived
-  value, a marker relation, and a rule that runs as its writer, and holds no
-  request to a non-repeatable sink in a derived value. A space-scope call
-  whose event reads a field of the user scope fails to compile, and the same
-  call with `PerUser` around its result type compiles to an issue in the user
-  scope.
+  Adding three tasks sends three events and starts three runs, with no view
+  read. Changing a task's text sends nothing and starts nothing. Changing a
+  task's key sends one more. A task whose event is `undefined` sends nothing
+  until a write makes it a value. The value of each call reads pending and
+  then the result, and a refused event reads as an error and is not sent
+  again. Each of these fails to compile: `once` in a handler, an event that
+  reads a session-scope field, an event that reads a presence field, a verb
+  argument that is not a verb reference, and a key that holds a collection.
+  The plan of the pattern holds, for each call, a derived value, a marker
+  relation, and a rule that has the issue's principal, and holds no request to
+  a non-repeatable sink in a derived value. A space-scope call whose event
+  reads a field of the user scope fails to compile, and the same call with
+  `PerUser` around its result type compiles to an issue in the user scope.
 - **T-LANG-31. Links, opening, and the title.** A pattern lists rooms, each as
   an `a` whose `href` is the room's row, shows a bookmark as an `a` whose
   `href` is the bookmark's string, exports a verb that returns `open` of a
