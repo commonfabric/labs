@@ -825,7 +825,9 @@ mounted control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture. When
 another instance calls a listed verb, in the same space or from another one, the
 directory refuses the call, because a call does not carry the evidence of a
-press yet.
+press yet. No press causes the run of a rule either. If the handler of a listed
+verb also runs as a rule when a member joins, the person joins, but the run is
+refused. The space records the refused event, and the server logs it.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory

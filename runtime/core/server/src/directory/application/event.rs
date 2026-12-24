@@ -4426,9 +4426,25 @@ impl Live {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-                let prepared = self
-                    .execution()
-                    .run(
+                let reviewed = plan.handlers[&rule.handler]
+                    .exported_verb
+                    .is_some_and(|verb| settings.reviews(installed.hash, verb));
+                let prepared = if reviewed {
+                    // Nobody is shown this refusal, so the log has it.
+                    crate::auth::log_error(
+                        &format!(
+                            "Rule did not run for a new member in {}",
+                            crate::auth::redacted_space(&self.core.space_id())
+                        ),
+                        format!(
+                            "The handler of rule {} in plan {} needs a reviewed press",
+                            rule_id.0,
+                            crate::auth::hex(&installed.hash.0)
+                        ),
+                    );
+                    Err(ReasonClass::Evidence)
+                } else {
+                    self.execution().run(
                         Input::Member(rule_id, key),
                         &installed,
                         target.instance,
@@ -4436,13 +4452,14 @@ impl Live {
                         &queued,
                         &self.application.effects,
                     )
-                    .unwrap_or_else(|reason| {
-                        (
-                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
-                            vec![],
-                            Effects::default(),
-                        )
-                    });
+                };
+                let prepared = prepared.unwrap_or_else(|reason| {
+                    (
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                        vec![],
+                        Effects::default(),
+                    )
+                });
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
