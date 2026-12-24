@@ -31,7 +31,7 @@ export function showUnconfirmed(
   go.textContent = "Continue without saving";
   go.onclick = (event) => {
     if (!event.isTrusted || !navigator.userActivation.isActive) return;
-    go.disabled = true;
+    notice.remove();
     proceed();
   };
   notice.oncancel = (event) => event.preventDefault();

@@ -5,6 +5,7 @@ import { FakeTime } from "@std/testing/time";
 import {
   type Deployment,
   type DeviceConnection,
+  DeviceHandshakeInterrupted,
   DeviceIdentity,
   hostChannel,
   hostProofBytes,
@@ -37,6 +38,7 @@ import {
   verifySignature,
 } from "../../client/src/identity/mod.ts";
 import {
+  connectionRecovery,
   identityConnections,
   matchesDelegation,
   openingAddress,
@@ -102,6 +104,8 @@ class Control {
   }
 
   remove() {
+    const siblings = this.parentNode?.children;
+    siblings?.splice(siblings.indexOf(this), 1);
     this.parentNode = undefined;
   }
 
@@ -682,6 +686,89 @@ describe("openingAddress()", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("connectionRecovery()", () => {
+  /** A page whose connections and boots the test settles by hand. */
+  function lostPage() {
+    const connection = () => ({
+      socket: { readyState: Number(WebSocket.OPEN) },
+    });
+    const page = {
+      connection: connection(),
+      closed: false,
+      delays: [] as (number | undefined)[],
+      boots: [] as PromiseWithResolvers<void>[],
+      connect: () => page.connection = connection(),
+    };
+    const reconnect = connectionRecovery({
+      boot() {
+        const boot = Promise.withResolvers<void>();
+        page.boots.push(boot);
+        return boot.promise;
+      },
+      closed: () => page.closed,
+      primary: () => page.connection,
+      refresh(delay) {
+        page.delays.push(delay);
+        return Promise.resolve();
+      },
+    });
+    /** Starts a recovery and waits until it boots the session. */
+    async function recover(delay?: number) {
+      const recovered = reconnect(delay);
+      await Promise.resolve();
+      return { recovered };
+    }
+    return { page, recover };
+  }
+  const lost = new Error("The connection closed");
+
+  it("goes on when an older recovery fails after a newer one has connected (T-CONN-10)", async () => {
+    const { page, recover } = lostPage();
+    const older = await recover();
+    page.connect();
+    const newer = await recover();
+    page.connect();
+    page.boots[1].resolve();
+    await newer.recovered;
+    page.boots[0].reject(lost);
+    await older.recovered;
+    expect(page.boots).toHaveLength(2);
+  });
+
+  it("leaves a lost newer connection to its own recovery (T-CONN-10)", async () => {
+    const { page, recover } = lostPage();
+    const { recovered } = await recover();
+    page.connect().socket.readyState = WebSocket.CLOSED;
+    page.boots[0].reject(lost);
+    await recovered;
+    expect(page.boots).toHaveLength(1);
+  });
+
+  it("fails when the page cannot go on, on an open connection or on none", async () => {
+    for (const connected of [true, false]) {
+      const { page, recover } = lostPage();
+      const { recovered } = await recover();
+      if (connected) page.connect();
+      page.boots[0].reject(lost);
+      await expect(recovered).rejects.toThrow("The connection closed");
+    }
+  });
+
+  it("tries again after an interrupted handshake, and waits longer each time", async () => {
+    const { page, recover } = lostPage();
+    const { recovered } = await recover(5);
+    for (const count of [1, 2, 3]) {
+      page.boots[count - 1].reject(new DeviceHandshakeInterrupted());
+      while (page.boots.length === count) await Promise.resolve();
+    }
+    expect(page.delays).toEqual([5, 250, 500, 1000]);
+    page.closed = true;
+    page.boots[3].reject(new DeviceHandshakeInterrupted());
+    await recovered;
+    expect(page.boots).toHaveLength(4);
   });
 });
 
@@ -1558,8 +1645,10 @@ describe("Row shell browser", () => {
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);
+    expect(page.body.children).toHaveLength(1);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+    expect(page.body.children).toHaveLength(0);
   });
 
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {

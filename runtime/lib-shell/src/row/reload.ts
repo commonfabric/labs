@@ -198,6 +198,7 @@ export class RowSession {
   #wake?: () => void;
   #paused = false;
   #connecting = false;
+  #kept = 0;
   #retry?: ReturnType<typeof setTimeout>;
 
   /** Constructs an instance scoped to a stable tab ID and principal. */
@@ -222,6 +223,11 @@ export class RowSession {
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
+  }
+
+  /** The number of unsettled actions that the last `save` stored. */
+  get kept() {
+    return this.#kept;
   }
 
   /** Registers the mounted view's settlement check while receipts are pending. */
@@ -408,9 +414,9 @@ export class RowSession {
 
   /**
    * Freezes submissions when the server ends the session. An update returns
-   * true and replaces the page, or fails when the build cannot be verified and
-   * resumes submissions. Any other end returns false after `save`, and the
-   * caller shows why the session ended.
+   * true and replaces the page. Any other end returns false after `save`, and
+   * the caller shows why the session ended. A build that cannot be verified
+   * throws, also after `save`.
    */
   async end(message: EndSession) {
     if (this.#paused) return false;
@@ -435,7 +441,7 @@ export class RowSession {
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
     } catch (error) {
-      this.#paused = false;
+      await this.save();
       throw error;
     }
   }
@@ -449,6 +455,7 @@ export class RowSession {
   async save() {
     this.#pause();
     const result = await this.#store.persist();
+    this.#kept = result.saved ? this.pending.length : 0;
     if (!result.saved && result.actions.length) {
       await new Promise<void>((proceed) =>
         this.#peer.warn(result.actions, proceed)

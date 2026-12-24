@@ -290,6 +290,15 @@ async function exerciseInstance(
   );
 }
 
+/** Waits until the server has answered every action made on the page. */
+function settled(page: Page) {
+  return page.evaluate(() =>
+    (globalThis as typeof globalThis & {
+      commonfabric: { viewSettled(): Promise<void> };
+    }).commonfabric.viewSettled()
+  );
+}
+
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
     const location = standalone
@@ -461,6 +470,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           await input.pressSequentially("Milk");
           await page.locator('span:text-is("Milk")').waitFor();
 
+          await settled(page);
           events = [];
           withheld = Promise.withResolvers();
           await page.getByRole("button", { name: "Add item" }).click();
@@ -485,6 +495,147 @@ describe("directory instances", { ignore: unavailable }, () => {
         },
       );
     });
+  }
+  it("sends an action once after two connections in a row are lost (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const add = page.getByRole("button", { name: "Add item" });
+        const instance = page.url().split("cfrow1:")[1];
+        const socket = new URL("/ws", page.url());
+        socket.protocol = "ws:";
+        const events: string[] = [];
+        let losing = false;
+        let lost = 0;
+        await page.routeWebSocket(socket.href, (route) => {
+          const server = route.connectToServer();
+          let open = true;
+          const lose = () => {
+            open = false;
+            lost++;
+            route.close();
+            server.close();
+          };
+          route.onMessage((message) => {
+            if (!open) return;
+            const event = sentEvent(message);
+            if (event?.instance === instance) events.push(event.id);
+            // The first connection is lost with the action, and the second
+            // one at its first message after the handshake.
+            const kind = Number(message[5]);
+            const opened = kind < 13 || kind > 19;
+            if (losing && (event?.instance === instance || lost && opened)) {
+              if (lost) losing = false;
+              lose();
+              return;
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            if (open) route.send(message);
+          });
+        });
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        events.length = 0;
+        losing = true;
+        await add.click();
+        const milk = page.locator('p:text-is("Milk")');
+        await milk.waitFor();
+        expect(lost).toBe(2);
+        expect(new Set(events).size).toBe(1);
+        // The page that is drawn again accepts the next action.
+        await input.pressSequentially("Eggs");
+        await page.locator('span:text-is("Eggs")').waitFor();
+        await add.click();
+        await page.locator('p:text-is("Eggs")').waitFor();
+        expect(await milk.count()).toBe(1);
+      },
+    );
+  });
+  for (
+    const cause of ["a build that cannot be verified", "a failed reconnect"]
+  ) {
+    for (const stored of [true, false]) {
+      it(`${stored ? "keeps" : "names"} an unanswered action after ${cause}, and offers Reconnect (T-CONN-10)`, async () => {
+        await exerciseInstance(
+          new URL("./session-list.fixture.tsx", import.meta.url),
+          async (page) => {
+            const input = page.locator("cf-input input");
+            await input.waitFor();
+            const instance = page.url().split("cfrow1:")[1];
+            const socket = new URL("/ws", page.url());
+            socket.protocol = "ws:";
+            let withheld: PromiseWithResolvers<() => void> | undefined;
+            await page.routeWebSocket(socket.href, (route) => {
+              const server = route.connectToServer();
+              route.onMessage((message) => {
+                if (!withheld || sentEvent(message)?.instance !== instance) {
+                  server.send(message);
+                  return;
+                }
+                withheld.resolve(() => {
+                  if (cause !== "a failed reconnect") {
+                    route.send(Buffer.from(
+                      encodeControl({ kind: "closing", reason: "features" }),
+                    ));
+                  }
+                  route.close();
+                  server.close();
+                });
+              });
+              server.onMessage((message) => route.send(message));
+            });
+            if (!stored) {
+              await page.addInitScript(() => {
+                const { put } = IDBObjectStore.prototype;
+                IDBObjectStore.prototype.put = function (value, key) {
+                  if (String(key).startsWith("cf.pending.")) {
+                    throw new DOMException("Full", "QuotaExceededError");
+                  }
+                  return put.call(this, value, key);
+                };
+              });
+            }
+            await page.reload();
+            await input.pressSequentially("Milk");
+            await page.locator('span:text-is("Milk")').waitFor();
+            await settled(page);
+            withheld = Promise.withResolvers();
+            await page.getByRole("button", { name: "Add item" }).click();
+            const end = await withheld.promise;
+            withheld = undefined;
+            const description = "**/.well-known/cf-server*";
+            await page.route(
+              description,
+              (route) => route.fulfill({ status: 200, body: "{}" }),
+            );
+            end();
+            const kept = page.getByText("kept in this tab");
+            const again = page.getByRole("button", { name: "Reconnect" });
+            if (!stored) {
+              await page.getByRole("button", {
+                name: "Continue without saving",
+              })
+                .click();
+            }
+            await again.waitFor();
+            expect(await page.locator("dialog").count()).toBe(0);
+            expect(await kept.count()).toBe(stored ? 1 : 0);
+            await page.unroute(description);
+            await again.click();
+            await input.waitFor();
+            const milk = page.locator('p:text-is("Milk")');
+            if (stored) await milk.waitFor();
+            expect(await milk.count()).toBe(stored ? 1 : 0);
+          },
+        );
+      });
+    }
   }
   it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
     await exerciseInstance(

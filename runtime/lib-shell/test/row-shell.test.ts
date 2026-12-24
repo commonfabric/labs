@@ -1281,7 +1281,10 @@ describe("Compiled-row shell", () => {
         expect(await test.original.end(ending)).toBe(false);
         expect([...storage.queues.values()].map((q) => q.map((r) => r.bytes)))
           .toEqual([wire]);
+        expect(test.original.kept).toBe(3);
         expect(() => test.submit()).toThrow("paused");
+        // The session has ended, so a later notice installs no build.
+        expect(await test.original.end(updates[0])).toBe(false);
         expect(test.snapshots).toEqual([]);
         expect(test.prompts).toEqual([]);
 
@@ -1368,6 +1371,7 @@ describe("Compiled-row shell", () => {
         test.prompts[0].proceed();
         await settled;
         expect(ended).toBe(false);
+        expect(test.original.kept).toBe(0);
       },
     );
   }
@@ -1383,13 +1387,18 @@ describe("Compiled-row shell", () => {
     expect(test.prompts).toEqual([]);
   });
 
-  it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
-    const test = run(disk(), true);
+  it("saves the actions and installs nothing when the verified manifest names a tampered file (CONN-20)", async () => {
+    const storage = disk();
+    const test = run(storage, true);
     test.submit();
+    expect(test.original.kept).toBe(0);
     await expect(test.original.end(updates[0])).rejects.toThrow(
       "digest mismatch",
     );
     expect(test.original.pending).toHaveLength(3);
+    expect(test.original.kept).toBe(3);
+    expect([...storage.queues.values()].map((queue) => queue.length))
+      .toEqual([3]);
     expect(test.snapshots).toEqual([]);
   });
 

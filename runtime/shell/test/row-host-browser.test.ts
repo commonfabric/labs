@@ -63,6 +63,7 @@ interface HostPage {
   settled(): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
+  unconfirmed?: number;
   errors: string[];
   titles: string[];
   addresses: string[];
@@ -123,6 +124,7 @@ globalThis.host = {
     mount.ended.then((end) => {
       const reason = end.message?.reason;
       journals.set(id, end.journal);
+      host.unconfirmed = end.unconfirmed?.length;
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -529,17 +531,51 @@ async function drive(page: Page) {
 
         // A server that ends the session ends the mount. The next mount of
         // the same journal sends the action the server did not receive.
-        const live = sessions.find((s) => s.open)!;
-        live.withheld = Promise.withResolvers();
-        await counter("first", 5).click();
-        await live.withheld.promise;
-        live.page.send(Buffer.from(
+        const withhold = async (count: number) => {
+          const live = sessions.find((s) => s.open)!;
+          live.withheld = Promise.withResolvers();
+          await counter("first", count).click();
+          await live.withheld.promise;
+          return live.page;
+        };
+        const authority = Buffer.from(
           encodeControl({ kind: "closing", reason: "authority" }),
-        ));
-        live.page.close();
+        );
+        const unconfirmed = () => page.evaluate(() => host.unconfirmed);
+        let live = await withhold(5);
+        live.send(authority);
+        live.close();
         await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe(0);
         await mount("first");
         await counter("first", 6).waitFor();
+
+        // So does the mount after one that could not open its address again.
+        live = await withhold(6);
+        const description = "**/.well-known/cf-server*";
+        await page.route(description, (route) => route.abort());
+        live.close();
+        await endedAs("first", "failed");
+        expect(await unconfirmed()).toBe(0);
+        await page.unroute(description);
+        await mount("first");
+        await counter("first", 7).waitFor();
+
+        // Where storage fails, the host learns which action is lost.
+        live = await withhold(7);
+        await page.evaluate(() => {
+          const { put } = IDBObjectStore.prototype;
+          IDBObjectStore.prototype.put = () => {
+            IDBObjectStore.prototype.put = put;
+            throw new DOMException("Full", "QuotaExceededError");
+          };
+        });
+        live.send(authority);
+        live.close();
+        await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe(1);
+        await mount("first");
+        await counter("first", 7).waitFor();
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -553,7 +589,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 6).waitFor();
+        await counter("third", 7).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

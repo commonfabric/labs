@@ -163,6 +163,44 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/**
+ * Returns what connects the page again after its primary connection is lost.
+ * It rejects when the page cannot go on. A failure of an older recovery
+ * resolves when a newer connection is lost too, because the loss of that
+ * connection starts its own recovery, and when such a recovery has started.
+ */
+export function connectionRecovery(page: {
+  boot(): Promise<void>;
+  closed(): boolean;
+  primary(): { socket: { readonly readyState: number } };
+  refresh(delay?: number): Promise<void>;
+}) {
+  let latest = 0;
+  return async (delay?: number) => {
+    const previous = page.primary();
+    const recovery = ++latest;
+    let backoff = 250;
+    while (!page.closed()) {
+      await page.refresh(delay);
+      if (page.closed()) return;
+      try {
+        await page.boot();
+        return;
+      } catch (error) {
+        if (recovery !== latest) return;
+        const primary = page.primary();
+        if (primary !== previous) {
+          if (primary.socket.readyState >= WebSocket.CLOSING) return;
+          throw error;
+        }
+        if (!(error instanceof DeviceHandshakeInterrupted)) throw error;
+        delay = backoff;
+        backoff = Math.min(10_000, backoff * 2);
+      }
+    }
+  };
+}
+
 /** Only a direct pattern route can run ahead of Home on this identity. */
 export function openingAddress(
   route: ReturnType<typeof readLocation> | "personal" | undefined,
@@ -363,59 +401,49 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
-        document.body.replaceChildren(
-          element("p", "Session ended (" + message.reason + ")."),
-        );
-        if (current) {
-          action(document.body, "Reconnect", () => {
-            location.reload();
-            return Promise.resolve();
-          });
-        } else {
-          document.body.append(
-            element("p", "Reopen the invitation link to try again."),
-          );
-        }
-      }
+      if (await session.end(message)) return;
+      showEnd("Session ended (" + message.reason + ").");
     } catch {
-      await session.save();
+      showEnd("Could not verify the replacement build.");
+    }
+  }
+
+  /** Replaces the page with why its session ended and a way to continue. */
+  function showEnd(reason: string) {
+    document.body.replaceChildren(element("p", reason));
+    const { kept } = session;
+    if (kept) {
       document.body.append(
         element(
           "p",
-          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+          (kept === 1 ? "1 change is" : kept + " changes are") +
+            " kept in this tab. Keep it open and reconnect.",
         ),
+      );
+    }
+    if (current) {
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    } else {
+      document.body.append(
+        element("p", "Reopen the invitation link to try again."),
       );
     }
   }
 
-  /** Rechecks the pinned deployment after the requested restart interval. */
-  async function reconnect() {
-    // A restart can end every session on a connection. Retire the whole
-    // group before the remaining close notices can start another recovery.
-    const previous = primary;
-    let delay = restartDelay;
-    restartDelay = undefined;
-    let backoff = 250;
-    while (!stopped && !ending) {
+  const reconnect = connectionRecovery({
+    boot: () => session.boot(),
+    closed: () => stopped || ending,
+    primary: () => primary,
+    async refresh(delay) {
+      // A restart can end every session on a connection. Retire the whole
+      // group before the remaining close notices can start another recovery.
       retire();
       await server.channels?.refresh(delay);
-      if (stopped || ending) return;
-      try {
-        await session.boot();
-        return;
-      } catch (error) {
-        // After welcome the new primary has its own close listener.
-        if (
-          !(error instanceof DeviceHandshakeInterrupted) || primary !== previous
-        ) {
-          throw error;
-        }
-        delay = backoff;
-        backoff = Math.min(10_000, backoff * 2);
-      }
-    }
-  }
+    },
+  });
 
   const { connect, retire } = identityConnections(
     (did) =>
@@ -530,9 +558,19 @@ async function browserRuntime(
             document.body.replaceChildren(
               element("p", "Connection interrupted. Reconnecting…"),
             );
-            reconnect().catch(async (error) => {
-              if (!ending && !stopped) await session.save();
-              report(error);
+            const delay = restartDelay;
+            restartDelay = undefined;
+            reconnect(delay).catch(async (error) => {
+              if (ending || stopped) return report(error);
+              // A recovery that starts later must not use a frozen session.
+              ending = true;
+              release();
+              primary.socket.close();
+              await session.save();
+              showEnd(
+                "Could not reconnect" +
+                  (error instanceof Error ? ": " + error.message : "."),
+              );
             });
           }
         }, { once: true });

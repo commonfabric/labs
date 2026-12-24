@@ -546,7 +546,7 @@ export async function mountAddress(
       (replacing) => {
         if (!replacing) finish({ kind: "ended", message, ...unsettled() });
       },
-      stop,
+      (error) => finish({ kind: "failed", error, ...unsettled() }),
     );
   }
 
