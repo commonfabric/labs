@@ -1415,14 +1415,21 @@ export class Renderer {
     ) return;
     // A finder's pick is one reference and nothing else: a principal, or
     // the address the viewer matched or typed.
-    if (
-      element.localName === "cf-person-input" &&
-      (!Object.is(event.target, element) ||
-        (event.type === "cf-pick-principal"
-          ? typeof payload.value !== "string" || !parseDid(payload.value)
-          : event.type !== "cf-pick-address" ||
-            typeof payload.address !== "string" || !payload.address))
-    ) return;
+    // It is read from the event, not from what the handler takes of it: a
+    // handler that takes nothing is still called for a pick, and only one.
+    if (element.localName === "cf-person-input") {
+      const principal = event.type === "cf-pick-principal";
+      const picked = payloadValue(
+        this.#options.components,
+        element,
+        event,
+        principal ? "value" : "address",
+      );
+      if (
+        typeof picked !== "string" ||
+        !(principal ? parseDid(picked) : picked)
+      ) return;
+    }
     const gesture: RenderEvent = {
       instance,
       bindingIndex,
