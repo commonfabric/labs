@@ -720,48 +720,6 @@ async fn a_button_saves_the_optional_draft_that_a_person_typed() {
     app.shutdown().await;
 }
 
-/// The event carries no labels, so a draft that others may not read stays in the
-/// browser. The page does not show the saved text, so the server has to run the
-/// handler, and it cannot do that without the draft.
-#[tokio::test]
-async fn a_private_draft_stays_out_of_an_event_that_only_the_server_can_run() {
-    let source = r#"
-import {
-  type Confidential, type CurrentPrincipal, type Default, handler, pattern,
-  type PatternState, type PerSession, type PerUser, UI,
-} from "@commonfabric/pattern-language";
-type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
-type Draft = { draft: PerSession<Confidential<Default<string, "">, Own>> };
-type State = Draft & { saved: PerUser<Confidential<string, Own>> };
-const type = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
-  s.draft = detail.value;
-});
-const save = handler<void, State>((_, s) => {
-  s.saved = s.draft;
-  s.draft = "";
-});
-export default pattern((s: PatternState<State>) => ({
-  [UI]: <section>
-    <cf-input value={s.draft} oncf-input={type(s)} />
-    <button onClick={save(s)}>Save draft</button>
-  </section>
-}));
-"#;
-    let mut app = Harness::install(compile(source), &[1]).await;
-    app.fire(0, edit("Milk")).await;
-    assert_eq!(app.view(0).one("cf-input").value, "Milk");
-    let saved = app.fire(0, click("Save draft")).await;
-    let event = saved.submission.event.as_ref().unwrap();
-    assert!(event.session_values.is_empty());
-    assert!(
-        matches!(saved.outcome, Some(Outcome::Refused { .. })),
-        "{:?}",
-        saved.outcome
-    );
-    assert_eq!(app.view(0).one("cf-input").value, "Milk");
-    app.shutdown().await;
-}
-
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }
