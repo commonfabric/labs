@@ -52,6 +52,7 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme, PeopleProvider };
@@ -207,14 +208,8 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const alert = document.createElement("p");
-    alert.setAttribute("role", "alert");
-    let refusedAt = 0;
-    const refused = (reason: Reason) => {
-      refusedAt = Date.now();
-      alert.textContent = refusalMessage(reason);
-      root.prepend(alert);
-    };
+    const notice = new RefusalNotice(root, document.createElement("p"));
+    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const guests = guestSession(
       server.base,
       sub.space,
@@ -343,9 +338,7 @@ export async function mountPattern(
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          // The answer to something the person did before the message appeared
-          // does not take it away.
-          if (made !== undefined && made > refusedAt) alert.remove();
+          notice.committed(made);
           callbacks.onCommit?.();
         }
       },
@@ -382,7 +375,7 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
-        alert.remove();
+        notice.remove();
         provider.remove();
         return closing;
       },
