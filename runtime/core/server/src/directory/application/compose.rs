@@ -1948,7 +1948,7 @@ impl Live {
     ) -> Option<()> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
-            || installed.ui.as_ref().is_some_and(Ui::configured)
+            || (installed.ui.as_ref().is_some_and(Ui::configured) && installed.lock.is_none())
         {
             return Some(());
         }

@@ -912,3 +912,211 @@ async fn a_private_link_bound_for_each_person_stays_with_its_reader() {
         check_link("PerUser<InstanceRef<{title:string}>>", public).await;
     }
 }
+
+const VERB_LINKED_ROOT: &str = r#"
+import {pattern,handler,isUnavailable,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type CardView = { title: string };
+type State = { card?: InstanceRef<CardView> };
+const link = handler<{ card?: InstanceRef<CardView>; clear?: boolean }, State>(({ card, clear }, s) => {
+    if (clear) s.card = undefined;
+    else if (card !== undefined) s.card = card;
+});
+function readTitle(card: InstanceRef<CardView> | undefined): string {
+    if (card === undefined) return "none";
+    return isUnavailable(card.title) ? "unavailable" : card.title;
+}
+export const Page = pattern((s: PatternState<State>) => {
+    const cardTitle = readTitle(s.card);
+    return {
+        link: link(s),
+        cardTitle,
+        [UI]: <main><p>{cardTitle}</p></main>,
+    };
+});
+"#;
+
+/// A root instance (`--root`) whose verb stores a cross-space `InstanceRef`
+/// projects that referenced instance's exports in both exported views and `[UI]`,
+/// matching non-root directory instances while respecting the target space's ACL.
+#[tokio::test]
+async fn a_root_projects_a_cross_space_instance_stored_by_a_verb() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", VERB_LINKED_ROOT)];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let mut reader = server.connect(2).await;
+
+    // Before linking, both owner and reader see "none".
+    let before = rows(&mut owner, app, view(&lock, "cardTitle"), None).await;
+    assert_value(&before, text("none"));
+    let reader_before = rows(&mut reader, app, view(&lock, "cardTitle"), None).await;
+    assert_value(&reader_before, text("none"));
+
+    // Create a provider instance in a second space (initially owner-only).
+    let elsewhere = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let card_lock = pattern(&mut owner, elsewhere, CARD, 40).await;
+    let card = instance(
+        &mut owner,
+        elsewhere,
+        &card_lock,
+        41,
+        &[("title", text("linked title"))],
+    )
+    .await;
+
+    // Store the cross-space InstanceRef via the root's verb.
+    let card_address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&card.0),
+        hex::encode(card.1)
+    );
+    assert!(matches!(
+        lookup_address(&mut owner, card_address).await,
+        Resolved::Found { .. }
+    ));
+    let mut link_ev = unit_event(&mut owner, app, "link", 42).await;
+    let desc = Described::decode(
+        &exchange(
+            &mut owner,
+            Describe {
+                space: app.0,
+                instance: app.1,
+                request_id: 2,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    let verb = desc.exports.iter().find(|e| e.name == "link").unwrap();
+    let fields = match &verb.event {
+        Some(commonfabric_core_protocol::describe::Type::Record(fields)) => fields,
+        other => panic!("unexpected link event type: {other:?}"),
+    };
+    let mut args = std::collections::BTreeMap::new();
+    for field in fields {
+        let val = match field.name.as_str() {
+            "card" => commonfabric_core_protocol::argument::Argument::ExternalInstance {
+                space: card.0,
+                instance: card.1,
+            },
+            "clear" => commonfabric_core_protocol::argument::Argument::Undefined,
+            other => panic!("unexpected field {other}"),
+        };
+        args.insert(field.id, val);
+    }
+    link_ev.arguments = commonfabric_core_protocol::argument::encode_arguments(&args).unwrap();
+    let frame = invoke(&mut owner, link_ev).await;
+    assert_eq!(result(&frame), &Value::Unit);
+
+    // Owner sees the cross-space provider's export in both the view and [UI].
+    let owner_rows = rows(&mut owner, app, view(&lock, "cardTitle"), None).await;
+    assert_value(&owner_rows, text("linked title"));
+    shows(&server, 1, app, view(&lock, "[UI]"), &["linked title"]).await;
+
+    // Reader without access to `elsewhere` sees "unavailable" (never leaks title).
+    let reader_rows = rows(&mut reader, app, view(&lock, "cardTitle"), None).await;
+    assert_value(&reader_rows, text("unavailable"));
+    shows(&server, 2, app, view(&lock, "[UI]"), &["unavailable"]).await;
+
+    // After granting reader access to `elsewhere`, reader sees "linked title" too.
+    commit(
+        &mut owner,
+        elsewhere,
+        43,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let reader_after = rows(&mut reader, app, view(&lock, "cardTitle"), None).await;
+    assert_value(&reader_after, text("linked title"));
+    shows(&server, 2, app, view(&lock, "[UI]"), &["linked title"]).await;
+
+    // Clearing the stored InstanceRef via the verb restores "none" in both view and [UI].
+    let mut clear_ev = unit_event(&mut owner, app, "link", 44).await;
+    let mut clear_args = std::collections::BTreeMap::new();
+    for field in fields {
+        let val = match field.name.as_str() {
+            "card" => commonfabric_core_protocol::argument::Argument::Undefined,
+            "clear" => commonfabric_core_protocol::argument::Argument::Bool(true),
+            other => panic!("unexpected field {other}"),
+        };
+        clear_args.insert(field.id, val);
+    }
+    clear_ev.arguments =
+        commonfabric_core_protocol::argument::encode_arguments(&clear_args).unwrap();
+    let frame = invoke(&mut owner, clear_ev).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    assert_value(
+        &rows(&mut owner, app, view(&lock, "cardTitle"), None).await,
+        text("none"),
+    );
+    shows(&server, 1, app, view(&lock, "[UI]"), &["none"]).await;
+
+    server.stop().await;
+}
+
+/// A root instance (`--root`) whose cross-space `InstanceRef` input is bound
+/// before its first shared row projects that provider's exports in both views
+/// and `[UI]`, while keeping unauthorized readers at "unavailable".
+#[tokio::test]
+async fn a_root_projects_a_cross_space_instance_bound_before_its_first_shared_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", VERB_LINKED_ROOT)];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let mut reader = server.connect(2).await;
+
+    let elsewhere = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let card_lock = pattern(&mut owner, elsewhere, CARD, 40).await;
+    let card = instance(
+        &mut owner,
+        elsewhere,
+        &card_lock,
+        41,
+        &[("title", text("bound title"))],
+    )
+    .await;
+
+    let slot = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, slot, 42, cfrow(&server, card)).await;
+
+    assert_value(
+        &rows(&mut owner, app, view(&lock, "cardTitle"), None).await,
+        text("bound title"),
+    );
+    shows(&server, 1, app, view(&lock, "[UI]"), &["bound title"]).await;
+    assert_value(
+        &rows(&mut reader, app, view(&lock, "cardTitle"), None).await,
+        text("unavailable"),
+    );
+    shows(&server, 2, app, view(&lock, "[UI]"), &["unavailable"]).await;
+
+    commit(
+        &mut owner,
+        elsewhere,
+        43,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    assert_value(
+        &rows(&mut reader, app, view(&lock, "cardTitle"), None).await,
+        text("bound title"),
+    );
+    shows(&server, 2, app, view(&lock, "[UI]"), &["bound title"]).await;
+
+    server.stop().await;
+}

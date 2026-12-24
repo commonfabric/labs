@@ -732,7 +732,7 @@ pub(crate) fn include_type_targets(
 
 /// Whether a stored field can supply a provider handle, including a handle
 /// nested inside a compound value. Row references name separate relations.
-pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {
+pub(crate) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {
     type_targets(
         plan,
         relation.fields.values().map(|f| f.ty.ty).collect(),
