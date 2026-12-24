@@ -76,13 +76,13 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
 ## Changes
 
 **1. The atom in the kernel.** Add `Space`, `Membership` and the case in
-`can_access`. `Access` is one type for `check_read` (plan 1, which defines
-`Denied`) and `may_send` (plan 6); whichever lands second adopts it. With the
-memberships, `can_write` lets `Space(T)` into a field declared for Ana if Ana
-reads T. Encode the atom in `store/src/labels/codec.rs`,
-`protocol/src/payload/evidence.rs` and `exec/src/remote/wire.rs` (not in the
-last one if change 10 of plan 9 has landed). _Tests:_ kernel vectors for one
-clause, alternatives with a user, two spaces, a missing answer. +350 −60.
+`can_access`, and the case `Unknown` in `Access` (`kernel/src/denied.rs`), which
+`check_read` and `may_send` (plan 6) return. With the memberships, `can_write`
+lets `Space(T)` into a field declared for Ana if Ana reads T. Encode the atom in
+`store/src/labels/codec.rs`, `protocol/src/payload/evidence.rs` and
+`exec/src/remote/wire.rs` (not in the last one if change 10 of plan 9 has
+landed). _Tests:_ kernel vectors for one clause, alternatives with a user, two
+spaces, a missing answer. +350 −60.
 _Person:_ nothing, as in 2 and 3a.
 
 **2. Data of a space carries the clause in memory.** `resolve` and `my_role` use
