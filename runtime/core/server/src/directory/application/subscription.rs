@@ -486,7 +486,12 @@ impl Subscription {
                     .ok()?
                     .is_some()
         {
-            installed.ui = Some(super::Ui::load(live.core.store(), plan, self.instance)?);
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                plan,
+                installed.hash,
+                self.instance,
+            )?);
         }
         let assets = if !plan.sub_plans.is_empty() {
             Some(
@@ -642,10 +647,9 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
-        for wish in plan
-            .inputs
-            .values()
-            .filter_map(|input| input.wish.as_ref())
+        for wish in installed
+            .plan
+            .wishes()
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]

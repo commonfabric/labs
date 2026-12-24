@@ -116,6 +116,7 @@ impl Inbox {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             });
             self.next = Some(request.encode().map_err(|_| Closing::Restart)?.into());
         }

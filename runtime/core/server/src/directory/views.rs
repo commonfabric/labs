@@ -16,7 +16,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
+    plan::{LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
@@ -534,13 +534,13 @@ impl Live {
         &self,
         peer: &super::Peer,
         id: [u8; 32],
-        inspect: impl FnOnce(PlanHash, &ExecutablePlan) -> T,
+        inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
     ) -> Option<T> {
         let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let retained;
-        let plan: &ExecutablePlan = if let Some(plan) = self
+        let plan: &PlanAsset = if let Some(plan) = self
             .engine
             .as_ref()
             .and_then(|engine| engine.plan(row.plan, &bytes))
@@ -589,8 +589,7 @@ impl Live {
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
-            {
+            if !image.holds(self, &view, id) {
                 return None;
             }
             let v = image.version(row.lineage)?;

@@ -243,6 +243,7 @@ async fn row_subscription_does_not_release_plan_files() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }),
     )
     .await;

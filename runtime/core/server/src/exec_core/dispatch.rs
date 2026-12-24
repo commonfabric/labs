@@ -557,7 +557,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses for a file of another space.
+    /// disposition of an event that it refuses because a called verb needs a
+    /// reviewed press, or for a file of another space.
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -632,6 +633,10 @@ impl Transaction<'_, '_> {
                 && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
             {
                 return Err("Member verb requires an owner".into());
+            }
+            let verb = definition.handlers[&handler].exported_verb;
+            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
+                return Ok(Some(refused(ReasonClass::Evidence)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
