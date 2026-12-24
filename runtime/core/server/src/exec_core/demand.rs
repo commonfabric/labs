@@ -585,9 +585,11 @@ impl Demand {
         let reads_in_parts = !draws_members
             && !keeps_field
             && children_plans.iter().map(part).any(|part| {
-                let views = crate::http::root_view(part)
-                    .and_then(|root| cursor::mounted(part, root, false))
-                    .map(|(views, _)| views);
+                let views = crate::http::root_view(part).and_then(|root| {
+                    let (mut views, _) = cursor::mounted(part, root, false)?;
+                    views.insert(root);
+                    Some(views)
+                });
                 part.shows_member_exports(
                     views.unwrap_or_else(|| part.views.keys().copied().collect()),
                 )
