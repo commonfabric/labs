@@ -21284,12 +21284,15 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 let error = [(0, Value::text(&"policy".into())), (1, Value::Bool(false))];
                 let error = Value::Record(error.into());
-                let refused = rows
-                    .iter()
-                    .filter(|row| row.fields.get(&11) == Some(&error));
-                let refused = refused.collect::<Vec<_>>();
-                assert_eq!((rows.len(), refused.len()), (2, 1));
-                assert_eq!(refused[0].fields[&7], Value::Bytes(first.0.to_vec()));
+                assert_eq!(rows.len(), 2);
+                for row in &rows {
+                    assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
+                    assert_eq!(row.fields[&11], error);
+                }
+                // The run that started has the same error, because the server has
+                // no agent. The other one was refused in the next interval.
+                let next = Value::Int(4_000_000_000_000);
+                assert_eq!(rows.iter().filter(|row| row.fields[&6] == next).count(), 1);
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],

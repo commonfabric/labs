@@ -1432,28 +1432,31 @@ fn release_pin(
     let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator) else {
         return Ok(None);
     };
-    if pin.call.is_none() {
-        // An older server did not take the event from a scan that had ended.
-        let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
-        tx.execute(
-            "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
-               SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
-               AND substr(e.target,1,32)=substr(?1,1,32)
-               AND substr(e.target,33,4) IN (?2,?3))",
-            params![key, scans[0], scans[1]],
-        )?;
-    }
-    if !creator && pin.is(writer) {
-        return Ok(None);
-    }
-    let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
-        OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
-    if !creator
-        && (pin.actor != writer.actor
-            || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))?
-            || reads(&pin.writer()))
-    {
-        return Ok(None);
+    if !creator {
+        if pin.actor != writer.actor {
+            return Ok(None);
+        }
+        if pin.call.is_none() {
+            // An older server did not take the event from a scan that had ended.
+            let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
+            tx.execute(
+                "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
+                   SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
+                   AND substr(e.target,1,32)=substr(?1,1,32)
+                   AND substr(e.target,33,4) IN (?2,?3))",
+                params![key, scans[0], scans[1]],
+            )?;
+        }
+        let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
+            OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
+        // An event that this writer left is then stored as one of the new act.
+        let stays = match pin.is(writer) {
+            true => pin.call.is_some(),
+            false => reads(&pin.writer()),
+        };
+        if stays || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
     }
     for table in ["issue_sources", "queued_issues", "issue_writers"] {
         tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
@@ -2418,7 +2421,12 @@ mod tests {
         };
         // The first scan of this instance sees only marker 5. A later
         // scan sees two new markers and revisits the deferred one.
-        for (batch, markers) in [(10, vec![5]), (20, vec![5, 6, 7])] {
+        // Its writer then takes one of them from the scan that has ended.
+        for (batch, by, markers, first) in [
+            (10, 10, vec![5], (10, 10, true)),
+            (20, 20, vec![5, 6, 7], (10, 10, false)),
+            (30, 20, vec![6], (20, 20, true)),
+        ] {
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
                 params![
@@ -2435,7 +2443,7 @@ mod tests {
                 params![batch + 1, actor, scan.encode(), batch],
             )?;
             let writer = super::super::routing::RuleWriter::new(
-                commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
+                commonfabric_core_store::events::PrincipalId([by; 32]),
                 None,
             );
             let writers = issue_writers(
@@ -2446,8 +2454,8 @@ mod tests {
                 markers.into_iter().map(|marker| (target(marker), None)),
                 |_| false,
             )?;
-            assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
-            assert_eq!(writers[0].1, batch == 10);
+            let (pin, owns) = &writers[0];
+            assert_eq!((pin.actor.0[0], pin.depth, *owns), first);
             assert!(
                 writers
                     .iter()
@@ -2463,7 +2471,7 @@ mod tests {
         drop(db);
         store.install_origins()?;
         let db = space_writer(&path)?;
-        for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
+        for (marker, writer, expected) in [(6, actor, 30), (7, [2; 32], 20), (5, actor, 10)] {
             let batch = 30 + marker;
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
