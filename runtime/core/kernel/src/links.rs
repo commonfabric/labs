@@ -48,7 +48,7 @@ pub fn may_follow(
     follower: Follower<'_>,
     plan_constant: bool,
 ) -> bool {
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/SPECS_L
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
     let Some(text) = labels.last() else {
         return false;
     };
