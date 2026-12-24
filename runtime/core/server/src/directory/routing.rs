@@ -4163,9 +4163,10 @@ impl Shared {
                         .and_then(|instance| live.instance_plan(peer, instance, None))
                         .is_none_or(|installed| {
                             use crate::exec_core::{install, window::DeliveryKind};
+                            let store = live.core.store();
                             let lineage = installed.plan.header.lineage;
                             install::primary(&live.core, lineage, installed.hash)
-                                && match live.application.delivery_kind(&installed, m) {
+                                && match live.application.delivery_kind(store, &installed, m) {
                                     DeliveryKind::Session => true,
                                     // A configured root gets its member inputs and
                                     // editor state from the installed descriptor.

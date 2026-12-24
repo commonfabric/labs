@@ -54,6 +54,7 @@ import {
   deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
+  DirectoryBusy,
   exchangeGenesis,
   guestChannel,
   interfaceView,
@@ -1558,7 +1559,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow(DirectoryBusy);
       expect(attempts).toBeGreaterThanOrEqual(2);
     }
   });
