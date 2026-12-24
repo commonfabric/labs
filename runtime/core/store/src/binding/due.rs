@@ -360,13 +360,13 @@ mod tests {
             log::{EventOutcome, RefusalReason},
             sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
         };
-        let mut store = Store::open_in_memory()?;
-        store.install_origins()?;
-        store.set_due_events(&[due(1, 50)], &[])?;
         let refused = EventOutcome::Refused(RefusalReason::CommitPages);
-        for (ingress, outcome, left) in [(1, refused, 1), (2, EventOutcome::Accepted(vec![]), 0)] {
+        for (outcome, left) in [(refused, 1), (EventOutcome::Accepted(vec![]), 0)] {
+            let mut store = Store::open_in_memory()?;
+            store.install_origins()?;
+            store.set_due_events(&[due(1, 50)], &[])?;
             let event = QueuedEvent {
-                ingress,
+                ingress: 1,
                 principal: [9; 32],
                 target: due(1, 50).target.encode(),
                 retry_key: Some(vec![1; 32]),

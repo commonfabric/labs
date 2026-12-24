@@ -1844,7 +1844,7 @@ import { Card } from "./card.tsx";
 import App from "./main.tsx";
 export const fine = test("fine", (t) => {
   const a = t.owner("Ada"); const card = Card({ text: "old" }); const p = App({ cards: [{ card }] });
-  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["me", "rule"])];
+  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["rule", "me"])];
 });
 export const failed = test("failed", (t) => {
   const a = t.owner("Ada"); const card = Card({ text: "" }); const p = App({ cards: [{ card }] });

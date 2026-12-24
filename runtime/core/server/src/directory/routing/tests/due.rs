@@ -105,6 +105,7 @@ impl Reminders {
         let policy = super::super::super::CreationPolicy {
             default: Some(1),
             sender_role: true,
+            stopped_timer: true,
             ..Default::default()
         };
         super::super::super::Directory::open(path, policy)
@@ -264,129 +265,143 @@ impl Reminders {
     }
 }
 
-#[tokio::test]
-async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    assert_eq!(r.earliest()?, Some(time(AT)));
-    r.call(&r.second, "rename").await?;
-    r.wake(AT - 1).await?;
-    assert!(r.told()?.is_empty());
-    assert_eq!(r.directory().open_spaces(), 0);
-    r.wake(AT).await?;
-    assert_eq!(r.told()?, ["garden b"]);
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(first, false)]);
-    assert_eq!(r.earliest()?, None);
-    r.wake(AT + 1).await?;
-    r.call(&r.second, "rename").await?;
-    assert_eq!(r.told()?.len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_changed_event_is_sent_as_the_creator_whoever_changed_it() -> HostResult<()> {
-    for (verb, at, text) in [("later", AT + 1_000, "garden a"), ("move", AT, "work a")] {
+#[test]
+fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is() {
+    on_worker_stack(|| async {
         let r = Reminders::new().await?;
         r.call(&r.first, "add").await?;
-        r.call(&r.second, verb).await?;
-        r.wake(at - 1).await?;
-        assert!(r.told()?.is_empty(), "{verb}");
-        r.wake(at).await?;
-        assert_eq!(r.told()?, [text]);
-        let first = r.first.session.principal.0.to_vec();
-        assert_eq!(r.sent_by()?, [(first, false)], "{verb}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_removed_time_or_row_sends_nothing_and_a_past_time_sends_at_once() -> HostResult<()> {
-    for verb in ["clear", "remove"] {
-        let r = Reminders::new().await?;
-        r.call(&r.first, "add").await?;
-        r.call(&r.second, verb).await?;
+        assert_eq!(r.earliest()?, Some(time(AT)));
+        r.call(&r.second, "rename").await?;
+        r.wake(AT - 1).await?;
+        assert!(r.told()?.is_empty());
+        assert_eq!(r.directory().open_spaces(), 0);
         r.wake(AT).await?;
-        assert!(r.told()?.is_empty(), "{verb}");
+        assert_eq!(r.told()?, ["garden b"]);
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first, false)]);
+        assert_eq!(r.earliest()?, None);
+        r.wake(AT + 1).await?;
+        r.call(&r.second, "rename").await?;
+        assert_eq!(r.told()?.len(), 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_changed_event_is_sent_as_the_creator_whoever_changed_it() {
+    on_worker_stack(|| async {
+        for (verb, at, text) in [("later", AT + 1_000, "garden a"), ("move", AT, "work a")] {
+            let r = Reminders::new().await?;
+            r.call(&r.first, "add").await?;
+            r.call(&r.second, verb).await?;
+            r.wake(at - 1).await?;
+            assert!(r.told()?.is_empty(), "{verb}");
+            r.wake(at).await?;
+            assert_eq!(r.told()?, [text]);
+            let first = r.first.session.principal.0.to_vec();
+            assert_eq!(r.sent_by()?, [(first, false)], "{verb}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_removed_time_or_row_sends_nothing_and_a_past_time_sends_at_once() {
+    on_worker_stack(|| async {
+        for verb in ["clear", "remove"] {
+            let r = Reminders::new().await?;
+            r.call(&r.first, "add").await?;
+            r.call(&r.second, verb).await?;
+            r.wake(AT).await?;
+            assert!(r.told()?.is_empty(), "{verb}");
+            let store = Store::open(r.path())?;
+            assert_eq!(store.next_due_event(i64::MIN)?, None, "{verb}");
+        }
+        let r = Reminders::new().await?;
+        r.call(&r.first, "past").await?;
+        assert_eq!(r.told()?, ["garden past"]);
+        Ok(())
+    });
+}
+
+#[test]
+fn an_event_missed_while_no_server_ran_is_sent_once() {
+    on_worker_stack(|| async {
+        let mut r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        let path = r._dir.path().to_owned();
+        for _ in 0..2 {
+            r.directory().shutdown().await;
+            r.directory = None;
+            r.directory = Some(Reminders::open(&path)?);
+            r.wake(AT + 86_400_000).await?;
+            assert_eq!(r.told()?, ["garden a"]);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_creator_who_lost_access_sends_nothing() {
+    on_worker_stack(|| async {
+        let r = Reminders::new().await?;
+        r.set_role(&r.second, Some(Role::Owner))?;
+        r.call(&r.second, "add").await?;
+        r.set_role(&r.first, None)?;
+        r.wake(AT).await?;
+        assert!(r.told()?.is_empty());
+        assert_eq!(r.sent_by()?, []);
+        // The next commit refuses the event, so its time is not kept.
+        r.call(&r.second, "past").await?;
+        assert!(r.told()?.is_empty());
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first.clone(), true), (first, true)]);
         let store = Store::open(r.path())?;
-        assert_eq!(store.next_due_event(i64::MIN)?, None, "{verb}");
-    }
-    let r = Reminders::new().await?;
-    r.call(&r.first, "past").await?;
-    assert_eq!(r.told()?, ["garden past"]);
-    Ok(())
+        assert_eq!(store.next_due_event(i64::MIN)?, None);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn an_event_missed_while_no_server_ran_is_sent_once() -> HostResult<()> {
-    let mut r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    let path = r._dir.path().to_owned();
-    for _ in 0..2 {
-        r.directory().shutdown().await;
-        r.directory = None;
-        r.directory = Some(Reminders::open(&path)?);
-        r.wake(AT + 86_400_000).await?;
+#[test]
+fn the_time_of_a_call_that_the_pattern_no_longer_has_is_removed() {
+    on_worker_stack(|| async {
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        let mut store = Store::open(r.path())?;
+        let rule = r.space.plan.rules.keys().next().unwrap().0;
+        let [known] = &store.due_events(r.space.instance, rule)?[..] else {
+            panic!("one event waits")
+        };
+        let mut removed = known.clone();
+        removed.target.owning_row = Some([7; 32]);
+        removed.rule = rule + 1_000;
+        let mut elsewhere = known.clone();
+        elsewhere.target.instance = [7; 32];
+        store.set_due_events(&[removed, elsewhere], &[])?;
+        store.park()?;
+        r.wake(AT).await?;
         assert_eq!(r.told()?, ["garden a"]);
-    }
-    Ok(())
+        let store = Store::open(r.path())?;
+        assert_eq!(store.next_due_event(i64::MIN)?, None);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn a_creator_who_lost_access_sends_nothing() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.set_role(&r.second, Some(Role::Owner))?;
-    r.call(&r.second, "add").await?;
-    r.set_role(&r.first, None)?;
-    r.wake(AT).await?;
-    assert!(r.told()?.is_empty());
-    assert_eq!(r.sent_by()?, []);
-    // The next commit refuses the event, so its time is not kept.
-    r.call(&r.second, "past").await?;
-    assert!(r.told()?.is_empty());
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(first.clone(), true), (first, true)]);
-    let store = Store::open(r.path())?;
-    assert_eq!(store.next_due_event(i64::MIN)?, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_time_of_a_call_that_the_pattern_no_longer_has_is_removed() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    let mut store = Store::open(r.path())?;
-    let rule = r.space.plan.rules.keys().next().unwrap().0;
-    let [known] = &store.due_events(r.space.instance, rule)?[..] else {
-        panic!("one event waits")
-    };
-    let mut removed = known.clone();
-    removed.target.owning_row = Some([7; 32]);
-    removed.rule = rule + 1_000;
-    let mut elsewhere = known.clone();
-    elsewhere.target.instance = [7; 32];
-    store.set_due_events(&[removed, elsewhere], &[])?;
-    store.park()?;
-    r.wake(AT).await?;
-    assert_eq!(r.told()?, ["garden a"]);
-    let store = Store::open(r.path())?;
-    assert_eq!(store.next_due_event(i64::MIN)?, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_time_that_changed_while_the_creator_had_no_access_is_kept() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.set_role(&r.second, Some(Role::Owner))?;
-    r.call(&r.first, "add").await?;
-    r.set_role(&r.first, None)?;
-    r.call(&r.second, "later").await?;
-    r.set_role(&r.first, Some(Role::Writer))?;
-    r.wake(AT).await?;
-    assert!(r.told()?.is_empty());
-    r.wake(AT + 1_000).await?;
-    assert_eq!(r.told()?, ["garden a"]);
-    Ok(())
+#[test]
+fn a_time_that_changed_while_the_creator_had_no_access_is_kept() {
+    on_worker_stack(|| async {
+        let r = Reminders::new().await?;
+        r.set_role(&r.second, Some(Role::Owner))?;
+        r.call(&r.first, "add").await?;
+        r.set_role(&r.first, None)?;
+        r.call(&r.second, "later").await?;
+        r.set_role(&r.first, Some(Role::Writer))?;
+        r.wake(AT).await?;
+        assert!(r.told()?.is_empty());
+        r.wake(AT + 1_000).await?;
+        assert_eq!(r.told()?, ["garden a"]);
+        Ok(())
+    });
 }
 
 /// Returns the space, parked after its installation, and the time at which its
@@ -400,83 +415,92 @@ async fn checks() -> HostResult<(Reminders, u64)> {
     Ok((r, at))
 }
 
-#[tokio::test]
-async fn a_parked_space_sends_the_event_of_a_period_at_each_of_its_times() -> HostResult<()> {
-    let (r, at) = checks().await?;
-    r.wake(at - 1).await?;
-    assert!(r.told()?.is_empty());
-    r.wake(at).await?;
-    assert_eq!(r.told()?.len(), 1);
-    assert_eq!(r.earliest()?, Some(time(at + HOUR)));
-    // The times that passed while no server ran send one event.
-    r.wake(at + 5 * HOUR + 10).await?;
-    assert_eq!(r.told()?.len(), 2);
-    assert_eq!(r.earliest()?, Some(time(at + 6 * HOUR)));
-    // Without an event the times go on.
-    r.call(&r.second, "turn").await?;
-    r.wake(at + 6 * HOUR).await?;
-    assert_eq!(r.told()?.len(), 2);
-    assert_eq!(r.earliest()?, Some(time(at + 7 * HOUR)));
-    r.call(&r.second, "turn").await?;
-    r.wake(at + 7 * HOUR).await?;
-    assert_eq!(r.told()?.len(), 3);
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(first, false)]);
-    Ok(())
+#[test]
+fn a_parked_space_sends_the_event_of_a_period_at_each_of_its_times() {
+    on_worker_stack(|| async {
+        let (r, at) = checks().await?;
+        r.wake(at - 1).await?;
+        assert!(r.told()?.is_empty());
+        r.wake(at).await?;
+        assert_eq!(r.told()?.len(), 1);
+        assert_eq!(r.earliest()?, Some(time(at + HOUR)));
+        // The times that passed while no server ran send one event.
+        r.wake(at + 5 * HOUR + 10).await?;
+        assert_eq!(r.told()?.len(), 2);
+        assert_eq!(r.earliest()?, Some(time(at + 6 * HOUR)));
+        // Without an event the times go on.
+        r.call(&r.second, "turn").await?;
+        r.wake(at + 6 * HOUR).await?;
+        assert_eq!(r.told()?.len(), 2);
+        assert_eq!(r.earliest()?, Some(time(at + 7 * HOUR)));
+        r.call(&r.second, "turn").await?;
+        r.wake(at + 7 * HOUR).await?;
+        assert_eq!(r.told()?.len(), 3);
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first, false)]);
+        Ok(())
+    });
 }
 
 /// The server can stop after it sent the event and before it moved the time.
-#[tokio::test]
-async fn an_event_of_a_period_is_sent_once_for_each_of_its_times() -> HostResult<()> {
-    let (r, at) = checks().await?;
-    r.wake(at).await?;
-    r.move_time(|due| {
-        assert_eq!(due.at as u64, at + HOUR);
-        due.at = at as i64;
-    })?;
-    r.wake(at + 1).await?;
-    assert_eq!(r.told()?.len(), 1);
-    assert_eq!(r.earliest()?, Some(time(at + HOUR)));
-    r.wake(at + HOUR).await?;
-    assert_eq!(r.told()?.len(), 2);
-    Ok(())
+#[test]
+fn an_event_of_a_period_is_sent_once_for_each_of_its_times() {
+    on_worker_stack(|| async {
+        let (r, at) = checks().await?;
+        r.wake(at).await?;
+        r.move_time(|due| {
+            assert_eq!(due.at as u64, at + HOUR);
+            due.at = at as i64;
+        })?;
+        r.wake(at + 1).await?;
+        assert_eq!(r.told()?.len(), 1);
+        assert_eq!(r.earliest()?, Some(time(at + HOUR)));
+        r.wake(at + HOUR).await?;
+        assert_eq!(r.told()?.len(), 2);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn a_period_waits_for_the_access_of_the_creator() -> HostResult<()> {
-    let (r, at) = checks().await?;
-    r.set_role(&r.second, Some(Role::Owner))?;
-    r.set_role(&r.first, None)?;
-    r.wake(at).await?;
-    assert!(r.told()?.is_empty());
-    r.set_role(&r.first, Some(Role::Writer))?;
-    r.wake(at + HOUR).await?;
-    assert_eq!(r.told()?.len(), 1);
-    Ok(())
+#[test]
+fn a_period_waits_for_the_access_of_the_creator() {
+    on_worker_stack(|| async {
+        let (r, at) = checks().await?;
+        r.set_role(&r.second, Some(Role::Owner))?;
+        r.set_role(&r.first, None)?;
+        r.wake(at).await?;
+        assert!(r.told()?.is_empty());
+        r.set_role(&r.first, Some(Role::Writer))?;
+        r.wake(at + HOUR).await?;
+        assert_eq!(r.told()?.len(), 1);
+        Ok(())
+    });
 }
 
 /// The run of the sender's row waits for a person who may write.
-#[tokio::test]
-async fn a_time_starts_only_the_agents_that_it_makes_due() -> HostResult<()> {
-    let r = Reminders::with(RUNS).await?;
-    r.set_role(&r.second, Some(Role::Sender))?;
-    r.call(&r.second, "offer").await?;
-    assert!(r.runs()?.is_empty());
-    let at = r.earliest()?.expect("a period starts with its instance");
-    let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    r.wake(at).await?;
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.runs()?, [first.clone()]);
-    r.call(&r.first, "offer").await?;
-    assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
-    Ok(())
+#[test]
+fn a_time_starts_only_the_agents_that_it_makes_due() {
+    on_worker_stack(|| async {
+        let r = Reminders::with(RUNS).await?;
+        r.set_role(&r.second, Some(Role::Sender))?;
+        r.call(&r.second, "offer").await?;
+        assert!(r.runs()?.is_empty());
+        let at = r.earliest()?.expect("a period starts with its instance");
+        let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        r.wake(at).await?;
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.runs()?, [first.clone()]);
+        r.call(&r.first, "offer").await?;
+        assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
+        Ok(())
+    });
 }
 
 /// A check makes three runs due, and the call may start one in `interval`
 /// seconds. The run of the sender's row is due before.
 async fn over_the_allowance(interval: u64) -> HostResult<(Reminders, u64)> {
-    let rows = ["a", "b", "c"].map(|topic| format!("s.rows.push({{topic:{topic:?}}});"));
-    let code = RUNS.replace(r#"s.rows.push({topic:"now"});"#, &rows.concat());
+    let rows = r#"for(const topic of ["a","b","c"]) s.rows.push({topic});"#;
+    let code = RUNS.replace(r#"s.rows.push({topic:"now"});"#, rows);
+    assert!(code.contains(rows));
     let r = Reminders::with_plan(&code, |plan| {
         let mut rules = plan.rules.values_mut();
         let agent = |r: &&mut RuleDef| firing::personal(&r.principal);
@@ -492,109 +516,119 @@ async fn over_the_allowance(interval: u64) -> HostResult<(Reminders, u64)> {
 }
 
 /// The runs over the allowance start when it renews, without a person.
-#[tokio::test]
-async fn a_time_starts_the_runs_over_its_allowance_later() -> HostResult<()> {
-    let (r, at) = over_the_allowance(1).await?;
-    r.wake(at).await?;
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
-    Ok(())
+#[test]
+fn a_time_starts_the_runs_over_its_allowance_later() {
+    on_worker_stack(|| async {
+        let (r, at) = over_the_allowance(1).await?;
+        r.wake(at).await?;
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
+        Ok(())
+    });
 }
 
 /// The server stops after the commit of the event of a period, before the chain
 /// goes on. The next server starts the runs that the event made due, and leaves
 /// the sender's to a person.
-#[tokio::test]
-async fn a_chain_of_a_time_goes_on_after_a_stop() -> HostResult<()> {
-    let (mut r, at) = over_the_allowance(86_400_000).await?;
-    r.directory().wake_due(time(at))?;
-    r.directory().shutdown().await;
-    r.directory = None;
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.runs()?, [first.clone()]);
-    // The record as it was before the chain first went on.
-    let db = rusqlite::Connection::open(r.path())?;
-    let sql = "SELECT ingress FROM deferred_issue_scans";
-    let ingress: u64 = db.query_row(sql, [], |row| row.get(0))?;
-    let mut scan = restore::deferred_scan(&r.path(), ingress)?.unwrap();
-    assert_eq!((scan.before.len(), scan.targets.len()), (1, 2));
-    scan.deadline = 0;
-    scan.targets.clear();
-    restore::defer_scan(&r.path(), ingress, &scan)?;
-    for table in ["issue_writers", "issue_sources"] {
-        db.execute(&format!("DELETE FROM {table}"), [])?;
-    }
-    drop(db);
-    r.directory = Some(Reminders::open(r._dir.path())?);
-    let recovered = restore::deferred_scan(&r.path(), ingress)?.unwrap();
-    assert_ne!(recovered.deadline, 0);
-    assert_eq!(
-        (recovered.before, recovered.targets.len()),
-        (scan.before, 2)
-    );
-    r.directory().shutdown().await;
-    Ok(())
+#[test]
+fn a_chain_of_a_time_goes_on_after_a_stop() {
+    on_worker_stack(|| async {
+        let (mut r, at) = over_the_allowance(86_400_000).await?;
+        r.directory().wake_due(time(at))?;
+        r.directory().shutdown().await;
+        r.directory = None;
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.runs()?, [first.clone()]);
+        // The record as it was before the chain first went on.
+        let db = rusqlite::Connection::open(r.path())?;
+        let sql = "SELECT ingress FROM deferred_issue_scans";
+        let ingress: u64 = db.query_row(sql, [], |row| row.get(0))?;
+        let mut scan = restore::deferred_scan(&r.path(), ingress)?.unwrap();
+        assert_eq!((scan.before.len(), scan.targets.len()), (1, 2));
+        scan.deadline = 0;
+        scan.targets.clear();
+        restore::defer_scan(&r.path(), ingress, &scan)?;
+        for table in ["issue_writers", "issue_sources"] {
+            db.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        drop(db);
+        r.directory = Some(Reminders::open(r._dir.path())?);
+        let recovered = restore::deferred_scan(&r.path(), ingress)?.unwrap();
+        assert_ne!(recovered.deadline, 0);
+        assert_eq!(
+            (recovered.before, recovered.targets.len()),
+            (scan.before, 2)
+        );
+        r.directory().shutdown().await;
+        Ok(())
+    });
 }
 
 /// A person's change can be the first evaluation after the time.
-#[tokio::test]
-async fn a_change_after_the_time_of_a_period_sends_its_event() -> HostResult<()> {
-    let (r, _) = checks().await?;
-    for sent in 1..3 {
-        r.call(&r.second, "turn").await?;
-        r.move_time(|due| due.at = 1)?;
-        let before = crate::lifecycle::now();
-        r.call(&r.second, "turn").await?;
-        assert_eq!(r.told()?.len(), sent);
-        let next = r.earliest()?.unwrap();
-        assert!(next >= time(before + HOUR), "{next:?}");
-        // Nothing holds the event any more.
-        let db = rusqlite::Connection::open(r.path())?;
-        for table in ["issue_writers", "issue_sources", "queued_issues"] {
-            let count = format!("SELECT count(*) FROM {table}");
-            let rows: u32 = db.query_row(&count, [], |r| r.get(0))?;
-            assert_eq!(rows, 0, "{table}");
+#[test]
+fn a_change_after_the_time_of_a_period_sends_its_event() {
+    on_worker_stack(|| async {
+        let (r, _) = checks().await?;
+        for sent in 1..3 {
+            r.call(&r.second, "turn").await?;
+            r.move_time(|due| due.at = 1)?;
+            let before = crate::lifecycle::now();
+            r.call(&r.second, "turn").await?;
+            assert_eq!(r.told()?.len(), sent);
+            let next = r.earliest()?.unwrap();
+            assert!(next >= time(before + HOUR), "{next:?}");
+            // Nothing holds the event any more.
+            let db = rusqlite::Connection::open(r.path())?;
+            for table in ["issue_writers", "issue_sources", "queued_issues"] {
+                let count = format!("SELECT count(*) FROM {table}");
+                let rows: u32 = db.query_row(&count, [], |r| r.get(0))?;
+                assert_eq!(rows, 0, "{table}");
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn an_overdue_event_is_sent_once_its_creator_has_access_again() -> HostResult<()> {
-    let (r, _) = checks().await?;
-    r.set_role(&r.second, Some(Role::Owner))?;
-    r.set_role(&r.first, None)?;
-    r.move_time(|due| due.at = 1)?;
-    r.open_space().await?;
-    assert!(r.told()?.is_empty());
-    r.set_role(&r.first, Some(Role::Writer))?;
-    r.open_space().await?;
-    assert_eq!(r.told()?.len(), 1);
-    Ok(())
+#[test]
+fn an_overdue_event_is_sent_once_its_creator_has_access_again() {
+    on_worker_stack(|| async {
+        let (r, _) = checks().await?;
+        r.set_role(&r.second, Some(Role::Owner))?;
+        r.set_role(&r.first, None)?;
+        r.move_time(|due| due.at = 1)?;
+        r.open_space().await?;
+        assert!(r.told()?.is_empty());
+        r.set_role(&r.first, Some(Role::Writer))?;
+        r.open_space().await?;
+        assert_eq!(r.told()?.len(), 1);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() -> HostResult<()> {
-    let (r, at) = checks().await?;
-    r.move_time(|due| due.target.handler += 1_000)?;
-    r.call(&r.second, "turn").await?;
-    r.call(&r.second, "turn").await?;
-    r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (at, true)))?;
-    r.wake(at).await?;
-    assert_eq!(r.told()?.len(), 1);
-    // A period of another length starts again.
-    r.move_time(|due| due.period = Some(1))?;
-    r.call(&r.second, "turn").await?;
-    r.move_time(|due| assert_eq!(due.period, Some(HOUR as i64)))?;
+#[test]
+fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() {
+    on_worker_stack(|| async {
+        let (r, at) = checks().await?;
+        r.move_time(|due| due.target.handler += 1_000)?;
+        r.call(&r.second, "turn").await?;
+        r.call(&r.second, "turn").await?;
+        r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (at, true)))?;
+        r.wake(at).await?;
+        assert_eq!(r.told()?.len(), 1);
+        // A period of another length starts again.
+        r.move_time(|due| due.period = Some(1))?;
+        r.call(&r.second, "turn").await?;
+        r.move_time(|due| assert_eq!(due.period, Some(HOUR as i64)))?;
 
-    let r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    r.move_time(|due| due.target.handler += 1_000)?;
-    r.call(&r.second, "rename").await?;
-    r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (AT, true)))?;
-    r.wake(AT).await?;
-    assert_eq!(r.told()?, ["garden b"]);
-    Ok(())
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        r.move_time(|due| due.target.handler += 1_000)?;
+        r.call(&r.second, "rename").await?;
+        r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (AT, true)))?;
+        r.wake(AT).await?;
+        assert_eq!(r.told()?, ["garden b"]);
+        Ok(())
+    });
 }
 
 const GREETS: &str = r#"
@@ -607,112 +641,124 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 });"#;
 
 /// The calls of a new instance are evaluated without a commit of a person.
-#[tokio::test]
-async fn an_event_that_an_instance_has_from_the_start_is_sent_once() -> HostResult<()> {
-    let r = Reminders::with(GREETS).await?;
-    assert_eq!(r.told()?, ["hello"]);
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(first, false)]);
-    r.open_space().await?;
-    assert_eq!(r.told()?.len(), 1);
-    Ok(())
+#[test]
+fn an_event_that_an_instance_has_from_the_start_is_sent_once() {
+    on_worker_stack(|| async {
+        let r = Reminders::with(GREETS).await?;
+        assert_eq!(r.told()?, ["hello"]);
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first, false)]);
+        r.open_space().await?;
+        assert_eq!(r.told()?.len(), 1);
+        Ok(())
+    });
 }
 
 /// A request can make an instance in a space that stays open.
-#[tokio::test]
-async fn an_event_of_an_instance_that_a_request_made_is_sent_at_once() -> HostResult<()> {
-    use crate::protocol::call::Value;
-    let r = Reminders::with(GREETS).await?;
-    let lineage = r.space.plan.header.lineage.0.to_vec();
-    let arguments = [
-        (1, Value::Bytes(lineage)),
-        (2, Value::Record(Default::default())),
-        (3, Value::Bool(false)),
-    ];
-    r.request(SpaceVerbId::Instantiate, arguments.into())
-        .await?;
-    // Nothing woke the space in between.
-    assert_eq!(r.earliest()?, None);
-    assert_eq!(r.told()?, ["hello", "hello"]);
-    Ok(())
+#[test]
+fn an_event_of_an_instance_that_a_request_made_is_sent_at_once() {
+    on_worker_stack(|| async {
+        use crate::protocol::call::Value;
+        let r = Reminders::with(GREETS).await?;
+        let lineage = r.space.plan.header.lineage.0.to_vec();
+        let arguments = [
+            (1, Value::Bytes(lineage)),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ];
+        r.request(SpaceVerbId::Instantiate, arguments.into())
+            .await?;
+        // Nothing woke the space in between.
+        assert_eq!(r.earliest()?, None);
+        assert_eq!(r.told()?, ["hello", "hello"]);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn a_space_that_was_deleted_before_the_evaluation_is_left_alone() -> HostResult<()> {
-    use crate::protocol::call::Value;
-    let r = Reminders::with(GREETS).await?;
-    let space = Value::Bytes(r.space.id.to_vec());
-    r.request(SpaceVerbId::Delete, [(1, space)].into()).await?;
-    let shared = &r.directory().shared;
-    let mut turn = shared.available(r.space.id).unwrap();
-    let retry = shared.send_held(&mut turn, r.space.id, HeldBy::Instances, &Weak::new(), 0)?;
-    assert!(matches!(retry, HeldRetry::Done));
-    assert!(!turn.slot.fenced());
-    Ok(())
+#[test]
+fn a_space_that_was_deleted_before_the_evaluation_is_left_alone() {
+    on_worker_stack(|| async {
+        use crate::protocol::call::Value;
+        let r = Reminders::with(GREETS).await?;
+        let space = Value::Bytes(r.space.id.to_vec());
+        r.request(SpaceVerbId::Delete, [(1, space)].into()).await?;
+        let shared = &r.directory().shared;
+        let mut turn = shared.available(r.space.id).unwrap();
+        let retry = shared.send_held(&mut turn, r.space.id, HeldBy::Instances, &Weak::new(), 0)?;
+        assert!(matches!(retry, HeldRetry::Done));
+        assert!(!turn.slot.fenced());
+        Ok(())
+    });
 }
 
 /// A failed handler reads as an error, and nothing sends its event again.
-#[tokio::test]
-async fn an_event_that_is_refused_at_its_time_is_not_sent_again() -> HostResult<()> {
-    let code = REMINDERS.replace(
-        r#"s.told.push({note:list+" "+task.text});"#,
-        r#"s.told.push({note:list+" "+task.text}); throw new Error("no");"#,
-    );
-    let r = Reminders::with(&code).await?;
-    r.call(&r.first, "add").await?;
-    r.wake(AT).await?;
-    assert!(r.told()?.is_empty());
-    let first = r.first.session.principal.0.to_vec();
-    assert_eq!(r.sent_by()?, [(first, true)]);
-    let store = Store::open(r.path())?;
-    assert_eq!(store.next_due_event(i64::MIN)?, None);
-    drop(store);
-    assert_eq!(r.earliest()?, None);
-    Ok(())
+#[test]
+fn an_event_that_is_refused_at_its_time_is_not_sent_again() {
+    on_worker_stack(|| async {
+        let code = REMINDERS.replace(
+            r#"s.told.push({note:list+" "+task.text});"#,
+            r#"if(list==="garden") throw new Error("no"); s.told.push({note:list+" "+task.text});"#,
+        );
+        let r = Reminders::with(&code).await?;
+        r.call(&r.first, "add").await?;
+        r.wake(AT).await?;
+        assert!(r.told()?.is_empty());
+        let first = r.first.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(first, true)]);
+        let store = Store::open(r.path())?;
+        assert_eq!(store.next_due_event(i64::MIN)?, None);
+        drop(store);
+        assert_eq!(r.earliest()?, None);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn a_change_that_is_undone_gives_the_event_its_time_again() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    r.call(&r.first, "clear").await?;
-    let store = Store::open(r.path())?;
-    assert_eq!(store.next_due_event(i64::MIN)?, None);
-    drop(store);
-    let shared = &r.directory().shared;
-    let mut turn = shared.turn(r.space.id).await.unwrap();
-    turn.slot.wake(shared, r.space.id)?;
-    turn.slot.update(|mut live| {
-        let (session, sender) = (r.first.session, r.first.session.principal);
-        let event = [r.submitted.get(); 32];
-        let now = crate::lifecycle::now() as i64;
-        let report = live.core.undo(session, sender, &event, now, None);
-        assert!(report.is_ok_and(|report| !report.restored.is_empty()));
-        Ok(live)
-    })?;
-    drop(turn);
-    r.settle().await?;
-    r.wake(AT).await?;
-    assert_eq!(r.told()?, ["garden a"]);
-    Ok(())
+#[test]
+fn a_change_that_is_undone_gives_the_event_its_time_again() {
+    on_worker_stack(|| async {
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        r.call(&r.first, "clear").await?;
+        let store = Store::open(r.path())?;
+        assert_eq!(store.next_due_event(i64::MIN)?, None);
+        drop(store);
+        let shared = &r.directory().shared;
+        let mut turn = shared.turn(r.space.id).await.unwrap();
+        turn.slot.wake(shared, r.space.id)?;
+        turn.slot.update(|mut live| {
+            let (session, sender) = (r.first.session, r.first.session.principal);
+            let event = [r.submitted.get(); 32];
+            let now = crate::lifecycle::now() as i64;
+            let report = live.core.undo(session, sender, &event, now, None);
+            assert!(report.is_ok_and(|report| !report.restored.is_empty()));
+            Ok(live)
+        })?;
+        drop(turn);
+        r.settle().await?;
+        r.wake(AT).await?;
+        assert_eq!(r.told()?, ["garden a"]);
+        Ok(())
+    });
 }
 
 /// A host that receives a space wakes it for the times in the space's store.
-#[tokio::test]
-async fn a_space_that_moves_to_another_host_keeps_its_times() -> HostResult<()> {
-    let r = Reminders::new().await?;
-    r.call(&r.first, "add").await?;
-    let there = tempfile::tempdir()?;
-    let root = tempfile::tempdir()?;
-    for tree in ["records", "data", "restore"] {
-        let (from, to) = (r._dir.path().join(tree), root.path().join(tree));
-        copy(&from, &to)?;
-    }
-    let other = Reminders::open(there.path())?;
-    assert_eq!(other.shared.catalog.earliest()?, None);
-    other.shared.mount(r.space.id, root.path()).await?;
-    assert_eq!(other.shared.catalog.earliest()?, Some(time(AT)));
-    Ok(())
+#[test]
+fn a_space_that_moves_to_another_host_keeps_its_times() {
+    on_worker_stack(|| async {
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        let there = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        for tree in ["records", "data", "restore"] {
+            let (from, to) = (r._dir.path().join(tree), root.path().join(tree));
+            copy(&from, &to)?;
+        }
+        let other = Reminders::open(there.path())?;
+        assert_eq!(other.shared.catalog.earliest()?, None);
+        other.shared.mount(r.space.id, root.path()).await?;
+        assert_eq!(other.shared.catalog.earliest()?, Some(time(AT)));
+        Ok(())
+    });
 }
 
 fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {

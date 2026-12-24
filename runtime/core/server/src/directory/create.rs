@@ -51,6 +51,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// The test wakes its spaces itself.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) stopped_timer: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -748,7 +752,7 @@ impl Sweeper {
                     let retry = interval.saturating_sub(swept.elapsed());
                     // Check timers between turns even when writes keep the queue full.
                     let mut delay = None;
-                    match shared.catalog.earliest() {
+                    match shared.next_timer() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
                             Ok(wait) => delay = Some(wait),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
@@ -2047,6 +2051,15 @@ impl Shared {
             return Err("Missing active registration".into());
         }
         Ok(turn)
+    }
+
+    /// When the directory next has to open a space by itself.
+    fn next_timer(&self) -> HostResult<Option<SystemTime>> {
+        #[cfg(test)]
+        if self.policy.stopped_timer {
+            return Ok(None);
+        }
+        self.catalog.earliest()
     }
 
     fn wake_due(self: &Arc<Self>, now: SystemTime) -> HostResult<usize> {
