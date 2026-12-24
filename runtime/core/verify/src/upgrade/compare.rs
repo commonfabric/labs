@@ -834,6 +834,12 @@ impl<'a> Pair<'a> {
         ] {
             self.members(part, x, y, |id| id.0, kinds);
         }
+        // What the text of a press may tell an agent to do.
+        for (control, (x, y)) in zip(a.commands.iter(), b.commands.iter()) {
+            if x != y {
+                self.note(Kind::Sends, "command", Some(control.handler.0));
+            }
+        }
     }
 
     fn requests(&mut self) {
@@ -1132,6 +1138,7 @@ impl<'a> Pair<'a> {
             member_requirements: _,
             trusted_actions: _,
             reviewed_writers: _,
+            commands: _,
             listing_reads: _,
             event_floors: _,
             field_scopes: _,

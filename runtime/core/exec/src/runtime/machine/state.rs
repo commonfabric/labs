@@ -846,7 +846,7 @@ impl Machine<'_, '_, '_> {
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
-            .filter(|atom| atom.is_authorship())
+            .filter(|atom| atom.is_of_one_value())
             .cloned()
             .collect())
     }
