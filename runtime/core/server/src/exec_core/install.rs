@@ -122,10 +122,11 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
@@ -137,10 +138,11 @@ impl DirectoryInputs {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
+        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
+                .is_some_and(|r| r.readable(&reader, &clearance, time)),
             _ => inputs::readable(b, labels, &clearance).is_some(),
         })
     }
@@ -235,6 +237,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -242,7 +245,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
