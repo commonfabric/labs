@@ -493,7 +493,7 @@ impl Read<'_> {
                 .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         self.host
             .bind_local_roles(plan, self.policy, self.session, projection, |id| {
                 crate::describe::visible(self.store, self.actor.principal, self.labels, id)

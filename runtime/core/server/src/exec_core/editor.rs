@@ -130,7 +130,7 @@ impl ExecSpaceCore {
             None,
         )?;
         host.roots
-            .check_local(actor, read.labels, projection.classes.keys().copied())?;
+            .check_projection(actor, read.labels, projection)?;
         let dictionary = &mut projection.dictionary;
         let (_, viewer) =
             checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;

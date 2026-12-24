@@ -1076,6 +1076,37 @@ impl Roots {
         )
     }
 
+    /// Checks the rows of `projection` against the limits of the session. A
+    /// state of a call outside them is no reason to refuse the other rows. The
+    /// evaluations of this session do not find it.
+    pub(super) fn check_projection(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        projection: &mut world::Projection,
+    ) -> HostResult<()> {
+        projection.world.unread_states = Default::default();
+        if !(self.sessions.get(&actor.id)).is_some_and(|auth| auth.has_read_grant()) {
+            return Ok(());
+        }
+        self.check_local(actor, labels, projection.row_classes().into_iter())?;
+        let states = projection.states.values();
+        let used: BTreeSet<_> = states.flat_map(|c| [c.existence, c.output]).collect();
+        let outside: BTreeSet<_> = (used.into_iter())
+            .filter(|&id| {
+                self.check_local(actor, labels, std::iter::once(id))
+                    .is_err()
+            })
+            .collect();
+        projection.world.unread_states = (projection.states.iter())
+            .filter_map(|(key, class)| {
+                let known = !outside.contains(&class.existence);
+                (!known || outside.contains(&class.output)).then(|| (key.clone(), known))
+            })
+            .collect();
+        Ok(())
+    }
+
     pub(super) fn check_shapes<'a>(
         &self,
         actor: ActingSession,

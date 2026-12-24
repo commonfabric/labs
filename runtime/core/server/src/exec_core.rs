@@ -1261,8 +1261,7 @@ impl BrowserBindings {
             0,
         )?;
         let projection = &mut *guard;
-        self.roots
-            .check_local(actor, labels, projection.classes.keys().copied())?;
+        self.roots.check_projection(actor, labels, projection)?;
         self.bind_local_roles(
             plan,
             &policy,

@@ -863,6 +863,40 @@ impl Harness {
         bytes.windows(text.len()).any(|part| part == text)
     }
 
+    /// Opens the page in a session of `signer` that reads for the first person,
+    /// and of that person's data only what everybody may read.
+    pub async fn read_for_the_first(&mut self, signer: u8) -> usize {
+        use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = now.as_millis() as u64;
+        let scope = Scope {
+            spaces: Covered::All,
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: Some(vec![]),
+        };
+        let grant = ReadDelegation::issue(
+            &key(self.viewers[0].signer),
+            key(signer).did().clone(),
+            None,
+            ReadsFor,
+            scope,
+            now - 1000,
+            Some(now + 600_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let url = format!("ws://{}/ws", self.addr);
+        let (socket, _) = open_with_reader(url, signer, browser(), Some(&grant)).await;
+        let instance = self.viewers[0].socket.instance.to_vec();
+        let space = installed::id(SPACE).to_vec();
+        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
     /// Closes the last viewer's connection.
     pub async fn leave(&mut self) {
         let mut viewer = self.viewers.pop().unwrap();

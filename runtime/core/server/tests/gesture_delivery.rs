@@ -4719,14 +4719,16 @@ async fn a_page_shows_the_calls_of_the_rows_that_remain() {
     app.shutdown().await;
 }
 
-/// The call returns what only the creator may read. Everybody else keeps the
-/// page, without the part that shows the result.
+/// One call returns what only the creator may read, and another one depends on
+/// it. Everybody else keeps the page, without the part that shows the result, and
+/// is not told of the second call. The same holds for a session that reads for the
+/// creator with a limit of its own.
 #[tokio::test]
 async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
     let source = page_with_call(
         r#"note: PerUser<Confidential<Default<string, "plan">, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>>;"#,
-        r#"<i>{told.result ?? "none"}</i>"#,
+        r#"<i>{told.result ?? "none"}</i><b>{kept.pending ? "waits" : "kept"}</b>"#,
         "",
     )
     .replace(
@@ -4737,18 +4739,29 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
         "  return { marking,",
         r#"  const telling = tell(s);
   const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
+  const kept = once(telling, s.count > 0 && s.note === "plan" ? { by: 2 } : undefined);
   return { telling, marking,"#,
     );
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let limited = app.read_for_the_first(3).await;
     app.fire(0, click("Add")).await;
-    app.wait(0, |view| view.one("i").text == "plan").await;
+    app.wait(0, |view| {
+        view.one("i").text == "plan" && view.one("b").text == "kept"
+    })
+    .await;
     for reload in [false, true] {
         if reload {
             app.reload(1).await;
+            app.leave().await;
+            assert_eq!(app.read_for_the_first(3).await, limited);
         }
-        app.wait(1, |view| view.one("p").text == "marked 1").await;
-        assert_eq!(app.view(1).one("h1").text, "1");
-        assert_eq!(app.view(1).one("i").text, "");
+        for viewer in [1, limited] {
+            app.wait(viewer, |view| view.one("p").text == "marked 1")
+                .await;
+            assert_eq!(app.view(viewer).one("h1").text, "1");
+            assert_eq!(app.view(viewer).one("i").text, "");
+            assert_eq!(app.view(viewer).one("b").text, "waits");
+        }
     }
     assert!(app.receives(1, "plan").await);
     assert!(!app.receives(2, "plan").await);

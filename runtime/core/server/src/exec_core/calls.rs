@@ -14,11 +14,7 @@ const OUTPUT: u32 = 11;
 /// The relations that hold the states of the calls that `view` reads. Its plan
 /// does not list them among the inputs of the view.
 pub(super) fn read_by(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationId> {
-    if !plan
-        .rules
-        .keys()
-        .any(|id| caller(plan, RelationId(id.0)).is_some())
-    {
+    if !any(plan) {
         return Default::default();
     }
     let query = &plan.queries[&plan.views[&view].query];
@@ -33,6 +29,28 @@ pub(super) fn read_by(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationI
 pub(super) fn keyed(plan: &ExecutablePlan, view: ViewId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
     issues::keyless(plan, query.dependencies(plan).functions) != Some(true)
+}
+
+/// Whether the plan makes any call.
+pub(super) fn any(plan: &ExecutablePlan) -> bool {
+    (plan.rules.keys()).any(|id| caller(plan, RelationId(id.0)).is_some())
+}
+
+/// The label classes of a state that a reader of the call needs.
+#[derive(Clone, Copy)]
+pub(super) struct Classes {
+    pub existence: u32,
+    pub output: u32,
+}
+
+/// The call reads the label of its output and that of the state's existence, and
+/// no other of the row.
+pub(super) fn classes(row: &Row) -> Classes {
+    let output = row.field_labels.get(&OUTPUT);
+    Classes {
+        existence: row.labels.existence,
+        output: *output.unwrap_or(&row.labels.derived),
+    }
 }
 
 /// Where the call whose states `relation` holds is made, and in which scope.
@@ -143,12 +161,13 @@ impl States<'_> {
         } else {
             return None;
         };
-        if !self.readable(row.labels.existence) {
+        let Classes {
+            existence,
+            output: class,
+        } = classes(row);
+        if !self.readable(existence) {
             return None;
         }
-        // The call reads the label of its output and that of the state's
-        // existence, and no other of the row.
-        let class = *(row.field_labels.get(&OUTPUT)).unwrap_or(&row.labels.derived);
         let output = (row.fields.get(&OUTPUT).cloned())
             .filter(|_| row.reference_labels.is_empty() && self.readable(class));
         Some(ConfirmedRow {
@@ -158,7 +177,7 @@ impl States<'_> {
                 partition: row.partition,
                 owner: row.owner,
                 labels: RowLabels {
-                    existence: row.labels.existence,
+                    existence,
                     ..Default::default()
                 },
                 version: row.version,
@@ -206,8 +225,8 @@ impl States<'_> {
 
     /// Whether the reader may read all of the state `row`.
     pub fn admits(&self, row: &Row) -> bool {
-        let output = row.field_labels.get(&OUTPUT);
-        self.readable(row.labels.existence) && self.readable(*output.unwrap_or(&row.labels.derived))
+        let Classes { existence, output } = classes(row);
+        self.readable(existence) && self.readable(output)
     }
 
     fn readable(&self, class: u32) -> bool {
@@ -218,5 +237,40 @@ impl States<'_> {
                 && self.labels.class_shape(class).is_some_and(|shape| {
                     self.session.clearance().allows(shape) && self.display.allows(shape)
                 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state of a call in a list has the calling row as its owner, so only
+    /// its fields tell whose it is.
+    #[test]
+    fn a_state_belongs_to_the_instance_and_the_person_that_it_names() {
+        let (ada, ben) = (PrincipalId([1; 32]), PrincipalId([2; 32]));
+        let state = |instance: [u8; 32], person: PrincipalId, scope| {
+            let mut row = Row {
+                owner: [9; 32],
+                partition: match scope {
+                    Scope::PerSpace => 0,
+                    _ => partition(person),
+                },
+                ..Default::default()
+            };
+            row.fields
+                .insert(INSTANCE, Stored::Bytes(instance.to_vec()));
+            row.fields.insert(ACTOR, Stored::Bytes(person.0.to_vec()));
+            row
+        };
+        for (scope, others) in [(Scope::PerSpace, true), (Scope::PerUser, false)] {
+            let row = state([7; 32], ada, scope);
+            assert!(belongs(scope, &row, &[7; 32], ada));
+            assert_eq!(belongs(scope, &row, &[7; 32], ben), others);
+            assert!(!belongs(scope, &row, &[8; 32], ada));
+        }
+        let mut row = state([7; 32], ada, Scope::PerSpace);
+        row.fields.clear();
+        assert!(!belongs(Scope::PerSpace, &row, &[7; 32], ada));
     }
 }

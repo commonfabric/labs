@@ -1305,7 +1305,14 @@ impl Machine<'_, '_, '_> {
                 let mut state = state.map(|state| &state.existence);
                 // A viewer reads a state that they may not know of as if nothing
                 // was sent. A result that they may not read withholds only the
-                // expression that shows it (VIEW-79). A page gets neither.
+                // expression that shows it (VIEW-79). A page gets neither. The
+                // same holds for a session that may read less than its person.
+                #[cfg(not(target_arch = "wasm32"))]
+                match world.unread_states.get(&row) {
+                    Some(true) => out = None,
+                    Some(false) => state = None,
+                    None => {}
+                }
                 if cfg!(not(target_arch = "wasm32")) && self.isolated {
                     let viewer = self.environment.session.clearance();
                     if let Some(existence) = state
