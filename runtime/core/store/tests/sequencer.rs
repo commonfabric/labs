@@ -768,12 +768,12 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         });
         overlay
     };
-    let record = |space| Value::Record(BTreeMap::from([(1, file(space))]));
+    let nested = |space| Value::Record(BTreeMap::from([(1, file(space))]));
     let mut overlays = [
         holds(1, 8, file(SPACE)),
         holds(2, 8, file([9; 32])),
-        holds(3, 9, record(SPACE)),
-        holds(4, 9, record([9; 32])),
+        holds(3, 9, nested(SPACE)),
+        holds(4, 9, nested([9; 32])),
         owned(SPACE),
         owned([9; 32]),
         put(row(5, 0, 1)),

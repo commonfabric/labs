@@ -225,7 +225,7 @@ impl ReasonClass {
     /// not start, the release before it runs again on the same data. A class can
     /// therefore enter a record only after a release that reads it has run. The
     /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     pub fn recorded(self) -> Self {
         match self {
             Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
@@ -236,7 +236,7 @@ impl ReasonClass {
     /// Why a person who has `role` may not do an act that needs `required`.
     /// Only a person who may read the space learns that it has such an act
     /// (DATA-61).
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     pub fn missing_role(role: Option<Role>, required: Role) -> Self {
         if role.is_some_and(Role::can_read) {
             Self::Role(required)
