@@ -23,12 +23,15 @@ pub(super) struct Windows {
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
+    pub expiry: ProviderExpiry,
+    time: u64,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
 impl Windows {
-    pub(super) fn new(installed: &InstancePlan) -> Self {
+    pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
         Self {
+            time,
             branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
             ..Default::default()
         }
@@ -100,13 +103,15 @@ impl mounts::Source for DirectoryWindows<'_> {
         depth: usize,
     ) -> Option<mounts::Member> {
         let (live, peer) = (self.live, self.peer);
+        // The instance's row decides which plan it runs. The set at hand can
+        // hold that plan only as a sub-pattern of this page.
         let mut installed =
             live.instance_with_asset(peer, *id.as_bytes(), self.windows.branch, |hash| {
-                self.windows.assets.get(&hash)?.installed_plan(hash)
+                self.windows.assets.get(&hash)?.entries.get(&hash)
             })?;
         let hash = installed.hash;
         let assets = self.windows.assets(live, hash)?;
-        let asset = assets.installed_plan(hash)?;
+        let asset = assets.entries.get(&hash)?;
         installed.ui = Some(Ui::load(
             live.core.store(),
             &installed.plan,
@@ -124,6 +129,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         )?;
         self.windows.dependencies.insert(*id.as_bytes());
         self.windows.dependencies.extend(projection.dependencies);
+        self.windows.expiry.include(projection.provider_expiry);
 
         *labels = projection.labels;
         Some(mounts::Member {
@@ -148,6 +154,11 @@ impl mounts::Source for DirectoryWindows<'_> {
 
     fn observe(&mut self, id: [u8; 32]) {
         self.windows.dependencies.insert(id);
+    }
+
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId) {
+        let expiry = ProviderExpiry::shown(plan, view, self.windows.time);
+        self.windows.expiry.include(expiry);
     }
 
     fn membership(&mut self) {

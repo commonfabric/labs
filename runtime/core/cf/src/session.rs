@@ -54,10 +54,16 @@ fn send(id: u64, reply: Value) -> Result<()> {
     write_line(json!({"id":id,"reply":reply}))
 }
 
-/// Decisions that the host has been asked for. Each question carries a one-use
-/// challenge, so a line written before the question cannot answer it. `None`
-/// once standard input has closed, after which every question is declined.
-struct Questions(Mutex<Option<HashMap<u64, (String, blocking::Sender<bool>)>>>);
+/// A decision that the host has been asked for. The one-use challenge keeps a
+/// line written before the question from answering it.
+struct Question {
+    challenge: String,
+    decision: blocking::Sender<bool>,
+}
+
+/// The open questions by the request that asks. `None` once standard input has
+/// closed, after which every question is declined.
+struct Questions(Mutex<Option<HashMap<u64, Question>>>);
 
 impl Questions {
     /// Asks and returns where the decision arrives. A dropped sender declines.
@@ -65,7 +71,11 @@ impl Questions {
         let (decision, answer) = blocking::channel();
         let challenge = hex::encode(random::<16>()?);
         if let Some(open) = self.0.lock().unwrap().as_mut() {
-            open.insert(id, (challenge.clone(), decision));
+            let question = Question {
+                challenge: challenge.clone(),
+                decision,
+            };
+            open.insert(id, question);
         } else {
             return Ok(answer);
         }
@@ -84,9 +94,9 @@ impl Questions {
             .unwrap()
             .as_mut()
             .and_then(|open| open.remove(&id));
-        if let Some((challenge, decision)) = asked {
-            let _ =
-                decision.send(message["challenge"] == challenge && message["confirmed"] == true);
+        if let Some(asked) = asked {
+            let own = message["challenge"] == asked.challenge;
+            let _ = asked.decision.send(own && message["confirmed"] == true);
         }
     }
 
@@ -214,11 +224,17 @@ impl Session {
             .transpose()?;
         match name {
             "connect" => {
-                if !self.options.recover {
-                    return Err(usage("connect needs a session with --recover").into());
-                }
-                let client = self.open(&mut *self.lease.lock().await).await?.client;
-                self.reached();
+                let client = if self.options.recover {
+                    let lease = self.open(&mut *self.lease.lock().await).await?;
+                    self.reached();
+                    lease.client
+                } else {
+                    let client = self.lease().await?.client;
+                    if !client.is_connected() {
+                        return Err(ClientError::Unreachable("Session ended".into()).into());
+                    }
+                    client
+                };
                 return Ok(json!({
                     "status":"connected","principal":client.principal().as_str(),
                     "deployment":client.deployment().as_str()

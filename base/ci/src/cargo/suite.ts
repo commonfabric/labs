@@ -23,10 +23,14 @@ import { type CargoTarget, featuresOff } from "./targets.ts";
 /** The driver a batch of a suite of Rust tests runs. */
 const DRIVER = path.fromFileUrl(new URL("./run.ts", import.meta.url));
 
-/** One `cargo build` a batch runs before it builds its tests. */
+/**
+ * One `cargo build` a batch runs before it builds its tests, of binaries
+ * some of its tests start. It selects the whole workspace, as every build of
+ * every batch does.
+ */
 export interface CargoBuild {
-  /** What follows `cargo build`, such as `-p tools --bin helper`. */
-  args: readonly string[];
+  /** The binaries it builds, by name. */
+  bins: readonly string[];
 
   /**
    * The units whose tests need what it builds. A batch holding none of them
@@ -70,8 +74,8 @@ export interface CargoSuiteOptions {
 
   /**
    * Arguments every `cargo` command of the suite takes, such as `--locked`.
-   * The targets a batch runs are chosen with `-p` and the target's kind and
-   * name, and nothing here may choose others.
+   * The targets a batch runs are chosen by kind and name from the whole
+   * workspace, and nothing here may choose others.
    */
   cargoArgs?: readonly string[];
 
@@ -166,7 +170,6 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     }
     return target;
   };
-  const packages = [...new Set(options.targets.map((t) => t.package))].sort();
   const suite: Suite = {
     id: options.id,
     recordSurfaces: [options.records],
@@ -224,13 +227,12 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       const plan: CargoPlan = {
         root: context.root,
         workspace: path.join(context.root, options.workspace),
-        packages,
         cargoArgs: [...options.cargoArgs ?? []],
         features: [...features],
         env: { ...options.env },
         builds: (options.builds ?? []).flatMap((build) => {
           const units = build.for.filter((unit) => chosen.has(unit));
-          return units.length === 0 ? [] : [{ args: [...build.args], units }];
+          return units.length === 0 ? [] : [{ bins: [...build.bins], units }];
         }),
         prepares: (options.prepares ?? []).flatMap((step) => {
           const [program, ...args] = step.command;

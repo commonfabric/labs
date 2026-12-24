@@ -15,8 +15,14 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, RulePrincipal, VerbId};
-use commonfabric_core_store::{binding::Store, instances::Instance};
+use commonfabric_core_ir::plan::{
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
+    UnavailableReason, VerbId,
+};
+use commonfabric_core_store::{
+    binding::Store,
+    instances::{ExternalInstance, Instance},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -52,6 +58,7 @@ impl WorldPool {
             let (send, jobs) = std::sync::mpsc::channel::<Job>();
             let thread = std::thread::Builder::new()
                 .name("row-engine".into())
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     let mut spaces = BTreeMap::new();
                     for job in jobs {
@@ -459,7 +466,10 @@ impl LinkReads {
                 }
             },
         };
-        turn.slot.wake(directory, space).ok()?;
+        if turn.slot.wake(directory, space).is_err() {
+            self.remote.closed.insert(space);
+            return None;
+        }
         if let Some(head) = directory.heads.get(space)
             && let Some(prior) = self.observed.insert(space, head.clone())
             && !Arc::ptr_eq(&head, &prior)
@@ -467,6 +477,10 @@ impl LinkReads {
             self.busy.insert(space);
         }
         Some(turn)
+    }
+
+    fn absence(&self, directory: &Shared, target: &ExternalInstance) -> UnavailableReason {
+        self.remote.absence(directory, target, &self.busy)
     }
 }
 
@@ -748,26 +762,28 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
-    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+    ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
+    {
+        let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
-            return Ok(None);
+            return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
-            return Ok(None);
+            return refused;
         }
         let Some(target) = external(handle)?
             .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
         else {
-            return Ok(None);
+            return refused;
         };
         if target.space == self.space || !peer.verified.covers(&target.space) {
-            return Ok(None);
+            return refused;
         }
         let Some(directory) = self.directory.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         // Concurrent recipients share these source turns. A second reader
         // must wait until the first has returned its borrowed reservations.
@@ -783,24 +799,24 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
-                return Ok(Some(target));
+                return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
             let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
             else {
-                return Ok(None);
+                return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
                 reads.remote.read(directory.remote.as_ref(), &key)
             else {
-                return Ok(None);
+                return Ok(Err(reads.absence(&directory, &target)));
             };
             // XSPACE-59. The provider followed these edges without knowing
             // the edge that leads to it from here.
             if image.hops >= super::wave::MAX_DERIVATION_HOPS
                 || image.sources.iter().any(|s| s.space_id == self.space)
             {
-                return Ok(None);
+                return refused;
             }
             let LinkReads {
                 observed, remote, ..
@@ -811,19 +827,22 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                     .iter()
                     .any(|(_, head)| remote.contradicts(view, &head.basis()))
             {
-                return Ok(None);
+                return Ok(Err(UnavailableReason::Syncing));
             }
+            // The provider sends another image when this one ends.
+            let current = super::application::ProviderExpiry(None);
             let edge = (handle, interface, mark);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
-                .map(|()| target));
+                .map(|()| (target, current))
+                .ok_or(UnavailableReason::Refused));
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(None);
+            return Ok(Err(reads.absence(&directory, &target)));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
-            return Ok(None);
+            return refused;
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
@@ -890,12 +909,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
         }
         match result {
-            Some(Ok(())) if ready => Ok(Some(target)),
+            Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
-                Ok(None)
+                refused
             }
-            _ => Ok(None),
+            // Another source on the path is busy or shows a different cut.
+            _ if !ready => Ok(Err(UnavailableReason::Syncing)),
+            _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
 }
@@ -932,7 +953,7 @@ pub(super) fn invocation(
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
-        || super::system::standalone(installed.hash)
+        || live.application.supplied.contains(installed.hash)
     {
         return Some(export);
     }
@@ -980,11 +1001,13 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests and fires the rules that run as their writer.
+    // stages requests, calls the instances that stored references name and
+    // evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
+                || calls_references(&installed.plan, h)
                 || installed
                     .plan
                     .rules
@@ -1008,6 +1031,24 @@ pub(super) fn invocation(
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
+}
+
+/// Whether a handler calls an instance through an interface that none of the
+/// plan's `Members` inputs lists. The queue finds a called instance only in the
+/// collection of such an input.
+fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    handler.effects.sends.iter().any(|target| {
+        let EventTarget::Member { interface, .. } = *target else {
+            return false;
+        };
+        let members = TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        };
+        !plan
+            .inputs
+            .values()
+            .any(|input| plan.types[input.ty.0 as usize] == members)
+    })
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an
@@ -1602,9 +1643,58 @@ impl Live {
     }
 
     pub(super) fn refresh_home(
-        mut self,
+        self,
         homes: std::collections::BTreeSet<SpaceId>,
         _policy: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let mut live = self.refresh_sessions(|peer, _, reads| {
+            homes.iter().any(|&home| peer.uses_home(home)) || !reads.is_disjoint(&homes)
+        })?;
+        live.publish_home(homes)?;
+        Ok(live)
+    }
+
+    /// Evaluates the views again whose inputs changed with the clock alone
+    /// (T-VIEW-20). `now` is in seconds.
+    pub(super) fn refresh_clock(self, now: i64) -> HostResult<Self> {
+        let mut live = self.refresh_sessions(|_, expiry, _| expiry.passed(now))?;
+        live.publish_clock(now)?;
+        Ok(live)
+    }
+
+    /// The last second for which every subscription's release is current.
+    pub(super) fn view_expiry(&self) -> super::application::ProviderExpiry {
+        let mut expiry = super::application::ProviderExpiry::default();
+        let subscribers = self.subscribers.values();
+        for subscriber in subscribers.filter(|s| s.peer.strong_count() > 0) {
+            for read in subscriber
+                .demands
+                .values()
+                .filter_map(|d| d.application.as_ref())
+            {
+                expiry.include(read.expiry);
+            }
+        }
+        if let Some(engine) = &self.engine {
+            let core = engine.core.borrow();
+            for client in engine.clients.values() {
+                if client.peer.upgrade().is_some_and(|peer| peer.active()) {
+                    expiry.include(core.session_expiry(client.session.acting.id));
+                }
+            }
+        }
+        expiry
+    }
+
+    /// Renders the queued sessions that `stale` selects from their peer, the
+    /// expiry of their views, and the spaces that they read.
+    fn refresh_sessions(
+        mut self,
+        stale: impl Fn(
+            &Peer,
+            super::application::ProviderExpiry,
+            &std::collections::BTreeSet<SpaceId>,
+        ) -> bool,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             // Refreshing one source renders the entire session. Reserve the
@@ -1618,11 +1708,12 @@ impl Live {
                     continue;
                 };
                 let session = client.session.acting.id;
-                let mut interested = homes.iter().any(|&s| peer.uses_home(s));
+                let core = engine.core.borrow();
+                let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
-                for target in engine.core.borrow().session_targets(session) {
+                for target in core.session_targets(session) {
                     let direct = self.application.leases.get(target);
-                    interested |= direct.is_some_and(|s| homes.contains(s));
+                    reads.extend(direct.copied());
                     if let crate::exec_core::Target::Handle(handle) = target {
                         inputs.extend(direct.copied());
                         if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
@@ -1630,7 +1721,8 @@ impl Live {
                         }
                     }
                 }
-                if interested || !inputs.is_disjoint(&homes) {
+                reads.extend(inputs.iter().copied());
+                if stale(&peer, core.session_expiry(session), &reads) {
                     needed.extend(inputs.iter().copied());
                     pending.push((session, inputs));
                 }
@@ -1676,7 +1768,6 @@ impl Live {
                     .reserved,
             );
         }
-        self.publish_home(homes)?;
         Ok(self)
     }
 
@@ -1748,7 +1839,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -2517,6 +2608,45 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
     }
     assert_eq!(read(a).unwrap_err().to_string(), "Space needs recovery");
     Ok(())
+}
+
+/// Covers the threads that take work from others, and not the one that parks
+/// spaces. Runs again in a process of its own, because an overflow ends the
+/// process and with it every other test.
+#[test]
+fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
+    use crate::launch::EVALUATION_STACK_BYTES;
+    const CHILD: &str = "CF_TEST_STACK_OF_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    // More than a thread has by default.
+    #[inline(never)]
+    fn fill() -> bool {
+        let block = [1_u8; EVALUATION_STACK_BYTES / 2];
+        std::hint::black_box(&block)[0] == 1
+    }
+    let dir = tempfile::tempdir()?;
+    crate::launch::runtime()?.block_on(async {
+        let directory = super::Directory::open(dir.path(), Default::default())?;
+        assert!(crate::http::lookup_pool()?.lookup(fill).await?);
+        assert!(directory.shared.worlds.project(fill).unwrap().recv()?);
+        assert!(crate::exec_core::projection_pool().unwrap().install(fill));
+        assert!(tokio::task::spawn_blocking(fill).await?);
+        Ok(())
+    })
 }
 
 #[test]
@@ -3606,7 +3736,6 @@ mod recovery {
         }
         if matches!(case, Case::ExternalLinks) {
             use crate::exec_core::DirectoryLinks;
-            use commonfabric_core_store::instances::ExternalInstance;
 
             let target = ExternalInstance {
                 space: id,

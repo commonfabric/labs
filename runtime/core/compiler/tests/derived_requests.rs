@@ -131,14 +131,46 @@ fn rejects_non_repeatable_or_demand_disabled_at_the_exact_call() {
 
 #[test]
 fn freshness_is_an_executable_input_and_offsets_are_debug_only() {
-    let source = SOURCE.replace("text: s.query", "text: s.query, freshness_interval_ms: 250");
+    let source = SOURCE.replace(
+        "text: s.query",
+        "text: s.query, freshness_interval_ms: 60000",
+    );
     let plan = accepted(&source);
     assert_ne!(plan.plan_hash, accepted(SOURCE).plan_hash);
     assert_eq!(plan.plan_hash, accepted(&format!("\n\n{source}")).plan_hash);
-    let CompileResponse::Rejected(errors) = compile(&source.replace("250", "0")) else {
-        panic!()
-    };
-    assert_eq!(errors[0].rule, "EFFECT-27");
+}
+
+#[test]
+fn a_freshness_interval_has_at_least_one_minute() {
+    let generate = SOURCE
+        .replace(
+            "embed({ sink: \"encoder\", text: s.query })",
+            "generateText({ prompt: s.query })",
+        )
+        .replace("embed", "generateText");
+    for source in [SOURCE, &generate] {
+        for (value, admitted) in [
+            ("60000", true),
+            ("59999", false),
+            ("0", false),
+            ("60000.5", false),
+            ("s.query.length", false),
+        ] {
+            let request = format!("s.query, freshness_interval_ms: {value} }})");
+            let source = source.replace("s.query })", &request);
+            let refused = match compile(&source) {
+                CompileResponse::Rejected(errors) => Some(errors),
+                _ => None,
+            };
+            assert_eq!(refused.is_none(), admitted, "{value}: {refused:?}");
+            let Some(errors) = refused else { continue };
+            let line = source.lines().nth(3).unwrap();
+            let column = 1 + line.find(value).unwrap();
+            assert_eq!(errors[0].rule, "EFFECT-27", "{errors:?}");
+            assert_eq!((errors[0].line, errors[0].column), (4, column), "{line}");
+            assert!(errors[0].message.contains("one minute"), "{errors:?}");
+        }
+    }
 }
 
 #[test]
@@ -520,6 +552,27 @@ fn issue_rejects_local_fields_and_handler_calls() {
 }
 
 #[test]
+fn once_asks_for_the_export_of_its_verb() {
+    let source = TASKS.replace("return {send, tasks", "return {tasks");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted a call of a verb that is not exported")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(error.rule, "LANG-136");
+    assert_eq!(
+        error.message,
+        "Return the verb that `once` calls from the pattern"
+    );
+    let line = source
+        .lines()
+        .position(|l| l.contains("once(send"))
+        .unwrap();
+    assert_eq!(error.line, line + 1);
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
@@ -644,6 +697,34 @@ fn request_projection_rejects_retained_session_inputs() {
         diagnostic.message.contains("confidentiality"),
         "{diagnostic:?}"
     );
+}
+
+#[test]
+fn a_request_and_an_event_can_depend_on_the_start_of_a_period() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={due:number;sent:Default<string,"">};
+const remind=handler<{text:string},State>(({text},s)=>{s.sent=text;});
+export const App=pattern((s:PatternState<State>,{time})=>{
+    const send=remind(s);
+    const greeting=generateText({prompt:`Greet a visitor. The time is ${time({hours:1})}.`});
+    return {
+        send, waiting:greeting.pending,
+        reminded:once(send,s.due<=time({minutes:1})?{text:"It is due."}:undefined).pending,
+    };
+});"#;
+    let compiled = accepted(source);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    let mut periods: Vec<_> = plan
+        .rules
+        .values()
+        .flat_map(|rule| &plan.queries[&rule.query].inputs)
+        .filter_map(|input| match input {
+            ViewInput::TimeBucket { seconds } => Some(*seconds),
+            _ => None,
+        })
+        .collect();
+    periods.sort();
+    assert_eq!(periods, [60, 3600]);
 }
 
 const REVIEWS: &str = r#"import {pattern,handler,once,generateObject,type PatternState} from "@commonfabric/pattern-language";
@@ -923,4 +1004,91 @@ export const Digest=pattern((s:PatternState<State>)=>{
             .iter()
             .all(|p| p.source != ParameterSource::Caller)
     );
+}
+
+#[test]
+fn a_lock_keeps_the_input_of_a_response_while_the_request_is_there() {
+    let source = |request: &str, output: &str| {
+        format!(
+            r#"import {{ fetchText, llmDialog, pattern, type PatternState }} from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{{ path: string }}>) => {{
+  {request}
+  return {{ path: s.path, {output} }};
+}});"#
+        )
+    };
+    let fetch = "const page = fetchText({ url: s.path });";
+    let plain = source(fetch, "text: page.result");
+    let dialog = source(
+        r#"const chat = llmDialog({ system: "help" });"#,
+        "pending: chat.pending",
+    );
+    let name = "response:entry#default/const:page/fetchText";
+    let transcript = "response:entry#default/const:chat/llmDialog";
+    // The number that a compiler gives the input of the dialog when it is free.
+    let number = accepted(&dialog).updated_lock.exports.active[transcript];
+    let recompile = |lock: &PlanLock, source: &str, lock_mode| {
+        compile_in_process(&CompileRequest {
+            lock: Some(lock.clone()),
+            lock_mode,
+            ..request(source)
+        })
+    };
+    let compiled =
+        |lock: &PlanLock, source: &str, lock_mode| match recompile(lock, source, lock_mode) {
+            CompileResponse::Analyzed {
+                executable: Some(plan),
+                diagnostics,
+                ..
+            } if diagnostics.is_empty() => plan,
+            response => panic!("{response:?}"),
+        };
+    let first = accepted(&plain);
+    let mut stored = first.updated_lock.clone();
+    assert!(!stored.exports.active.contains_key(name));
+    stored.exports.active.insert(name.into(), number);
+
+    let checked = compiled(&stored, &plain, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
+    let waiting = source(fetch, "text: page.result, waiting: page.pending");
+    let added = compiled(&stored, &waiting, LockMode::Update).updated_lock;
+    assert_eq!(added.exports.active[name], number);
+    assert!(added.exports.retired.is_empty());
+
+    // An author still decides about an output of their own, and only about it.
+    let renamed = source(fetch, "waiting: page.pending");
+    let CompileResponse::Rejected(errors) = recompile(&stored, &renamed, LockMode::Update) else {
+        panic!("a removed output needs a decision")
+    };
+    assert_eq!(errors[0].rule, "PLAN-11");
+    assert!(!errors[0].message.contains(name), "{}", errors[0].message);
+
+    // Beside a dialog, only the dialog has the input.
+    let both = source(
+        &format!(r#"{fetch} const chat = llmDialog({{ system: "help" }});"#),
+        "text: page.result, pending: chat.pending",
+    );
+    let first = accepted(&both);
+    let mut stored = first.updated_lock.clone();
+    assert!(stored.exports.active.contains_key(transcript));
+    stored.exports.active.insert(name.into(), 7);
+    let checked = compiled(&stored, &both, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
+    // Without the request the number retires, and no later declaration gets it.
+    let without = source("", "");
+    let removed = compiled(&added, &without, LockMode::Update).updated_lock;
+    assert!(!removed.exports.active.contains_key(name));
+    assert!(removed.exports.retired.contains(&number));
+    let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
+    assert_ne!(with_dialog.exports.active[transcript], number);
+
+    // A dialog does have the input, so dropping one is a change to the lock.
+    assert!(matches!(
+        recompile(&with_dialog, &without, LockMode::Check),
+        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
+    ));
 }

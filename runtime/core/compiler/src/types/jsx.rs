@@ -21,6 +21,9 @@ impl<'a> Checker<'a, '_> {
                     if *inner == T::Opaque {
                         return Err(self.error(x.span(), UNKNOWN));
                     }
+                    if let T::Temporal(kind) = inner {
+                        return Err(self.error(x.span(), &kind.text()));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
@@ -116,7 +119,7 @@ impl<'a> Checker<'a, '_> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
-                c.expr(&branch.test, None)?;
+                c.condition(&branch.test)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
@@ -409,10 +412,7 @@ impl<'a> Checker<'a, '_> {
             }
             if tag == "img" {
                 props.insert("alt".into(), Field::new(T::String));
-                props.insert(
-                    "src".into(),
-                    Field::new(T::Union(vec![T::String, T::Blob].into())),
-                );
+                props.insert("src".into(), Field::new(T::Blob));
             }
             if matches!(tag, "audio" | "video") {
                 props.insert("src".into(), Field::new(T::Blob));

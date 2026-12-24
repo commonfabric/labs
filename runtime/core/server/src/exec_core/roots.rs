@@ -291,6 +291,9 @@ impl WishInputs {
                     (person.0, root)
                 }
             };
+            if let Some(root) = source {
+                demand.expiry.include(root.expiry(&wish.name, policy.time));
+            }
             if provider || wish.source == WishSource::Home {
                 demand.targets_read.insert(Target::Wish {
                     space,
@@ -315,6 +318,32 @@ impl WishInputs {
             });
             demand.bindings.bind(input, revision);
         }
+    }
+
+    /// The end of the period that the time inputs of the Home exports read by
+    /// `plan` hold for. A bound input does not read its wish.
+    pub(crate) fn expiry(&self, plan: &ExecutablePlan, policy: &BrowserPolicy) -> ProviderExpiry {
+        let mut expiry = ProviderExpiry::default();
+        for (input, def) in &plan.inputs {
+            if let Some(wish) = &def.wish
+                && wish.source == WishSource::Home
+                && !policy.inputs.contains_key(input)
+                && let Some(root) = self.home(&wish.name)
+            {
+                expiry.include(root.expiry(&wish.name, policy.time));
+            }
+        }
+        expiry
+    }
+
+    /// The home that supplies a wish for `name`: the profile where it exports
+    /// the name, and otherwise the person's root.
+    fn home(&self, name: &Text) -> Option<&Arc<Snapshot>> {
+        self.profile
+            .as_ref()
+            .map(|(_, root)| root)
+            .filter(|root| root.exports(name))
+            .or(self.root.as_ref())
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
@@ -353,12 +382,7 @@ impl WishInputs {
             let Some(wish) = &def.wish else { continue };
             let supplier = match wish.source {
                 WishSource::Space => self.local.as_ref(),
-                WishSource::Home => self
-                    .profile
-                    .as_ref()
-                    .map(|(_, root)| root)
-                    .filter(|s| s.exports(&wish.name))
-                    .or(self.root.as_ref()),
+                WishSource::Home => self.home(&wish.name),
             };
             if !world.inputs.contains_key(&input)
                 && supplier.is_some_and(|s| s.refused.contains(&wish.name))
@@ -834,13 +858,23 @@ impl Snapshot {
             .inputs
             .iter()
             .map(|input| match input {
-                ViewInput::CurrentDate => now - now % 86400,
-                ViewInput::TimeBucket { seconds } if *seconds > 0 => now - now % seconds,
                 ViewInput::NextExpiry { .. } => now,
-                _ => 0,
+                _ => input.period().map_or(0, |period| now - now % period),
             })
             .max()
             .unwrap_or_default()
+    }
+
+    /// The end of the period that the time inputs of the export `name` hold
+    /// for.
+    fn expiry(&self, name: &Text, now: u64) -> ProviderExpiry {
+        let plan = wish::Root::plan(self).executable();
+        let export = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| &o.name.current == name);
+        ProviderExpiry::views(plan, export.map(|(id, _)| id), now)
     }
 
     pub(crate) fn exports(&self, name: &Text) -> bool {

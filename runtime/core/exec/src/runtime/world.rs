@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -340,6 +340,19 @@ impl Row {
     }
 }
 
+impl World {
+    /// Returns whether a display may show the existence and all contents of each row.
+    pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
+        self.rows.values().all(|row| {
+            labels.can_access_id(display, &row.existence) == Ok(true)
+                && row
+                    .fields
+                    .values()
+                    .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
     /// Estimated size of the decoded rows, text history and indexes after evaluation.
@@ -486,7 +499,10 @@ pub struct World {
     pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Exact events admitted by trusted gesture review for this transaction.
     pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
-    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    /// Labeled absence or refusal decisions, independent of the withheld
+    /// payload. A member is readable at `false` and refused at `true`. The
+    /// reason `Syncing` marks one whose source is still loading or cannot be
+    /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.

@@ -8,7 +8,12 @@ pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// An immutable source image with the same label dictionary as the read.
 pub trait Root {
@@ -48,6 +53,7 @@ type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable
 pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Option<Arc<dyn Root>>>,
+    absent: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
     /// The wishes found to ask for another type than the one on offer, until
     /// the host reports them.
@@ -58,6 +64,13 @@ impl Sources {
     pub fn reset(&mut self, local: [u8; 32]) {
         self.local = Some(local);
         self.roots.clear();
+        self.absent.clear();
+    }
+
+    /// Records that the root which answers this wish of a plan has no such
+    /// export. A host uses it when it checks the root without attaching it.
+    pub fn no_export(&mut self, plan: PlanHash, input: InputId) {
+        self.absent.insert((plan, input));
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -140,12 +153,15 @@ impl Evaluator<'_> {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
-        let root = sources
-            .roots
-            .get(&space)
-            .ok_or(Unavailable::Space)?
-            .as_ref()
-            .ok_or(Unavailable::Root)?;
+        let Some(root) = sources.roots.get(&space) else {
+            let absent = sources.absent.contains(&(self.plan.hash(), id));
+            return Err(if absent {
+                Unavailable::Export
+            } else {
+                Unavailable::Space
+            });
+        };
+        let root = root.as_ref().ok_or(Unavailable::Root)?;
         if root.refused(&spec.name) {
             return Err(Unavailable::Refused);
         }

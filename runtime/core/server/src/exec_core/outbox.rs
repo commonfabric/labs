@@ -42,9 +42,7 @@ fn stage_derived(
         call_site: site.call_site,
         digest,
         label_class: request.request_label,
-        freshness_bucket: site
-            .freshness_interval_ms
-            .map_or(0, |v| time as u64 / v.get()),
+        freshness_bucket: site.freshness_bucket(time as u64),
     };
     let id = key.row_id(identity);
     if context.overlay.get(site.relation, &id)?.is_some()
@@ -127,7 +125,7 @@ impl Edits {
                         || binding.site != site.call_site
                         || binding.demand_installer != Some(context.actor.principal)
                         || !sink.repeatable
-                        || fields.values().any(|v| v.label != projection.dictionary.public())
+                        || fields.values().any(|v| !projection.dictionary.is_public(&v.label))
                         || payload.label != projection.dictionary.public()
                         || entry.label != projection.dictionary.public()
                     {
@@ -793,9 +791,9 @@ impl ExecSpaceCore {
                         .get(&EffectId(id.0))
                         .and_then(|e| registry.binding(hash, EffectId(id.0), &e.sink))
                         && let Ok(site) = Site::from_plan(&verified, instance, id, &binding.1.name)
-                        && let Some(interval) = site.freshness_interval_ms
+                        && site.freshness_interval_ms.is_some()
                     {
-                        key.extend((now as u64 / interval.get()).to_be_bytes());
+                        key.extend(site.freshness_bucket(now as u64).to_be_bytes());
                     }
                     result.entry(key).or_insert(Activation {
                         hash,

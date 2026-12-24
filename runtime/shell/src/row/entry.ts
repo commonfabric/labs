@@ -41,6 +41,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
@@ -511,6 +512,7 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
         if (!current) {
@@ -900,6 +902,7 @@ export async function startRowShell(
       const state = personal
         ? "personal"
         : readLocation(new URL(location.href));
+      if (state !== "personal") showRowPath(state);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
       const app = await browserRuntime(server, login, state, assets);
       return app.runtime;

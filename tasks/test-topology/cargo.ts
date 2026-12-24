@@ -3,12 +3,13 @@
  * the CI library's tests of its Rust support, which build and run a fixture
  * workspace of their own.
  *
- * The runtime's tests are one suite over every package of the workspace, so
- * that every batch builds each dependency with the features the whole
- * workspace turns on, as `cargo test --workspace` does. Two more suites run
- * what that one cannot: the tests marked `#[ignore]` that are meant to run in
- * continuous integration, and the harness's fault tests, which need a
- * feature turned on. The runtime's checks, its formatting, lints,
+ * The runtime's tests are one suite over every package of the workspace.
+ * Two more suites run what that one cannot: the tests marked `#[ignore]`
+ * that are meant to run in continuous integration, and the harness's fault
+ * tests, which need a feature turned on. Every batch of every suite selects
+ * the whole workspace, so each builds each dependency with the features
+ * `cargo test --workspace` turns on, and the fault tests build again only
+ * what that feature reaches. The runtime's checks, its formatting, lints,
  * WebAssembly builds and Python checks among them, are checks of suites of
  * their own.
  */
@@ -90,7 +91,7 @@ const RUNTIME = {
 
 /** The build of `cf`, which the Fabric test starts beside the harness. */
 const CF = {
-  args: ["-p", "commonfabric-core-cf", "--bin", "cf"],
+  bins: ["cf"],
   for: [FABRIC],
 };
 
@@ -191,27 +192,29 @@ const WASM = ["--target", "wasm32-unknown-unknown"];
 type Built = (...packages: string[]) => string[];
 
 /**
- * The runtime's checks that need Cargo. Its formatting and its lints,
- * like Deno's, are reached by no path and chosen by their history; its
- * builds, like the type check, by the crates they build. The size
- * budget's and the two builds' bytes are a function of the lockfile and
- * the toolchain as well as of the code, so those reach them too.
+ * The runtime's checks that need Cargo. Its formatting, like Deno's, is
+ * reached by no path and chosen by its history; its lints by the Rust
+ * files and manifests they read; its builds, like the type check, by the
+ * crates they build. The lints' findings, and the size budget's and the
+ * two builds' bytes, are a function of the lockfile and the toolchain as
+ * well as of the code, so those reach them too.
  */
 function cargoChecks(built: Built): Check[] {
-  const bytes = [`${CORE}/Cargo.lock`, `${CORE}/rust-toolchain.toml`];
+  const pins = [`${CORE}/Cargo.lock`, `${CORE}/rust-toolchain.toml`];
+  const linted = [`${CORE}/**/*.rs`, `${CORE}/**/Cargo.toml`, ...pins];
   return [
     inCore("cargo-fmt", "format", ["cargo", "fmt", "--all", "--check"], []),
     inCore(
       "cargo-clippy",
       "lint",
       clippy("--workspace", "--all-targets"),
-      [],
+      linted,
     ),
     inCore(
       "cargo-clippy-wasm",
       "lint",
       clippy("--workspace", ...WASM, "--all-targets"),
-      [],
+      linted,
     ),
     inCore(
       "cargo-clippy-abi-wasm",
@@ -223,7 +226,7 @@ function cargoChecks(built: Built): Check[] {
         ...WASM,
         "--all-targets",
       ),
-      [],
+      [...built("commonfabric-core-abi"), `${CORE}/Cargo.toml`, ...pins],
     ),
     // The mutant build copies the Unicode data and the tokenizer beside it.
     inCore("abi-two-builds", "gate", ["bash", "tests/two_builds/run.sh"], [
@@ -232,7 +235,7 @@ function cargoChecks(built: Built): Check[] {
         "commonfabric-core-workloads",
         "commonfabric-core-wasm",
       ),
-      ...bytes,
+      ...pins,
       `${CORE}/tests/two_builds/`,
       UNICODE_DATA,
       "base/pattern-language/src/tokenizer.ts",
@@ -306,6 +309,18 @@ function cargoChecks(built: Built): Check[] {
       ".",
     ),
     inCore(
+      "compare-row-plans",
+      "gate",
+      [Deno.execPath(), "task", "compare-row-plans"],
+      [
+        ...compilerInputs(built),
+        "tasks/check-row-patterns.ts",
+        "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the compiler's sources.
+      ],
+      ".",
+    ),
+    inCore(
       "native-compiler-agreement",
       "gate",
       denoRun("base/pattern-language/test/harness/agreement.ts"),
@@ -317,7 +332,7 @@ function cargoChecks(built: Built): Check[] {
       "wasm/check-browser-budget.sh",
     ], [
       ...built("commonfabric-core-wasm"),
-      ...bytes,
+      ...pins,
       `${CORE}/wasm/`,
       `${CORE}/check-wasm-size.sh`,
       `${CORE}/wasm-size-ceiling.txt`,
@@ -356,6 +371,26 @@ export function builtFrom(crates: readonly CargoCrate[]): Built {
     }
     return [...reached].sort().map((directory) => `${directory}/`);
   };
+}
+
+/**
+ * What decides the plan that the compiler makes of a source: the crates the
+ * compiler is built from, the versions it is built with, and the pattern
+ * language's data and types that are compiled into it.
+ */
+function compilerInputs(built: Built): string[] {
+  return [
+    ...built("commonfabric-core-compiler"),
+    `${CORE}/Cargo.toml`,
+    `${CORE}/Cargo.lock`,
+    `${CORE}/rust-toolchain.toml`,
+    "base/pattern-language/src/",
+  ];
+}
+
+/** {@link compilerInputs} of the repository at `root`. */
+export async function compilerSources(root: string): Promise<string[]> {
+  return compilerInputs(builtFrom(await cargoCrates(root, CORE)));
 }
 
 /**
@@ -454,7 +489,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
         // The server's paired worker fixtures start the harness built
         // beside them.
         {
-          args: ["-p", "harness-binary", "--bin", "cf-harness"],
+          bins: ["cf-harness"],
           for: server.map(({ unit }) => unit),
         },
         CF,
