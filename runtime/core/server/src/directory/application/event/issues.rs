@@ -159,8 +159,9 @@ fn scan_handler(writer: &RuleWriter) -> u32 {
     }
 }
 
-/// The instances of one creator for which the rows of other spaces stay loaded.
-const READERS: usize = 4096;
+/// The instances of other spaces whose rows a space keeps for its calls. What a
+/// further one exports is loaded at each evaluation.
+const KEPT: usize = 1024;
 
 impl Live {
     /// Whether an act of `peer` starts the events that it makes due. That of
@@ -702,38 +703,27 @@ impl Live {
         };
         let read = projected.dependencies.iter().copied().map(Id::from_bytes);
         let read: BTreeSet<_> = read.filter(loaded).collect();
-        let full = creator.reads.len() >= READERS;
-        match creator.reads.entry(instance) {
-            Entry::Vacant(_) if full || read.is_empty() => {}
-            rules => {
-                rules.or_default().insert(rule, read);
-            }
+        let rules = creator.reads.entry(instance).or_default();
+        if read.is_empty() {
+            rules.remove(&rule);
+        } else {
+            rules.insert(rule, read);
         }
-    }
-
-    /// Drops what the instance's rules read that `plan` does not have, or that
-    /// it runs as a person.
-    fn forget_reads(&mut self, instance: [u8; 32], plan: &ExecutablePlan) {
-        for creator in self.application.creators.values_mut() {
-            if let Some(rules) = creator.reads.get_mut(&instance) {
-                rules.retain(|rule, _| {
-                    let rule = plan.rules.get(rule);
-                    rule.is_some_and(|rule| {
-                        matches!(rule.principal, RulePrincipal::Writer { .. })
-                            && !firing::personal(&rule.principal)
-                    })
-                });
-            }
+        if rules.is_empty() {
+            creator.reads.remove(&instance);
         }
     }
 
     /// The instances of other spaces that calls last read in the server's own
-    /// sessions, each with its session. A creator who may no longer write and an
-    /// instance that was removed have none.
+    /// sessions, each with its session, and at most [`KEPT`] of them. A creator
+    /// who may no longer write and an instance that was removed have none.
     pub(in crate::directory) fn creator_reads(&mut self) -> BTreeSet<([u8; 32], Id)> {
         let core = &self.core;
         let creators = &mut self.application.creators;
         creators.retain(|&person, _| core.role(person).is_some_and(Role::can_write));
+        if self.application.foreign.get_mut().is_empty() {
+            return Default::default();
+        }
         let reads = creators.iter_mut().flat_map(|(&person, creator)| {
             let created = |&instance: &_| core.instance_creator(Id::from_bytes(instance));
             creator
@@ -743,7 +733,7 @@ impl Live {
             let read = creator.reads.values().flat_map(BTreeMap::values).flatten();
             read.map(move |&handle| (peer, handle))
         });
-        reads.collect()
+        reads.take(KEPT).collect()
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
@@ -779,9 +769,6 @@ impl Live {
                 .verified()
         };
 
-        if view.is_none() {
-            self.forget_reads(instance, plan);
-        }
         // A read evaluates only calls in the user scope.
         let creator = match view.is_none() && runs(plan, false, |_| true) {
             true => self.creator(instance)?,
@@ -1618,6 +1605,7 @@ impl Response {
         &self,
         live: &Live,
         installed: &InstancePlan,
+        lost: bool,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let (relation, mut row, output) =
@@ -1636,7 +1624,7 @@ impl Response {
             .flatten();
         let bytes = match &self.result.response {
             // An unbounded result takes its label from the request's row.
-            OutboxResponse::Ok(bytes) if !task.unbounded || source.is_some() => {
+            OutboxResponse::Ok(bytes) if !lost && (!task.unbounded || source.is_some()) => {
                 Some(bytes.as_slice())
             }
             _ => None,

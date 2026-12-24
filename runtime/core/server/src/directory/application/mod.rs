@@ -86,6 +86,12 @@ pub(super) struct Creator {
     reads: BTreeMap<[u8; 32], BTreeMap<RuleId, std::collections::BTreeSet<Id>>>,
 }
 
+impl Creator {
+    pub(super) fn forget_reads(&mut self) {
+        self.reads.clear();
+    }
+}
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
