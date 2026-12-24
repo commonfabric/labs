@@ -628,6 +628,14 @@ mod tests {
         assert!(!fits(vec![vec![viewer.clone(), service.clone()]]));
         assert!(!fits(vec![vec![other]]));
         assert!(!fits(vec![vec![service]]));
+        // A rule of the label's own policy could add readers to it.
+        let policy = Atom::ModulePolicy(Box::new(crate::PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        assert!(!fits(vec![vec![viewer.clone()], vec![policy]]));
         // A user the clearance does not hold as a fact is not its audience.
         let nobody = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
         let label = labels
