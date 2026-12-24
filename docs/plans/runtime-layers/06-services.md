@@ -83,9 +83,11 @@ person who asks must be allowed to read the value.
 
 ```rust
 pub enum Recipient { Service, Everyone }
-pub fn may_send(asking: &Clearance, label: &Label, to: Recipient)
-    -> Result<Access, KernelFault>;
-// Access { Allowed, Refused(Denied) } is there. Plan 2 adds Unknown([u8; 32])
+impl LabelDictionary {
+    // `Checked` and `Access` are in kernel/src/denied.rs. Plan 2 adds `Unknown`.
+    pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient)
+        -> Checked;
+}
 ```
 
 With `Unknown`, nothing is sent until that space has answered.

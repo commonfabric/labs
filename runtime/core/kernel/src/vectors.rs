@@ -7,7 +7,7 @@ use std::slice::Iter;
 use serde::Deserialize;
 
 use crate::{
-    Access, Atom, Check, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel,
+    Access, Atom, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel,
     FlowVerdict, IntegrityAtom, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     KernelFault, Label, LabelDictionary, LabelExpr, MemoPosition, TimedLabel, UnknownPolicy,
     check_flows, integrity_satisfies_floor, make_principal,
@@ -270,8 +270,8 @@ fn clearance_matches_kernel_vectors() {
     }
 }
 
-/// Each check allows what its boolean form allows. A refused read says whether
-/// the reader or the evidence was missing.
+/// Each check allows what its boolean form allows and names the labels that it
+/// compared.
 #[test]
 fn a_check_refuses_what_its_boolean_form_refuses() {
     let Vectors {
@@ -281,46 +281,39 @@ fn a_check_refuses_what_its_boolean_form_refuses() {
         ..
     } = vectors();
     let (mut dictionary, ids) = intern_labels(labels);
-    let said = |access: Access| match access {
+    let compared = |access: Access| match access {
         Access::Allowed => None,
-        Access::Refused(denied) => Some((denied.check(), denied.value(), denied.required())),
+        Access::Refused(denied) => Some((denied.value().clone(), denied.field().cloned())),
     };
-    let mut reasons = vec![];
     for case in kernel_only_access {
         let label = &ids[&case.label];
         let principal = make_principal(case.now, &case.facts);
         let clearance = Clearance::new(&principal, &case.required, MemoPosition::default());
-        let reader = Clearance::new(&principal, &[], MemoPosition::default());
-        let check = if dictionary.can_access_id(&reader, label).unwrap() {
-            Check::Integrity
-        } else {
-            Check::Readers
-        };
         let access = dictionary.check_read(&clearance, label).unwrap();
-        let expected = (!case.allowed).then_some((check, label.class_id(), None));
-        assert_eq!(said(access), expected, "{}", case.name);
-        reasons.extend(expected.map(|(check, ..)| check));
+        let expected = (!case.allowed).then(|| (label.clone(), None));
+        assert_eq!(compared(access), expected, "{}", case.name);
     }
-    assert!(reasons.contains(&Check::Readers) && reasons.contains(&Check::Integrity));
 
     for case in integrity_floors {
         let label = &ids[&case.label];
-        let nobody = make_principal(0, &[]);
-        let floor = Clearance::new(&nobody, &case.required, MemoPosition::default())
+        let everyone = make_principal(0, &[]);
+        let floor = Clearance::new(&everyone, &case.required, MemoPosition::default())
             .with_trust_closure(case.derivations.into());
         let allowed = dictionary.satisfies_integrity_id(&floor, label).unwrap();
         let access = dictionary.check_evidence(&floor, label).unwrap();
-        let expected = (!allowed).then_some((Check::Integrity, label.class_id(), None));
-        assert_eq!(said(access), expected, "{}", case.name);
+        let expected = (!allowed).then(|| (label.clone(), None));
+        assert_eq!(compared(access), expected, "{}", case.name);
+        let read = dictionary.check_read(&floor, label).unwrap();
+        let readable = dictionary.can_access_id(&floor, label).unwrap();
+        assert_eq!(compared(read).is_none(), readable, "{}", case.name);
     }
 
     for (name, value) in &ids {
         for (field_name, field) in &ids {
             let allowed = dictionary.can_write_ids(value, field).unwrap();
             let access = dictionary.check_write(value, field).unwrap();
-            let refused = (Check::Writers, value.class_id(), Some(field.class_id()));
-            let expected = (!allowed).then_some(refused);
-            assert_eq!(said(access), expected, "{name} into {field_name}");
+            let expected = (!allowed).then(|| (value.clone(), Some(field.clone())));
+            assert_eq!(compared(access), expected, "{name} into {field_name}");
         }
     }
 }
