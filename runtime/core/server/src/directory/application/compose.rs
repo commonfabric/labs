@@ -3415,19 +3415,51 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// A press while the space of the title is in use, or one that makes a rule
+    /// of the page run.
+    Press {
+        rule: bool,
+    },
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
 // stays until both spaces can be read, so the first update has the new title.
 #[tokio::test]
 async fn a_busy_space_between_reader_and_source_does_not_withdraw_the_title() -> HostResult<()> {
-    let leaf = r#"
+    foreign_windows(RENAMED, Check::Between).await
+}
+
+#[cfg(test)]
+const RENAMED: &str = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Before">};
 const rename=handler<void,State>((_,s)=>{s.name="After";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#;
-    foreign_windows(leaf, Check::Between).await
+
+// The browser uses the values that a press left in the tab only in the frame
+// with the outcome, so they do not wait with the title.
+#[test]
+fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
+    // The test runs the presses itself, which needs the stack of a server thread.
+    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+    let test = || {
+        let test = foreign_windows(RENAMED, Check::Press { rule: false });
+        runtime.unwrap().block_on(test).unwrap();
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        thread.spawn_scoped(scope, test).unwrap().join().unwrap();
+    });
+}
+
+// The event of the rule reaches the page before the outcome of the press.
+#[tokio::test]
+async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
+{
+    foreign_windows(RENAMED, Check::Press { rule: true }).await
 }
 
 #[tokio::test]
@@ -3843,7 +3875,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between) {
+    if matches!(check, Check::Between | Check::Press { .. }) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -3862,6 +3894,205 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             assert_eq!(reply["status"], "committed", "{reply}");
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
+        }
+
+        if let Check::Press { rule } = check {
+            use commonfabric_core_exec::{Datum, client as browser};
+            use commonfabric_core_kernel::LabelDictionary;
+
+            // The directory delivers a page that reads an optional reference. The
+            // queue of the space would deliver one that reads a required one.
+            let mut code = r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
+const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count??"nothing"}`;});
+const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]: <div><p>{s.card?.title}</p><p>{s.count}</p><p>{s.kept}</p>
+        <button onClick={tally(s)}>Tally</button><button onClick={keep(s)}>Keep</button></div>
+}));
+"#
+            .to_string();
+            if rule {
+                code = code
+                    .replace("s.count=", "s.rows.push({name:\"Milk\"});s.count=")
+                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; kept:Default")
+                    .replace(
+                        "export const",
+                        "const mark=handler<{n:number},Pick<State,\"marks\">>(({n},s)=>{s.marks.push({n});});\nexport const",
+                    )
+                    .replace(
+                        "    [UI]:",
+                        "    title:s.card?.title,mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
+                    )
+                    // The view shows nothing of another space, so the rows of the
+                    // rule go out as soon as it has run.
+                    .replace("<p>{s.card?.title}</p>", "<p>{`${s.marks.length} marks`}</p>");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let id = space(&page)?;
+            let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let (mut reader, first) = socket::subscription(
+                reader,
+                id.to_vec(),
+                instance.to_vec(),
+                false,
+                lock.views.active["entry#Page.[UI]"],
+            )
+            .await;
+            assert!(rule || has_text(&first.rows, false, "Before"));
+            let hash = client.describe_labeled(&page).await?.plan_hash;
+            let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
+            let mut consumer = shared.turn(id).await.unwrap();
+            let subscribers = &consumer.slot.live.as_ref().unwrap().subscribers;
+            let peer = subscribers.values().find_map(|s| s.peer.upgrade());
+            let peer = peer.expect("a page that the directory delivers");
+
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            let holds = |delta: &[u8], bytes: &[u8]| delta.windows(bytes.len()).any(|w| w == bytes);
+            if rule {
+                drop(consumer);
+                let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
+                reader.send(Message::Binary(bytes.into())).await?;
+                let mut before = false;
+                loop {
+                    let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                        panic!("Expected the outcome")
+                    };
+                    let left = |bytes: &[u8]| frame.deltas.iter().any(|d| holds(&d.delta, bytes));
+                    let settled = !frame.replies.is_empty();
+                    assert_eq!(left(&press.client_event_id), settled, "{frame:?}");
+                    if settled {
+                        assert!(before, "The rule did not come first");
+                        assert!(left(&text("1 rows")));
+                        break;
+                    }
+                    let mut deltas = frame.deltas.iter();
+                    before |= deltas.any(|d| has_text(&d.delta, true, "1 marks"));
+                }
+                stop.cancel();
+                server.await??;
+                return Ok(());
+            }
+
+            let leaf = space(&note)?;
+            let Some(Entity::Row(title)) = note.entity() else {
+                panic!()
+            };
+            let description = client.describe_labeled(&note).await?;
+            let mut verbs = description.exports.iter();
+            let rename = verbs.find(|export| export.name == "rename").unwrap();
+            let mut rename = Some(event(leaf, *title, rename.id, description.plan_hash, 60));
+            let mut held = None;
+            // Run the presses here, so that nothing else runs in the space of the
+            // page meanwhile.
+            let mut run = |message: &crate::protocol::EventMessage| {
+                consumer.slot.update(|mut live| {
+                    use crate::directory::routing::Publication;
+                    let source = held.take().map(|turn| (leaf, turn));
+                    live.application.sources.get_mut().extend(source);
+                    let effects = live.application.effects.clone();
+                    let (mut live, kind, publication) =
+                        live.application_event(&peer, message, &shared.policy, &effects, None)?;
+                    // The title changes before the page gets the first outcome, and
+                    // its space is in use again. The page has to wait for the title.
+                    if let Some(rename) = rename.take() {
+                        shared.finish_sources(&mut live)?;
+                        advance_source(&live.application, &peer, rename)?;
+                        held = shared.available(leaf).ok();
+                        assert!(held.is_some());
+                    }
+                    let reply = crate::protocol::EventOutcome {
+                        client_event_id: message.client_event_id.clone(),
+                        kind: kind.expect("an outcome"),
+                    };
+                    live.release_frames(
+                        [(&*peer, reply)],
+                        Default::default(),
+                        publication.is_some(),
+                        None,
+                        publication.unwrap_or(Publication::Private),
+                    )?;
+                    shared.finish_sources(&mut live)?;
+                    Ok(live)
+                })
+            };
+            run(&press)?;
+            let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
+                panic!("Expected the outcome")
+            };
+            assert_eq!(settled.replies.len(), 1);
+            let [delta] = &settled.deltas[..] else {
+                panic!("Expected what the press left: {settled:?}")
+            };
+            assert!(holds(&delta.delta, &press.client_event_id));
+            assert!(holds(&delta.delta, &text("0 rows")));
+            assert!(!holds(&delta.delta, &text("After")));
+            // It has no policy, which would repeat the rows of embedded pages.
+            assert!(settled.dictionaries.identifiers.is_empty());
+
+            // The next press sends that value under the tab's own row, while
+            // the rows of the page still wait, and its handler stores it.
+            let relation = RelationId(lock.relations.active["entry#Page/PerSession"]);
+            let field = FieldId(lock.fields[&relation.0].active["count"]);
+            let partition = crate::exec_core::partition(PrincipalId(key(1).did().digest()));
+            let row = browser::session_key(*instance, relation, partition);
+            let plan = PlanHash(press.plan.unwrap());
+            let mut next = socket::browser_event(&reader, 0, plan, &[71; 32]);
+            next.space = id.to_vec();
+            next.handler = HandlerId(lock.handlers.active["entry#keep"]);
+            next.arguments.clear();
+            let count = Value::Text("0 rows".into());
+            let count = Datum::new(count, LabelDictionary::new().public());
+            next.session_values.insert((row, field), count);
+            let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
+            let ClientMessage::Event(next) = ClientMessage::decode(&bytes)? else {
+                panic!("Expected an event")
+            };
+            run(&next)?;
+            let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
+                panic!("Expected the outcome")
+            };
+            assert_eq!(settled.replies.len(), 1);
+            let crate::protocol::Outcome::Receipt(receipt) = &settled.replies[0].kind else {
+                panic!("Expected a receipt: {settled:?}")
+            };
+            let disposition = &receipt.disposition;
+            assert!(
+                matches!(
+                    disposition,
+                    crate::protocol::call::Disposition::Committed { .. }
+                ),
+                "{disposition:?}"
+            );
+
+            drop(consumer);
+            shared.invalidate_from(leaf, None)?;
+            // The rows can come with the second outcome.
+            let mut missing = vec!["After", "Kept 0 rows"];
+            let mut update = settled;
+            loop {
+                let shows = |text: &str| {
+                    let mut deltas = update.deltas.iter();
+                    deltas.any(|delta| has_text(&delta.delta, true, text))
+                };
+                missing.retain(|text| !shows(text));
+                if missing.is_empty() {
+                    break;
+                }
+                let ServerMessage::Frame(next) = socket::receive(&mut reader).await else {
+                    panic!("Expected the page")
+                };
+                update = next;
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
         }
 
         let (between, _) = install_bound(
