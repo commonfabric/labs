@@ -591,13 +591,15 @@ Each test runs through
   provider holds none, the record says that the effect is unknown, and so it
   does, without asking, where another worker has claimed the request since.
 - **T-RUN-18. A press gives a command.** A control with fixed words, one that
-  discloses a text and one with a text field each start a run. The run makes a
+  discloses a text, one that shows a disclosed value among its words and one
+  with a text field each start a run. The run makes a
   changing call, also where the text goes through a list and a condition or
   where the handler of a rule copies it. A second press of the same control
   starts a second such run. The same pattern with an edited text, with a
-  field that does not declare a command, with a request that a later event
-  starts, with a second request that the same press starts, and with a run for
-  another person makes no changing call. A command that one instance stores
+  part of what the control shows, with a field that does not declare a command,
+  with a request that a later event or the answer of the first run starts, with
+  a second request that the same press starts, and with a run for another person
+  makes no changing call. A command that one instance stores
   and that a rule of another instance reads after a later event, in the same
   space and in another space, is background for its run. The evidence arrives
   unchanged at another server that reads the text.

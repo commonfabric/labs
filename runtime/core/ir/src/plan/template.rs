@@ -229,41 +229,58 @@ pub struct ReviewedSite<'a> {
 }
 
 impl ReviewedSite<'_> {
-    /// The texts that the template fixes inside the control. A value, a list or
-    /// a component that the control shows between two of them keeps them apart.
-    /// A control with no fixed text has the name of its action instead.
-    pub fn words(&self, constants: &[Constant]) -> Vec<String> {
-        let mut texts = vec![String::new()];
-        let mut pending = Vec::new();
-        if self.component.is_none_or(shows_children) {
-            pending.extend(self.children.iter().rev());
-        }
+    /// The whole text that the control shows, with each disclosed value in its
+    /// place. There is none if the control shows words beside something that the
+    /// template or the press does not state. A control without words has the
+    /// name of its action instead.
+    pub fn words(
+        &self,
+        constants: &[Constant],
+        disclosed: &dyn Fn(HoleId) -> Option<String>,
+    ) -> Option<String> {
+        let mut text = String::new();
+        let mut worded = false;
+        let mut whole = self.component.is_none_or(shows_children);
+        // A component shows the content of a slot only if it has this slot.
+        let placed =
+            |attributes: &PlanTable<Text, Attribute>| attributes.contains_key(&Text::from("slot"));
+        let mut pending: Vec<_> = self.children.iter().rev().collect();
         while let Some(node) = pending.pop() {
             match node {
-                TemplateNode::Text { value } => match String::from_utf16(&value.to_utf16()) {
-                    Ok(text) => texts.last_mut().expect("a text").push_str(&text),
-                    Err(_) => texts.push(String::new()),
+                TemplateNode::Text { value } => {
+                    let part = String::from_utf16_lossy(&value.to_utf16());
+                    worded |= !part.trim().is_empty();
+                    text.push_str(&part);
+                }
+                TemplateNode::Hole { hole } => match disclosed(*hole) {
+                    Some(value) => text.push_str(&value),
+                    None => whole = false,
                 },
-                TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                TemplateNode::Fragment { children } => pending.extend(children.iter().rev()),
+                TemplateNode::Element {
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    whole &= !placed(attributes);
                     pending.extend(children.iter().rev());
                 }
                 TemplateNode::Component {
                     component,
+                    properties,
                     children,
                     ..
-                } if shows_children(component) => pending.extend(children.iter().rev()),
-                _ => texts.push(String::new()),
+                } => {
+                    whole &= shows_children(component) && !placed(properties);
+                    pending.extend(children.iter().rev());
+                }
+                _ => whole = false,
             }
         }
-        let texts = texts.iter().map(|text| text.trim());
-        let mut words: Vec<_> = texts
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if words.is_empty() {
-            words.extend(self.contract(constants).map(|contract| contract.action));
+        if !worded {
+            return self.contract(constants).map(|contract| contract.action);
         }
-        words
+        whole.then(|| text.trim().to_owned())
     }
 
     /// Resolves the declaration on the control and its surface. The signed
@@ -317,11 +334,15 @@ impl TemplateDef {
         Some((site.event, site.contract(constants)?))
     }
 
-    /// Returns the texts that a reviewed control shows in every state.
-    pub fn reviewed_words(&self, node: u32, constants: &[Constant]) -> Vec<String> {
-        self.reviewed_site(&mut |id, _| id == node)
-            .map(|site| site.words(constants))
-            .unwrap_or_default()
+    /// Returns the whole text of a reviewed control. See [`ReviewedSite::words`].
+    pub fn reviewed_words(
+        &self,
+        node: u32,
+        constants: &[Constant],
+        disclosed: &dyn Fn(HoleId) -> Option<String>,
+    ) -> Option<String> {
+        self.reviewed_site(&mut |id, _| id == node)?
+            .words(constants, disclosed)
     }
 
     /// Lists the reviewed events by node. A valid template numbers each one

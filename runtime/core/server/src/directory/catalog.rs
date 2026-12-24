@@ -1370,6 +1370,36 @@ mod tests {
     /// record (with NO `active` table row) must backfill `charged` from
     /// `records/` with zero `legacy_charges`, credit cleanly if released
     /// without waking first, and never double-charge on reopen.
+    /// The queue of an older server has no column for presses, and an older
+    /// server writes none.
+    #[test]
+    fn an_upgraded_queue_keeps_its_rules_and_can_hold_a_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let person = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let mut writer = super::super::routing::RuleWriter::new(person, None);
+        let (source, consumer) = ([2; 32], [[3; 32]].into());
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let old = "ALTER TABLE rule_queue DROP COLUMN presses;
+            ALTER TABLE rule_intents DROP COLUMN presses;";
+        catalog.db().execute_batch(old).unwrap();
+        let bytes = rmp_serde::to_vec(&writer).unwrap();
+        let insert = "INSERT INTO rule_queue(consumer,source,generation,position,writer)
+            VALUES(?,?,0,5,?)";
+        let row = params![[3u8; 32], source, bytes];
+        catalog.db().execute(insert, row).unwrap();
+        drop(catalog);
+
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        writer.presses = vec!["a press".into()];
+        let queued = catalog.queue_rules(source, (0, 6), &writer, &consumer);
+        queued.unwrap();
+        drop(catalog);
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let rules = catalog.pending_rules(None).unwrap().into_iter();
+        let rules: Vec<_> = rules.map(|r| (r.cut.position, r.writer.presses)).collect();
+        assert_eq!(rules, [(5, vec![]), (6, writer.presses)]);
+    }
+
     #[test]
     fn upgraded_catalog_backfills_charged_from_on_disk_records_without_waking() {
         let dir = tempfile::tempdir().unwrap();

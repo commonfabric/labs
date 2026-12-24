@@ -152,7 +152,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             trusted_pattern: "Review".into(),
             required_event_integrity: vec!["Review".into()],
         },
-        words: vec![],
+        words: None,
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
@@ -765,7 +765,7 @@ pub(super) fn verify_gesture(
     if let (Some(_), Some((state, action, plan, _, ingress))) = (&slice, template) {
         let evidence: trusted::Evidence =
             serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
-        // What the person typed, what the control disclosed, and its own words.
+        // What the person typed, what the control disclosed, and its whole text.
         let texts = evidence
             .user_inputs
             .into_values()

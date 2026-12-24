@@ -361,10 +361,12 @@ Checks run in four places:
 - **LABEL-129.** A text that a person gave by a press can keep the evidence of
   it, in a field that declares this with `CommandByAction` (LANG-121). When the
   server has verified the gesture, it binds the texts of the press: the texts
-  that the person entered, those that the control disclosed, and each text that
-  the template fixes inside the control. A value or a component with words of
-  its own separates two of these. Where the template fixes no text in the
-  control, the name of its action stands in place of them. The control's name,
+  that the person entered, those that the control disclosed, and the whole text
+  of the control, which has each disclosed value in its place. A control that
+  shows words beside a value that it does not disclose, or beside a component
+  with words of its own, has no such text, because its words alone are not what
+  the person saw. A control without words has the name of its action instead,
+  also if it shows only a computed label. The control's name,
   its surface and the evidence that it requires are literals of the pattern
   (LANG-122), so no value can take the name of a declared control. A nonempty
   text that the handler of this event writes into a field that declares this
@@ -395,8 +397,9 @@ Checks run in four places:
   own, and so does a call that another instance makes. The search for a press
   ends after 1,000 commits of a chain. A rule that a change of another space
   starts gets the presses with the queued change. If the server stops before it
-  has queued the change, or if a pattern was installed or changed in the same
-  commit, the rule gets none. A run that a read of a page starts has no press.
+  has queued the change, if the changed space changes again before the rule has
+  its turn, or if a pattern was installed or changed in the same commit, the
+  rule gets none. A run that a read of a page starts has no press.
   A harness decides what it accepts, and tells the model which control gave the
   command (RUN-15). The rule is proposed in
   [specs#169](https://github.com/commonfabric/specs/pull/169).

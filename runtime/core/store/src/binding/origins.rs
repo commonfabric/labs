@@ -435,6 +435,27 @@ mod tests {
         assert_eq!(presses, [vec![1], vec![], vec![], vec![1]]);
     }
 
+    /// Batch 1 has a press, and each later batch follows from the one before.
+    #[test]
+    fn a_press_ends_after_the_limit_of_a_chain() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                let press = params![[1u8; 32], [1u8; 68], [1u8; 32]];
+                db.execute("INSERT INTO events VALUES(1,?,?,?,1,x'00')", press)?;
+                db.batch(
+                    "WITH RECURSIVE n(batch) AS (VALUES(2) UNION ALL
+                       SELECT batch+1 FROM n WHERE batch<1001)
+                     INSERT INTO rule_sources(batch,source) SELECT batch,batch-1 FROM n",
+                )
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        let presses = [1000, 1001].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![]]);
+    }
+
     #[test]
     fn a_batch_holds_an_event_until_it_is_sent() {
         let root = tempfile::tempdir().unwrap();

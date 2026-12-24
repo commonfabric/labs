@@ -1788,9 +1788,13 @@ adds.
 
 The command is one of these texts:
 
-- the fixed words of the control, here "Order bread". A computed text or a
-  component such as `cf-chip` between them separates two texts;
-- the name of its action, here "Order", if the control has no fixed words;
+- all that the control shows, here "Order bread". A computed value belongs to it
+  if the control lists it in `discloses`: a button `Order {state.count} loaves`
+  gives the command `` `Order ${state.count} loaves` ``, and not "Order" or
+  "loaves" alone. Beside a value that it does not list, or a component such as
+  `cf-chip`, its words are no command, and `cf check` says so;
+- the name of its action, here "Order", if the control has no words of its own,
+  for example only a picture or only `{state.label}`;
 - a text that the page shows and the control lists in `discloses`;
 - a text that the person typed into the control.
 
@@ -1805,12 +1809,12 @@ command. The other parts of the prompt are background for the run.
 
 A command does not last. It holds for the run that the press starts, also where
 the press first starts a `once` call and that call starts the run. A run that
-something else starts later gets the same text as background: the next day's run,
-a run after another button, after a `send` to another instance, after the answer
-of an agent, or because somebody opens the page. Such a run can still read and
-answer. A press counts for one run, and only for a run of the person who
-pressed. In another person's run the text is quoted. The counter in `key` starts
-a new run for each press, also if the text is the same.
+something else starts later gets the same text as background: the next day's
+run, a run after another button, after a `send` to another instance, after the
+answer of an agent, a `fetch` or a dialog, or because somebody opens the page.
+Such a run can still read and answer. A press counts for one run, and only for a
+run of the person who pressed. In another person's run the text is quoted. The
+counter in `key` starts a new run for each press, also if the text is the same.
 
 Another pattern can read the text, also in another space. The server evaluates
 the calls of that pattern at the next event of its own and not at the press, so

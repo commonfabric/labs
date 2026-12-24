@@ -163,6 +163,33 @@ async fn a_disclosed_text_of_another_person_is_a_command() {
     assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
+/// The words of a button are a command only together with the value that they
+/// stand beside, as the person saw them.
+#[tokio::test]
+async fn a_button_with_a_disclosed_value_gives_all_of_its_text() {
+    for (stored, commanded) in [("`No ${s.draft}, please`", true), (r#""please""#, false)] {
+        let stored = format!("s.order = {stored};");
+        let ran = run(Case {
+            shown: &["Order rye"],
+            ..Case::new(&[
+                (r#"s.order = "Order bread";"#, &stored),
+                (
+                    r#"onClick={place(s)}>Order bread<"#,
+                    "discloses={[s.draft]} onClick={place(s)}>No {s.draft}, please<",
+                ),
+            ])
+        })
+        .await;
+        if commanded {
+            assert_eq!(ran.text, "No Order rye, please");
+            assert_eq!(ran.baked, "rye", "{ran:?}");
+        } else {
+            assert_eq!(ran.text, "please");
+            ran.assert_no_command();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_typed_text_that_a_rule_copies_is_a_command() {
     let ran = run(Case {

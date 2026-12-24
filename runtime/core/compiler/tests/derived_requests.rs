@@ -1409,21 +1409,23 @@ fn bakery_with_rows(declared: &str) -> String {
         .replace("  const run", "  const row=s.orders.at(0);\n  const run")
 }
 
+/// What the compiler says about commands in a source that it accepts.
+fn notices(source: &str) -> Vec<String> {
+    let response = compile(source);
+    let CompileResponse::Analyzed {
+        diagnostics,
+        executable: Some(_),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let ours = diagnostics.into_iter().filter(|d| d.rule == "LABEL-129");
+    ours.map(|d| d.message).collect()
+}
+
 #[test]
 fn a_prompt_says_how_its_field_declares_a_command() {
-    let notices = |source: String| {
-        let response = compile(&source);
-        let CompileResponse::Analyzed {
-            diagnostics,
-            executable: Some(_),
-            ..
-        } = response
-        else {
-            panic!("{response:?}")
-        };
-        let ours = diagnostics.into_iter().filter(|d| d.rule == "LABEL-129");
-        ours.map(|d| d.message).collect::<Vec<_>>()
-    };
     let named = bakery("TrustedActionWrite", "command")
         .replace("  const run", "  const command=s.order;\n  const run");
     let listed = bakery("TrustedActionWrite", r#"["Use the tools.", s.order]"#);
@@ -1435,8 +1437,8 @@ fn a_prompt_says_how_its_field_declares_a_command() {
         (bakery_with_rows("TrustedActionWrite"), "text"),
     ] {
         let declared = source.replace("TrustedActionWrite<", "CommandByAction<");
-        assert_eq!(notices(declared), [""; 0]);
-        let [message] = &notices(source)[..] else {
+        assert_eq!(notices(&declared), [""; 0]);
+        let [message] = &notices(&source)[..] else {
             panic!("one notice for {field}")
         };
         let hint = format!("declare `{field}` with `CommandByAction`");
@@ -1444,7 +1446,7 @@ fn a_prompt_says_how_its_field_declares_a_command() {
     }
     // A text that the pattern puts together is no command in either case.
     let composed = bakery("TrustedActionWrite", "`Please: ${s.order}`");
-    assert_eq!(notices(composed), [""; 0]);
+    assert_eq!(notices(&composed), [""; 0]);
 }
 
 #[test]
@@ -1518,20 +1520,30 @@ fn a_declared_control_has_a_fixed_name() {
     assert!(errors[0].message.contains(hint), "{errors:?}");
 }
 
-/// A person sees these texts in every state of the page. The name of the action
-/// counts only for a control that has none.
+/// Words beside a value that the control does not disclose are not all that the
+/// person saw. The name of the action counts only for a control without words.
 #[test]
-fn a_control_has_the_words_that_its_template_fixes() {
-    for (control, words) in [
-        ("Take bread", &["Take bread"][..]),
-        ("Take <b>rye</b> bread", &["Take rye bread"]),
-        ("{s.kind}", &["Order"]),
-        ("Keep {s.kind}", &["Keep"]),
-        ("Take {s.kind} <b>now</b>", &["Take", "now"]),
-        ("Take <cf-text tone=\"muted\">rye</cf-text>", &["Take rye"]),
-        ("Take <cf-chip label=\"rye\" />", &["Take"]),
-        ("<cf-chip label=\"rye\" />", &["Order"]),
-        ("", &["Order"]),
+fn a_command_of_a_control_is_all_that_it_shows() {
+    let rye = "rye".to_owned();
+    for (control, undisclosed, disclosed) in [
+        ("Take bread", Some("Take bread"), Some("Take bread")),
+        (
+            "Take <b>rye</b> bread",
+            Some("Take rye bread"),
+            Some("Take rye bread"),
+        ),
+        ("{s.kind}", Some("Order"), Some("Order")),
+        ("Keep {s.kind}", None, Some("Keep rye")),
+        ("Take no {s.kind} <b>now</b>", None, Some("Take no rye now")),
+        (
+            "Take <cf-text tone=\"muted\">rye</cf-text>",
+            Some("Take rye"),
+            Some("Take rye"),
+        ),
+        ("Take <b slot=\"none\">no</b> bread", None, None),
+        ("Take <cf-chip label=\"rye\" />", None, None),
+        ("<cf-chip label=\"rye\" />", Some("Order"), Some("Order")),
+        ("", Some("Order"), Some("Order")),
     ] {
         let source = r#"import {UI,handler,pattern,type CommandByAction,type Default,type PatternState} from "@commonfabric/pattern-language";
 interface State {
@@ -1543,11 +1555,20 @@ export default pattern((s: PatternState<State>)=>({
   [UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
     <button data-ui-action="Order" onClick={place(s)}>CONTROL</button></main>
 }));"#;
-        let compiled = accepted(&source.replace("CONTROL", control));
+        let source = source.replace("CONTROL", control);
+        let compiled = accepted(&source);
         let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
         let template = plan.templates.values().next().unwrap();
         let (&node, _) = template.reviewed_sites().iter().next().unwrap();
-        let shown = template.reviewed_words(node, &plan.constants);
-        assert_eq!(shown, words, "{control}");
+        let notices = notices(&source);
+        match (undisclosed, disclosed) {
+            (Some(_), _) => assert_eq!(notices, [""; 0], "{control}"),
+            (None, Some(_)) => assert!(notices[0].contains("List it, and"), "{notices:?}"),
+            (None, None) => assert!(notices[0].contains("words of its own"), "{notices:?}"),
+        }
+        for (value, words) in [(None, undisclosed), (Some(&rye), disclosed)] {
+            let shown = template.reviewed_words(node, &plan.constants, &|_| value.cloned());
+            assert_eq!(shown.as_deref(), words, "{control}");
+        }
     }
 }

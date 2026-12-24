@@ -124,8 +124,7 @@ impl PolicyDef {
         atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
     }
 
-    /// Whether this policy lets the handler of `control` write after a press on
-    /// it.
+    /// Whether this policy lets a handler write after a press on this control.
     pub fn admits_press(&self, control: &CommandControl) -> bool {
         let handler = control.handler;
         let is = |contract: &UiContract| CommandControl::new(handler, contract) == *control;
