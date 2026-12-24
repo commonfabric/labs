@@ -17,7 +17,7 @@ pub(super) const fn scan_work(entries: usize) -> usize {
 
 /// Retains the ABI limit signal even if schema construction fails.
 #[derive(Default)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     exceeded: Cell<bool>,
     used: Cell<usize>,
 }

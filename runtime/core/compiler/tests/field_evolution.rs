@@ -857,7 +857,7 @@ fn an_upgrade_keeps_the_order_and_identity_of_a_computed_list() {
         format!(
             r#"
 import {{pattern,decode,type PatternState,type Default}} from '@commonfabric/pattern-language';
-type Item = {{title:string; kind:string; at:number}};
+type Item = {{title:string; kind:string; at:number; status:'done'|'open'}};
 const first = (t:string)=>{{const r=decode<{{v:1}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
 const second = (t:string)=>{{const r=decode<{{v:2}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
 export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
@@ -869,6 +869,9 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
     let shown = "a:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),";
     let mapped = "s.items.map(r=>({mid:r.title,title:r.title})).toSorted((a,b)=>a.title<b.title?-1:1).slice(0,3)";
     let window = "s.items.map(r=>({at:r.at,title:r.title})).toSorted((a,b)=>b.at-a.at).slice(0,3)";
+    let last = "s.items.map(r=>({title:r.title,n:r.at,when:r.at})).toSorted((a,b)=>b.when-a.when).slice(0,3)";
+    let status =
+        "s.items.toSorted((a,b)=>(a.status==='open'?0:1)-(b.status==='open'?0:1)).map(i=>i.title)";
     let json = "s.items.toSorted((a,b)=>first(a.title)-first(b.title)).map(i=>i.title)";
     let distinct = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
     let mut wrong = vec![];
@@ -894,6 +897,18 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
             true,
         ),
         (window, "", window.replace("b.at-a.at", "a.at-b.at"), false),
+        // The order is a column of the window, and another one takes its place.
+        (
+            window,
+            "",
+            window
+                .replace("at:r.at", "age:r.at")
+                .replace(".at-a.at", ".age-a.age"),
+            false,
+        ),
+        (last, "", last.replace("when:r", "used:2,when:r"), true),
+        (last, "", last.replace("b.when-a.when", "b.n-a.n"), false),
+        (status, "", status.replace("open", "done"), false),
         (json, shown, json.to_owned(), true),
         (json, "", json.replace("first", "second"), false),
         (distinct, shown, distinct.to_owned(), true),
@@ -904,4 +919,10 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // A new case moves the numbers of the others.
+    let old = source("", status);
+    assert!(keeps_the_list(
+        &old,
+        &old.replace("'done'|", "'blocked'|'done'|")
+    ));
 }

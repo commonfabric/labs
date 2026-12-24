@@ -31,7 +31,11 @@ use commonfabric_core_store::{
     binding::{self, SourceFiles, SourcePlan},
     history,
 };
-use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
+use commonfabric_core_verify::{
+    InstalledPlan, PlanSchema,
+    upgrade::{UpgradeRejection, reordered_lists},
+    with_plan_imports,
+};
 
 // PLAN-104 reports the verified bindings, including those of linked plans.
 fn guest_inventory(plans: &[SourcePlan<'_>]) -> Vec<String> {
@@ -889,11 +893,19 @@ impl Live {
                 .collect(),
             refusal: None,
         };
+        let refuse = |reply: &mut Reply<'_>, reason| match reason {
+            SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_)) => {
+                let running = o.branch.is_none().then_some(&self.core);
+                let lists = running.and_then(|core| prepared.reordered_lists(core).ok());
+                reply.diagnostic("upgrade", unfit_reader(&lists.unwrap_or_default()))
+            }
+            reason => reply.refusal(reason),
+        };
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
                 reply.options.report = Some(report(check.changes));
                 let bytes = if let Some(r) = check.refusal {
-                    reply.refusal(r)
+                    refuse(&mut reply, r)
                 } else {
                     reply.options.guests = guest_inventory(&plans);
                     reply.options.check_notices = notices;
@@ -922,7 +934,7 @@ impl Live {
                     false,
                 ));
             }
-            Err(AdminError::Save(r)) => return Ok((reply.refusal(r), false)),
+            Err(AdminError::Save(r)) => return Ok((refuse(&mut reply, r), false)),
             Err(AdminError::Refused(ReasonClass::Invalid)) => {
                 return Ok((
                     reply.diagnostic("PLAN-7", "The writer rejected the compiled declarations"),
@@ -970,6 +982,22 @@ type Declaration = (
     [u8; 32],
 );
 type Imports = std::collections::BTreeMap<PlanHash, InstalledPlan>;
+/// Tells an author why an instance that reads the pattern does not fit.
+fn unfit_reader(lists: &[String]) -> String {
+    let reader =
+        "Another instance in this space reads this pattern and does not fit the new version.";
+    if lists.is_empty() {
+        return format!(
+            "{reader} Keep the exports that it reads, with their types, or bind it to another instance."
+        );
+    }
+    format!(
+        "{reader} The order or the identity of the rows changes in: {}. Leave such a list as it is, \
+         and export the new one under another name.",
+        lists.join(", ")
+    )
+}
+
 struct Prepared {
     installed: Imports,
     declarations: Vec<Declaration>,
@@ -1045,6 +1073,19 @@ impl Prepared {
             lock: compiled.updated_lock,
         })
     }
+
+    /// The exported lists of the running plan that this one orders or
+    /// identifies in another way.
+    fn reordered_lists(&self, core: &core::SpaceInstance) -> HostResult<Vec<String>> {
+        let (root, links) = self.declarations.split_last().ok_or("No compiled root")?;
+        let prior = super::follow::prior(core, root.1.header.lineage)?;
+        let prior = prior.ok_or("No running plan")?;
+        let imports = links.iter().map(|link| (PlanHash(link.3), link.1.clone()));
+        let imports = imports.collect::<Vec<_>>();
+        let next = PlanSchema::stored_bundle(&root.1, PlanHash(root.3), &imports)?;
+        Ok(reordered_lists(&prior.schema()?, &next))
+    }
+
     fn plans(&self) -> HostResult<Vec<SourcePlan<'_>>> {
         let plans = self
             .declarations

@@ -168,7 +168,7 @@ fn plan(others: u32) -> ExecutablePlan {
         }),
         step(Operation::LabelMeets {
             value: VALUE,
-            requirement: PolicyId(others),
+            requirement: PolicyId(others + 1),
         }),
         step(Operation::Library {
             op: LibraryOpId::member(LibraryOpId::MEMBER_VALUE, reference, ExportFieldId(1))
@@ -232,7 +232,11 @@ fn plan(others: u32) -> ExecutablePlan {
         types,
         constants,
         functions,
-        policies: [(PolicyId(others), policy)].into(),
+        policies: [
+            (PolicyId(others), policy.clone()),
+            (PolicyId(others + 1), policy),
+        ]
+        .into(),
         relations: Default::default(),
         inputs: Default::default(),
         queries: Default::default(),
@@ -424,6 +428,148 @@ fn plans_that_pair_their_functions_in_many_ways_are_refused() {
     assert!(check(&old, from, &new, to));
     let (other, second) = cycle(100);
     assert!(!check(&other, second, &long, start));
+}
+
+fn check(a: &ExecutablePlan, b: &ExecutablePlan) -> bool {
+    let (a, b) = (PlanSchema::unchecked(a), PlanSchema::unchecked(b));
+    same_function(&a, FunctionId(0), &b, FunctionId(0))
+}
+
+#[test]
+fn a_policy_and_the_type_of_a_member_count_where_only_an_operation_names_them() {
+    assert!(!same(|plan| {
+        plan.policies.get_mut(&PolicyId(3)).unwrap().integrity = IntegrityExpr::Any {
+            terms: Default::default(),
+        };
+    }));
+    assert!(!same(|plan| {
+        if let Operation::Library { op, .. } = operation(plan, 8) {
+            let field = ExportFieldId(1);
+            *op = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, TypeId(2), field).unwrap();
+        }
+    }));
+}
+
+#[test]
+fn a_function_that_reads_an_index_is_not_compared() {
+    let mut plan = plan(0);
+    plan.functions[0].body.instructions[0].operation = Operation::RowSeek {
+        relation: RelationId(1),
+        index: SearchIndexId(0),
+        values: vec![],
+        first: true,
+    };
+    assert!(!check(&plan, &plan.clone()));
+}
+
+#[test]
+fn the_cases_of_an_enum_are_compared_by_their_names() {
+    // The function tests for one case, and has a branch for another.
+    let plan = |cases: &[&str], tested: u32, branch: u32| {
+        let mut plan = plan(0);
+        let ty = TypeId(plan.types.len() as u32);
+        let cases = cases.iter().map(|name| Text::from(*name));
+        plan.types.push(TypeDef::Enum {
+            cases: (0..).zip(cases).collect(),
+        });
+        let constant = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: Literal::Enum { tag: tested },
+        });
+        let step = |result, operation| Instruction {
+            result: Some(result),
+            operation,
+        };
+        let one = step(
+            TypeId(0),
+            Operation::Constant {
+                constant: ConstantId(1),
+            },
+        );
+        let arm = Arm {
+            arguments: vec![],
+            body: body(vec![], vec![one]),
+        };
+        plan.functions[0].body.instructions = vec![
+            step(ty, Operation::Constant { constant }),
+            step(
+                TypeId(0),
+                Operation::Switch {
+                    value: ValueId(2),
+                    arms: [(branch, arm.clone())].into(),
+                    default: Some(Box::new(arm)),
+                },
+            ),
+        ];
+        plan
+    };
+    let old = plan(&["done", "open"], 0, 1);
+    assert!(check(&old, &plan(&["blocked", "done", "open"], 1, 2)));
+    assert!(!check(&old, &plan(&["blocked", "done", "open"], 0, 2)));
+    assert!(!check(&old, &plan(&["blocked", "done", "open"], 1, 1)));
+    assert!(!check(&old, &plan(&["done", "other"], 0, 1)));
+    assert!(!check(&old, &plan(&["done", "open"], 7, 1)));
+}
+
+#[test]
+fn a_record_without_names_and_a_composed_constant_need_the_same_type() {
+    // A tuple, or the record of an instance and its outputs.
+    let unnamed = |fields: u32| {
+        let mut plan = plan(0);
+        plan.interface.record_names.clear();
+        plan.types[4] = TypeDef::Record {
+            fields: (0..fields).map(|n| (n, field(TypeId(0)))).collect(),
+        };
+        plan
+    };
+    assert!(check(&unnamed(1), &unnamed(1)));
+    assert!(!check(&unnamed(1), &unnamed(2)));
+    let composed = |value: f64| {
+        let mut plan = plan(0);
+        let value = Literal::Number {
+            value: Number::new(value),
+        };
+        plan.constants[0] = Constant::Value {
+            ty: TypeId(8),
+            value: Literal::Some {
+                value: Box::new(value),
+            },
+        };
+        plan
+    };
+    assert!(check(&composed(1.), &composed(1.)));
+    assert!(!check(&composed(1.), &composed(2.)));
+}
+
+#[test]
+fn the_keys_of_a_window_are_compared_by_the_names_that_the_query_exports() {
+    let name = |current: &str, former: &[&str]| ExportName {
+        current: current.into(),
+        former: former.iter().map(|name| Text::from(*name)).collect(),
+    };
+    let (at, title, moved) = (name("at", &[]), name("title", &[]), name("when", &["at"]));
+    let key = |field, direction| OrderKey {
+        column: OrderColumn::Field {
+            field: FieldId(field),
+        },
+        direction,
+    };
+    let up = |field| [key(field, Direction::Ascending)];
+    let old = || Some(BTreeMap::from([(FieldId(0), &at), (FieldId(1), &title)]));
+    let new = || Some(BTreeMap::from([(FieldId(1), &at), (FieldId(2), &title)]));
+    assert!(same_keys((&up(0), old()), (&up(1), new())));
+    assert!(!same_keys((&up(1), old()), (&up(1), new())));
+    // The new name states the former one.
+    let renamed = Some(BTreeMap::from([(FieldId(0), &moved)]));
+    assert!(same_keys((&up(0), old()), (&up(0), renamed)));
+    // A window before the last one orders stored rows by permanent numbers.
+    assert!(same_keys((&up(4), None), (&up(4), None)));
+    assert!(!same_keys((&up(4), None), (&up(5), None)));
+    assert!(!same_keys((&up(0), old()), (&up(0), None)));
+    let down = [key(0, Direction::Descending)];
+    assert!(!same_keys((&up(0), None), (&down, None)));
+    assert!(!same_keys((&up(0), None), (&[], None)));
 }
 
 #[test]

@@ -1,13 +1,24 @@
 //! Compares what decides the order and the identity of a bound list's rows.
 //!
-//! A plan names its types, constants and functions by their positions in its
-//! tables, and a field of a record by its place among the names. An edit
-//! elsewhere in the pattern moves these positions. Two functions are compared
-//! by what the positions stand for. Relations, queries and the other parts
-//! with an entry in the lock have permanent numbers. Values, variables and
-//! branches are numbered within the function.
+//! A plan refers to its parts by numbers, and an edit elsewhere in the pattern
+//! moves some of them. Each number in the compared parts is compared by:
+//!
+//! - what it stands for: a type, a constant, a part of a JSON shape, a
+//!   function, a policy;
+//! - its name: a field of a record, a case of an enum, a column that the last
+//!   window of a query exports;
+//! - its value, because the lock keeps it: a relation, a field of a stored row,
+//!   an input, an interface and its verbs, a handler, a rule, a used pattern;
+//! - its value, because it is a place within the same query or function: a
+//!   parameter, a value, a variable, a branch, a node;
+//! - its value and the type around it: a field of a record without names, a
+//!   case of a union, a member of an instance.
+//!
+//! A function that searches an index or runs a query is refused. The first has
+//! no permanent number, and what the second returns is not compared.
 
 use super::*;
+use crate::plan::Budget;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +29,8 @@ struct Pairs {
     types: Vec<(TypeId, TypeId)>,
     constants: Vec<(ConstantId, ConstantId)>,
     functions: Vec<(FunctionId, FunctionId)>,
+    /// One comparison of two functions has one budget for all types.
+    budget: Budget,
 }
 
 /// The positions in one function, in the order of their places.
@@ -27,8 +40,11 @@ struct Positions {
     constants: Vec<ConstantId>,
     functions: Vec<FunctionId>,
     policies: Vec<PolicyId>,
-    /// The names of the record fields that the function reads or sets.
+    /// The names of the record fields that the function reads or sets, and of
+    /// the enum cases for which it has a branch.
     names: Vec<Option<Text>>,
+    /// The function reads an index or a query.
+    searches: bool,
 }
 
 impl Positions {
@@ -125,11 +141,27 @@ impl Positions {
             }
             Block { arm } => pending.push(&mut arm.body),
             If { yes, no, .. } => pending.extend([&mut yes.body, &mut no.body]),
-            Switch { arms, default, .. } => {
+            Switch {
+                value,
+                arms,
+                default,
+            } => {
+                let ty = values.get(value.0 as usize);
+                if let Some(TypeDef::Enum { cases }) =
+                    ty.and_then(|ty| plan.types.get(ty.0 as usize))
+                {
+                    self.names
+                        .extend(arms.keys().map(|tag| cases.get(tag).cloned()));
+                    let bodies = std::mem::take(arms).into_iter().map(|(_, arm)| arm);
+                    *arms = (0..).zip(bodies).collect();
+                }
                 let arms = arms.values_mut().chain(default.as_deref_mut());
                 pending.extend(arms.map(|arm| &mut arm.body));
             }
             Loop { body, .. } => pending.push(body),
+            Query { .. } | TextSearch { .. } | Nearest { .. } | RowSeek { .. } | Request { .. } => {
+                self.searches = true
+            }
             // Without a position. A new operation has to be added here or above.
             Not { .. }
             | BoolEq { .. }
@@ -175,7 +207,6 @@ impl Positions {
             | RowGet { .. }
             | RowExists { .. }
             | FieldGet { .. }
-            | Query { .. }
             | RowCreate { .. }
             | RowSet { .. }
             | RowRemove { .. }
@@ -198,8 +229,6 @@ impl Positions {
             | LocalSet { .. }
             | ToVector { .. }
             | Distance { .. }
-            | TextSearch { .. }
-            | Nearest { .. }
             | Copy { .. }
             | QueryRef { .. }
             | ArrayPop { .. }
@@ -227,9 +256,7 @@ impl Positions {
             | PrincipalOf { .. }
             | RowProbe { .. }
             | MyRole { .. }
-            | RowSeek { .. }
-            | Issue { .. }
-            | Request { .. } => {}
+            | Issue { .. } => {}
         }
     }
 }
@@ -300,6 +327,7 @@ fn function(
     // Equal bodies have as many positions of each kind, and at the same places.
     // Only the number of variables is not part of the body.
     let same = a == b
+        && !x.searches
         && x.types.len() == y.types.len()
         && x.names == y.names
         && same_label(old, &label, new, &other)
@@ -331,7 +359,27 @@ fn constant(
     match (a, b) {
         (Constant::Value { ty: x, value: v }, Constant::Value { ty: y, value: w }) => {
             pairs.types.push((*x, *y));
-            v == w
+            let case = |plan: &ExecutablePlan, ty: TypeId, tag| {
+                let Some(TypeDef::Enum { cases }) = plan.types.get(ty.0 as usize) else {
+                    return None;
+                };
+                cases.get(tag).cloned()
+            };
+            match (v, w) {
+                (Literal::Enum { tag: v }, Literal::Enum { tag: w }) => {
+                    let name = case(old, *x, v);
+                    name.is_some() && name == case(new, *y, w)
+                }
+                // The fields and cases inside these are numbered by the type.
+                (
+                    Literal::Record { .. }
+                    | Literal::Union { .. }
+                    | Literal::Array { .. }
+                    | Literal::Some { .. },
+                    _,
+                ) => v == w && same_type(old, *x, new, *y, &pairs.budget),
+                _ => v == w,
+            }
         }
         (Constant::Json { ty: x, shape: v }, Constant::Json { ty: y, shape: w }) => {
             pairs.types.push((*x, *y));
@@ -369,15 +417,22 @@ fn shape(a: &JsonShape, b: &JsonShape, inside: &mut Vec<(ConstantId, ConstantId)
 }
 
 // A function sees a row or a record through the fields that it reads, sets or
-// writes as JSON. Each of these names its field and has a type of its own, so
-// other fields can be added or change.
+// writes as JSON, and an enum through the cases that it tests. Each of these is
+// compared by its name, and a field has a type of its own, so others can be
+// added or change.
 fn ty(old: &PlanSchema<'_>, x: TypeId, new: &PlanSchema<'_>, y: TypeId, pairs: &mut Pairs) -> bool {
     use TypeDef::*;
     let (Some(a), Some(b)) = (old.types.get(x.0 as usize), new.types.get(y.0 as usize)) else {
         return false;
     };
     match (a, b) {
-        (Row { .. }, Row { .. }) | (Record { .. }, Record { .. }) => true,
+        (Row { .. }, Row { .. }) | (Enum { .. }, Enum { .. }) => true,
+        (Record { .. }, Record { .. }) => {
+            // A tuple has no names, nor has the record of an instance and its
+            // outputs. Their fields are compared by their places.
+            let named = |plan: &PlanSchema<'_>, id| plan.interface.record_names.contains_key(&id);
+            (named(old, x) && named(new, y)) || same_type(old, x, new, y, &pairs.budget)
+        }
         (
             Reference {
                 kind: RefKind::RowRef { .. },
@@ -409,12 +464,58 @@ fn ty(old: &PlanSchema<'_>, x: TypeId, new: &PlanSchema<'_>, y: TypeId, pairs: &
                     .all(|(x, y)| names(old, x) == names(new, y))
         }
         (Vector { .. }, Vector { .. }) => a == b,
-        _ => old.accepts_export(x, new, y) && new.accepts_export(y, old, x),
+        _ => same_type(old, x, new, y, &pairs.budget),
     }
 }
 
-/// Compares how the elements of two queries get their identity. The nodes are
-/// positions within the query.
+fn same_type(
+    old: &PlanSchema<'_>,
+    x: TypeId,
+    new: &PlanSchema<'_>,
+    y: TypeId,
+    budget: &Budget,
+) -> bool {
+    old.accepts_within(budget, x, new, y) && new.accepts_within(budget, y, old, x)
+}
+
+/// The names of the columns that the window of a query orders, if it is the
+/// last node and so exports them.
+pub(super) fn exported<'a>(
+    plan: &'a ExecutablePlan,
+    query: QueryId,
+    last: bool,
+) -> Option<BTreeMap<FieldId, &'a ExportName>> {
+    let outputs = plan.interface.outputs.iter();
+    let names = outputs
+        .filter(|(view, _)| plan.views.get(view).is_some_and(|view| view.query == query))
+        .flat_map(|(_, output)| output.fields.values())
+        .map(|column| (column.field, &column.name));
+    last.then(|| names.collect())
+}
+
+type Keys<'a> = (&'a [OrderKey], Option<BTreeMap<FieldId, &'a ExportName>>);
+
+/// Compares the keys of two windows. The last window of a query orders the
+/// columns that the query exports. A column of a computed record has its place
+/// among the fields as its number, so it is compared by its name.
+pub(super) fn same_keys((a, old): Keys<'_>, (b, new): Keys<'_>) -> bool {
+    let name = |names: &Option<BTreeMap<_, _>>, key: &OrderKey| match key.column {
+        OrderColumn::Field { field } => names.as_ref()?.get(&field).copied(),
+        _ => None,
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.direction == y.direction
+                && match (name(&old, x), name(&new, y)) {
+                    (Some(old), Some(new)) => new.accepts(old),
+                    (None, None) => x.column == y.column,
+                    _ => false,
+                }
+        })
+}
+
+/// Compares how the elements of two queries get their identity. The node that
+/// they come from is compared by its place in the query, not by what it reads.
 pub(super) fn same_identity(
     old: &PlanSchema<'_>,
     a: &ElementIdentity,

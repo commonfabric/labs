@@ -1172,28 +1172,57 @@ fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: Que
     if old.hash() == new.hash() && from == to {
         return true;
     }
-    order::same_identity(old, &a.identity, new, &b.identity)
-        && a.row_set_mode == b.row_set_mode
+    a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && same_order(old, a, new, b)
+        && same_rows(old, from, new, to)
 }
 
-// Compares the sorts and windows of two queries. A list that one function
-// sorts, without a node of its own for it, is not compared.
-fn same_order(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
-    fn rules(query: &QueryDef) -> Vec<&Operator> {
-        let operators = query.nodes.iter().map(|node| &node.operator);
-        operators
-            .filter(|rule| matches!(rule, Operator::Window { .. } | Operator::Sort { .. }))
+fn same_rows(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
+    let (a, b) = (&old.queries[&from], &new.queries[&to]);
+    order::same_identity(old, &a.identity, new, &b.identity) && same_order(old, from, new, to)
+}
+
+/// The names of the exported lists whose rows get another order or identity.
+/// It says why a reader does not fit, whether or not it reads each of them.
+pub fn reordered_lists(old: &PlanSchema<'_>, new: &PlanSchema<'_>) -> Vec<String> {
+    let query = |plan: &PlanSchema<'_>, view| plan.views.get(view).map(|view| view.query);
+    let outputs = old.interface.outputs.iter();
+    outputs
+        .filter(|(view, output)| {
+            let mut next = new.interface.outputs.iter();
+            let next = next.find(|(_, next)| next.name.accepts(&output.name));
+            query(old, view)
+                .zip(next.and_then(|(view, _)| query(new, view)))
+                .is_some_and(|(from, to)| !same_rows(old, from, new, to))
+        })
+        .filter_map(|(_, output)| std::str::from_utf8(output.name.current.index_key()).ok())
+        .map(str::to_owned)
+        .collect()
+}
+
+// Compares the sorts and windows of two queries. Not compared are the order in
+// which a query picks the first row of a key or ranks the hits of a search,
+// and a list that one function sorts without a node of its own for it.
+fn same_order(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
+    fn rules(query: &QueryDef) -> Vec<(bool, &Operator)> {
+        let output = query.output.node.0 as usize;
+        let nodes = query.nodes.iter().enumerate();
+        nodes
+            .map(|(at, node)| (at == output, &node.operator))
+            .filter(|(_, rule)| matches!(rule, Operator::Window { .. } | Operator::Sort { .. }))
             .collect()
     }
-    let (x, y) = (rules(a), rules(b));
+    let (x, y) = (rules(&old.queries[&from]), rules(&new.queries[&to]));
     x.len() == y.len()
         && x.into_iter().zip(y).all(|pair| match pair {
-            (Operator::Window { spec: x, .. }, Operator::Window { spec: y, .. }) => {
-                x.order == y.order && x.direction == y.direction
+            ((last, Operator::Window { spec: x, .. }), (end, Operator::Window { spec: y, .. })) => {
+                x.direction == y.direction
+                    && order::same_keys(
+                        (x.order.as_slice(), order::exported(old, from, last)),
+                        (y.order.as_slice(), order::exported(new, to, end)),
+                    )
             }
-            (Operator::Sort { compare: x, .. }, Operator::Sort { compare: y, .. }) => {
+            ((_, Operator::Sort { compare: x, .. }), (_, Operator::Sort { compare: y, .. })) => {
                 order::same_function(old, *x, new, *y)
             }
             _ => false,

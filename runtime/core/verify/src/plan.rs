@@ -64,6 +64,7 @@ pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url,
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
 pub use profile::BootstrapLibraryOp;
+pub(crate) use schema::Budget;
 use schema::Schema;
 
 type Check<T = ()> = Result<T, Failure>;
