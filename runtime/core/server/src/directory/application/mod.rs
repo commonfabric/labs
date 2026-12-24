@@ -3,7 +3,7 @@
 
 mod compose;
 pub use compose::Child;
-pub(crate) use compose::{Program, unavailable_instance};
+pub(crate) use compose::{Program, Trail, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -102,6 +102,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
     /// The exported verbs that need a reviewed press in this deployment.
     pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
@@ -399,6 +400,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
@@ -660,10 +662,10 @@ impl Live {
             .reader
             .borrow_mut()
             .read(|s| s.bindings(Id::from_bytes(instance)))?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings) else {
+        let mut labels = LabelStore::open(self.core.store())?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
             return Ok(self);
         };
-        let mut labels = LabelStore::open(self.core.store())?;
         let mut missing = Vec::new();
         for def in plan.plan.policies.values() {
             let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
@@ -728,8 +730,13 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.execution()
-            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution().composed(
+            peer,
+            installed,
+            skip,
+            &mut LabelDictionary::new(),
+            &Trail::new(instance),
+        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -753,10 +760,10 @@ impl Live {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, 0)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
@@ -853,11 +860,13 @@ impl Execution<'_> {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )
     }
 
+    /// The projection takes `labels`. They stay with the caller if it fails.
+    ///
     /// `named` is the relations the request reads, or `None` to load every
     /// relation. A branch read loads every relation.
     #[allow(clippy::too_many_arguments)]
@@ -868,7 +877,7 @@ impl Execution<'_> {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        mut labels: LabelDictionary,
+        labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
@@ -1239,6 +1248,7 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
+                            Some(&store),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
                         if let Some(id) = collection {
@@ -1460,7 +1470,7 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references)?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
         } else {
             BTreeMap::new()
         };
@@ -1922,8 +1932,8 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, &mut labels)?;
+            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            inputs::apply_references(plan, &references, &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -1944,7 +1954,7 @@ impl Execution<'_> {
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
+                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
@@ -1968,12 +1978,12 @@ impl Execution<'_> {
                         .collect();
                 }
             }
-            crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+            crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(self.verified(installed, |verified| {
                     Some(Requests::new(
                         verified,
@@ -2022,7 +2032,7 @@ impl Execution<'_> {
                 }
             }
             let home_inputs = if fallback.needs_binding() {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 self.verified(installed, |verified| {
                     fallback
                         .bind(
@@ -2030,7 +2040,7 @@ impl Execution<'_> {
                             &mut world,
                             &caller,
                             &self.application.identity,
-                            &mut labels,
+                            labels,
                         )
                         .ok()
                 })?
@@ -2138,7 +2148,7 @@ impl Execution<'_> {
             local,
             policy,
             world,
-            labels,
+            labels: std::mem::take(labels),
             classes: store,
             session,
             home_inputs,

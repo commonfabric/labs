@@ -155,6 +155,16 @@ firings with no session-event ancestor).
   attempt is reserved.
 - **EFFECT-14.** A response's event has an ingress identifier derived from
   the request's identifier, so a response delivered twice is one input.
+- **EFFECT-83.** A space sends its requests, records the responses that have
+  arrived and runs their events in short turns. A turn sends for at most 50 ms
+  and records within the first 25 ms of that time, at least one of each. It then
+  runs the events of recorded responses for at most 25 ms, at least one. While
+  requests are left that the turn had no time to send, only every tenth turn runs
+  events of responses, because a request can expire and a recorded response
+  cannot. The last request, response or event of a turn can take longer. An event
+  that waits for the space runs before the next of these turns, so it does not
+  wait for all of them. A response counts until the space has recorded its
+  timeout, so none is lost because the space was busy at its deadline.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -710,6 +720,7 @@ to them.
 | A reactive computation performs a durable write or starts outside work with no initiating event, no retry rule, and no durable result | EFFECT-21, EFFECT-24, EFFECT-37, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
 | A generation runs again each time a view is opened or an event is retried | EFFECT-10, EFFECT-24, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
 | A long loop in a handler holds the space's sequencer | EFFECT-18, EFFECT-39 | T-EFFECT-12 | A-344 |
+| Many responses arrive together, and every event of the space waits until all are stored | EFFECT-83 | T-EFFECT-24 | None |
 | A stream's clearance is checked when a viewer subscribes and never again | EFFECT-33 | T-EFFECT-10 | C-166 |
 | Streaming is specified against a model of a stream, with no connector, no network, and no frame | T-EFFECT-10, T-EFFECT-17 | T-EFFECT-10 | C-166 |
 | The timing of a request reveals data that does not flow to its sink | EFFECT-17, LABEL-55 | T-EFFECT-8 | A-115 |
@@ -776,6 +787,16 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request is stored as its error and holds back no other row. A row edited
   while its request is in flight issues a second request, and only the second
   answer is stored. A row by another author issues only its own request.
+- **T-EFFECT-24. Events between responses.** Three responses have arrived, and a
+  turn has time for one. An event that waits for the space runs after the first
+  and after the second. A delivery of 17 responses, more than one turn reads,
+  goes on until all are stored. A turn with no time left sends or refuses one
+  request and records one response, and the next turns do the rest. With 23
+  requests to send and three responses, such turns run the events of the
+  responses in turn 10, 20 and 23. A response that arrived, with or without
+  chunks in front of its end, is stored also when its deadline passed before its
+  turn. The timeout of one request does not take the place of a request that waits
+  to be sent.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery
