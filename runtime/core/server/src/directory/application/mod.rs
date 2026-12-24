@@ -50,7 +50,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -1442,6 +1442,17 @@ impl Execution<'_> {
             }
             rows = visible;
         }
+        let person = delegated
+            .map(|person| crate::describe::clearance_at(person, &store, time))
+            .zip(peer);
+        let admits = |label: &FactoredLabel| {
+            clearance.allows(label)
+                || person.as_ref().is_some_and(|(person, peer)| {
+                    person.allows(label)
+                        && bindings::portable(label)
+                            .is_some_and(|l| peer.verified.admits_read_label(&l))
+                })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
@@ -1465,13 +1476,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
+                if !reference.readable(&admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, &admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);

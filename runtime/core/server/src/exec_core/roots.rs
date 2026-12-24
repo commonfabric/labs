@@ -1022,8 +1022,30 @@ impl Roots {
         role(actor.principal, &self.roles).max(person.map(|_| Role::Reader))
     }
 
-    /// Whether the session may know of an instance: as itself, or as the person
-    /// whom it reads for, within the bound of that grant.
+    /// The labels that the session may read here: as itself, or as the person
+    /// whom it reads for, within the bound of that grant (IDENT-24).
+    pub(super) fn admits(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        time: u64,
+    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
+        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
+        let own = clearance(actor.principal);
+        let person = self
+            .reader(actor)
+            .map(clearance)
+            .zip(self.sessions.get(&actor.id));
+        move |label| {
+            own.allows(label)
+                || person.as_ref().is_some_and(|(person, auth)| {
+                    person.allows(label)
+                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
+                })
+        }
+    }
+
+    /// Whether the session may know of an instance.
     pub(super) fn sees(
         &self,
         actor: ActingSession,
@@ -1031,18 +1053,15 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let visible = |reader| crate::describe::visible(store, reader, labels, instance);
-        let admits = || {
-            let class = store.read(|s| s.instance_label(instance)).ok()??;
-            let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
-            let label = commonfabric_core_kernel::Label {
-                confidentiality: label.confidentiality().to_vec(),
-                integrity: label.integrity().to_vec(),
-            };
-            Some(self.sessions.get(&actor.id)?.admits_read_label(&label))
+        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
+            return false;
         };
-        visible(actor.principal)
-            || self.reader(actor).is_some_and(visible) && admits().unwrap_or(false)
+        class.is_none_or(|class| {
+            labels
+                .label(class)
+                .and_then(|label| labels.dictionary().resolve(label).ok())
+                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
+        })
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {

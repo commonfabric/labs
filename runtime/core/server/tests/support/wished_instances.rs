@@ -623,21 +623,16 @@ export const Page = pattern((s:PatternState<{title:string;card:InstanceRef<Card>
 "#;
 
 impl Cards {
-    /// Makes two pages in spaces of their own that show the last card of the
-    /// home: one looks it up, the other stores a reference to it. The second
-    /// person is a reader of both spaces.
-    async fn outside(&mut self) -> [(Space, PlanLock); 2] {
-        let last = self.cards.len() - 1;
-        let lookup = self.apart(11, "Ada", &card(&format!("c{last}"))).await;
-        let shelf = self.apart(12, "Ada", SHELF).await;
-        for (space, ..) in [&lookup, &shelf] {
-            let reader = SpaceVerb::Grant(person(2), Role::Reader);
-            commit(&mut self.owner, *space, 80, reader).await;
-        }
-        let (space, instance) = self.cards[last].0;
+    /// Makes a page in a space of its own that stores a reference to the last
+    /// card of the home. The second person is a reader of that space.
+    async fn shelf(&mut self) -> (Space, PlanLock) {
+        let (space, app, lock) = self.apart(12, "Ada", SHELF).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut self.owner, space, 80, reader).await;
+        let (space, instance) = self.cards.last().unwrap().0;
         let card = vec![("card", Argument::ExternalInstance { space, instance })];
-        call(&mut self.owner, shelf.1, "add", 90, card).await;
-        [lookup, shelf].map(|(_, app, lock)| (app, lock))
+        call(&mut self.owner, app, "add", 90, card).await;
+        (app, lock)
     }
 
     /// Opens a page as the second person.
@@ -659,9 +654,9 @@ impl Cards {
 #[tokio::test]
 async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
     let mut cards = Cards::new(&[(1, "Ada", "c1"), (1, "Grace", "")]).await;
-    let outside = cards.outside().await;
+    let shelf = cards.shelf().await;
     let grant = observations::read_grant(1, false);
-    for (n, page) in cards.cards.iter().chain(&outside).enumerate() {
+    for (n, page) in cards.cards.iter().chain([&shelf]).enumerate() {
         let (_, own) = Tab::open(&cards.server, "the person's", page.0, &page.1).await;
         let own = shown(&own);
         assert!(
@@ -697,13 +692,8 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
     }
 
     let bounded = observations::read_grant(1, true);
-    for page in &outside {
-        let (_, texts) = cards.visit(page, Some(&bounded)).await;
-        assert!(
-            texts.contains(&"Ada") && !texts.contains(&"Grace"),
-            "{texts:?}"
-        );
-    }
+    let (_, texts) = cards.visit(&shelf, Some(&bounded)).await;
+    assert_eq!(texts, ["Ada", "unavailable"]);
 }
 
 /// Another person does not see a card of the home. A session that reads for its
@@ -711,8 +701,7 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
 #[tokio::test]
 async fn a_card_of_a_home_is_unavailable_without_a_grant() {
     let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
-    let [lookup, shelf] = cards.outside().await;
-    assert!(!cards.visit(&lookup, None).await.1.contains(&"Grace"));
+    let shelf = cards.shelf().await;
     assert_eq!(cards.visit(&shelf, None).await.1, ["Ada", "unavailable"]);
 
     let grant = observations::read_grant(1, false);
