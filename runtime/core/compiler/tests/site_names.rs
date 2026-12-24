@@ -1504,6 +1504,22 @@ fn a_long_address_has_a_short_name() {
     assert_ne!(name("/ab"), name("/cd"));
 }
 
+/// The compiler follows each constant of an address inside the one before it.
+#[test]
+fn an_address_cannot_follow_a_chain_of_many_constants() {
+    let chain = |length: usize| {
+        let next = |n: usize| format!("const a{} = a{n}; ", n + 1);
+        let constants = (0..length).map(next).collect::<String>();
+        saves(&format!(
+            "const a0 = \"/ab\"; {constants}{}",
+            post(&format!("a{length}"))
+        ))
+    };
+    first(&chain(100));
+    let message = refused(compile(&chain(1000), None, LockMode::Init), "D16");
+    assert!(message.contains("too many constants"), "{message}");
+}
+
 /// The numbers are the ones that earlier compilers gave these calls.
 #[test]
 fn a_stored_source_names_the_fetches_that_its_lock_numbers() {

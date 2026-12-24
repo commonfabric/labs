@@ -424,7 +424,15 @@ struct Reader<'g, 'a, 'r> {
 
     /// How many variables are being read, each for the one before it.
     depth: usize,
+
+    /// How many expressions and variables are being read, each for the one
+    /// before it.
+    steps: usize,
 }
+
+/// A chain of constants can go through many files, so the size of a file does
+/// not limit it.
+const MAX_STEPS: usize = 256;
 
 impl<'a> Reader<'_, 'a, '_> {
     /// The parameter that holds the state. Only the file of the handler has it.
@@ -432,11 +440,26 @@ impl<'a> Reader<'_, 'a, '_> {
         self.owner.state.filter(|_| file == self.owner.file)
     }
 
+    fn step<V>(&mut self, file: &str, read: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
+        if self.steps >= MAX_STEPS {
+            let message = "the address of a `fetch` follows too many constants";
+            return Err(crate::Diagnostic::error(file, "D16", message));
+        }
+        self.steps += 1;
+        let value = read(self);
+        self.steps -= 1;
+        value
+    }
+
     /// Reads the address that `expr` gives. A constant counts by what it holds.
     /// A parameter and a field count by their name. Every expression that this
     /// function does not know counts as it is written, so two of them never look
     /// the same.
     fn read(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
+        self.step(file, |reader| reader.read_expression(file, expr))
+    }
+
+    fn read_expression(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
         use Expression as E;
         let expr = expr.get_inner_expression();
         let address = match expr {
@@ -547,7 +570,7 @@ impl<'a> Reader<'_, 'a, '_> {
             let target = self.graph.target_at(file, name.start);
             target.unwrap_or_else(|| (file.to_owned(), symbol))
         };
-        if let Some(address) = self.variable(&key)? {
+        if let Some(address) = self.step(file, |reader| reader.variable(&key))? {
             return Ok(address);
         }
         // A function and a constant record have only their name.
@@ -792,6 +815,7 @@ fn address<'a>(
         changes,
         known: Map::new(),
         depth: 0,
+        steps: 0,
     }
     .read(owner.file, url)?;
     let (whole, shown) = (address.whole(), address.shown());
