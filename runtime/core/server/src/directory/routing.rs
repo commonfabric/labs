@@ -3631,22 +3631,17 @@ impl Shared {
         let _use = self.authority.read().expect("authority turn");
         let mut held = None;
         slot.update(|mut live| {
-            let actor = peer.session.principal;
             live.application.writer = Arc::downgrade(peer);
-            let (mut live, changed, at) = live.fire_issues(
-                Some(peer),
-                actor,
-                instance,
-                &installed,
-                Some(view),
-                &self.policy,
-            )?;
+            let (mut live, changed, at) =
+                live.fire_read_issues(peer, (instance, &installed, view), &self.policy)?;
             held = at;
-            if changed {
-                live.publish_response(instance)?;
-            }
             live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
+            if changed {
+                // Another space can show the rows that these events changed.
+                let space = live.core.space_id();
+                self.invalidate_from(space, Some(RuleCause::session(peer)))?;
+            }
             Ok(live)
         })?;
         Ok(held)
@@ -4105,17 +4100,88 @@ impl Shared {
                 {
                     m.positions = None;
                 }
+                // The queue delivers the view. The directory sends the events
+                // of the calls that the view reads for this person. The queue
+                // refuses a single read that finds no place in the session.
+                let admitted = |sub_id: &u32| {
+                    let subs = peer.subs.lock().expect("session subscriptions");
+                    !options.once
+                        || !subs.contains_key(sub_id)
+                            && subs.len() < peer.limits.max_subscriptions_per_session
+                };
+                let read = match &message {
+                    ClientMessage::Subscribe(m) if admitted(&m.sub_id) => {
+                        let view = commonfabric_core_ir::plan::ViewId(m.view);
+                        let instance = m.instance.as_slice().try_into().ok();
+                        instance
+                            .and_then(|i| Some((i, live.instance_plan(peer, i, None)?)))
+                            .filter(|(_, installed)| installed.sends_on_read(view))
+                            .map(|(instance, installed)| (m.sub_id, instance, installed, view))
+                    }
+                    _ => None,
+                };
+                let stage = read.as_ref().map(|_| StageGuard::begin(id, peer, live));
                 let mut refused = None;
-                slot.update(|live| {
-                    live.engine_turn(
-                        peer,
-                        message,
-                        options.once,
-                        &self.policy,
-                        permit,
-                        &mut refused,
-                    )
-                })?;
+                let mut turn = |slot: &mut SpaceSlot, message, permit: &mut Option<WritePermit>| {
+                    slot.update(|live| {
+                        live.engine_turn(
+                            peer,
+                            message,
+                            options.once,
+                            &self.policy,
+                            permit,
+                            &mut refused,
+                        )
+                    })
+                };
+                turn(slot, message, permit)?;
+                if let Some((sub_id, instance, installed, view)) = read {
+                    let subscribed = peer
+                        .subs
+                        .lock()
+                        .expect("session subscriptions")
+                        .get(&sub_id)
+                        == Some(&id.to_vec());
+                    let mut held = None;
+                    // The queue can have no session left for this browser.
+                    let connected = slot
+                        .live
+                        .as_ref()
+                        .and_then(|live| live.engine.as_ref())
+                        .is_some_and(|engine| engine.has_client(peer));
+                    if subscribed || options.once && connected {
+                        slot.update(|mut live| {
+                            live.application.writer = Arc::downgrade(peer);
+                            let (live, changed, at) = live.fire_read_issues(
+                                peer,
+                                (instance, &installed, view),
+                                &self.policy,
+                            )?;
+                            held = at;
+                            *write |= changed;
+                            Ok(live)
+                        })?;
+                    }
+                    if let Err(refusal) = finish_permit(permit) {
+                        drop(stage);
+                        if subscribed {
+                            let end = crate::protocol::UnsubscribeMessage { sub_id };
+                            turn(slot, ClientMessage::Unsubscribe(end), permit)?;
+                        }
+                        return peer.refuse_permit(&request, refusal);
+                    }
+                    if let Some(stage) = stage {
+                        stage.flush();
+                    }
+                    let directory = slot
+                        .live
+                        .as_ref()
+                        .and_then(|live| live.application.directory.upgrade());
+                    if let (Some(at), Some(directory)) = (held, directory) {
+                        directory.schedule_read(id, peer, (instance, view), at);
+                    }
+                    return Ok(());
+                }
                 if let Some(refusal) = refused {
                     return peer.refuse_permit(&request, refusal);
                 }
@@ -4418,19 +4484,15 @@ impl Shared {
                         let mut held = None;
                         let stage = StageGuard::begin(id, peer, live);
                         peer.send_for(id, bytes);
-                        slot.update(|live| {
-                            let (mut live, changed, at) = live.fire_issues(
-                                Some(peer),
-                                peer.session.principal,
-                                instance,
-                                &installed,
-                                Some(view),
+                        slot.update(|mut live| {
+                            live.application.writer = Arc::downgrade(peer);
+                            let (live, changed, at) = live.fire_read_issues(
+                                peer,
+                                (instance, &installed, view),
                                 &self.policy,
                             )?;
-                            if changed {
-                                live.publish_response(instance)?;
-                            }
                             held = at;
+                            *write |= changed;
                             if let Some(calls) = activation {
                                 live.activate(peer, m.sub_id, calls, &self.policy)
                             } else {
@@ -6703,7 +6765,7 @@ pub(super) mod tests {
         };
 
         const ISSUE_PLAN: &str = r#"
-import { pattern, once, handler, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+import { pattern, once, handler, UI, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
 interface State {
     version: Default<number, 1>;
     seen: PerUser<Default<string, "">>;
@@ -6711,11 +6773,8 @@ interface State {
 const remember = handler<{ text: string }, State>(({ text }, s) => { s.seen = s.seen + text; });
 export const Work = pattern((s: PatternState<State>) => {
     const rememberTask = remember(s);
-    return {
-        rememberTask,
-        seen: s.seen,
-        mine: once<PerUser<boolean>>(rememberTask, s.version > 0 ? { text: "x" } : undefined, s.version),
-    };
+    const mine = once<PerUser<boolean>>(rememberTask, s.version > 0 ? { text: "x" } : undefined, s.version);
+    return { rememberTask, seen: s.seen, mine, [UI]: <p>{mine.pending ? "Waiting" : s.seen}</p> };
 });
 "#;
 
@@ -6773,6 +6832,9 @@ export const Work = pattern((s: PatternState<State>) => {
         let (_lease2, routed_peer, mut routed_out) = connect(&host);
         routed_peer.mark_routed(Some("router-test.cf".into()));
         assert_eq!(routed_peer.router_identity(), Some("router-test.cf"));
+        // Another person, for whom the first two steps sent no event.
+        let (_lease3, mut browser, mut browser_out) = connect_as(&host, AuthorityCase::Direct, 4);
+        Arc::get_mut(&mut browser).unwrap().engine = true;
 
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(FailingGate::default());
@@ -6789,7 +6851,7 @@ export const Work = pattern((s: PatternState<State>) => {
         )?;
         let (id, _) = create_seeded(&directory, &direct_peer, space_seed)?;
         let shared = &directory.shared;
-        let (instance, mine_view) = {
+        let (instance, mine_view, page_view) = {
             let mut turn = shared.turn(id).await?;
             turn.slot.wake(shared, id)?;
             let live = turn.slot.live.as_mut().unwrap();
@@ -6825,9 +6887,12 @@ export const Work = pattern((s: PatternState<State>) => {
                 .instance_id
                 .as_bytes();
             live.position += 1;
+            grant_role(live, &direct_peer, 2, &browser, Role::Writer)?;
             direct_peer.ids.lock().unwrap().sent(id, instance);
             routed_peer.ids.lock().unwrap().sent(id, instance);
+            browser.ids.lock().unwrap().sent(id, instance);
             let installed = live.instance_plan(&direct_peer, instance, None).unwrap();
+            let page_view = crate::http::root_view(&installed.plan).unwrap().0;
             let mine_view = installed
                 .plan
                 .interface
@@ -6836,20 +6901,20 @@ export const Work = pattern((s: PatternState<State>) => {
                 .find(|(_, out)| out.name.current == "mine".into())
                 .map(|(v, _)| v.0)
                 .expect("mine output view");
-            (instance, mine_view)
+            (instance, mine_view, page_view)
         };
 
         let refusal = GateRefusal::GateClosed { current: Some(1) };
         *gate.fail.lock().unwrap() = Some(refusal);
 
-        let make_sub = |sub_id: u32| {
+        let make_sub = |sub_id: u32, view: u32| {
             Request::View(
                 ClientMessage::Subscribe(SubscribeMessage {
                     sub_id,
                     request_id: sub_id,
                     space: id.to_vec(),
                     instance: instance.to_vec(),
-                    view: mine_view,
+                    view,
                     parameters: vec![],
                     window: crate::protocol::ViewWindow {
                         cursor: vec![],
@@ -6863,14 +6928,14 @@ export const Work = pattern((s: PatternState<State>) => {
             )
         };
 
-        // 1. Direct peer: finish() fails after fire_issues -> must NOT send First;
+        // 1. Direct peer: finish() fails after fire_read_issues -> must NOT send First;
         // must send Refusal and undo the subscription registration.
         let turn = shared.turn(id).await?;
         shared.dispatch(
             Some(turn),
             Admission::default(),
             &direct_peer,
-            make_sub(1),
+            make_sub(1, mine_view),
             Options::default(),
             super::super::source::Compilations::default(),
         )?;
@@ -6894,7 +6959,7 @@ export const Work = pattern((s: PatternState<State>) => {
                 Some(turn),
                 Admission::default(),
                 &routed_peer,
-                make_sub(2),
+                make_sub(2, mine_view),
                 Options::default(),
                 super::super::source::Compilations::default(),
             )
@@ -6906,7 +6971,124 @@ export const Work = pattern((s: PatternState<State>) => {
             "routed subscription must be undone on refusal"
         );
 
+        // 3. Browser: the queue delivers the page, and the same rules hold.
+        let turn = shared.turn(id).await?;
+        shared.dispatch(
+            Some(turn),
+            Admission::default(),
+            &browser,
+            make_sub(3, page_view),
+            Options::default(),
+            super::super::source::Compilations::default(),
+        )?;
+        let (bytes, _) = browser_out.try_recv().expect("expected Refusal reply");
+        assert!(
+            matches!(ServerMessage::decode(&bytes), Ok(ServerMessage::Refusal(_))),
+            "expected Refusal when finish() fails on a page's first read, got: {:?}",
+            ServerMessage::decode(&bytes)
+        );
+        assert!(
+            browser_out.try_recv().is_err(),
+            "no First or delta may leak"
+        );
+        assert!(
+            browser.subs.lock().unwrap().is_empty(),
+            "the page's subscription must be undone on refusal"
+        );
+
         directory.shutdown().await;
+        Ok(())
+    }
+
+    /// The queue refuses a read when it has no session left for the browser.
+    /// Such a read sends no event (VIEW-90).
+    #[tokio::test]
+    async fn a_single_read_that_the_queue_refuses_sends_no_event() -> HostResult<()> {
+        const GREETING: &str = r#"
+import { pattern, once, handler, UI, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State {
+    version: Default<number, 1>;
+    seen: PerUser<Default<string, "">>;
+}
+const remember = handler<{ text: string }, State>(({ text }, s) => { s.seen = s.seen + text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const mine = once<PerUser<boolean>>(remember(s), s.version > 0 ? { text: "x" } : undefined, s.version);
+    return { remember: remember(s), seen: s.seen, [UI]: <p>{mine.pending ? "Waiting" : s.seen}</p> };
+});
+"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_author_lease, author, _author_out) = connect(&host);
+        let (_first_lease, mut first, mut first_out) = connect_as(&host, AuthorityCase::Direct, 4);
+        let (_other_lease, mut other, mut other_out) = connect_as(&host, AuthorityCase::Direct, 5);
+        for peer in [&mut first, &mut other] {
+            let peer = Arc::get_mut(peer).unwrap();
+            peer.engine = true;
+            peer.limits.max_sessions = 1;
+        }
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (space, _) = create_space(&directory, &author)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(space).unwrap();
+        turn.slot.wake(shared, space)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &author, 2, &first, Role::Writer)?;
+        grant_role(live, &author, 2, &other, Role::Writer)?;
+        let (instance, ..) = install_setter(live, &author, GREETING)?;
+        let plan = live.instance_plan(&first, instance, None).unwrap();
+        let view = crate::http::root_view(&plan.plan).unwrap().0;
+        let mut read = |peer: &Arc<Peer>, once: bool| -> HostResult<bool> {
+            let mut wrote = false;
+            shared.serve(
+                &mut turn.slot,
+                peer,
+                Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id: 1,
+                        request_id: 1,
+                        space: space.to_vec(),
+                        instance: instance.to_vec(),
+                        view,
+                        parameters: vec![],
+                        window: ViewWindow {
+                            cursor: vec![],
+                            count: 10,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    }),
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut wrote,
+            )?;
+            Ok(wrote)
+        };
+        assert!(
+            read(&first, false)?,
+            "the first person's page sends an event"
+        );
+        assert!(matches!(
+            ServerMessage::decode(&first_out.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        assert!(!read(&other, true)?, "a refused read sends no event");
+        assert!(matches!(
+            ServerMessage::decode(&other_out.try_recv()?.0)?,
+            ServerMessage::Refusal(_)
+        ));
         Ok(())
     }
 

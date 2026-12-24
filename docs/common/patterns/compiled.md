@@ -1232,18 +1232,25 @@ The call runs as the creator of the instance, whoever changed the row. Where the
 person who changed it may only send events to the space, the call waits, at the
 latest until the next change of somebody who may write. It reads what the
 creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one. To run a call
-as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
-own change or first look then sends that person's event, and the event may read
-fields in `PerUser`.
+gesture of the creator, so it cannot call a verb that needs one.
 
-A creator who can no longer write to the space, or read the instance, stops
-these calls for everyone. An event that becomes due then is not sent. Its call
-has the `error` `creator-lost-access` and keeps it, because an event that was
-refused is not tried again. Other events are sent once the creator has access. A
-creator who can no longer write to the space also stops the `agent` calls of the
-instance and the calls in the scope of a person, with the error `policy`. To go
-on without the creator, another person makes a new instance.
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
+themselves, such as filling in a page that they open for the first time. It is
+sent the first time that the person opens a page that reads the call, or changes
+something themselves, while `event` has a value. It runs as that person, and the
+event may read fields in `PerUser`. Nothing is sent for a person who may only
+read the space. Opening a page sends the calls of the page's own pattern. The
+calls of an instance that is embedded in the page are sent when the person opens
+that instance's own page or changes something in it.
+
+A creator who can no longer write to the space, or read the instance, stops, for
+everyone, the calls that run as the creator. An event that becomes due then is
+not sent. Its call has the `error` `creator-lost-access` and keeps it, because
+an event that was refused is not tried again. Other events are sent once the
+creator has access. A creator who can no longer write to the space also stops
+the `agent` calls of the instance and the calls in the scope of a person, with
+the error `policy`. To go on without the creator, another person makes a new
+instance.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
