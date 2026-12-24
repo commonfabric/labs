@@ -3,6 +3,7 @@
 
 use commonfabric_core_abi::resolve::{ExportKind, Kind};
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::space_instance::following::executable_bytes;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{
     binding::{Row, Store},
@@ -19,12 +20,7 @@ pub(super) struct Declarations {
 impl Declarations {
     pub fn load(store: &Store, hash: PlanHash) -> HostResult<Self> {
         let bytes = store
-            .read(|s| s.plan_bytes(hash))?
-            .or_else(|| {
-                commonfabric_core_exec::space_instance::following::release_bytes(store, hash)
-                    .ok()
-                    .flatten()
-            })
+            .read(|s| executable_bytes(s, hash))?
             .ok_or("Missing installed plan")?;
         let (plan, actual) =
             decode_hashed_executable(&bytes).map_err(|_| "Invalid installed plan")?;
