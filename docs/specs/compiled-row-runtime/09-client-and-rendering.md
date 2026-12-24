@@ -105,11 +105,13 @@ dedicated worker.
   conditional part around it closed, or stands for another row or view, the
   client refuses the gesture for lack of evidence and tells the person that
   the action changed. The client keeps the earlier values of an element for as
-  long as a gesture that was made on them can wait. This holds for a gesture
-  with evidence too. CLIENT-65 says which delivery its evidence names. A
-  gesture that a separate confirmation follows counts as made at the
-  confirmation, and the server refuses it if the control then stands for
-  another action or row than the one that the person reviewed.
+  long as a gesture that was made on them can wait. It forgets them as soon as
+  the element stands for another row or view, or the person may no longer read
+  a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  This holds for a gesture with evidence too. CLIENT-65 says which delivery
+  its evidence names. A gesture that a separate confirmation follows counts as
+  made at the confirmation, and the server refuses it if the control then
+  stands for another action or row than the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is

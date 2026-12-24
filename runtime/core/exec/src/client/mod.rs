@@ -1371,7 +1371,7 @@ impl BrowserCore {
             self.waiting = behind;
         }
         let mut gesture = gesture;
-        let (id, plan, template, mut row, shown, child) =
+        let (id, plan, template, row, shown, child) =
             if let Some(mount) = self.mount(&gesture.instance, page, time)? {
                 let Mount {
                     id,
@@ -1452,7 +1452,7 @@ impl BrowserCore {
         if preview && !matches!(binding.target, EventBindingTarget::Reviewed { .. }) {
             return Err(Refusal::Refused);
         }
-        let Some(mut shown) = shown else {
+        let Some(shown) = shown else {
             return publish(outdated());
         };
         let session_local = binding.prediction == Prediction::SessionLocal;
@@ -1519,39 +1519,25 @@ impl BrowserCore {
         }) {
             return Err(Refusal::Refused);
         }
-        let kept = match (&row, &shown) {
-            (Some(row), Some(shown)) => Rc::ptr_eq(&row.record.value, &shown.record.value),
-            (now, shown) => now.is_none() && shown.is_none(),
-        };
+        // The event uses what the page showed.
+        let mut row = shown;
         if !self.confirmed.is_empty() {
-            let rows = [&mut row, &mut shown].into_iter().flatten();
-            rows.for_each(|row| rewrite_references(&mut row.record, &self.confirmed));
+            if let Some(row) = &mut row {
+                rewrite_references(&mut row.record, &self.confirmed);
+            }
             let handles = gesture.handles.values_mut();
             handles.for_each(|handle| rewrite(handle, &self.confirmed));
         }
-        let mut arguments = |row: Option<&OutputRow>, observed: &mut _| {
-            let labels = &mut self.labels;
-            let fields = prediction::arguments(
-                &browser, &gesture, binding, row, &evaluator, labels, observed,
-            )?;
-            let record = Datum::new(Value::Record(fields.clone()), labels.public());
-            let ty = binding.argument_row_type;
-            crate::eval::types::check(verified.executable(), ty, &record)
-                .map_err(|_| Refusal::Refused)?;
-            Ok((fields, record))
-        };
-        // The person may no longer read a value that the row of now withholds.
-        let withheld = |row: &OutputRow| row.record.reason() == Some(UnavailableReason::Refused);
-        if !kept
-            && row.as_ref().is_some_and(withheld)
-            && arguments(row.as_ref(), &mut Default::default()).is_err()
-        {
-            return publish(outdated());
-        }
-        let row = shown;
         let mut observed = crate::runtime::Observations::default();
-        let supplied = arguments(row.as_ref(), &mut observed);
-        let (fields, record) = supplied?;
+        let fields = prediction::arguments(
+            &browser,
+            &gesture,
+            binding,
+            row.as_ref(),
+            &evaluator,
+            &mut self.labels,
+            &mut observed,
+        )?;
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
@@ -1601,7 +1587,12 @@ impl BrowserCore {
             }
             _ => remote,
         };
-        let mut args = vec![record];
+        let mut args = vec![Datum::new(
+            Value::Record(fields.clone()),
+            self.labels.public(),
+        )];
+        crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
+            .map_err(|_| Refusal::Refused)?;
         let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host
@@ -2044,7 +2035,11 @@ impl BrowserCore {
         let mut trees = self.trees.clone();
         let next = self.page.saturating_add(1);
         let oldest = self.page.saturating_sub(self.waiting);
-        subscriptions.begin(next, oldest);
+        let predicted = self
+            .pending
+            .iter()
+            .flat_map(|event| event.allocations.keys());
+        subscriptions.begin(next, oldest, predicted.copied().collect());
         trees.begin(next, oldest);
         let mut batch = BrowserBatch {
             roots: RenderBatch {

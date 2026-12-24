@@ -1461,7 +1461,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render, resync);
+        let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1480,7 +1480,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1510,7 +1510,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render, false);
+    let (updated, value) = hole_update(&render);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())

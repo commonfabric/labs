@@ -1861,7 +1861,22 @@ async fn a_double_click_on_the_next_request_does_not_approve_the_one_after_it() 
 /// identifier that the server gave to it.
 #[tokio::test]
 async fn a_press_on_a_new_request_reaches_it_after_the_server_confirmed_it() {
-    let mut app = Harness::install(compile(APPROVALS), &[1]).await;
+    // The page shows a request before the answer if its own tab chose it.
+    let source = [
+        ("type Default,", "type Default, type PerSession,"),
+        ("approved: D", "chosen?: PerSession<Request>; approved: D"),
+        (
+            "push({ title });",
+            "push({ title }); s.chosen = s.requests.at(-1);",
+        ),
+        ("next = s.requests.at(0)", "next = s.chosen"),
+    ]
+    .iter()
+    .fold(APPROVALS.to_owned(), |source, (old, new)| {
+        assert_eq!(source.matches(old).count(), 1, "{old}");
+        source.replace(old, new)
+    });
+    let mut app = Harness::install(compile(&source), &[1]).await;
     let add = app.submit(0, click("Add A"));
     let press = app.make(0, click("Approve A"));
     app.settle(add).await;

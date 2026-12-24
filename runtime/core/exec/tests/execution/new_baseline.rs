@@ -690,6 +690,23 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
             assert_eq!(sent(&submission), expected, "{case}");
         }
     }
+    // The core forgets a number that the person may not read, also if they may
+    // read it again later (CLIENT-21).
+    let mut core = BrowserCore::default();
+    let mut button = None;
+    for (sequence, number) in [(1, Some(7)), (2, None), (3, Some(7))] {
+        core.first(page(sequence, Some((7, number)))).unwrap();
+        core.wait_for(sequence as u32 - 1);
+        let paint = core.tick_composed(0.).unwrap();
+        button = button.or(paint.children.iter().find_map(|command| match command {
+            Command::MountSlot { instance, .. } => Some(*instance),
+            _ => None,
+        }));
+    }
+    for (behind, expected) in [(0, Some(7)), (2, None)] {
+        let submission = press(&mut core, button.unwrap(), behind);
+        assert_eq!(sent(&submission), expected, "{behind}");
+    }
 }
 
 /// The host and the server compare the evidence with the new page. The core only

@@ -280,7 +280,8 @@ impl BrowserMounts {
     }
 
     /// Starts to build a page ([`Renderer::begin`]).
-    pub(crate) fn begin(&mut self, page: u32, oldest: u32) {
+    pub(crate) fn begin(&mut self, page: u32, oldest: u32, predicted: Vec<Id>) {
+        self.renderer.predicted = predicted;
         self.renderer.begin(page, oldest);
     }
 

@@ -23,7 +23,10 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_ir::plan::{decode_executable, template_hash};
+use commonfabric_core_ir::plan::{
+    Constant, EventArgument, EventBindingTarget, ExecutablePlan, Literal, decode_executable,
+    template_hash,
+};
 use commonfabric_core_kernel::trusted::SignedGesture;
 use commonfabric_core_server::{
     HostResult,
@@ -156,6 +159,7 @@ struct MountedAction {
     verb: u32,
     saved: u32,
     lock: PlanLock,
+    plan: ExecutablePlan,
 }
 
 async fn mount(
@@ -264,6 +268,7 @@ async fn mount_source(
             verb: verb.0,
             saved: saved.0,
             lock: compiled.updated_lock,
+            plan,
         },
     )
 }
@@ -361,6 +366,10 @@ impl MountedAction {
     }
 
     async fn assert_saved(&self, server: &Server, expected: &str) {
+        assert!(self.has_saved(server, expected).await, "{expected}");
+    }
+
+    async fn has_saved(&self, server: &Server, expected: &str) -> bool {
         let mut reader = server.connect(2).await;
         let current = subscribe(
             &mut reader,
@@ -369,12 +378,8 @@ impl MountedAction {
         )
         .await;
         let encoded = arguments(&[(1, Value::text(&expected.into()))].into()).unwrap();
-        assert!(
-            current
-                .rows
-                .windows(encoded.len() - 8)
-                .any(|v| v == &encoded[8..])
-        );
+        let mut stored = current.rows.windows(encoded.len() - 8);
+        stored.any(|v| v == &encoded[8..])
     }
 }
 
@@ -395,6 +400,112 @@ async fn t_client_12_self_declared_actions_still_require_a_fresh_signed_gesture(
         let (server, _owner, mut browser, action) = mount(dir.path(), false, |_| settings).await;
         refused(&invoke(&mut browser, action.message(4, None)).await);
         action.assert_commit(&mut browser, &server).await;
+        server.stop().await;
+    }
+}
+
+/// Shows one of two buttons in one place. They call the same handler with another
+/// answer, and disclose the same.
+const DECISION: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string, "Room">;
+  late: Default<boolean, false>;
+  saved: TrustedActionWrite<Default<string, "">, typeof decide, "Decide", "Room">;
+};
+const decide = handler<{ answer: string }, State>(({ answer }, s) => { s.saved = answer; });
+const turn = handler<void, State>((_, s) => { s.late = !s.late; });
+export default pattern((s: PatternState<State>) => {
+  const choose = decide(s);
+  return {
+    decide: choose, turn: turn(s), saved: s.saved,
+    [UI]: <div>{s.title}{s.late
+      ? <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Reject" })}>Reject</button>
+      : <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Approve" })}>Approve</button>}</div>,
+  };
+});
+"#;
+
+/// The dialog is open for "Approve", and the page replaces the button by "Reject"
+/// before the person confirms. The browser then sends the arguments of the new
+/// button with the evidence of the old one.
+#[tokio::test]
+async fn a_confirmation_never_stores_the_answer_of_another_button() {
+    for late in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _owner, mut browser, mut action) =
+            mount_source(dir.path(), false, |_| json!({}), DECISION).await;
+        // Each button with its answer, the argument for it, and what it discloses.
+        let buttons = action.plan.templates.values().filter_map(|template| {
+            let binding = template.reviewed(0)?;
+            let (&field, argument) = binding.arguments.first_key_value()?;
+            let (EventArgument::Constant { value }, EventBindingTarget::Reviewed { .. }) =
+                (argument, &binding.target)
+            else {
+                panic!("{binding:?}")
+            };
+            let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = &action.plan.constants[value.0 as usize]
+            else {
+                panic!("an answer is a text")
+            };
+            let answer = [(field.0, Value::text(value))].into();
+            let answer = arguments(&answer).unwrap();
+            Some((
+                String::from_utf16(&value.to_utf16()).unwrap(),
+                (template, binding, answer),
+            ))
+        });
+        let buttons: std::collections::BTreeMap<_, _> = buttons.collect();
+        let [approve, reject] = ["Approve", "Reject"].map(|name| buttons[name].clone());
+        let (template, binding, _) = approve;
+        let EventBindingTarget::Reviewed {
+            handler, discloses, ..
+        } = &binding.target
+        else {
+            unreachable!()
+        };
+        let hole = discloses.first().unwrap().0;
+        let digest = content_hash(format!(r#"[["{hole}","Room"]]"#).as_bytes());
+        let answer = if late { reject.2 } else { approve.2 };
+        let (hash, handler) = (template_hash(template).unwrap(), handler.0);
+        let verbs = &action.plan.interface.verbs;
+        let turn = verbs.iter().find(|(_, verb)| verb.handler.0 != handler);
+        let turn = turn.unwrap().0.0;
+        action.binding.template_hash = hash;
+        action.review.verb_id = handler;
+
+        let mut payload = action.payload(&mut browser).await;
+        payload["disclosed_digest"] = json!(hex::encode(digest));
+        payload["user_inputs"] = json!({});
+        if late {
+            let turned = EventMessage {
+                handler: turn,
+                plan: None,
+                arguments: vec![0; 4],
+                ..action.message(20, None)
+            };
+            let turned = invoke(&mut browser, turned).await;
+            let outcome = &turned.outcomes[0].kind;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        let confirmed = EventMessage {
+            arguments: answer,
+            ..action.message(10, Some(sign(&payload, 1)))
+        };
+        let confirmed = invoke(&mut browser, confirmed).await;
+        if late {
+            refused(&confirmed);
+        } else {
+            let outcome = &confirmed.outcomes[0].kind;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        assert_eq!(action.has_saved(&server, "Approve").await, !late);
+        assert!(!action.has_saved(&server, "Reject").await);
         server.stop().await;
     }
 }

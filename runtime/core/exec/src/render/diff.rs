@@ -23,14 +23,13 @@ pub(crate) struct Mounted {
 #[derive(Clone)]
 struct Before {
     since: u32,
-    template: TemplateId,
     row: Option<OutputRow>,
 }
 
 impl Mounted {
     /// Returns what the element stood for on `page`, with the values of that
-    /// page. Returns nothing if it stood for another row or template, or if the
-    /// page is too old.
+    /// page. Returns nothing if it stood for another row, or if the element no
+    /// longer knows.
     pub fn on(&self, page: u32) -> Option<Option<&OutputRow>> {
         if self.since <= page {
             return Some(self.row.as_ref());
@@ -39,7 +38,7 @@ impl Mounted {
         let shown = before.rev().find(|before| before.since <= page)?;
         let row = shown.row.as_ref();
         let same = row.is_none_or(|row| self.row.as_ref().is_some_and(|now| now.id == row.id));
-        (same && shown.template == self.template).then_some(row)
+        same.then_some(row)
     }
 
     /// Gives a row its confirmed identifier. The elements that stand for it stay,
@@ -133,6 +132,9 @@ pub(crate) struct Renderer {
     oldest: u32,
     /// Whether an element of the page stands for something else than before.
     replaced: bool,
+    /// The rows that this browser made up for events without an answer. The
+    /// answer can say that such a row is one that the page already shows.
+    pub predicted: Vec<Id>,
 }
 
 impl Renderer {
@@ -182,22 +184,36 @@ impl Renderer {
             return (old.since, None);
         }
         self.replaced = true;
-        let mut kept = Vec::new();
-        if let Some(before) = before {
-            // An entry ends where the next one starts.
-            let ends = before.iter().skip(1).map(|next| next.since);
-            for (entry, end) in before.iter().zip(ends.chain([old.since])) {
-                if end > self.oldest {
-                    kept.push(entry.clone());
-                }
-            }
+        if old.template != node.template {
+            return (self.page, None);
         }
-        kept.push(Before {
-            since: old.since,
-            template: old.template,
-            row: old.row.clone(),
-        });
-        (self.page, Some(Rc::new(kept)))
+        // CLIENT-21: the element forgets a row that it no longer shows, and what
+        // it showed of a row that the person may no longer read.
+        let refused = |row: &OutputRow| row.record.reason() == Some(UnavailableReason::Refused);
+        let now = node.row.as_ref().filter(|row| !refused(row));
+        let keeps = |row: &Option<OutputRow>| {
+            row.as_ref().is_none_or(|row| {
+                now.is_some_and(|now| now.id == row.id) || self.predicted.contains(&row.id)
+            })
+        };
+        let mut kept = Vec::new();
+        if keeps(&old.row) {
+            kept.push(Before {
+                since: old.since,
+                row: old.row.clone(),
+            });
+            // An entry ends where the next one starts.
+            let mut end = old.since;
+            for entry in before.iter().flat_map(|before| before.iter()).rev() {
+                if end <= self.oldest || !keeps(&entry.row) {
+                    break;
+                }
+                kept.push(entry.clone());
+                end = entry.since;
+            }
+            kept.reverse();
+        }
+        (self.page, (!kept.is_empty()).then(|| Rc::new(kept)))
     }
 
     pub fn diff(

@@ -380,7 +380,8 @@ pub(super) struct Windows {
 impl Windows {
     /// Starts to build a page ([`Trees::begin`](slots::Trees::begin)).
     pub(super) fn begin(&mut self, page: u32, oldest: u32) {
-        self.renderer.begin(page, oldest);
+        // An embedded view shows a new row only after the answer.
+        self.renderer.begin(page, oldest, vec![]);
         (self.page, self.replaced) = (page, false);
     }
 
