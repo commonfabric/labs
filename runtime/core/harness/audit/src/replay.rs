@@ -464,6 +464,22 @@ impl Records {
                             part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
                         )?;
+                        // Words a delegate wrote for the person take no
+                        // alternative of R-fetch-prompt (CFC §18.3.4, §4.9.6).
+                        // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
+                        let delegated = raw.stated_label.as_ref().is_some_and(|label| {
+                            label.0.integrity.iter().any(|atom| {
+                                matches!(atom, kernel::IntegrityAtom::AuthoredFor { .. })
+                            })
+                        });
+                        require(
+                            !delegated
+                                || raw.label.0.confidentiality.iter().flatten().all(|atom| {
+                                    !matches!(atom, kernel::Atom::Resource { class, .. }
+                                        if class == "web-fetch-task")
+                                }),
+                            "AGENT-61: a delegate's words released to a fetch",
+                        )?;
                         // No model is shown a card number the person wrote,
                         // and no record holds one (AGENT-59): from the
                         // revision of the event that the loop began to mask.

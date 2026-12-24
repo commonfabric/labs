@@ -867,7 +867,7 @@ impl Run {
                 // nothing. A run that holds no live consent, the evidence of
                 // a direct command, fetches nothing either (§18.3.4, WF6).
                 // The person's words pass under R-fetch-prompt.
-                // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
                 let fetch = self.live.providers[*place]
                     .provider
                     .anonymous_fetch(&descriptor.name, &prepared.resolved);

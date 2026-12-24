@@ -1456,9 +1456,12 @@ impl Harness {
             // And in the requests of the run's anonymous fetches, once their
             // card numbers are masked, where the run has a fetch: guarded by
             // the evidence minted for the masked words (R-fetch-prompt, CFC
-            // §18.3.4).
+            // §18.3.4). Words a delegate wrote for the person are not the
+            // person's (§4.9.6), and take none.
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
             if fetches
                 && commands
+                && !delegated(part.label.as_ref())
                 && let Some(evidence) = &evidence
                 && let Some(capture) = evidence.capture()
             {
@@ -2579,4 +2582,16 @@ mod tests {
         ));
         assert!(lock(&harness.shared.active_deadlines).is_empty());
     }
+}
+
+/// Whether a part whose sender stated the label `stated` says a delegate
+/// wrote it for the person (CFC §4.9.6).
+fn delegated(stated: Option<&Label>) -> bool {
+    stated.is_some_and(|label| {
+        label
+            .0
+            .integrity
+            .iter()
+            .any(|atom| matches!(atom, commonfabric_core_kernel::IntegrityAtom::AuthoredFor { .. }))
+    })
 }

@@ -208,7 +208,7 @@ fn fetch_evidence(store: &Store, file: &BlobRef) -> Option<(Vec<IntegrityAtom>, 
             )?
             .evidence,
         );
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
         caveats.extend(fetched_label(fetch, file.hash)?.confidentiality);
     }
     Some((evidence, caveats))
@@ -660,7 +660,13 @@ mod tests {
                 Value::Upload(Box::new((file(bytes), code))),
                 labels.intern(Label::default()).unwrap(),
             );
-            admit(&mut datum, (alice, Some(&author)), Some(&store), &mut labels).unwrap();
+            admit(
+                &mut datum,
+                (alice, Some(&author)),
+                Some(&store),
+                &mut labels,
+            )
+            .unwrap();
             assert!(matches!(datum.value.as_ref(), Value::Blob(_)));
             let label = labels.resolve(&datum.label).unwrap();
             (label.integrity().to_vec(), label.confidentiality().to_vec())

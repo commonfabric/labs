@@ -150,11 +150,15 @@ The vocabulary:
    ruled. The change that re-derives the kernel at the merged pin removes the
    marker.
 
-   **A departure: agent browsing and specs#126.** Four arrangements of
-   agent browsing admit more than the merged rulings, and they run at
-   `enforce-strict` under `SPEC-PENDING` markers naming
-   [specs#126](https://github.com/commonfabric/specs/pull/126) with no dial:
-   - the public web's fixed ceiling for an anonymous fetch, and R-fetch-prompt
+   **A departure: agent browsing, specs#126 and specs#167.** Four
+   arrangements of agent browsing admit more than the merged rulings, and
+   they run at `enforce-strict` with no dial under `SPEC-PENDING` markers:
+   those of a web fetch name
+   [specs#167](https://github.com/commonfabric/specs/pull/167), which holds
+   WF6 to WF8, and the others
+   [specs#126](https://github.com/commonfabric/specs/pull/126):
+   - the public web's fixed ceiling for an anonymous fetch, and R-fetch-prompt,
+     which gives words a delegate wrote for the person none of its release
      (`runtime/core/harness/loop/src/calls.rs` and `session.rs`);
    - reading runs that browse (`runtime/core/harness/browsing/src/run.rs`);
    - R-card's entry of a card number the person wrote (the same file), with

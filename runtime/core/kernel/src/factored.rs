@@ -185,7 +185,7 @@ impl FactoredLabel {
     /// restrict no reader: each sink that reads the value checks them on the
     /// value's own label (WF8). Every other caveat stays, and so does an empty
     /// clause, which no reader satisfies.
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
     pub fn without_caveats(&self) -> Self {
         Self::canonicalize(
             Label {

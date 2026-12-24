@@ -80,7 +80,7 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
             Atom::Ttl(_) | Atom::ModulePolicy(_) | Atom::SpaceReader { .. } => false,
             // A caveat answers to the observation policy of the node or the
             // sink that reads it, never to an identity (§3.1.8).
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
             Atom::Caveat { kind, .. } => principal.caveats.contains(kind),
             _ => principal.facts.contains(atom),
         })

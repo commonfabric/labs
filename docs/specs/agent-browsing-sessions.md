@@ -1959,7 +1959,9 @@ as specs#113 merged them and as specs#118, specs#125 and specs#130 have since
 changed them, and with BD37 and BD38 of the pending
 [specs#126](https://github.com/commonfabric/specs/pull/126). The code at each
 point below carries a `SPEC-PENDING` marker naming specs#126, which takes these
-points up. Each stands until the code or the specification changes.
+points up, or, for what a web fetch stores, sends and shows, the pending
+[specs#167](https://github.com/commonfabric/specs/pull/167), which holds WF6
+to WF8. Each stands until the code or the specification changes.
 
 The earlier TypeScript code departed in more places, because its runner kept its own
 records where the runtime now has mechanisms. These departures no longer
