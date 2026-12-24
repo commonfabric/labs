@@ -30,6 +30,27 @@ export class TrustedValue {
   }
 }
 
+/** Words that a text position shows for a value that its reader may not see. */
+const WITHHELD_TEXT = "Not shown to you";
+
+/**
+ * Stands for a value that is unavailable. Decoders return it instead of a
+ * string, so that a text that reads "refused" stays a text.
+ */
+export class UnavailableValue {
+  readonly #reason: string;
+
+  /** Constructs an instance from the reason that the core sent. */
+  constructor(reason: string) {
+    this.#reason = reason;
+  }
+
+  /** Why the value is unavailable. */
+  get reason(): string {
+    return this.#reason;
+  }
+}
+
 /** Host hooks for properties and event arguments on registered components. */
 export interface ComponentBindingRegistry {
   /** Registers browser controls before the renderer clones its first template. */
@@ -361,6 +382,11 @@ function textOrAttributeWriter(
 ): Write {
   if (name === undefined) {
     return (value) => {
+      if (value instanceof UnavailableValue) {
+        const withheld = sink.kind === "Text" && value.reason === "refused";
+        node.textContent = withheld ? WITHHELD_TEXT : "";
+        return true;
+      }
       const text = sink.kind === "Trusted"
         ? TrustedValue.read(value, sink.policy)
         : sink.kind === "Text"

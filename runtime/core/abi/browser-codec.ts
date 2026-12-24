@@ -14,7 +14,10 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
-import { TrustedValue } from "../../client/src/render/sinks.ts";
+import {
+  TrustedValue,
+  UnavailableValue,
+} from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
   Change,
@@ -152,7 +155,7 @@ function value(read: FrameReader, depth = 0): unknown {
       const reason =
         ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
       if (reason === undefined) throw new TypeError("Invalid reason tag");
-      return reason;
+      return new UnavailableValue(reason);
     }
     case 21: {
       if (read.u8() !== 10) throw new TypeError("Expected a confirmed row");

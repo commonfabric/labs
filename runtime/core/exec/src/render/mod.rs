@@ -381,6 +381,11 @@ impl Builder<'_, '_, '_> {
                     Ok(value) if value.reason().is_none() => {
                         (self.show_hole)(id, *key, target, value)?
                     }
+                    // Text says that its value is withheld. An attribute and a
+                    // property keep their default.
+                    Ok(value) if value.withheld() && hole.sink == SinkClass::Text => {
+                        Some(value.clone())
+                    }
                     _ => None,
                 };
                 if leaf.is_none() {

@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
+    availability::Reason,
     eval::{DerivationCounters, QueryOutput},
 };
 use commonfabric_core_ir::identity::Id;
@@ -125,6 +126,10 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Evaluates the list without the tasks that Alice may not read. Returns
     /// it and those tasks.
     pub fn skip(&mut self) -> (QueryOutput, Vec<Id>) {
+        self.skip_in(false)
+    }
+
+    fn skip_in(&mut self, view: bool) -> (QueryOutput, Vec<Id>) {
         let relation = self.relation();
         let query = self.query();
         self.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
@@ -148,8 +153,15 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         );
         evaluator.audit = Some(&audit);
         let mut counts = EvalCounters::default();
-        let output = evaluator.query(query, &[], &mut self.labels, 65536, &mut counts);
-        (output.unwrap(), skipped.into_inner())
+        let labels = &mut self.labels;
+        let output = if view {
+            let output = evaluator.available_query(query, &[], labels, 65536, &mut counts);
+            output.unwrap()
+        } else {
+            let output = evaluator.query(query, &[], labels, 65536, &mut counts);
+            output.unwrap()
+        };
+        (output, skipped.into_inner())
     }
 
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
@@ -638,6 +650,42 @@ fn a_withheld_field_looks_the_same_for_every_value() {
             assert_eq!(shown_without(list, text), expected, "{list}: {text:?}");
         }
     }
+}
+
+/// VIEW-82. A filter that needs the withheld text withholds the row. A strict
+/// list is then withheld as a whole, and `skip` leaves out the row alone.
+#[test]
+fn a_filter_that_needs_a_withheld_field_withholds_its_row() {
+    let list = r#"{ list: s.tasks.filter((t) => t.text !== "c").map((t) => ({ v: t.rank })) }"#;
+    let insert = |tasks: &mut Tasks| {
+        tasks.insert(1, PUBLIC, "b", None);
+        tasks.insert(2, read_by("bob"), "secret", None);
+        tasks.insert(3, PUBLIC, "c", None);
+    };
+    let mut tasks = Tasks::new(list);
+    insert(&mut tasks);
+    let unavailable = tasks.view().unwrap_err();
+    assert_eq!(unavailable.reason, Reason::Refused);
+
+    let mut tasks = Tasks::new(list);
+    insert(&mut tasks);
+    let (output, skipped) = tasks.skip_in(true);
+    let shown: Vec<_> = output.rows.iter().map(|row| row.id).collect();
+    assert_eq!(shown, [row_id(1)]);
+    assert_eq!(skipped, [row_id(2)]);
+}
+
+/// A `skip` leaves out no row for a field that its reader may not read.
+#[test]
+fn a_list_that_skips_keeps_a_row_with_a_withheld_field() {
+    let mut tasks = Tasks::new("{ list: s.tasks.map((t) => ({ v: t.text })) }");
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, read_by("bob"), "secret", None);
+    let (output, skipped) = tasks.skip_in(true);
+    let rows: Vec<_> = output.rows.into_iter().map(|r| (r.id, r.record)).collect();
+    let withheld = Value::Reason(UnavailableReason::Refused);
+    assert_eq!(column(&rows, 0), [Value::Text("a".into()), withheld]);
+    assert_eq!(skipped, []);
 }
 
 /// Only Alice may read the answer that she may not read the text.

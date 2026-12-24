@@ -671,7 +671,7 @@ impl Machine<'_, '_, '_> {
                                     if kind == LibraryOpId::MEMBER_WINDOW
                                         && let Some(reason) = world.member_unavailable.get(&slot)
                                     {
-                                        self.use_label(&reason.label)?;
+                                        return self.member_refused(reason).map(Some);
                                     }
                                     return Err(Failure::read_refused());
                                 };
@@ -750,7 +750,7 @@ impl Machine<'_, '_, '_> {
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
                         // VIEW-83. The refusal carries the label of the reason.
                         if let Some(reason) = world.member_unavailable.get(&slot) {
-                            self.use_label(&reason.label)?;
+                            return self.member_refused(reason).map(Some);
                         }
                         return Err(Failure::read_refused());
                     };

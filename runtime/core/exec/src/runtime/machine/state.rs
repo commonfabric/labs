@@ -300,6 +300,28 @@ impl Machine<'_, '_, '_> {
         Ok(value)
     }
 
+    /// Stands in a view for a value that its reader may not read. The answer is
+    /// for the reader alone, and says what the run already depends on.
+    fn withheld(&mut self) -> Step<Datum> {
+        let place = self.operation_label()?;
+        Ok(crate::cfc::withheld(
+            &place,
+            self.environment.session,
+            self.labels,
+        )?)
+    }
+
+    /// Answers a read of a member that has no value. In a view, a member that
+    /// its reader may not have withholds only itself. A handler ends, and so
+    /// does a view that waits for the member's space.
+    pub(super) fn member_refused(&mut self, status: &Datum) -> Step<Slot> {
+        self.use_label(&status.label)?;
+        if self.isolated && *status.value == Value::Bool(true) {
+            return self.withheld().map(Slot::immutable);
+        }
+        Err(Failure::read_refused())
+    }
+
     /// Whether the reader of a view may read this field, whatever it holds. This
     /// observes nothing, since the answer can be for the reader alone.
     fn may_read_field(
@@ -341,8 +363,7 @@ impl Machine<'_, '_, '_> {
             .clone();
         if self.isolated && !self.may_read_field(key, field, &declared)? {
             self.existence(key, link)?;
-            let place = self.operation_label()?;
-            let value = crate::cfc::withheld(&place, self.environment.session, self.labels)?;
+            let value = self.withheld()?;
             if self.trace_reads {
                 let place = (key.clone(), field);
                 self.overlay.reads.fields.insert(place, value.clone());

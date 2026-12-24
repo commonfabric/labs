@@ -645,25 +645,22 @@ fn pack_output(
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
-                // Withhold only the destination. The
-                // link's children have independent display checks.
-                if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
-                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
-                        .map_err(|_| Refusal::Refused)?
+                // A link or a title without a value keeps its place empty.
+                if display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined {
+                    fields.insert(id, withheld());
+                    continue;
+                }
+                if !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
+                    .map_err(|_| Refusal::Refused)?
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {
-                    let field = if display_only.contains(&FieldId(id)) {
-                        withheld()
-                    } else {
-                        // The row stays, and its reader learns that this value
-                        // is withheld, and nothing about it (VIEW-83).
-                        let place = &row.record.label;
-                        let datum = crate::cfc::withheld(place, evaluator.session, labels)
-                            .map_err(|_| Refusal::Refused)?;
-                        Field::pack(plan, ty, &datum, labels)?
-                    };
-                    fields.insert(id, field);
+                    // The row stays, and its reader learns that this value is
+                    // withheld, and nothing about it (VIEW-83).
+                    let place = &row.record.label;
+                    let datum = crate::cfc::withheld(place, evaluator.session, labels)
+                        .map_err(|_| Refusal::Refused)?;
+                    fields.insert(id, Field::pack(plan, ty, &datum, labels)?);
                     continue;
                 }
                 let blank;
@@ -782,7 +779,7 @@ fn application_support(
 }
 
 /// Packs the requested columns of a delivered row in the session's partition.
-/// Both session and display clearances must admit the entire selection.
+/// A column that the session or the display may not read arrives as refused.
 pub fn pack_reference(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -846,7 +843,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -855,7 +852,10 @@ pub(super) fn support_row(
         )?;
         for c in clearances {
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+                // The row's other fields stay (VIEW-83).
+                value = crate::cfc::withheld(&existence, evaluator.session, labels)
+                    .map_err(|_| Refusal::Refused)?;
+                break;
             }
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);

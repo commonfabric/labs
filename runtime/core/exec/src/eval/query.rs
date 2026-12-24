@@ -1874,8 +1874,13 @@ impl Read<'_, '_> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
+        let before = self.observation.clone();
         let (result, _) = self.call_row(function, bound, guarded, inputs)?;
         let record = if filter {
+            if !args.iter().any(Datum::has_failure) && self.omits(&result, row)? {
+                self.observation = before;
+                return Ok(None);
+            }
             self.known(&result)?;
             self.observe(&result.label)?;
             match *result.value {
@@ -2667,12 +2672,14 @@ impl Read<'_, '_> {
     }
 
     fn predicate(&mut self, function: FunctionId, row: &OutputRow) -> Result<bool, Refusal> {
-        let (value, shared) = self.call_observed(
-            function,
-            vec![row.record.clone()],
-            &[],
-            QueryInputs::default(),
-        )?;
+        let before = self.observation.clone();
+        let args = vec![row.record.clone()];
+        let (value, shared) = self.call_row(function, args, &[], QueryInputs::default())?;
+        if self.omits(&value, row)? {
+            self.observation = before;
+            return Ok(false);
+        }
+        self.known(&value)?;
         if let Some(source) = shared {
             self.evaluator.record_reuse(source);
         } else {
@@ -2682,6 +2689,35 @@ impl Read<'_, '_> {
             Value::Bool(result) => Ok(result),
             _ => Err(Refusal::InvalidInput),
         }
+    }
+
+    /// Whether a filter with this answer leaves the row out because its reader
+    /// may not read a field that the filter needs (VIEW-82). The host records
+    /// the row as it records one that the scan leaves out.
+    fn omits(&mut self, answer: &Datum, row: &OutputRow) -> Result<bool, Refusal> {
+        if !answer.withheld() || !row.record.has_failure() {
+            return Ok(false);
+        }
+        let Some(id) = self.queries.last() else {
+            return Ok(false);
+        };
+        let nodes = &self.evaluator.plan().queries[id].nodes;
+        let key = nodes.iter().enumerate().find_map(|(at, node)| {
+            let Operator::Scan { relation, .. } = node.operator else {
+                return None;
+            };
+            let key = RowKey {
+                relation,
+                id: row.id,
+            };
+            let held = self.evaluator.world.rows.contains_key(&key);
+            (held && self.may_omit(NodeId(at as u32))).then_some(key)
+        });
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        self.evaluator.audit.ok_or(Refusal::Refused)?(&key)?;
+        Ok(true)
     }
 
     fn derive(&mut self, site: SiteId, value: &Datum, derive: DerivedKey) -> Result<Id, Refusal> {

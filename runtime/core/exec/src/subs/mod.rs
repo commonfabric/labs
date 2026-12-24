@@ -392,7 +392,6 @@ struct Frame<'a> {
     counters: &'a mut EvalCounters,
     fuel: u64,
     shared: Vec<Computation>,
-    releasing: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -402,7 +401,6 @@ impl<'a> Frame<'a> {
             counters,
             fuel,
             shared: Vec::new(),
-            releasing: false,
         }
     }
 
@@ -549,12 +547,19 @@ impl<'a> Frame<'a> {
                     }
                     if allowed {
                         continue;
-                    } else if self.releasing {
-                        return Err(Refusal::Refused);
                     }
+                    let fields = row.fields()?;
+                    filtered.get_or_insert_with(|| fields.clone()).remove(&id);
+                    continue;
                 }
+                // The row stays and says that this value is withheld (VIEW-83).
+                let place = &row.record.label;
+                let withheld = cfc::withheld(place, evaluator.session, self.labels)
+                    .map_err(|_| Refusal::Refused)?;
                 let fields = row.fields()?;
-                filtered.get_or_insert_with(|| fields.clone()).remove(&id);
+                filtered
+                    .get_or_insert_with(|| fields.clone())
+                    .insert(id, withheld);
             }
             let mut checked = row.clone();
             if let Some(fields) = filtered {
@@ -619,7 +624,6 @@ pub(crate) fn checked_scene(
 ) -> Result<render::Scene, Refusal> {
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
-    frame.releasing = true;
     evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
@@ -742,8 +746,6 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
-            } else if frame.releasing {
-                Err(Refusal::Refused)
             } else {
                 Ok(None)
             }
