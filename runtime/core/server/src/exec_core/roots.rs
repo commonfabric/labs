@@ -1320,11 +1320,12 @@ impl BrowserBindings {
                     let source = image.relation(key).ok_or("Unloaded relation")?;
                     Ok(source.slot(id).is_some())
                 };
-                defaults = missing_singletons(
-                    &identity, plan, &policy, &bindings, principal, labels, held,
-                )?;
+                let bound = bound_columns(&policy.inputs, &bindings);
+                defaults =
+                    missing_singletons(&identity, plan, &policy, &bound, principal, labels, held)?;
                 seeds.clone_from(&defaults);
             }
+            let reader = self.reader(principal, policy.instance);
             let mut classes = table(labels, &policy, &seeds)?;
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
@@ -1337,7 +1338,7 @@ impl BrowserBindings {
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader: self.reader(principal, policy.instance),
+                reader,
                 relations: relations.clone(),
                 defaults,
                 classes: counts,

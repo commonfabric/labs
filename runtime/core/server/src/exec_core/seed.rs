@@ -9,7 +9,7 @@ pub(super) type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 /// The values bound to an instance's inputs with their label classes, by the
 /// column that holds each input.
-pub(super) type Bound = BTreeMap<FieldUse, (Stored, u32)>;
+pub(crate) type Bound = BTreeMap<FieldUse, (Stored, u32)>;
 
 /// Reads a binding that carries its own value. A read-through reference is
 /// resolved for each read, and a query has no value.
@@ -24,7 +24,7 @@ pub(crate) fn bound_value(binding: &Binding) -> Option<(Stored, u32)> {
 
 /// A binding stays with the instance when a later plan removes its input.
 /// That one has no column.
-pub(super) fn bound_columns(
+pub(crate) fn bound_columns(
     inputs: &BTreeMap<InputId, FieldUse>,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> Bound {
@@ -57,6 +57,7 @@ impl BrowserBindings {
             }
         }
         let mut references = BTreeSet::new();
+        let mut unwritten = BTreeSet::new();
         for (relation, spec) in specs {
             let def = &plan.relations[&relation];
             if def.scope == Scope::PerSession {
@@ -164,12 +165,18 @@ impl BrowserBindings {
                     }
                 }
                 index_classes(&mut row, def, labels)?;
+                if per_user && spec.is_none() {
+                    unwritten.insert((k, id));
+                }
                 rows.insert((k, id), row);
             }
         }
         if references.iter().any(|k| !rows.contains_key(k)) {
             return Err("Unknown seed row reference".into());
         }
+        // User state reads as its defaults until the person writes it. Only a
+        // reference from another seed needs the row in the store.
+        rows.retain(|k, _| !unwritten.contains(k) || references.contains(k));
         Ok(rows)
     }
 }
@@ -222,6 +229,66 @@ fn bind(relation: RelationId, def: &RelationDef, bound: &Bound, row: &mut Row) {
     }
 }
 
+impl BrowserBindings {
+    /// Makes the user state of a configured root that its reader has not
+    /// written yet. A directory instance binds its own defaults. Opening the
+    /// space has stored the root's shared rows.
+    ///
+    /// `held` returns whether the row must not be made: the reader has it, or
+    /// the caller cannot tell.
+    pub(super) fn user_defaults(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &Reader,
+        labels: &LabelStore,
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if reader.selection.directory.is_some() {
+            return Ok(vec![]);
+        }
+        let none = Bound::new();
+        // The columns of an embedded pattern of another lineage can have the
+        // same numbers.
+        let bound = self
+            .installations
+            .get(&policy.instance)
+            .filter(|state| state.lineage == plan.header.lineage)
+            .map_or(&none, |state| &state.bound);
+        missing_singletons(
+            self.identity.as_ref().ok_or("Missing identity")?,
+            plan,
+            policy,
+            bound,
+            reader.principal,
+            labels,
+            |key, _| {
+                let shared = plan.relations[&key.relation].scope != Scope::PerUser;
+                Ok(shared || held(key.relation))
+            },
+        )
+    }
+
+    /// Collects the rows a reader sees, with the defaults of absent user state.
+    pub(super) fn reader_rows(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        principal: PrincipalId,
+        labels: &LabelStore,
+        relations: &BTreeSet<RelationId>,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let reader = self.reader(principal, policy.instance);
+        let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        let defaults = self.user_defaults(plan, policy, &reader, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
+        Ok(rows)
+    }
+}
+
 /// Makes the rows of a root's singletons that have none yet, with the plan's
 /// defaults and the values bound to the root. A principal admitted after
 /// installation has no initial singleton on disk. LANG-12 and LANG-113 give
@@ -235,12 +302,11 @@ pub(crate) fn missing_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
-    bindings: &BTreeMap<InputId, Binding>,
+    bound: &Bound,
     actor: PrincipalId,
     labels: &LabelStore,
     mut held: impl FnMut(RelationKey, &[u8; 32]) -> HostResult<bool>,
 ) -> HostResult<Vec<ConfirmedRow>> {
-    let bound = bound_columns(&policy.inputs, bindings);
     let relations = policy
         .inputs
         .values()
@@ -267,7 +333,7 @@ pub(crate) fn missing_singletons(
         let owner = user.map_or(policy.instance, |p| p.0);
         let mut row = empty(id, owner, user.map_or(0, partition), &[]);
         defaults(plan, def, labels, &mut row, user)?;
-        bind(relation, def, &bound, &mut row);
+        bind(relation, def, bound, &mut row);
         rows.push(ConfirmedRow {
             relation,
             row: row.into(),

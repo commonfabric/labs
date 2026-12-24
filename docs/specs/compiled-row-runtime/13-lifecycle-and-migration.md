@@ -897,7 +897,9 @@ an outcome, a retry key, and a place in the batch log
   field. A branch made before that write shows the field's default
   (LIFE-21). A save adds an optional input for an instance to a root, and
   an owner binds an instance to it before the root's page opens. Reads, the
-  page, and the next revision's page all have that instance.
+  page, and the next revision's page all have that instance. If each person
+  has the input, everyone without a row of their own has the instance too,
+  also a person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

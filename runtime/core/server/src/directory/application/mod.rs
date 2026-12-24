@@ -1521,7 +1521,7 @@ impl Execution<'_> {
                 &self.application.identity,
                 plan,
                 &policy,
-                &bindings,
+                &crate::exec_core::bound_columns(&policy.inputs, &bindings),
                 actor,
                 &store,
                 held,

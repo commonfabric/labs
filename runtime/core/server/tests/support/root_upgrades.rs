@@ -470,6 +470,69 @@ async fn an_upgraded_root_keeps_an_instance_bound_to_its_existing_scalar_row() {
     check_bound(First::Page, note, "", "").await;
 }
 
+const OWN: &str = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; mine:PerUser<Default<string,"initial mine">>;
+    card?:PerUser<InstanceRef<{title:string}>>};
+const change = handler<void,Pick<State,"mine">>((_,s)=>{s.mine = "changed mine";});
+export const Page = pattern((s:PatternState<State>)=>({
+    change:change(s), linked:s.card === undefined ? "absent" : "present",
+    [UI]: <p>{s.mine}{s.card === undefined ? "no card" : "card"}</p>
+}));
+"#;
+
+/// An instance bound to an input that each person has is in the first row of
+/// everyone who had none, also of a person who comes later. With `open`, two
+/// people see the page before the instance is bound.
+async fn check_own(open: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let source = LIST.replace("SCALAR", "");
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = upgrade(&mut owner, app.0, OWN.into(), &lock, &[], FIRST_SAVE).await;
+    let card = pattern(&mut owner, space, CARD, 40).await;
+    let card = instance(&mut owner, space, &card, 41, &[("title", text("present"))]).await;
+    let (page, linked) = (view(&lock, "[UI]"), view(&lock, "linked"));
+    if open {
+        for viewer in [1, 2] {
+            shows(&server, viewer, app, page, &["initial mine"]).await;
+        }
+    }
+    let input = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, input, 42, Value::Ref(card.1)).await;
+    // The first person stores their row after the instance is bound.
+    invoke_unit(&mut owner, app, "change", 44).await;
+    for _ in 0..2 {
+        for (viewer, mine) in [(1, "changed mine"), (2, "initial mine")] {
+            let mut session = server.connect(viewer).await;
+            let read = rows(&mut session, app, linked, None).await;
+            assert_value(&read, text("present"));
+            let first = shows(&server, viewer, app, page, &[mine]).await;
+            assert_value(&first, Value::Ref(card.1));
+        }
+        server.stop().await;
+        server = Server::start(dir.path(), 99).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn everyone_gets_an_instance_bound_to_an_input_of_their_own() {
+    check_own(false).await;
+}
+
+#[tokio::test]
+async fn everyone_gets_an_instance_bound_while_the_page_is_open() {
+    check_own(true).await;
+}
+
 const WISHED: &str = r#"
 import {pattern,type PatternState,type Default,type InstanceRef,UI} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; note:Default<string,"initial note">; card?:InstanceRef<{title:string}>};
