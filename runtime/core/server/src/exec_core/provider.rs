@@ -1155,11 +1155,59 @@ impl BrowserBindings {
     }
 }
 
+/// The contracts that a reader has for each instance, and the label of the
+/// value that named it.
+pub(crate) type Handles = BTreeMap<Id, Vec<(InterfaceId, TimedLabel)>>;
+
+/// Adds the instances that the `selected` wishes of a plan return. `supplied`
+/// holds the wishes whose value does not come from the designated root.
+pub(crate) fn wished_handles(
+    eval: &Evaluator,
+    supplied: &BTreeMap<InputId, Datum>,
+    labels: &mut LabelDictionary,
+    selected: impl Fn(&InputId) -> bool,
+    handles: &mut Handles,
+) -> Result<(), Refusal> {
+    let plan = eval.plan().executable();
+    let public = labels.public();
+    for (&input, slot) in &plan.inputs {
+        if slot.wish.is_none()
+            || !selected(&input)
+            || !commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
+        {
+            continue;
+        }
+        let read;
+        let datum = match supplied.get(&input) {
+            Some(datum) => datum,
+            None => match eval.wish(input, labels) {
+                Ok(datum) => {
+                    read = datum;
+                    &read
+                }
+                Err(_) => continue,
+            },
+        };
+        commonfabric_core_exec::instances::visit_handles(
+            plan,
+            slot.ty,
+            datum,
+            &public,
+            labels,
+            &mut |id, interface, mark| {
+                handles.entry(id).or_default().push((interface, mark));
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Projects cross-space `InstanceRef` handles stored in rows or returned by the
 /// wishes for which `is_read` holds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
+    supplied: &BTreeMap<InputId, Datum>,
     world: &mut commonfabric_core_exec::World,
     session: &commonfabric_core_exec::cfc::Session,
     identity: &SpaceIdentity,
@@ -1171,13 +1219,13 @@ pub(super) fn resolve_external_handles(
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     is_read: &dyn Fn(InputId) -> bool,
-    mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
         return Ok(Vec::new());
     }
-    let mut handles: BTreeMap<Id, Vec<(InterfaceId, TimedLabel)>> = BTreeMap::new();
+    let mut handles = Handles::new();
     for (key, row) in &world.rows {
         let Some(relation) = plan.relations.get(&key.relation) else {
             continue;
@@ -1195,36 +1243,39 @@ pub(super) fn resolve_external_handles(
             ))?;
         }
     }
-    let looks_up = |id: InputId, slot: &commonfabric_core_ir::plan::InputDef| {
-        slot.wish.is_some()
-            && !world.inputs.contains_key(&id)
-            && is_read(id)
-            && commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
-    };
-    if plan.inputs.iter().any(|(&id, slot)| looks_up(id, slot)) {
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
-        let public = labels.public();
-        for (&input, slot) in &plan.inputs {
-            if !looks_up(input, slot) {
-                continue;
-            }
-            let Ok(datum) = eval.wish(input, labels) else {
-                continue;
-            };
-            checked(commonfabric_core_exec::instances::visit_handles(
-                plan,
-                slot.ty,
-                &datum,
-                &public,
-                labels,
-                &mut |id, interface, mark| {
-                    handles.entry(id).or_default().push((interface, mark));
-                },
-            ))?;
-        }
-    }
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
+    let selected = |id: &InputId| !world.inputs.contains_key(id) && is_read(*id);
+    checked(wished_handles(
+        &eval,
+        supplied,
+        labels,
+        selected,
+        &mut handles,
+    ))?;
+    project_handles(
+        verified, world, session, labels, handles, homes, resolver, external, read,
+    )
+}
+
+/// Projects each instance that has no projection yet into the world of its reader.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_handles(
+    verified: &VerifiedPlan,
+    world: &mut commonfabric_core_exec::World,
+    session: &commonfabric_core_exec::cfc::Session,
+    labels: &mut LabelDictionary,
+    handles: Handles,
+    homes: &roots::Homes,
+    resolver: Option<&dyn DirectoryLinks>,
+    external: &dyn Fn(
+        Id,
+    )
+        -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
+    mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
+    let plan = verified.executable();
     let mut resolved = Vec::new();
     for (id, edges) in handles {
         for (interface, mut mark) in edges {

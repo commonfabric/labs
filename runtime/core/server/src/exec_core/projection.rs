@@ -522,7 +522,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind_selected(
+            let supplied = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -556,6 +556,7 @@ impl Read<'_> {
             let has_editor = !plan.interface.text_editors.is_empty();
             let externals = provider::resolve_external_handles(
                 verified,
+                &supplied,
                 world,
                 &session,
                 self.identity,

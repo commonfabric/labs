@@ -5,6 +5,7 @@
 use super::{
     ExecSpaceCore,
     cursor::{self, check_loads},
+    lookups::Lookup,
 };
 use crate::{
     describe::Delivery,
@@ -558,6 +559,7 @@ impl DeliveryKind {
         request: &SubscribeMessage,
         projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
         mounts_instances: bool,
+        part_lookups: &[Lookup],
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
@@ -584,13 +586,15 @@ impl DeliveryKind {
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
         // route, and require an index window for every collection it reads.
+        // An index window cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
-        if (single
-            || root
-                && plan.rules.is_empty()
-                && plan.interface.text_editors.is_empty()
-                && plan.interface.reviewed_writers.is_empty()
-                && cursor::session_independent(plan))
+        if part_lookups.is_empty()
+            && (single
+                || root
+                    && plan.rules.is_empty()
+                    && plan.interface.text_editors.is_empty()
+                    && plan.interface.reviewed_writers.is_empty()
+                    && cursor::session_independent(plan))
             && plan
                 .templates
                 .values()
@@ -630,7 +634,10 @@ impl DeliveryKind {
                     .values()
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
-        if (member_view || plan.reads_member_exports()) && plan.interface.text_editors.is_empty() {
+        let instance = part_lookups.iter().any(|lookup| lookup.instance);
+        if (member_view || instance || plan.reads_member_exports())
+            && plan.interface.text_editors.is_empty()
+        {
             Self::Directory
         } else {
             Self::Session

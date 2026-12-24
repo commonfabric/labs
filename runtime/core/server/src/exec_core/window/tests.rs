@@ -22,11 +22,13 @@ fn delivery(source: &str) -> DeliveryKind {
     let mut request =
         super::super::tests::scan_request(commonfabric_core_ir::identity::Id::from_bytes([1; 32]));
     request.view = compiled.updated_lock.views.active["entry#Page.[UI]"];
+    let page = &assets.entries[&hash];
     DeliveryKind::select(
-        &assets.entries[&hash].installed.verified(),
+        &page.installed.verified(),
         &request,
         &BTreeMap::new(),
         assets.mounts_instances(hash).unwrap(),
+        page.parts.composed(),
     )
 }
 
@@ -56,6 +58,11 @@ const keep = handler<void,Pick<State,"profile"|"friends">>((_,s)=>{
 "#;
     let card = r#"
 const Card = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
+    [UI]:<p>{s.profile?.displayName}</p>
+}));
+"#;
+    let own = r#"
+const Own = pattern((s:PatternState<{profile?:Wish<InstanceRef<ProfileView>,"space","profile">}>)=>({
     [UI]:<p>{s.profile?.displayName}</p>
 }));
 "#;
@@ -98,6 +105,11 @@ const Outer = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
         (
             "passed on to a part of a part",
             page(profile, outer, "<Outer profile={s.profile}/>"),
+            DeliveryKind::Directory,
+        ),
+        (
+            "looked up by a part",
+            page("", own, "<Own/>"),
             DeliveryKind::Directory,
         ),
         (

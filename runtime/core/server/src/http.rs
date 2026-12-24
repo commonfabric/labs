@@ -58,6 +58,7 @@ use crate::{
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
     directory::files::Location,
+    exec_core::lookups,
     page_policy,
     plans::verified::{PlanAsset, SpacePlans, configured},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
@@ -174,6 +175,14 @@ impl Links {
 }
 
 impl PlanAssets {
+    /// Describes the parts of `plan`, whose imports are here.
+    pub(crate) fn parts(&self, plan: &ExecutablePlan) -> lookups::Parts {
+        lookups::in_parts(plan, |hash| {
+            let part = self.entries.get(&hash)?;
+            Some((&***part, &part.parts))
+        })
+    }
+
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
         Self::with_libraries(paths, &[])
@@ -314,7 +323,8 @@ impl PlanAssets {
                 ready,
                 &imports,
             )?;
-            let asset = keep(ready, PlanAsset::new(bytes.into(), installed));
+            let parts = assets.parts(installed.verified().executable());
+            let asset = keep(ready, PlanAsset::new(bytes.into(), installed, parts));
             assets.entries.insert(ready, asset);
         }
         for (&hash, asset) in &assets.entries {
