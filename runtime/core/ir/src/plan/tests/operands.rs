@@ -407,6 +407,7 @@ fn operations() -> Vec<Operation> {
             event: v(),
             key: v(),
             owner: Some(v()),
+            at: Some(v()),
         },
         Operation::Request {
             rule: RuleId(0),
