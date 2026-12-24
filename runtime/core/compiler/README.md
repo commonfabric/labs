@@ -82,7 +82,8 @@ fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
 the kinds that a reviewer looks at first. The later compile has to start from
 the lock that the earlier one wrote. `refused` lists the earlier plans that this
 build's verifier no longer accepts. `deno task compare-row-plans` runs it over
-every pattern of the base commit.
+every pattern of the base commit, and over those of the language survey that
+tests install.
 
 ## Module exchange declarations
 
