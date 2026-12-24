@@ -1259,9 +1259,9 @@ fn a_handler_uses_one_value_library_in_several_places() {
 const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by-3}));
 type State={ns:Default<number[],[]>;ends:Default<number[],[]>};
 const sort=handler<void,State>((_,s)=>{
- const least=s.ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
+ const least=(ns:readonly number[])=>ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
  const most=s.ns.toSorted((a,b)=>(a-b)*Scale({by:2}).result).at(0)??0;
- s.ends=[least,most];
+ s.ends=[least(s.ns),least(s.ns.filter(n=>n>2)),most];
 });
 export default pattern((s:PatternState<State>):{sort:Verb<void>;ends:number[]}=>({sort:sort(s),ends:s.ends}));"#,
         r#"import {test} from "@commonfabric/pattern-language/test";
@@ -1269,7 +1269,7 @@ import P from "./main.tsx";
 export const ends=test("ends",t=>{
  const a=t.owner("ada");
  const p=P({ns:[5,9,2]});
- return [a.sends(p.sort,undefined),a.sees(p.ends,[2,9])];
+ return [a.sends(p.sort,undefined),a.sees(p.ends,[2,5,9])];
 });"#,
         42,
         None,

@@ -49,6 +49,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
     "A handler can create one pattern, or use one value library, in several places.",
+    "A function that uses a value library can be called again.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

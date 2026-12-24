@@ -1187,12 +1187,14 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("pass an input record"));
         };
         let key = (f.file.clone(), c.span.start);
-        let app = if title {
-            self.applications.get(&key).cloned()
-        } else {
-            self.applications.remove(&key)
-        }
-        .ok_or_else(|| f.fail("bind the library result to a constant"))?;
+        // A function that is called again reads the same application.
+        let app = self.applications.get(&key).cloned().ok_or_else(|| {
+            f.fail(
+                "A function outside the pattern cannot use a pattern to compute a value, and \
+                     neither can another pattern that only computes one. Use it in the pattern or \
+                     the handler that needs the value, or in a function declared there.",
+            )
+        })?;
         let mut captures = Map::new();
         let mut values = Map::new();
         for prop in &record.properties {

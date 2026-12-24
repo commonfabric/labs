@@ -2264,6 +2264,71 @@ fn several_places_in_a_handler_can_use_one_value_library() {
     }
 }
 
+/// Each call has its own code, and the plan has one entry for the library.
+#[test]
+fn a_function_with_a_value_library_can_be_called_again() {
+    let function = format!("const first=()=>{{ {} }};", sorted_by("3"));
+    let handler =
+        ["first();", "first();first();"].map(|calls| linked(&sorts(&[&*function, calls].concat())));
+    let pattern = ["{one:first()}", "{one:first(),two:first()}"].map(|result| {
+        linked(&request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
+    const first=()=>Scale({{by:s.by}}).result;
+    return {result};
+}});
+"#
+        )))
+    });
+    for [one, two] in [handler, pattern] {
+        assert_eq!(
+            two.0.updated_lock.derived_sites,
+            one.0.updated_lock.derived_sites
+        );
+        assert_eq!(two.1.sub_plans, one.1.sub_plans);
+    }
+}
+
+/// The instance has neither a view nor a title.
+#[test]
+fn a_part_takes_an_instance_that_only_gives_values() {
+    let (_, plan) = linked(&request(
+        r#"
+import {pattern,UI,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<{scale:InstanceRef<{result:number}>}>)=>({[UI]:<p>{s.scale.result}</p>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<Shown scale={scale}/>};
+});
+"#,
+    ));
+    assert_eq!(plan.sub_plans.len(), 2);
+}
+
+#[test]
+fn a_value_library_is_refused_in_an_outside_function_and_in_another_library() {
+    let function = "function other(by:number):number{ return Scale({by}).result; }";
+    let library =
+        "const Other=pattern((s:PatternState<{by:number}>)=>({result:Scale({by:s.by}).result+1}));";
+    for (other, used) in [
+        (function, "other(s.by)"),
+        (library, "Other({by:s.by}).result"),
+    ] {
+        let source = request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+{other}
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>({{one:{used}}}));
+"#
+        ));
+        refused_with(&source, "in a function declared there", used);
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(
