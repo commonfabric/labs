@@ -2441,8 +2441,8 @@ export const rules = test("rules", t => {
 }
 
 /// The answer that the event of the instance waits for makes the agent's run due.
-/// The run works for the person who added the row. A sender's change does not
-/// ask for the answer, and the next change of a member starts both rows.
+/// The run works for the person who added the row. That for a sender's row waits
+/// for the next change of a member.
 #[test]
 fn an_answer_starts_an_agent_only_for_the_person_who_began() {
     let source = r#"import {agent, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -2477,7 +2477,7 @@ export const rules = test("rules", t => {
 });"#;
     for (people, topic, run) in [
         (&["ben"][..], "fruit", "sorted"),
-        (&["eve"], "none", "none"),
+        (&["eve"], "fruit", "none"),
         (&["eve", "ben"], "fruit", "sorted"),
     ] {
         let add = |name: &&str| format!(r#"{name}.sends(app.add, {{ text: "fig" }}),"#);
@@ -3114,10 +3114,10 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// A sender's change starts nothing, also not once an allowance renews. The next
-/// change of a member does.
+/// A sender's change starts the calls that run as the creator, also once an
+/// allowance renews. The run of an agent waits for the next change of a member.
 #[test]
-fn a_senders_change_waits_for_the_next_change_of_a_member() {
+fn a_senders_change_starts_the_calls_of_the_creator() {
     let source = r#"import {agent, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
 type State = { items: Default<{ name: string }[], []>; copies: Default<{ name: string }[], []> };
 const add = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.items.push({ name }); });
@@ -3147,7 +3147,7 @@ export const rules = test("rules", t => {{
     eve.sends(app.offer, {{ name: "plum" }}),
     ada.sees(app.copies, rows => rows.length === 64),
     wait(1000),
-    ada.sees(app.copies, rows => rows.length === 64),
+    ada.sees(app.copies, rows => rows.length === 65 && rows.some(row => row.name === "plum")),
     ada.sees(app.runs, rows => rows.every(row => row.result === undefined && row.error === undefined)),
     ada.sends(app.add, {{ names: ["fig"] }}),
     wait(1000),

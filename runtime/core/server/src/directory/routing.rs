@@ -16479,26 +16479,33 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A session that acts for a person causes an event over its allowance, and
-    /// ends. The retry sends the event as the creator. Another space learns that
+    /// A session that acts for a person, or one of a person who may only send,
+    /// causes an event over the allowance. It ends, and the person leaves the
+    /// space. The retry sends the event as the creator. Another space learns that
     /// the change came from that session, and not from the person.
     #[tokio::test]
     async fn a_retry_keeps_the_limits_of_a_session_that_ended() -> HostResult<()> {
+        check_retry_after_end(AuthorityCase::DelegateWriter, Role::Writer).await?;
+        check_retry_after_end(AuthorityCase::Direct, Role::Sender).await
+    }
+
+    async fn check_retry_after_end(case: AuthorityCase, role: Role) -> HostResult<()> {
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
-        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::DelegateWriter, 5);
+        let (_b, other, _out_b) = connect_as(&host, case, 5);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
+            sender_role: true,
             ..Default::default()
         };
         let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+import {pattern,handler,once,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
-const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
@@ -16515,11 +16522,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let start = crate::lifecycle::now();
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
         space.edit(shared, &mut turn, |store| {
-            let person = Subject::Principal(delegate.session.principal);
-            Ok(store.set_member(person, Some(Role::Writer))?)
+            let person = Subject::Principal(other.session.principal);
+            Ok(store.set_member(person, Some(role))?)
         })?;
         space.submit(shared, &mut turn, 1, &creator, "add")?;
-        space.submit(shared, &mut turn, 2, &delegate, "add")?;
+        space.submit(shared, &mut turn, 2, &other, "add")?;
         let relation = space.key(space.plan.rules.keys().next().unwrap().0);
         let markers = |turn: &Turn| {
             let store = turn.slot.live.as_ref().unwrap().core.store();
@@ -16528,6 +16535,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 .map(|rows| rows.len())
         };
         assert_eq!(markers(&turn)?, 1);
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(other.session.principal);
+            Ok(store.set_member(person, None)?)
+        })?;
 
         let edge = (space.id, crate::directory::catalog::EdgeKind::RuleTrigger);
         shared.catalog.replace_edges([9; 32], &[edge])?;
@@ -16543,15 +16554,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let [cause] = &causes[..] else {
             panic!("{} causes", causes.len())
         };
-        assert!(cause.writer.actor == delegate.session.principal);
-        assert_eq!(cause.writer.session, Some(delegate.id));
-        assert!(cause.writer.proof.is_some());
+        assert!(cause.writer.actor == other.session.principal);
+        let limited = (role == Role::Writer).then_some(other.id);
+        assert_eq!(cause.writer.session, limited);
+        assert_eq!(cause.writer.proof.is_some(), limited.is_some());
         Ok(())
     }
 
     /// Two instances of one pattern in a space, made by two people. A sender's
-    /// change starts nothing. The next change of a member sends the events of
-    /// both rows.
+    /// change starts the event of its row, as the creator, and no run of an
+    /// agent. The next change of a member starts the runs for both rows.
     #[tokio::test]
     async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
         use commonfabric_core_ir::plan::RulePrincipal;
@@ -16623,24 +16635,31 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 lock: space.lock.clone(),
                 ..space
             };
-            let before = [sent(&turn, false)?, sent(&turn, true)?];
-            space.submit(shared, &mut turn, steps.next().unwrap(), &sender, "add")?;
-            assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
-            space.submit(shared, &mut turn, steps.next().unwrap(), member, "add")?;
-            let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), 2 * n);
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
-            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 2);
+            let runs = sent(&turn, true)?;
+            for (own, peer) in [(1, &sender), (2, member)] {
+                space.submit(shared, &mut turn, steps.next().unwrap(), peer, "add")?;
+                let actors = sent(&turn, false)?;
+                assert_eq!(actors.len(), 2 * (n - 1) + own);
+                assert_eq!(actors.iter().filter(|&a| *a == creator).count(), own);
+                if own == 1 {
+                    assert_eq!(sent(&turn, true)?, runs, "{n}");
+                }
+            }
+            let member = Value::Bytes(member.session.principal.0.to_vec());
+            let runs = sent(&turn, true)?;
+            assert_eq!(runs.len(), 2 * n);
+            assert_eq!(runs.iter().filter(|&actor| *actor == member).count(), 2);
         }
         Ok(())
     }
 
     /// A row makes an event of the instance due, whose query asks a model and
     /// whose handler asks a service. Both requests are made as the creator. The
-    /// agent that the answers make due works for the person who added the row. A
-    /// sender's row waits for the next change of a member, who then starts both.
-    /// Where several people wait for the same answer, the first of them who may
-    /// write when it arrives starts it.
+    /// agent that the answers make due works for the person who added the row. The
+    /// run for a sender's row waits for the next change of a member. Where several
+    /// people wait for the same answer, the first of them who may write when it
+    /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
         /// The stack of a directory worker. An evaluation nests deeply.
@@ -16837,13 +16856,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         shared.deliver(turn);
         shared.tasks.close();
         tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
-        // The model is asked once for each text, and not after a sender's change.
-        let member = people.iter().any(|(_, role)| role.can_write());
-        let texts = usize::from(member) + usize::from(over_rate);
-        let rows = match member {
-            true => people.len() * texts,
-            false => 0,
-        };
+        // The model is asked once for each text, also after a sender's change.
+        let texts = 1 + usize::from(over_rate);
+        let rows = people.len() * texts;
         let mut expected = vec![7; texts];
         expected.extend(vec![8; rows]);
         asked.lock().unwrap().sort();

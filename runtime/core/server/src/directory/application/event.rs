@@ -1386,32 +1386,21 @@ impl Live {
                                 self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         let person = (actor, Some(peer));
-                        if self.starts_issues(peer) {
-                            staged_issues = self.stage_issues(
-                                &queued,
-                                person,
-                                instance,
-                                &installed,
-                                &mut overlay.0,
-                            )?;
-                            if let Some((target, plan)) = &overlay.2.destination
-                                && *target != instance
-                            {
-                                staged_issues |= self.stage_issues(
-                                    &queued,
-                                    person,
-                                    *target,
-                                    plan,
-                                    &mut overlay.0,
-                                )?;
-                            }
-                            staged_issues |= self.stage_created_issues(
-                                &queued,
-                                person,
-                                &overlay.2,
-                                &mut overlay.0,
-                            )?;
+                        staged_issues = self.stage_issues(
+                            &queued,
+                            person,
+                            instance,
+                            &installed,
+                            &mut overlay.0,
+                        )?;
+                        if let Some((target, plan)) = &overlay.2.destination
+                            && *target != instance
+                        {
+                            staged_issues |=
+                                self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
                         }
+                        staged_issues |=
+                            self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()

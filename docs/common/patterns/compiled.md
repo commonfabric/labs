@@ -1516,11 +1516,10 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
-The call runs as the creator of the instance, whoever changed the row. Where the
-person who changed it may only send events to the space, the call waits, at the
-latest until the next change of somebody who may write. It reads what the
-creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one.
+The call runs as the creator of the instance, whoever changed the row, also if
+that person may only send events to the space. It reads what the creator may
+read, and its result has the readers of what it read. It is not a gesture of the
+creator, so it cannot call a verb that needs one.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is

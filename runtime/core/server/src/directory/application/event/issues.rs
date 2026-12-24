@@ -74,7 +74,8 @@ struct Runner<'a> {
 /// The person whose act caused an evaluation, with their session.
 type Person<'a> = (PrincipalId, Option<&'a Peer>);
 
-/// Chooses who runs a rule, or none where that person cannot run it now.
+/// Chooses who runs a rule, or none where that person cannot run it now. There
+/// is no `person` where the one who caused the evaluation may not write.
 fn runner<'a>(
     rule: &RulePrincipal,
     creator: Option<(PrincipalId, &'a Peer)>,
@@ -151,12 +152,6 @@ const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 
 impl Live {
-    /// Whether an act of `peer` starts the events that it makes due. That of
-    /// somebody who may not write starts none. A later evaluation finds them.
-    pub(super) fn starts_issues(&self, peer: &Peer) -> bool {
-        peer.access(self).is_some_and(Role::can_write)
-    }
-
     pub(super) fn stage_issues(
         &mut self,
         source: &QueuedEvent,
