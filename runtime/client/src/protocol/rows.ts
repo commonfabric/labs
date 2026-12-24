@@ -140,20 +140,15 @@ export function projectionEdits(
     return windows;
   }
   let windows: ReturnType<typeof readWindows> | undefined;
-  let left = false;
   r.list(() => {
     const tag = r.u8();
     if (tag === 3 && !windows) windows = readWindows(r);
-    // Only the browser core reads what an event left in this tab.
-    else if (tag === 4) {
-      r.blob();
-      left = true;
-    } else if (mode === "review" && (tag === 0 || tag === 2)) {
+    else if (mode === "review" && (tag === 0 || tag === 2)) {
       skipPredictionRow(r);
     } else if (mode === "review" && tag === 1) r.bytes(36);
     else throw new TypeError("Expected a confirmed projection");
   });
-  if (!windows && !left && mode !== "review") {
+  if (!windows && mode !== "review") {
     throw new TypeError("Expected a confirmed projection");
   }
   // A window change appends the optional row cursor and requested count.
@@ -225,7 +220,6 @@ function readEdits(
 ): RowEdit[] {
   if (delta && !bytes.length) return [];
   const windows = projectionEdits(bytes, delta);
-  if (delta && !windows.length) return [];
   if (windows.length !== 1 || windows[0].template !== 0) {
     throw new TypeError("Expected a single row projection");
   }

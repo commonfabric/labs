@@ -6736,6 +6736,10 @@ export default pattern((s: PatternState<State>) => ({
     for replacement in [
         "<a href={s.file}>Download</a>",
         "<cf-file src=\"javascript:foo\"/>",
+        "<img src=\"https://a.example/x.png\" alt=\"\"/>",
+        "<img src={`https://a.example/${s.file.size}`} alt=\"\"/>",
+        "<cf-avatar src=\"https://a.example/x.png\"/>",
+        "<cf-file src={undefined}/>",
         "<cf-file oncf-files={store(s)} />",
     ] {
         assert!(

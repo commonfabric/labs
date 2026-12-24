@@ -318,7 +318,6 @@ fn main() {
         sequence: 2,
         plans: vec![],
         deltas: vec![ConfirmedDelta {
-            session: vec![],
             window: None,
             subscription: 1,
             request_id: None,

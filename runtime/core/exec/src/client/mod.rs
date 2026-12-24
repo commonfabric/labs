@@ -30,12 +30,10 @@ pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
-mod session;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
     update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -138,8 +136,6 @@ pub struct ConfirmedDelta {
     pub space_position: u64,
     pub user_position: Option<u64>,
     pub edits: Vec<RowEdit>,
-    /// What events of this session left in its own fields.
-    pub session: Vec<SessionResult>,
 }
 
 /// A server outcome settles the matching pending event, except when retrying.
@@ -700,11 +696,7 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
-        let mut returned = PlanMap::new();
         for mut delta in frame.deltas {
-            for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
-            }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
@@ -835,17 +827,8 @@ impl BrowserCore {
                             rekeys.insert(id, new);
                         }
                     }
-                    let replay = replay.map(|run| run.changes);
-                    let event = &self.pending[index];
-                    if let Some(result) = returned
-                        .get(&settlement.id)
-                        .filter(|result| result.plan == event.plan)
-                    {
-                        let mut edits = replay.unwrap_or_else(|| event.edits.clone());
-                        self.replace_session(index, result, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
-                    } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                    if let Some(run) = replay {
+                        recovered.insert(settlement.id.clone(), run.changes);
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1929,27 +1912,6 @@ impl BrowserCore {
         evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
     }
 
-    /// Puts the session values of the server's run in the place of those that
-    /// this browser computed.
-    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
-        let event = &self.pending[index];
-        let policy = &self.snapshots[&event.subscription].policy;
-        let plan = self.plans[&event.plan].verified();
-        let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
-        };
-        let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
-            instance
-        } else {
-            slots::child_owner(policy, event.plan, Id::from_bytes(instance))
-        };
-        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
-            return;
-        };
-        edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
-        edits.extend(values);
-    }
-
     // A finalized session owns current row state, independent of pending capacity.
     fn finalize(&mut self, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
@@ -2832,7 +2794,6 @@ mod tests {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
-                session: vec![],
                 window: None,
                 policy: None,
                 request_id: None,

@@ -1593,23 +1593,23 @@ export const local = test("rows", (t) => {
 #[test]
 fn a_failed_style_address_or_picture_shows_nothing() {
     let report = list_test(
-        r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
-type State = { size: number };
+        r#"import { type BlobRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { size: number; picture?: BlobRef };
 const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+const shown = (picture: BlobRef | undefined, n: number): BlobRef | undefined => { checked(n); return picture; };
 export default pattern((s: PatternState<State>) => {
   return { [UI]: <main>
     <p role="status" aria-label="Styled" style={{ width: `${checked(s.size)}px` }}>text</p>
     <p role="status" aria-label="Whole" style={`width: ${checked(s.size)}px`}>text</p>
     <a href={`https://example.org/${checked(s.size)}`}>link</a>
-    <img alt="Loaf" src={`https://example.org/${checked(s.size)}.png`} />
-    <cf-avatar name="Ada" src={`https://example.org/${checked(s.size)}.png`} />
+    <cf-file name="Loaf" src={shown(s.picture, s.size)} />
   </main> };
 });"#,
-        r#"import { control, test } from "@commonfabric/pattern-language/test";
+        r#"import { control, mockFile, test } from "@commonfabric/pattern-language/test";
 import App from "./main.tsx";
 export const good = test("good", (t) => {
   const a = t.owner("Ada");
-  const p = App({ size: 3 });
+  const p = App({ size: 3, picture: mockFile("image/png", "loaf") });
   return [
     a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
     a.sees(control("link", "link").textContent, "link"),
@@ -1617,7 +1617,7 @@ export const good = test("good", (t) => {
 });
 export const bad = test("bad", (t) => {
   const a = t.owner("Ada");
-  const p = App({ size: -3 });
+  const p = App({ size: -3, picture: mockFile("image/png", "loaf") });
   return [
     a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
   ];

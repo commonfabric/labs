@@ -1,12 +1,8 @@
 //! Encodes view edits inside the subscription's opaque row payload.
 
 use super::*;
-use commonfabric_core_exec::client::{
-    SessionResult,
-    views::{Changes, Edit, Field},
-};
+use commonfabric_core_exec::client::views::{Changes, Edit, Field};
 use commonfabric_core_kernel::Label;
-use commonfabric_core_protocol::payload;
 
 pub(crate) fn write(
     out: &mut Writer,
@@ -97,83 +93,6 @@ pub(crate) fn field_value(out: &mut Writer, field: &Field) -> Result<()> {
 
 pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
-}
-
-/// Writes the session values that one event left in its tab (CLIENT-54). They
-/// are one blob, so a reader of the other edits can skip them.
-pub(super) fn write_session(
-    frame: &mut Writer,
-    result: &SessionResult,
-    expose: &dyn Fn(&Label) -> Label,
-) -> Result<()> {
-    let mut body = Writer::payload();
-    let out = &mut body;
-    server::identifier(out, &result.event)?;
-    out.bytes(&result.plan.0)?;
-    count(out, result.values.len())?;
-    for (slot, value) in &result.values {
-        out.u32(slot.relation.0)?;
-        out.u32(slot.field.0)?;
-        field_value(out, value)?;
-        count(out, value.labels.len())?;
-        for label in &value.labels {
-            evidence::encode(out, &expose(label))?;
-        }
-        count(out, value.references.len())?;
-        for (id, relation) in &value.references {
-            out.bytes(id)?;
-            out.u32(relation.0)?;
-        }
-    }
-    blob_out(frame, &body.finish())
-}
-
-pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
-    let mut body = Reader::payload(payload::blob(frame)?);
-    let input = &mut body;
-    let event = identifier(input)?.to_vec();
-    let plan = PlanHash(input.fixed()?);
-    let values = ascending(input, 9, |input| {
-        let slot = FieldUse {
-            relation: RelationId(input.u32()?),
-            field: FieldId(input.u32()?),
-        };
-        let (wrapped, reason, value) = payload::field_value(input)?;
-        let labels = list(input, evidence::decode)?;
-        if reason.is_some() && labels.len() != 1 {
-            return Err(Error::Encoding);
-        }
-        let references = ascending(input, 36, |input| {
-            Ok((input.fixed()?, RelationId(input.u32()?)))
-        })?;
-        let value = Field {
-            wrapped,
-            reason,
-            value,
-            labels,
-            references: references.into_iter().collect(),
-        };
-        Ok((slot, value))
-    })?;
-    body.finish()?;
-    Ok(SessionResult {
-        event,
-        plan,
-        values,
-    })
-}
-
-/// Reads entries whose keys strictly ascend, so a table has one encoding.
-fn ascending<K: Ord, V>(
-    input: &mut Reader,
-    min_bytes: usize,
-    entry: impl FnMut(&mut Reader) -> Result<(K, V)>,
-) -> Result<Vec<(K, V)>> {
-    let entries = payload::entries(input, min_bytes, entry)?;
-    if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-        return Err(Error::Encoding);
-    }
-    Ok(entries)
 }
 
 #[test]
@@ -278,99 +197,4 @@ fn view_edits_limit_classes_across_view_boundaries() {
         read(&mut Reader::payload(&out.finish())),
         Err(Error::Limit)
     ));
-}
-
-#[test]
-fn a_session_result_keeps_its_values_and_labels() {
-    use commonfabric_core_kernel::Atom;
-    use commonfabric_core_store::schema;
-    let slot = |field| FieldUse {
-        relation: RelationId(3),
-        field: FieldId(field),
-    };
-    let field = |value, labels, references: &[([u8; 32], RelationId)]| Field {
-        wrapped: value != Some(schema::Value::Bool(true)),
-        reason: None,
-        value,
-        labels,
-        references: references.iter().copied().collect(),
-    };
-    let secret = Label {
-        confidentiality: vec![vec![Atom::User("ada".into())]],
-        ..Default::default()
-    };
-    let result = SessionResult {
-        event: vec![7; 24],
-        plan: PlanHash([5; 32]),
-        values: vec![
-            (
-                slot(1),
-                field(
-                    Some(schema::Value::Ref([9; 32])),
-                    vec![Label::default()],
-                    &[([9; 32], RelationId(2))],
-                ),
-            ),
-            (
-                slot(2),
-                field(Some(schema::Value::Bool(true)), vec![secret], &[]),
-            ),
-        ],
-    };
-    let mut out = Writer::payload();
-    write_session(&mut out, &result, &Label::clone).unwrap();
-    let bytes = out.finish();
-    let mut input = Reader::payload(&bytes);
-    assert_eq!(read_session(&mut input).unwrap(), result);
-    input.finish().unwrap();
-    assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
-
-    // Each table has one order.
-    let mut turned = result.clone();
-    turned.values.reverse();
-    let mut out = Writer::payload();
-    write_session(&mut out, &turned, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
-    let references = |ids: [u8; 2]| {
-        let mut out = Writer::payload();
-        out.u32(2).unwrap();
-        for id in ids {
-            out.bytes(&[id]).unwrap();
-        }
-        ascending(&mut Reader::payload(&out.finish()), 1, |input| {
-            Ok((input.byte()?, ()))
-        })
-        .is_ok()
-    };
-    assert!(references([1, 2]));
-    assert!(!references([2, 1]));
-    assert!(!references([1, 1]));
-
-    // A reason has one label, like that of a field in a view.
-    let mut failed = result.clone();
-    failed.values[0].1 = Field {
-        wrapped: false,
-        reason: Some(UnavailableReason::Error),
-        value: None,
-        labels: vec![Label::default(); 2],
-        references: Default::default(),
-    };
-    let mut out = Writer::payload();
-    write_session(&mut out, &failed, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
-    // The server allows the tab to name these rows from now on.
-    #[cfg(feature = "tooling")]
-    {
-        let mut delta = 1u32.to_le_bytes().to_vec();
-        delta.push(4);
-        delta.extend(&bytes);
-        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
-        assert_eq!(named, [[9; 32]; 2]);
-    }
 }

@@ -77,7 +77,7 @@ pub(super) struct EventSource {
 
 // An independently installed child sends its session inputs to the same
 // durable instance that receives its events. Local mounts own their own rows.
-pub(super) fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
+fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
     *policy.targets.get(&plan).unwrap_or(&mount).as_bytes()
 }
 

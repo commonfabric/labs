@@ -167,7 +167,6 @@ impl ProviderRead<'_> {
         let ui = Ui {
             inputs: Some(inputs.clone()),
             edits: Default::default(),
-            returned: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request

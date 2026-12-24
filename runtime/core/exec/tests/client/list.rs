@@ -230,7 +230,6 @@ pub fn reorder(mut policy: BrowserPolicy, sequence: u64) -> Frame {
         plans,
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
-            session: vec![],
             subscription: 1,
             window: None,
             request_id: None,

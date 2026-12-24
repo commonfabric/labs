@@ -66,6 +66,7 @@ fn emit_with_imports<T>(
     if verified.hash() != hash {
         return Err(EmitError::Invalid(PlanRejection::HashMismatch));
     }
+    verified.admit_new().map_err(EmitError::Invalid)?;
     let found = inspect(&verified);
     Ok((Artifact { bytes, hash }, found))
 }
