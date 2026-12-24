@@ -542,12 +542,7 @@ impl OutboxDispatcher {
     /// Starts recovered and newly committed attempts on the current Tokio
     /// runtime, at least one for each connector, until the time `until`.
     /// Returns whether any is left.
-    pub(crate) fn start_ready(
-        &mut self,
-        registry: &Registry,
-        now: i64,
-        until: Instant,
-    ) -> HostResult<bool> {
+    fn start_ready(&mut self, registry: &Registry, now: i64, until: Instant) -> HostResult<bool> {
         tokio::runtime::Handle::try_current()?;
         let mut unsent = false;
         for connector in registry.connectors.values() {

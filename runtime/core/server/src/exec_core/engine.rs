@@ -1151,7 +1151,7 @@ impl ExecSpaceCore {
 
 /// Applies a post-sync report from a writer that committed through the
 /// sequencer without staging its changes in the open image.
-pub(super) fn install_report(
+fn install_report(
     image: &mut MemoryImage,
     sequencer: &Sequencer,
     report: &BatchReport,

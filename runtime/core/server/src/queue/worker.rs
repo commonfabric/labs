@@ -251,10 +251,10 @@ pub(super) fn run<C: SpaceCore + Send + 'static>(
         while running.process(queue, &mut core, &mut worlds, queue.next())? {}
         Ok(())
     })();
-    let release = running.release(&mut core, &mut worlds);
+    running.release(&mut core, &mut worlds);
     queue.stop();
     drop(core);
-    result.and(release).and(running.park(queue))
+    result.and(running.park(queue))
 }
 
 impl Queue {
@@ -267,7 +267,7 @@ impl Queue {
 
 /// Durable writer and subscription state that can move between pool workers.
 pub(crate) struct Running {
-    store: Box<Store>,
+    store: Store,
     ingress: IngressReservations<'static>,
     labels: LabelStore,
     sequencing: SequencerState,
@@ -385,7 +385,7 @@ impl Paused {
 
     pub(crate) fn resume(self, store: Store) -> Running {
         Running {
-            store: Box::new(store),
+            store,
             ingress: self.ingress,
             labels: self.labels,
             sequencing: self.sequencing,
@@ -406,7 +406,7 @@ impl Running {
         worlds: &mut crate::exec_core::Worlds,
         request: &AdmittedRequest,
     ) -> HostResult<()> {
-        let store = &mut *self.store;
+        let store = &mut self.store;
         core.prepare_writer(store, &mut self.labels, request.session.principal)?;
         let mut sequencer = Sequencer::resume(store, &mut self.sequencing);
         core.batch(
@@ -425,16 +425,14 @@ impl Running {
         self.labels.position()
     }
 
-    pub(crate) fn pause(self) -> HostResult<(Store, Paused)> {
-        Ok((
-            *self.store,
-            Paused {
-                ingress: self.ingress,
-                labels: self.labels,
-                sequencing: self.sequencing,
-                subscribed: self.subscribed,
-            },
-        ))
+    pub(crate) fn pause(self) -> (Store, Paused) {
+        let paused = Paused {
+            ingress: self.ingress,
+            labels: self.labels,
+            sequencing: self.sequencing,
+            subscribed: self.subscribed,
+        };
+        (self.store, paused)
     }
 
     pub(crate) fn open<C: SpaceCore>(
@@ -485,7 +483,7 @@ impl Running {
         });
 
         Ok(Self {
-            store: Box::new(store),
+            store,
             ingress,
             labels,
             sequencing,
@@ -497,8 +495,8 @@ impl Running {
         &self.store
     }
 
-    /// Checks both sides of the durable handoff. A completed request can
-    /// still have a receiver event waiting for its commit.
+    /// Runs one turn taken with `Queue::take_step`. Fails if the queue has
+    /// stopped.
     pub(crate) fn step(
         &mut self,
         queue: &Queue,
@@ -688,7 +686,7 @@ impl Running {
         &mut self,
         core: &mut (impl SpaceCore + 'static),
         worlds: &mut crate::exec_core::Worlds,
-    ) -> HostResult<()> {
+    ) {
         Worker {
             core,
             worlds,
@@ -697,7 +695,6 @@ impl Running {
             subscribed: &mut self.subscribed,
         }
         .release_all();
-        Ok(())
     }
 
     pub(crate) fn park(self, queue: &Queue) -> HostResult<()> {
@@ -1397,7 +1394,7 @@ fn resumed_writer_interns_after_directory_labels() -> HostResult<()> {
     let queue = config.queue(true)?;
     let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
     let running = Running::open(&config, &mut core, &queue, None)?;
-    let (mut store, mut paused) = running.pause()?;
+    let (mut store, mut paused) = running.pause();
     let private = |name: &str| Label {
         confidentiality: vec![vec![Atom::User(name.into())]],
         ..Default::default()
@@ -1436,7 +1433,7 @@ fn exhausted_directory_reservation_resumes_after_the_durable_bound() -> HostResu
     };
     let queue = config.queue(true)?;
     let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-    let (mut store, mut paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+    let (mut store, mut paused) = Running::open(&config, &mut core, &queue, None)?.pause();
     let bound = reserved_bound(&store)?;
     assert!(paused.take_ingress(&queue, bound, bound + 1).is_none());
     let suffix = paused.take_ingress(&queue, bound, bound).unwrap();
@@ -1497,7 +1494,7 @@ fn failed_directory_write_rolls_back_and_restart_skips_the_transferred_suffix() 
     let open = || -> HostResult<_> {
         let queue = config.queue(true)?;
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-        let (store, paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+        let (store, paused) = Running::open(&config, &mut core, &queue, None)?.pause();
         Ok((queue, store, paused))
     };
     let private = Label {

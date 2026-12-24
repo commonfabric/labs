@@ -393,3 +393,12 @@ fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
         assert!(worker_count(Some(16), Some(count)).is_err());
     }
 }
+
+/// A server starts with a configuration that was written before `services`.
+#[test]
+fn a_configuration_can_keep_its_sinks() {
+    let read = |text| serde_json::from_str::<Config>(text);
+    let config = read(r#"{"sinks":[{"space":"did:key:a","url":"http://127.0.0.1:1"}]}"#).unwrap();
+    assert!(config.sinks.is_some() && config.services.is_empty());
+    assert!(read(r#"{"sink":[]}"#).is_err());
+}

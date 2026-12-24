@@ -793,7 +793,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         labels: &mut commonfabric_core_kernel::LabelDictionary,
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
-        mark: &mut commonfabric_core_kernel::TimedLabel,
+        audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
@@ -864,7 +864,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, mark);
+            let edge = (handle, interface, audience);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
                 .map(|()| (target, current))
@@ -893,7 +893,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             reader,
             world,
             session,
-            (handle, interface, mark),
+            (handle, interface, audience),
             target,
             labels,
         );
@@ -1920,7 +1920,7 @@ impl Engine {
             directory.homes.clone(),
         );
         let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
-        let (writer, paused) = running.pause()?;
+        let (writer, paused) = running.pause();
         directory.heads.insert(id, core.head_reader());
         if core
             .head_reader()
@@ -2302,7 +2302,7 @@ impl Engine {
                 break;
             }
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         self.paused = Some(paused);
         Ok(store)
     }
@@ -2451,12 +2451,12 @@ impl Live {
         let (store, resume) = self.core.pause_rows()?;
         let mut running = engine.paused.take().unwrap().resume(store);
         let editor = control.editor;
-        if running.editor(engine.core.get_mut(), &session, control)? {
+        if running.editor(engine.core.get_mut(), &session, control) {
             peer.rooms.lock().unwrap().insert(editor);
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         engine.paused = Some(paused);
         self.core = resume(Self::pump_with_permit(
             &mut self.engine,
@@ -2757,7 +2757,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
@@ -2856,7 +2856,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let instance_id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
