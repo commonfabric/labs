@@ -1126,31 +1126,31 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post("`${ROOT}/items/${s.item}?key=secret`"),
-            "fetch:POST:%2Fapi%2Fitems%2F{item}?38ed5d3694c69838",
+            "fetch:POST:%2Fapi%2Fitems%2F{.item}?1cd1504249f8f66b",
         ),
         (
             post(r##""/items/" + text + "#secret""##),
-            "fetch:POST:%2Fitems%2F{text}?8d26e4e30435d030",
+            "fetch:POST:%2Fitems%2F{@.text}?9249eaebfdc179b7",
         ),
         // The value can already have a query.
         (
             post(r#"s.item + "&key=secret""#),
-            "fetch:POST:{item}?49033e40f7402755",
+            "fetch:POST:{.item}?4f529163f7b8d60c",
         ),
         (post(r#""/a=secret""#), "fetch:POST:%2Fa?1c72be8b974b6d29"),
-        (post("s.hook"), "fetch:POST:{hook}"),
+        (post("s.hook"), "fetch:POST:{.hook}"),
         // A value can also end in the middle of a query.
         (
             post(r#"s.hook + "secret""#),
-            "fetch:POST:{hook}?594d0d94a0b1324f",
+            "fetch:POST:{.hook}?c948978f9073112a",
         ),
         (
             post("`/a/${s.item}secret`"),
-            "fetch:POST:%2Fa%2F{item}?75509947437a3899",
+            "fetch:POST:%2Fa%2F{.item}?6182ead9754f2b67",
         ),
         (
             post(r#"s.hook + (text === "" ? "secret" : "/save")"#),
-            "fetch:POST:{hook}{|%2Fsave}?fd8fb9ef0b4933d4",
+            "fetch:POST:{.hook}{|%2Fsave}?61ed411366f1dbf9",
         ),
         (
             post(r#""https://me:secret@example.com/save""#),
@@ -1159,7 +1159,7 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         // This text ends inside a password.
         (
             post("`https://me:secret${s.item}@example.com/save`"),
-            "fetch:POST:?0",
+            "fetch:POST:?6a92d86884cdcb3f",
         ),
         (
             post("`https://example.com/${s.item}`"),
@@ -1171,7 +1171,7 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post("`/items/${text.length - 1}/done`"),
-            "fetch:POST:%2Fitems%2F{}?4e48cc43210bcc25",
+            "fetch:POST:%2Fitems%2F{}?375951e7787baae8",
         ),
         (
             post(r#"["/a", "/secret"].join("")"#),
@@ -1179,24 +1179,24 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             format!("const url = s.hook.trim(); {}", post("url")),
-            "fetch:POST:{hook}?f63f75c4cdb35d18",
+            "fetch:POST:{hook}?d378e5db4786c8bd",
         ),
         (
             post("`/items/${s.item}/done`"),
-            "fetch:POST:%2Fitems%2F{item}%2Fdone",
+            "fetch:POST:%2Fitems%2F{.item}%2Fdone",
         ),
         (post(r#""/{item}""#), "fetch:POST:%2F%7Bitem%7D"),
         (
             post(r#"text === "" ? "/blank?secret" : SAVE"#),
-            "fetch:POST:{%2Fblank|%2Fsave}?1b8826fb1ac986a1",
+            "fetch:POST:{%2Fblank|%2Fsave}?9c3de7d3cae1fdcd",
         ),
         (
             post(r#""/api" + (text === "" ? "/blank" : SAVE)"#),
-            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}?667db1a76e67ba17",
+            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}?92333dfad13aa1ed",
         ),
         (
             post(r#"s.hook || SAVE"#),
-            "fetch:POST:{{hook}|%2Fsave}?65201e56e82105d0",
+            "fetch:POST:{{.hook}|%2Fsave}?b85353fbb6093b61",
         ),
         (
             format!("const version = 1; {}", post("`/v${version}`")),
@@ -1409,10 +1409,10 @@ fn a_fetch_follows_the_values_of_a_variable() {
             "a",
         )
     };
-    let picked = |name: &str| {
-        let pick = "const pick = (q: {to?: string; cc?: string}) => q.to ?? SAVE;";
+    let picked = |[name, other]: [&str; 2]| {
+        let pick = "const pick = (q: {to: string; cc: string}) => q.to;";
         let start = format!(r#"{pick} const {name} = "/a"; "#);
-        with(&start, &format!("pick({{{name}}})"))
+        with(&start, &format!("pick({{{name}, {other}: SAVE}})"))
     };
     for [one, two] in [
         // A constant that only gives a value another name
@@ -1436,7 +1436,7 @@ fn a_fetch_follows_the_values_of_a_variable() {
         ["/a", "/secret"].map(|to| each(&format!(r#"["{to}"]"#), "to")),
         ["{one: to}", "{two: to}"].map(|part| each(rows, part)),
         // `{to}` is short for `{to: to}`.
-        ["to", "cc"].map(picked),
+        [["to", "cc"], ["cc", "to"]].map(picked),
     ] {
         assert_ne!(fetch_name(&one), fetch_name(&two), "{one} and {two}");
     }
