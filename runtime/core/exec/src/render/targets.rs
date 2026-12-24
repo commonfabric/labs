@@ -62,6 +62,8 @@ pub(crate) struct Target {
     pub native: bool,
     pub local: bool,
     pub style: bool,
+    /// The hole is drawn inside a `cf-shelf`, whose audience is the viewer.
+    pub shelf: bool,
 }
 
 impl Target {
@@ -134,17 +136,50 @@ impl Target {
             }
             .refused();
         }
+        if allowed && self.shelf {
+            // The verifier leaves a shelf no kind of hole but text to fill.
+            let (shown, fits) = cfc::shelved(&value, *sink == SinkClass::Text, display, labels)?;
+            if !fits {
+                cfc::Cause::SinkCheck {
+                    sink: sink.into(),
+                    view: def.view,
+                    template,
+                    hole: id,
+                }
+                .refused();
+            }
+            return Ok(shown);
+        }
         Ok(allowed.then_some(value))
     }
+
+    /// The same hole drawn inside a shelf.
+    pub fn within_shelf(mut self) -> Self {
+        self.shelf = true;
+        self
+    }
+}
+
+pub(crate) use crate::cfc::{is_shelf, not_private};
+
+/// The holes that select a region drawn inside a shelf of this template.
+pub(crate) fn shelf_selectors(node: &TemplateNode) -> PlanKeys<HoleId> {
+    let mut held = crate::cfc::shelf_holes(node);
+    let drawn = hole_targets(node);
+    held.retain(|hole| !drawn.contains_key(hole));
+    held
 }
 
 pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
     let mut targets = PlanTable::new();
-    target_holes(node, &mut targets);
+    target_holes(node, false, &mut targets);
     targets
 }
 
-fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
+fn target_holes(node: &TemplateNode, shelf: bool, targets: &mut PlanTable<HoleId, Target>) {
+    // One place inside a shelf holds the hole to the shelf's audience at
+    // every place it is drawn, since a hole has one value in a response.
+    let shelf = shelf || is_shelf(node);
     let (attributes, children) = match node {
         TemplateNode::Element {
             tag,
@@ -166,7 +201,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
             return;
         }
         TemplateNode::Hole { hole } => {
-            targets.entry(*hole).or_default();
+            targets.entry(*hole).or_default().shelf |= shelf;
             return;
         }
         _ => return,
@@ -202,6 +237,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                 if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;
                     target.local &= local;
+                    target.shelf |= shelf;
                 } else {
                     targets.insert(
                         hole,
@@ -209,6 +245,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                             native,
                             local,
                             style,
+                            shelf,
                         },
                     );
                 }
@@ -216,13 +253,60 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
         }
     }
     for child in children {
-        target_holes(child, targets);
+        target_holes(child, shelf, targets);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shelf_holds_every_hole_and_selector_drawn_inside_it() {
+        let text = |hole| TemplateNode::Element {
+            tag: "p".into(),
+            attributes: Default::default(),
+            events: Default::default(),
+            children: vec![TemplateNode::Hole { hole: HoleId(hole) }],
+        };
+        let region = |selector| TemplateNode::Region {
+            selector: HoleId(selector),
+            arms: Default::default(),
+            default: None,
+        };
+        let component = |name: &str, children| TemplateNode::Component {
+            component: name.into(),
+            properties: Default::default(),
+            events: Default::default(),
+            children,
+        };
+        let page = TemplateNode::Fragment {
+            children: vec![
+                text(0),
+                region(1),
+                component("cf-shelf", vec![text(2), text(3), region(4)]),
+                // The same hole drawn again outside stays held.
+                text(3),
+                component("cf-card", vec![text(5), region(6)]),
+            ],
+        };
+        let targets = hole_targets(&page);
+        let held: Vec<_> = targets
+            .iter()
+            .filter(|(_, target)| target.shelf)
+            .map(|(hole, _)| hole.0)
+            .collect();
+        assert_eq!(held, [2, 3]);
+        assert_eq!(targets.len(), 4);
+        let selectors: Vec<_> = shelf_selectors(&page).iter().map(|hole| hole.0).collect();
+        assert_eq!(selectors, [4]);
+        // The order of the two places does not decide it.
+        let TemplateNode::Fragment { mut children } = page else {
+            unreachable!()
+        };
+        children.reverse();
+        assert!(hole_targets(&TemplateNode::Fragment { children })[&HoleId(3)].shelf);
+    }
 
     #[test]
     fn only_shell_held_values_are_local_to_the_viewer() {

@@ -898,6 +898,11 @@ pub fn language() -> Table {
             vec![("withHandle", "?boolean")],
         ),
         (
+            "cf-shelf",
+            "CFShelf",
+            vec![("density", r#"?"panel" | "row" | "inline""#)],
+        ),
+        (
             "cf-card",
             "CFCard",
             vec![

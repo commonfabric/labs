@@ -223,6 +223,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-resizable-panel-group", "direction stackBelow".split(" ")],
   ["cf-screen", "scrollable".split(" ")],
   ["cf-separator", "decorative orientation".split(" ")],
+  ["cf-shelf", "density".split(" ")],
   [
     "cf-select",
     "disabled items multiple name placeholder required size value visibleRows"

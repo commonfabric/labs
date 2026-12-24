@@ -1,6 +1,6 @@
 //! Checks transport-visible hole data before it enters rows or render commands.
 use crate::{Datum, Refusal, Value, World};
-use commonfabric_core_ir::plan::SinkClass;
+use commonfabric_core_ir::plan::{HoleId, PlanKeys, SinkClass, TemplateNode};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
 /// Checks the display principal, destination ceiling, and grammar at a hole's targets.
@@ -17,6 +17,76 @@ pub fn sink_allowed(
     let local = native
         && matches!(sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value");
     sink_at(sink, native, local, datum, world, display, labels)
+}
+
+/// What a shelf draws for a value that someone besides its viewer can read.
+pub const NOT_PRIVATE: &str = "Not shown: this part isn't private.";
+
+/// Whether a `cf-shelf` may show a value: the value's label, as stored,
+/// names the viewer and nobody else. The check comes after the ordinary
+/// sink check and never replaces it.
+// RULING-PENDING(CLIENT-132)
+pub fn fits_shelf(
+    datum: &Datum,
+    display: &Clearance,
+    labels: &LabelDictionary,
+) -> Result<bool, Refusal> {
+    labels
+        .fits_audience_id(display, &datum.label)
+        .map_err(|_| Refusal::Refused)
+}
+
+/// What a shelf draws for a value its hole already admits: the value where
+/// it fits, the shelf's own words under a public label where text does not,
+/// and nothing for any other kind of hole. The second result says whether
+/// the value itself is shown.
+pub fn shelved(
+    value: &Datum,
+    text: bool,
+    display: &Clearance,
+    labels: &LabelDictionary,
+) -> Result<(Option<Datum>, bool), Refusal> {
+    if fits_shelf(value, display, labels)? {
+        return Ok((Some(value.clone()), true));
+    }
+    let words = text.then(|| Datum::new(Value::Text(NOT_PRIVATE.into()), labels.public()));
+    Ok((words, false))
+}
+
+/// Whether a hole holds the shelf's words in place of a value.
+pub fn not_private(datum: &Datum) -> bool {
+    matches!(&*datum.value, Value::Text(text) if text.index_key() == NOT_PRIVATE.as_bytes())
+}
+
+/// Whether a template node is the trusted shelf.
+pub fn is_shelf(node: &TemplateNode) -> bool {
+    matches!(node, TemplateNode::Component { component, .. } if component.index_key() == b"cf-shelf")
+}
+
+/// Every hole of a template that a shelf holds to its viewer: a text hole
+/// drawn inside one, wherever else it is drawn, and a hole that selects a
+/// branch inside one. Arms and list items are templates of their own, and
+/// inherit the shelf they are drawn in.
+pub fn shelf_holes(node: &TemplateNode) -> PlanKeys<HoleId> {
+    fn walk(node: &TemplateNode, shelf: bool, held: &mut PlanKeys<HoleId>) {
+        let shelf = shelf || is_shelf(node);
+        match node {
+            TemplateNode::Hole { hole } | TemplateNode::Region { selector: hole, .. } if shelf => {
+                held.insert(*hole);
+            }
+            TemplateNode::Element { children, .. }
+            | TemplateNode::Component { children, .. }
+            | TemplateNode::Fragment { children } => {
+                for child in children {
+                    walk(child, shelf, held);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut held = PlanKeys::new();
+    walk(node, false, &mut held);
+    held
 }
 
 /// A URL or property needs every destination to be a reviewed local writer.

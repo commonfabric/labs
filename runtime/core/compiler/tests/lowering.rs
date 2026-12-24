@@ -13333,3 +13333,104 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         assert!(verify_plan(&altered).is_err());
     }
 }
+
+#[test]
+fn a_shelf_holds_text_branches_and_lists_and_nothing_else() {
+    use commonfabric_core_ir::plan::{SinkClass, TemplateNode};
+    let page = |shelf: &str| {
+        format!(
+            r#"import {{handler, pattern, type PatternState, type PerUser, type Confidential, type CurrentPrincipal, type Default, UI}} from "@commonfabric/pattern-language";
+    type Mine=readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+    type Note={{text:string}};
+    type S={{title:Default<string,"">; mine:PerUser<Confidential<Default<string,"">,Mine>>; on:PerUser<Confidential<Default<boolean,false>,Mine>>; kept:PerUser<Confidential<Default<Note[],[]>,Mine>>}};
+    const clear=handler<void,S>((_,s)=>{{s.mine=""}});
+    export default pattern((s:PatternState<S>)=>({{ clear:clear(s), [UI]:<div>{shelf}</div>}}));"#
+        )
+    };
+    let held = r#"<cf-shelf density="row"><p class="note">{s.mine}</p>{s.on ? <b>yes</b> : <i>no</i>}
+        <ul>{s.kept.map(n=><li>{n.text}</li>)}</ul><button onClick={clear(s)}>Clear</button></cf-shelf>"#;
+    let (_, plan) = accepted(&request(&page(held)));
+    // The compiler leaves a shelf's holes as text. The display holds them to
+    // the viewer by their place, so no sink class says so.
+    assert!(
+        plan.templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .all(|h| h.sink == SinkClass::Text)
+    );
+    // A value reaches a shelf's page only where the display fits it.
+    for shelf in [
+        r#"<cf-shelf><p title={s.mine}>x</p></cf-shelf>"#,
+        r#"<cf-shelf><cf-input value={s.title}/></cf-shelf>"#,
+        r#"<cf-shelf>{s.on ? <b title={s.mine}>yes</b> : <i>no</i>}</cf-shelf>"#,
+        r#"<cf-shelf><ul>{s.kept.map(n=><li title={n.text}>x</li>)}</ul></cf-shelf>"#,
+        r#"<cf-shelf><div><span><a href={s.mine}>x</a></span></div></cf-shelf>"#,
+        r#"<cf-shelf><cf-cfc-render-boundary maxConfidentiality={[]}><span>{s.title}</span></cf-cfc-render-boundary></cf-shelf>"#,
+    ] {
+        let response = parity(&request(&page(shelf)));
+        assert!(
+            matches!(response, CompileResponse::Rejected(_)),
+            "{shelf}: {response:?}"
+        );
+        // The same markup with no shelf around it is an ordinary page.
+        let open = shelf
+            .replace("<cf-shelf>", "<section>")
+            .replace("</cf-shelf>", "</section>");
+        accepted(&request(&page(&open)));
+    }
+    refused(
+        &request(&page(r#"<cf-shelf density={s.title}>x</cf-shelf>"#)),
+        "Type error",
+    );
+    // Admission rechecks a shelf independently of the compiler: a text hole
+    // given another destination, and a handler on the shelf itself.
+    let mut forged = plan.clone();
+    forged
+        .templates
+        .values_mut()
+        .flat_map(|t| t.holes.values_mut())
+        .next()
+        .unwrap()
+        .sink = SinkClass::Attribute;
+    assert!(verify_plan(&forged).is_err());
+    let mut forged = plan.clone();
+    fn shelf(node: &mut TemplateNode) -> Option<&mut TemplateNode> {
+        match node {
+            TemplateNode::Component { component, .. } if component.index_key() == b"cf-shelf" => {
+                Some(node)
+            }
+            TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                children.iter_mut().find_map(shelf)
+            }
+            _ => None,
+        }
+    }
+    let (event, root) = forged
+        .templates
+        .values_mut()
+        .find_map(|t| {
+            fn event(node: &TemplateNode) -> Option<commonfabric_core_ir::plan::EventBinding> {
+                match node {
+                    TemplateNode::Element {
+                        events, children, ..
+                    }
+                    | TemplateNode::Component {
+                        events, children, ..
+                    } => events
+                        .values()
+                        .next()
+                        .cloned()
+                        .or_else(|| children.iter().find_map(event)),
+                    TemplateNode::Fragment { children } => children.iter().find_map(event),
+                    _ => None,
+                }
+            }
+            Some((event(&t.root)?, &mut t.root))
+        })
+        .unwrap();
+    let Some(TemplateNode::Component { events, .. }) = shelf(root) else {
+        panic!("no shelf")
+    };
+    events.insert("click".into(), event);
+    assert!(verify_plan(&forged).is_err());
+}

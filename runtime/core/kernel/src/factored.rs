@@ -230,6 +230,11 @@ impl FactoredLabel {
                 .all(|unit| unit.allows(principal))
     }
 
+    /// Whether an exchange rule could rewrite what this label requires.
+    pub(crate) fn has_exchange(&self) -> bool {
+        !self.exchange_units.is_empty() || self.has_module_policy()
+    }
+
     pub(crate) fn has_module_policy(&self) -> bool {
         self.confidentiality()
             .iter()

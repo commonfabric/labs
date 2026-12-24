@@ -108,6 +108,11 @@ struct Tree<'a> {
     public: TimedLabel,
     controls: Vec<RenderedControl<'a>>,
     path: Vec<usize>,
+    /// What a shelf shows this viewer for a value (CLIENT-132): the value,
+    /// the shelf's words, or nothing where the fit could not be made.
+    shelved: &'a dyn Fn(&Datum) -> Option<Datum>,
+    /// How many shelves enclose the node being visited.
+    shelves: usize,
 }
 
 impl<'a> Tree<'a> {
@@ -262,6 +267,7 @@ impl<'a> Tree<'a> {
         projection: &'a client::views::Delivered,
         view: ViewId,
         public: TimedLabel,
+        shelved: &'a dyn Fn(&Datum) -> Option<Datum>,
     ) -> Result<Self> {
         let t = plan.views[&view].template.ok_or("missing template")?;
         let row = projection[&(plan.views[&view].query, 0)]
@@ -274,6 +280,8 @@ impl<'a> Tree<'a> {
             public,
             controls: vec![],
             path: vec![],
+            shelved,
+            shelves: 0,
         };
         tree.visit(row, t, &plan.templates[&t].root, None)?;
         Ok(tree)
@@ -295,9 +303,25 @@ impl<'a> Tree<'a> {
                 text,
             })
         };
+        // The display holds a shelf's holes to its viewer, as the renderer does.
+        let held = |tree: &Self, hole: HoleId| {
+            tree.shelves > 0
+                || commonfabric_core_exec::cfc::shelf_holes(&tree.plan.templates[&t].root)
+                    .contains(&hole)
+        };
         let (tag, attributes, events, children) = match node {
             TemplateNode::Text { value } => return default_text(text(value)),
             TemplateNode::Hole { hole } => {
+                if held(self, *hole) {
+                    use commonfabric_core_exec::cfc::{NOT_PRIVATE, not_private};
+                    match (self.shelved)(self.hole(row, t, *hole)?) {
+                        None => return default_text(String::new()),
+                        Some(shown) if not_private(&shown) => {
+                            return default_text(NOT_PRIVATE.into());
+                        }
+                        Some(_) => {}
+                    }
+                }
                 return default_text(self.display(row, t, &Attribute::Hole { hole: *hole })?);
             }
             TemplateNode::Region {
@@ -305,7 +329,14 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let Some(arm) = selected_arm(self.hole(row, t, *selector)?)? else {
+                let chosen = self.hole(row, t, *selector)?;
+                if held(self, *selector)
+                    && (self.shelved)(chosen)
+                        .is_none_or(|shown| commonfabric_core_exec::cfc::not_private(&shown))
+                {
+                    return Ok(Shown::default());
+                }
+                let Some(arm) = selected_arm(chosen)? else {
                     return Ok(Shown::default());
                 };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
@@ -337,6 +368,12 @@ impl<'a> Tree<'a> {
                     .ok_or("missing list projection")?;
                 let mut content = Shown::default();
                 for item_row in &output.rows {
+                    if self.shelves > 0
+                        && (self.shelved)(&item_row.record)
+                            .is_none_or(|shown| shown != item_row.record)
+                    {
+                        continue;
+                    }
                     content.push(self.visit(
                         item_row,
                         *item,
@@ -497,7 +534,11 @@ impl<'a> Tree<'a> {
             tag_name.as_str(),
             "cf-collapsible" | "cf-chip" | "cf-list-item"
         );
-        let mut content = self.children(row, t, children, slotted.then_some(&mut slots))?;
+        let shelf = usize::from(commonfabric_core_exec::cfc::is_shelf(node));
+        self.shelves += shelf;
+        let content = self.children(row, t, children, slotted.then_some(&mut slots));
+        self.shelves -= shelf;
+        let mut content = content?;
         let own = slots.own;
         let inner = std::mem::take(&mut content.name);
         content.name = match &label {
@@ -615,10 +656,14 @@ impl Runner<'_> {
         &mut self,
         actor: usize,
         index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    ) -> Result<(
+        ViewId,
+        client::views::Delivered,
+        commonfabric_core_kernel::Clearance,
+    )> {
         let view = self.presentation(index).ok_or("pattern has no view")?;
-        let (projection, _) = self.projection(actor, index, view, None)?;
-        Ok((view, projection))
+        let (projection, snapshot) = self.projection(actor, index, view, None)?;
+        Ok((view, projection, snapshot.display))
     }
 
     /// Renders the view of every instance that computes a style, for each
@@ -652,9 +697,15 @@ impl Runner<'_> {
 
     pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {
         let query: Observation = serde_json::from_value(params).map_err(debug)?;
-        let (view, projection) = self.control_projection(actor, index)?;
+        let (view, projection, display) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
-        let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
+        let labels = &self.labels;
+        let shelved = |value: &Datum| {
+            commonfabric_core_exec::cfc::shelved(value, true, &display, labels)
+                .ok()
+                .and_then(|(shown, _)| shown)
+        };
+        let tree = Tree::render(&plan, &projection, view, self.labels.public(), &shelved)?;
         let mut found = tree
             .controls
             .iter()
@@ -688,9 +739,15 @@ impl Runner<'_> {
         } else {
             None
         };
-        let (view, projection) = self.control_projection(actor, index)?;
+        let (view, projection, display) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
-        let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
+        let labels = &self.labels;
+        let shelved = |value: &Datum| {
+            commonfabric_core_exec::cfc::shelved(value, true, &display, labels)
+                .ok()
+                .and_then(|(shown, _)| shown)
+        };
+        let tree = Tree::render(&plan, &projection, view, self.labels.public(), &shelved)?;
         let mut found = tree
             .controls
             .iter()

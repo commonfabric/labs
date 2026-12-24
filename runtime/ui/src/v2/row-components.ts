@@ -29,6 +29,7 @@ import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-
 import { CFScreen } from "./components/cf-screen/cf-screen.ts";
 import { RowCFSelect as CFSelect } from "./components/cf-select/row.ts";
 import { CFSeparator } from "./components/cf-separator/cf-separator.ts";
+import { CFShelf } from "./components/cf-shelf/cf-shelf.ts";
 import { CFText } from "./components/cf-text/cf-text.ts";
 import { RowCFTextarea as CFTextarea } from "./components/cf-textarea/row.ts";
 import { CFUrlParam } from "./components/url-param.ts";
@@ -72,6 +73,7 @@ export function registerRowComponents() {
     "cf-screen": CFScreen,
     "cf-select": CFSelect,
     "cf-separator": CFSeparator,
+    "cf-shelf": CFShelf,
     "cf-text": CFText,
     "cf-textarea": CFTextarea,
     "cf-url-param": CFUrlParam,

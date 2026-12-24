@@ -240,6 +240,30 @@ impl LabelDictionary {
         Ok(self.get(id)?.0.without_integrity())
     }
 
+    /// Reports whether a label admits no reader beyond the clearance's own
+    /// user: one clause whose every alternative is a `User` fact of the
+    /// clearance. The label is read as stored, before any exchange rule, so
+    /// a clause a space's members satisfy does not fit. A label with a
+    /// module policy or an exchange unit never fits. This only refuses: a
+    /// caller applies it after the access check, never in its place.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/124
+    pub fn fits_audience_id(
+        &self,
+        clearance: &Clearance,
+        label: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        let label = self.resolve(label)?;
+        if label.has_exchange() {
+            return Ok(false);
+        }
+        let facts = &clearance.requirements.facts;
+        let own = |atom: &crate::Atom| matches!(atom, crate::Atom::User(_)) && facts.contains(atom);
+        Ok(label
+            .confidentiality()
+            .iter()
+            .any(|clause| !clause.is_empty() && clause.iter().all(own)))
+    }
+
     /// RULING-PENDING(LABEL-104) Reads one distinct visible subject across
     /// the projected fields. The observation includes link and control labels.
     pub fn principal_of<'a>(
@@ -569,6 +593,54 @@ mod tests {
         assert!(labels.resolve(&label).unwrap().integrity().is_empty());
         assert_eq!(labels.can_write_ids(&label, &public), Ok(false));
         assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
+    }
+
+    #[test]
+    fn an_audience_fit_admits_only_a_label_its_own_user_alone_reads() {
+        let mut labels = LabelDictionary::new();
+        let viewer = Atom::User("alice".into());
+        let clearance = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&viewer)),
+            &[],
+            MemoPosition::default(),
+        );
+        let other = Atom::User("bob".into());
+        let service = Atom::Service("mail".into());
+        let mut fits = |confidentiality: Vec<Vec<Atom>>| {
+            let label = labels
+                .intern(Label {
+                    confidentiality,
+                    integrity: vec![],
+                })
+                .unwrap();
+            labels.fits_audience_id(&clearance, &label).unwrap()
+        };
+        assert!(fits(vec![vec![viewer.clone()]]));
+        // Any further clause only narrows the readers.
+        assert!(fits(vec![vec![viewer.clone()], vec![service.clone()]]));
+        assert!(fits(vec![
+            vec![viewer.clone(), other.clone()],
+            vec![viewer.clone()]
+        ]));
+        // No clause, another reader beside the viewer, or another user alone.
+        assert!(!fits(vec![]));
+        assert!(!fits(vec![vec![viewer.clone(), other.clone()]]));
+        assert!(!fits(vec![vec![viewer.clone(), service.clone()]]));
+        assert!(!fits(vec![vec![other]]));
+        assert!(!fits(vec![vec![service]]));
+        // A user the clearance does not hold as a fact is not its audience.
+        let nobody = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let label = labels
+            .intern(Label {
+                confidentiality: vec![vec![viewer]],
+                integrity: vec![],
+            })
+            .unwrap();
+        assert_eq!(labels.fits_audience_id(&nobody, &label), Ok(false));
+        assert_eq!(
+            labels.fits_audience_id(&nobody, &labels.public()),
+            Ok(false)
+        );
     }
 
     fn readers(facts: &[Atom]) -> Label {

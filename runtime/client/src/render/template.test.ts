@@ -37,6 +37,7 @@ describe("template properties", () => {
       ["cf-heading", "noMargin"],
       ["cf-separator", "orientation"],
       ["cf-separator", "decorative"],
+      ["cf-shelf", "density"],
       ...["label", "color", "size", "removable", "interactive"].map((n) => [
         "cf-chip",
         n,

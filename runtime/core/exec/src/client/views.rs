@@ -1248,6 +1248,7 @@ pub fn walk(
             }
             Ok(Some(v.clone()))
         },
+        &mut |_| Ok(true),
     )?;
     Ok(())
 }
