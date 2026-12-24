@@ -549,19 +549,19 @@ pub(super) fn collection<'a>(
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
-                            let loaded;
-                            let asset = match asset {
-                                None if !child.plan.sub_plans.is_empty() => {
-                                    let assets = live.application.assets(store, child.hash);
-                                    loaded = assets.map_err(|_| unavailable())?;
-                                    loaded.root(child.hash)
+                            let (checked, linked);
+                            let verified = match (asset, child.checked()) {
+                                (Some(asset), _) => asset.verified(),
+                                (None, Some(plan)) => {
+                                    checked = plan;
+                                    checked.verified()
                                 }
-                                asset => asset,
-                            };
-                            let verified = match asset {
-                                Some(asset) => asset.installed.verified(),
-                                None => commonfabric_core_verify::verify_plan(&child.plan)
-                                    .map_err(|_| unavailable())?,
+                                (None, None) => {
+                                    let assets = live.application.assets(store, child.hash);
+                                    linked = assets.map_err(|_| unavailable())?;
+                                    let root = linked.root(child.hash);
+                                    root.ok_or_else(unavailable)?.verified()
+                                }
                             };
                             let (session, _) = data
                                 .policy
@@ -1164,7 +1164,7 @@ impl Subscription {
         scan: &mut Option<super::TextRead>,
         delta: bool,
     ) -> Option<crate::exec_core::window::Rendered> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
@@ -1201,7 +1201,7 @@ impl Subscription {
             plan.views[&request.view].template.is_some()
         };
         let mut image = if let Some(inputs) = projection.page.take() {
-            let installed = live.application.checked(installed)?;
+            let installed = installed.checked()?;
             let identity = live.application.identity.clone();
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
@@ -1517,7 +1517,7 @@ impl Browser {
         rendered: &crate::exec_core::window::Rendered,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let session = release.session;
         let policy = &rendered.policy;
         let positions = rendered.positions;

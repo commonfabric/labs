@@ -6070,6 +6070,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/plan_loads.rs"]
+mod plan_loads;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 

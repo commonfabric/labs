@@ -2512,7 +2512,9 @@ impl Shared {
             engine.mount_home(id);
             return Ok(());
         }
-        live.with_space_engine(|engine| engine.directory_home(&live.core, &self.homes))
+        live.with_space_engine(|engine| {
+            engine.directory_home(&live.core, &self.homes, &live.application.plans)
+        })
     }
 
     // Resolve each target on its first acquire. A peer can release its
@@ -4410,7 +4412,7 @@ impl Shared {
                     {
                         crate::describe::descriptions(&mut d, text);
                     }
-                    Some((p.plan, d))
+                    Some((crate::plans::verified::Declared::Verified(p.plan), d))
                 },
                 |d| {
                     let bytes = d.encode()?;
@@ -15024,6 +15026,81 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             |r| r.get(0),
         )?;
         assert_eq!(outcome, b"failed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_waits_while_an_import_of_its_plan_cannot_be_read() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {marks:Default<{mark:string}[],[]>; saved:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.marks.push({mark:"mark"});});
+const save=handler<{text:string},State>((_,s)=>{s.saved=s.saved+1;});
+const Total=pattern((s:PatternState<{saved:number}>)=>({[UI]:<b>{s.saved}</b>}));
+export const Marks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,[UI]:<p><Total saved={s.saved}/></p>,
+ marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+            }
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        // The rule may send one event, so the second one waits.
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        space.submit(shared, &mut turn, 2, &first, "add")?;
+        let live = turn.slot.live.as_ref().unwrap();
+        let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+        let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let path = path.join("space.sqlite");
+
+        let db = rusqlite::Connection::open(&path)?;
+        let rename = |from: [u8; 32], to: [u8; 32]| {
+            db.execute("UPDATE plans SET hash = ? WHERE hash = ?", [to, from])
+        };
+        let retry = |turn: &mut Turn| {
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(at);
+                live.application.plans = Default::default();
+                let scan = live.drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?;
+                Ok(scan.0)
+            })
+        };
+        let sub = space.plan.sub_plans.values().next().unwrap();
+        let commonfabric_core_ir::plan::SubPlanTarget::Plan { hash } = sub.target else {
+            panic!("{sub:?}")
+        };
+        assert_eq!(rename(hash.0, [0; 32])?, 1);
+        assert!(retry(&mut turn).is_err());
+        assert!(super::super::restore::deferred_scan(&path, ingress)?.is_some());
+
+        assert_eq!(rename([0; 32], hash.0)?, 1);
+        shared.reopen_fenced(turn);
+        assert!(!shared.fenced(space.id));
+        let mut turn = shared.turn(space.id).await.unwrap();
+        retry(&mut turn)?;
+        assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
+        let outcome: Vec<u8> = db.query_row(
+            "SELECT outcome FROM events WHERE ingress=?",
+            [ingress],
+            |r| r.get(0),
+        )?;
+        assert_eq!(outcome, b"delivered");
         Ok(())
     }
 

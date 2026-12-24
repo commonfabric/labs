@@ -668,12 +668,10 @@ impl SpaceInstance {
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
         let mut held = BTreeMap::new();
-        for plan in self.store.retained_plans()? {
-            let lineage = plan.header.lineage;
+        for (hash, lineage) in self.store.retained_lineages()? {
             if self.admin.versions.contains_key(&lineage) {
                 continue;
             }
-            let hash = executable_hash(&plan)?;
             let active = self.store.active_plan(lineage)?;
             if active.is_some_and(|head| head != hash) {
                 continue;
@@ -1781,13 +1779,6 @@ pub struct PrivatePlan<'a> {
 }
 
 impl PrivatePlan<'_> {
-    /// Returns the bytes of this plan, whose hash is `root`, and of its imports.
-    pub fn retained(&self, root: PlanHash) -> BTreeMap<PlanHash, Vec<u8>> {
-        let imports = self.imports.iter().map(|arg| arg.value.as_slice());
-        let imports = imports.map(|bytes| (PlanHash(content_hash(bytes)), bytes.to_vec()));
-        imports.chain([(root, self.root.to_vec())]).collect()
-    }
-
     /// Rebuilds the dependency closure without installing it on main.
     pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
         let mut imports = Vec::with_capacity(self.imports.len());
