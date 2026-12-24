@@ -4122,3 +4122,127 @@ async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
     assert_eq!(app.view(0).one("p").text, "spring: written*");
     app.shutdown().await;
 }
+
+const COPIED_DRAFT: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface State {
+  saved: Default<string, "">;
+  draft: PerSession<Default<string, "">>;
+  open: PerSession<Default<boolean, false>>;
+}
+const start = handler<void, State>((_, s) => {
+  s.open = true;
+  s.draft = s.saved;
+});
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft" | "open">>(({ detail }, s) => {
+  if (!s.open) throw new Error("Start first.");
+  s.draft = detail.value;
+});
+const save = handler<void, State>((_, s) => {
+  s.saved = s.draft;
+  if (s.open) {
+    s.open = false;
+    s.draft = "";
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={start(s)}>Start</button>
+    <cf-input value={s.draft} oncf-input={edit(s)} />
+    <button onClick={save(s)}>Save</button>
+  </div>,
+}));
+"#;
+
+/// CLIENT-54: a browser that held the saved text could predict these handlers.
+/// The page does not show it, so the values of the tab come from the server.
+#[tokio::test]
+async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler() {
+    // The engine delivers the first page. The directory delivers the second,
+    // which can show an answer.
+    let answers = COPIED_DRAFT
+        .replace("import { handler,", "import { generateText, handler,")
+        .replace(
+            "  </div>",
+            r#"    <b>{generateText({ prompt: "" }).result ?? "idle"}</b>
+  </div>"#,
+        );
+    assert_ne!(answers, COPIED_DRAFT);
+    for source in [COPIED_DRAFT, &answers] {
+        let mut app = Harness::install(compile(source), &[1]).await;
+        let mut saved = "";
+        for text in ["Bread", "Rolls"] {
+            let started = app.fire(0, click("Start")).await;
+            assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, saved);
+            app.fire(0, edit(text)).await;
+            assert!(!app.view(0).refused, "{text}");
+            let stored = app.fire(0, click("Save")).await;
+            assert!(matches!(stored.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, "", "{text}");
+            saved = text;
+        }
+        app.fire(0, click("Start")).await;
+        assert_eq!(app.view(0).one("cf-input").value, saved);
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-54: an answer to an earlier event does not replace what the person
+/// typed while it was on its way.
+#[tokio::test]
+async fn a_returned_tab_value_preserves_newer_typing() {
+    let source = COPIED_DRAFT.replace("if (!s.open) throw new Error(\"Start first.\");", "");
+    assert_ne!(source, COPIED_DRAFT);
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    app.fire(0, click("Save")).await;
+    let start = app.submit(0, click("Start"));
+    app.fire(0, edit("Rolls")).await;
+    let started = app.settle(start).await;
+    assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.fire(0, click("Save")).await;
+    app.fire(0, click("Start")).await;
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
+
+/// CLIENT-54: a later event carries a value of the tab without its label. The
+/// tab therefore receives a private text only if its field declares the label.
+#[tokio::test]
+async fn a_private_value_is_not_returned_to_a_field_that_does_not_declare_it() {
+    let unguarded = COPIED_DRAFT.replace("if (!s.open) throw new Error(\"Start first.\");", "");
+    let private = unguarded
+        .replace(
+            "import { handler,",
+            "import { type Confidential, type CurrentPrincipal, type PerUser, handler,",
+        )
+        .replace(
+            r#"saved: Default<string, "">;"#,
+            r#"saved: PerUser<Confidential<Default<string, "">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+  }]>>;"#,
+        );
+    assert!(private.contains("CurrentPrincipal;\n"));
+    for (source, returned) in [(&unguarded, true), (&private, false)] {
+        let mut app = Harness::install(compile(source), &[1]).await;
+        app.fire(0, edit("Bread")).await;
+        for button in ["Save", "Start"] {
+            let delivery = app.fire(0, click(button)).await;
+            assert!(
+                matches!(delivery.outcome, Some(Outcome::Committed { .. })),
+                "{button}: {:?}",
+                delivery.outcome
+            );
+        }
+        let event = app.submit(0, click("Save")).event.unwrap();
+        let text: Vec<_> = "Bread".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let sent = event
+            .session_values
+            .windows(text.len())
+            .any(|part| part == text);
+        assert_eq!(sent, returned);
+        app.shutdown().await;
+    }
+}
