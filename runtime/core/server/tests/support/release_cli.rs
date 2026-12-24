@@ -38,12 +38,15 @@ impl<'a> Server<'a> {
             .spawn()
             .unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        stderr.read_line(&mut line).unwrap();
-        let addr = line
-            .trim()
-            .strip_prefix("Compiled-row server listening on ")
-            .unwrap_or_else(|| panic!("{line}"));
+        let addr = loop {
+            let mut line = String::new();
+            let length = stderr.read_line(&mut line).unwrap();
+            assert_ne!(length, 0, "The server stopped");
+            if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
+                break addr.trim().to_string();
+            }
+            eprint!("{line}");
+        };
         std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::stderr()));
         Self {
             child,

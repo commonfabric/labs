@@ -547,10 +547,9 @@ declared input and result types.
   each release of the pattern that the deployment had published when the
   server started, since a Home can run an earlier one. The newest release can
   differ from the plan in the server's code as well, because its lock reserves
-  the numbers of all earlier releases. Where the deployment has lost the lock
-  of a release, the server refuses proposals, and no gesture confirms a
-  decision. Where it has lost the plan, the server refuses every verb. It logs
-  both, and starts.
+  the numbers of all earlier releases. Where the deployment has lost the plan
+  or the lock of a release, the server starts, logs this, and refuses every
+  verb of that release.
 
 ### The agent harness
 
@@ -862,8 +861,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   another verb, or from another view is refused. So is a decision by an
   agent whose scope admits the verb, and a second use of the same evidence,
   before and after a restart. A Home that runs an earlier release refuses
-  the same calls. It accepts no proposal once the deployment has lost the lock
-  of that release, and no verb once it has lost the plan.
+  the same calls. It accepts no verb once the deployment has lost the lock or
+  the plan of that release. A signed decision that names no argument is refused
+  as well.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

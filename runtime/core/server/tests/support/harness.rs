@@ -383,10 +383,33 @@ async fn a_signed_confirmation_decides_in_an_earlier_release() {
     assert_eq!(result(&decided), &Value::Unit);
     let stored = rows(&mut owner, app.app, app.export("proposals"), None).await;
     assert_value(&stored, Value::text(&"approved".into()));
+
+    // Without the lock the server cannot tell what a decision has to name. A
+    // confirmation that names nothing is refused as well.
+    drop((owner, shell, s));
+    let db = rusqlite::Connection::open(release_cli::database(root, &catalog)).unwrap();
+    let lost = "UPDATE plans SET has_files=0 WHERE hash=?";
+    let changed = db.execute(lost, [app.description.plan_hash.0]).unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    let s = Server::start(root, &cli);
+    let addr = s.origin["ws://".len()..].parse().unwrap();
+    let mut shell = delegated_socket(addr, 1, true, &[]).await;
+    for (n, proposal) in [(20, "other"), (21, "")] {
+        let decision = Decision {
+            proposal,
+            confirmed: ("approve", proposal),
+            nonce: n,
+            ..decision
+        };
+        let refused = decide(&mut shell, 1, &app, n, decision).await;
+        assert_refused(&refused, ReasonClass::Policy);
+    }
 }
 
 /// A call to decide `proposal` with `verb`, and what the person confirmed: the
-/// verb, the proposal and the view that showed it.
+/// verb, the proposal and the view that showed it. Where `proposal` is empty,
+/// neither the call nor the confirmation has an argument.
 #[derive(Clone, Copy)]
 struct Decision<'a> {
     verb: &'a str,
@@ -473,6 +496,17 @@ fn texts(fields: &[&str]) -> Vec<u8> {
     .unwrap()
 }
 
+/// The arguments of a decision, in the order of their numbers.
+fn decision_inputs<'a>(
+    proposal: &'a str,
+    settlement: &'a str,
+) -> std::collections::BTreeMap<&'static str, &'a str> {
+    if proposal.is_empty() {
+        return Default::default();
+    }
+    [("proposalId", proposal), ("settlement", settlement)].into()
+}
+
 /// The unsigned invocation of a decision on the delivery `first`.
 fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>) -> wire::Signed {
     use commonfabric_core_kernel::trusted::interaction::{
@@ -483,6 +517,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
     let created = now();
     let settlement = hex::encode([n; 32]);
     let (verb, proposal) = decision.confirmed;
+    let confirmed = decision_inputs(proposal, &settlement);
     let action_node = app.export(verb);
     let mut positions = json!({"space":first.positions.space});
     let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
@@ -496,7 +531,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
         "instance":hex::encode(instance), "owning_row":hex::encode(instance),
         "positions":positions,
         "disclosed_digest":hex::encode(content_hash(b"[]")),
-        "user_inputs":{"proposalId":proposal,"settlement":settlement},
+        "user_inputs":confirmed,
         "nonce":hex::encode([decision.nonce; 32]),
         "gesture_time":created
     })
@@ -504,14 +539,16 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(app.export(decision.view).to_le_bytes());
     path.extend(payload.as_bytes());
-    let inputs =
-        [("proposalId", proposal), ("settlement", &settlement)].map(|(name, value)| Binding {
+    let bindings: Vec<_> = confirmed
+        .iter()
+        .map(|(name, value)| Binding {
             name: name.as_bytes(),
             value: value.as_bytes(),
             label: &[],
             provenance: &[],
             threshold: &[],
-        });
+        })
+        .collect();
     let review = Review {
         template_hash: plan,
         action_node,
@@ -522,7 +559,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
         render_seq: first.seq,
         snapshot_digest: snapshot_digest(&[], sha256).unwrap(),
         discloses_digest: discloses_digest(&[], sha256).unwrap(),
-        inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+        inputs_digest: discloses_digest(&bindings, sha256).unwrap(),
     };
     wire::Signed {
         request_id: n.into(),
@@ -541,7 +578,11 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
                     owning_row: None,
                 },
                 plan_hash: plan,
-                arguments: texts(&[decision.proposal, &settlement]),
+                arguments: texts(
+                    &decision_inputs(decision.proposal, &settlement)
+                        .into_values()
+                        .collect::<Vec<_>>(),
+                ),
                 authority: wire::Authority::Reviewed(Box::new(review)),
                 dependencies: vec![],
                 session_scope_values: vec![0; 4],

@@ -4839,7 +4839,8 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
     let mut dir = s.dir;
     // At startup the server publishes its own plan as the next release. The
     // Home has its own copy of the earlier plan, so it still runs after the
-    // deployment has lost the lock, and then the plan.
+    // deployment has lost the lock, and then the plan. The server then refuses
+    // every verb.
     for (n, damage) in [
         "",
         "UPDATE plans SET has_files=0 WHERE hash=?",
@@ -4864,7 +4865,7 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         assert_eq!(description["plan_hash"], earlier["plan_hash"]);
         for export in description["exports"].as_array().unwrap() {
             let decision = ["approve", "reject", "expire"].map(Value::from);
-            let decides = n < 2 && decision.contains(&export["name"]);
+            let decides = n == 0 && decision.contains(&export["name"]);
             assert_eq!(export["needs_person"], decides, "{n}");
         }
 
@@ -4901,7 +4902,7 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
         // The owner's own call has no gesture.
         let approve = [&format!("{inbox}/approve"), &decision.to_string()];
-        let (class, code) = if n < 2 {
+        let (class, code) = if n == 0 {
             ("evidence", 27)
         } else {
             ("policy", 4)

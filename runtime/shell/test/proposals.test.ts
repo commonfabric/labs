@@ -25,7 +25,6 @@ const lineage =
 const column = 2;
 const view = 7;
 const verbs = [{ id: 11, name: "approve" }, { id: 12, name: "reject" }];
-const text = { kind: "scalar", name: "string" };
 const proposal = {
   args: "{}",
   category: "bread",
@@ -46,7 +45,9 @@ interface Installed {
   /** The instance is still listed, but the server has none. */
   removed?: true;
   /** The arguments of a decision, for a release with others. */
-  inputs?: string[];
+  inputs?: readonly string[];
+  /** The type of these arguments, if it is not text. */
+  inputType?: string;
 }
 
 /** An element that records its text, children and click handler. */
@@ -113,10 +114,14 @@ function delivery(subId: number, { instance, planHash }: Installed) {
   };
 }
 
-function record(names: string[]) {
+function record(names: readonly string[], type = "string") {
   return {
     kind: "record",
-    fields: names.map((name, id) => ({ id, name, type: text })),
+    fields: names.map((name, id) => ({
+      id,
+      name,
+      type: { kind: "scalar", name: type },
+    })),
   };
 }
 
@@ -160,6 +165,7 @@ async function show(installed: Installed[]) {
               kind: "verb",
               event: record(
                 find(instance).inputs ?? ["proposalId", "settlement"],
+                find(instance).inputType,
               ),
               needsPerson: true,
               callable: "meets",
@@ -280,15 +286,22 @@ describe("proposalsPanel()", () => {
     ));
   });
 
-  it("offers no decision that takes an unknown argument", async () => {
-    const page = await show([{
-      ...supplied,
-      inputs: ["note", "proposalId", "settlement"],
-    }]);
-    expect(page.texts()).toContain("Order rye");
-    expect(page.texts()).not.toContain("Approve");
-    expect(page.texts()).not.toContain("Reject");
-  });
+  for (
+    const [taken, installed] of [
+      ["an unknown argument", {
+        inputs: ["note", "proposalId", "settlement"],
+      }],
+      ["fewer arguments", { inputs: ["proposalId"] }],
+      ["arguments that are not text", { inputType: "number" }],
+    ] as const
+  ) {
+    it(`offers no decision that takes ${taken}`, async () => {
+      const page = await show([{ ...supplied, ...installed }]);
+      expect(page.texts()).toContain("Order rye");
+      expect(page.texts()).not.toContain("Approve");
+      expect(page.texts()).not.toContain("Reject");
+    });
+  }
 
   it("shows nothing of a pattern with another lineage", async () => {
     const page = await show([{ ...supplied, lineage: hash("c1") }]);

@@ -183,6 +183,7 @@ pub(crate) struct Proposals {
     pub plan: PlanHash,
     /// The only verb that is not a decision of the owner. The server refuses
     /// every verb of a release without it, since it cannot tell which is which.
+    /// A release that it cannot read has none.
     pub propose: Option<u32>,
     /// The argument of `propose` that names the signing delegate. The server
     /// refuses each proposal to a release without it.
@@ -196,18 +197,15 @@ pub(crate) struct Proposals {
 impl Proposals {
     /// Reads the numbers of a release from its plan, and the names of the
     /// arguments from its lock.
-    fn new(hash: PlanHash, plan: Option<&ExecutablePlan>, lock: Option<&PlanLock>) -> Self {
-        let interface = plan.map(|plan| &plan.interface);
-        let arguments = lock.map(PlanLock::verb_fields).unwrap_or_default();
-        let verb = |name: &str| {
-            let mut verbs = interface?.verbs.iter();
-            verbs
-                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
-                .map(|(id, _)| id.0)
-        };
-        let propose = verb("propose");
-        let mut views = interface.into_iter().flat_map(|i| &i.outputs);
-        let decisions = interface.into_iter().flat_map(|i| &i.verbs);
+    fn new(hash: PlanHash, plan: &ExecutablePlan, lock: &PlanLock) -> Self {
+        let interface = &plan.interface;
+        let arguments = lock.verb_fields();
+        let mut verbs = interface.verbs.iter();
+        let propose = verbs
+            .find(|(_, verb)| verb.name.current.index_key() == b"propose")
+            .map(|(id, _)| id.0);
+        let mut views = interface.outputs.iter();
+        let decisions = interface.verbs.iter();
         Self {
             plan: hash,
             propose,
@@ -251,41 +249,44 @@ impl Proposals {
     }
 
     /// Reads release `number` from the deployment's own space. A Home has its
-    /// own copy of the plan and can run it where the deployment has lost its
-    /// copy, so such a release is still recognized. A plan that does not decode
-    /// does not come here, because its space does not open.
+    /// own copy of the plan and can run it where the deployment has lost a part
+    /// of the release, so the server still recognizes it and refuses every
+    /// verb. A plan that does not decode does not come here, because its space
+    /// does not open.
     fn read(core: &SpaceInstance, hash: PlanHash, number: u64) -> Self {
-        let plan = || -> HostResult<_> {
-            let bytes = core.executable_bytes(hash)?.ok_or("Missing plan")?;
-            Ok(decode_executable(&bytes)?)
-        };
-        let lock = || -> HostResult<_> {
-            let bytes = core.store().source_lock(hash)?.ok_or("Missing lock")?;
-            PlanLock::parse(std::str::from_utf8(&bytes)?).map_err(|e| format!("{e:?}").into())
+        let read = || -> HostResult<_> {
+            let plan = core.executable_bytes(hash)?.ok_or("Missing plan")?;
+            let lock = core.store().source_lock(hash)?.ok_or("Missing lock")?;
+            let lock = PlanLock::parse(std::str::from_utf8(&lock)?);
+            let lock = lock.map_err(|e| format!("{e:?}"))?;
+            Ok(Self::new(hash, &decode_executable(&plan)?, &lock))
         };
         let refused = |what| format!("Proposals release {number} refuses {what}");
-        let plan = match plan() {
-            Ok(plan) => plan,
+        match read() {
+            Ok(release) => {
+                if let Some(message) = release.missing() {
+                    log_error(&refused("some verbs"), message);
+                }
+                release
+            }
             Err(error) => {
                 log_error(&refused("every verb"), error);
-                return Self::new(hash, None, None);
+                Self {
+                    plan: hash,
+                    propose: None,
+                    delegate: None,
+                    view: None,
+                    decisions: vec![],
+                }
             }
-        };
-        let lock = lock().inspect_err(|e| log_error(&refused("proposals and decisions"), e));
-        let release = Self::new(hash, Some(&plan), lock.as_ref().ok());
-        if lock.is_ok()
-            && let Some(message) = release.missing()
-        {
-            log_error(&refused("some verbs"), message);
         }
-        release
     }
 }
 
 /// The release that this server compiles.
 static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
     let lock = &PROPOSALS.compiled.updated_lock;
-    Proposals::new(PROPOSALS.hash(), Some(&PROPOSALS.plan), Some(lock))
+    Proposals::new(PROPOSALS.hash(), &PROPOSALS.plan, lock)
 });
 
 /// Whether the server has a rule of its own for the verb that `surface` names.
@@ -366,7 +367,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         inputs: BTreeMap::new(),
     });
     let lock = &earlier.compiled.updated_lock;
-    let release = Proposals::new(earlier.hash(), Some(&earlier.plan), Some(lock));
+    let release = Proposals::new(earlier.hash(), &earlier.plan, lock);
     let policy = super::CreationPolicy {
         reviewed_actions: propose.into(),
         supplied: Supplied {
@@ -402,7 +403,7 @@ fn a_release_without_a_part_of_the_interface_says_what_is_missing() {
     ] {
         let pattern = publication::edited(&[(from, to)]);
         let lock = &pattern.compiled.updated_lock;
-        let release = Proposals::new(pattern.hash(), Some(&pattern.plan), Some(lock));
+        let release = Proposals::new(pattern.hash(), &pattern.plan, lock);
         assert_eq!(release.missing(), Some(message));
     }
 }

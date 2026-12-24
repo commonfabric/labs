@@ -83,7 +83,7 @@ async function inbox({ driver }: DeviceConnection) {
 
 /**
  * Pairs the number of each argument of a decision with its value, or returns
- * nothing where a release takes an argument that is not known here.
+ * nothing where a release takes other arguments than exactly these texts.
  */
 function decisionArguments(
   event: StructuralType,
@@ -92,12 +92,15 @@ function decisionArguments(
   if (event.kind !== "record") return;
   const values = new Map(Object.entries(known));
   const args = new Map<number, ResultValue>();
-  for (const { id, name } of event.fields) {
+  for (const { id, name, type } of event.fields) {
     const value = values.get(name);
-    if (value === undefined) return;
+    if (
+      value === undefined || type.kind !== "scalar" || type.name !== "string"
+    ) return;
+    values.delete(name);
     args.set(id, { kind: "text", value });
   }
-  return args;
+  return values.size ? undefined : args;
 }
 
 /** Binds the Home decision to the verb and delivery the person reviewed. */

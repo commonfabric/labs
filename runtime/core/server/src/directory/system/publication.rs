@@ -330,7 +330,7 @@ async fn startup_recognizes_the_plan_that_it_publishes() {
 }
 
 /// EFFECT-54. The server starts where a part of a release is lost, and refuses
-/// what it cannot check. A Home can have its own copy of the same plan.
+/// every verb of it. A Home can have its own copy of the same plan.
 #[tokio::test]
 async fn startup_keeps_a_release_that_it_cannot_read() {
     use commonfabric_core_ir::plan::VerbId;
@@ -368,7 +368,7 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
     let expected = [
         "Proposals release statement 1 is not readable: ",
         "Proposals release 2 refuses every verb: ",
-        "Proposals release 3 refuses proposals and decisions: ",
+        "Proposals release 3 refuses every verb: ",
     ];
     assert_eq!(lines.len(), expected.len(), "{lines:?}");
     for (line, expected) in lines.iter().zip(expected) {
@@ -376,20 +376,19 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
     }
     let policy = &dir.shared.policy;
     assert!(!policy.supplied.contains(statement.hash()));
-    for (pattern, verbs, delegate) in [
-        (plan, false, false),
-        (lock, true, false),
-        (intact, true, true),
-        (&*PROPOSALS, true, true),
+    for (pattern, complete) in [
+        (plan, false),
+        (lock, false),
+        (intact, true),
+        (&*PROPOSALS, true),
     ] {
         let release = policy.supplied.proposals(pattern.hash()).unwrap();
-        let propose = verbs.then(|| pattern.verb("propose"));
+        let propose = complete.then(|| pattern.verb("propose"));
         assert_eq!(release.propose, propose);
-        assert_eq!(release.view.is_some(), verbs);
-        assert_eq!(release.delegate.is_some(), delegate);
+        assert_eq!(release.missing().is_none(), complete);
         for name in ["approve", "reject", "expire"] {
             let verb = VerbId(pattern.verb(name));
-            assert_eq!(policy.reviews(pattern.hash(), verb), verbs, "{name}");
+            assert_eq!(policy.reviews(pattern.hash(), verb), complete, "{name}");
         }
     }
 }
