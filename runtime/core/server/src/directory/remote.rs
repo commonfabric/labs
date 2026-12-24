@@ -26,11 +26,12 @@ use commonfabric_core_store::{
     events::PrincipalId, instances::ExternalInstance, log::RemoteBasisEntry, schema::Role,
 };
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
+use tokio_util::sync::DropGuard;
 
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -204,7 +205,11 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;
@@ -310,10 +315,11 @@ impl Arrivals {
         }
     }
 
-    /// Whether a live view of this viewer reads `space`. A view counts only
-    /// once the turn that first evaluated it has ended.
+    /// Whether a live view of this viewer reads `space` through its images.
+    /// A view counts only once the turn that first evaluated it has ended.
     pub fn watched(&self, space: SpaceId, viewer: PrincipalId, authority: [u8; 32]) -> bool {
-        let Some(directory) = self.0.upgrade() else {
+        // A view reads a space that this server holds in place.
+        let Some(directory) = self.0.upgrade().filter(|shared| shared.elsewhere(space)) else {
             return false;
         };
         // The last reference to a peer must not drop under the lock.
@@ -404,6 +410,8 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
+    /// The other spaces that could not be read now, but might be read later.
+    pub lacking: BTreeSet<SpaceId>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -478,6 +486,7 @@ impl Pass {
     }
 
     fn await_image(&mut self, key: &ImageKey) {
+        self.lacking.insert(key.space);
         self.awaited
             .insert((key.read_by(), key.space, key.instance));
     }
@@ -491,6 +500,11 @@ impl Pass {
         } else {
             self.missing.insert(key, stale);
         }
+    }
+
+    /// Whether this evaluation asked for an image of `space`.
+    pub fn consulted(&self, space: SpaceId) -> bool {
+        self.reads.keys().any(|key| key.space == space)
     }
 
     /// Whether the view now answers differently for an image of `space`.
@@ -587,6 +601,7 @@ impl Pass {
         self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
+        self.lacking.extend(other.lacking);
     }
 }
 
@@ -616,8 +631,77 @@ impl Shared {
             })
     }
 
+    /// Refreshes the views that read `space` after each change of the gate's
+    /// answer that lets them read it, in place or through the remote view,
+    /// until the returned guard drops. A space that moves commits nothing
+    /// here, so its views would not learn of the move otherwise.
+    pub(super) fn follow_gate(&self, space: SpaceId) -> Option<DropGuard> {
+        // Without a runtime no request has run, so there is no view.
+        let runtime = self.runtime.get()?;
+        let mut changes = self.gate.as_ref()?.changes(&did(&space));
+        let ended = self.stop.child_token();
+        let guard = ended.clone().drop_guard();
+        let directory = self.weak.clone();
+        let follow = async move {
+            while changes.changed().await.is_ok() {
+                let Some(directory) = directory.upgrade() else {
+                    return;
+                };
+                if directory.readable(space).await {
+                    directory.refresh_readers(space);
+                }
+            }
+        };
+        self.tasks.spawn_on(
+            async move {
+                ended.run_until_cancelled(follow).await;
+            },
+            runtime,
+        );
+        Some(guard)
+    }
+
+    /// Whether the views that read `space` can read it now. While they cannot,
+    /// they keep what they show.
+    async fn readable(self: &Arc<Self>, space: SpaceId) -> bool {
+        // The last reference to a peer must not drop under the lock.
+        let peers: Vec<_> = {
+            let watchers = self.watchers.lock().unwrap();
+            let entries = watchers.get(&space).into_iter().flatten();
+            entries.filter_map(|(_, peer)| peer.upgrade()).collect()
+        };
+        if self.elsewhere(space) {
+            // A wish reads its viewer's home only in place.
+            return peers.iter().any(|peer| !peer.uses_home(space));
+        }
+        let Ok(turn) = self.turn(space).await else {
+            return false;
+        };
+        if !peers.iter().any(|peer| peer.uses_home(space)) {
+            return true;
+        }
+        let directory = self.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            directory
+                .publish_loaded(turn)
+                .map_err(|error| error.to_string())
+        });
+        match opened.await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                crate::auth::log_error("Cannot reopen a home for its views", error);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     fn remote_changed(self: &Arc<Self>, space: SpaceId) {
         self.arrivals.send_replace(());
+        self.refresh_readers(space);
+    }
+
+    fn refresh_readers(self: &Arc<Self>, space: SpaceId) {
         // Without a runtime no request has run, so no view can be stale.
         if let Some(runtime) = self.runtime.get() {
             let directory = self.clone();

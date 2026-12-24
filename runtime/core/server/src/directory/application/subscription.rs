@@ -6,6 +6,7 @@ use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
     exec_core::window::{Rendered, Window},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow, call},
 };
 use commonfabric_core_exec::{
@@ -14,13 +15,18 @@ use commonfabric_core_exec::{
         release::{Recipient, Release},
         views,
     },
-    eval::Evaluator,
+    eval::{Evaluator, postings::Classes},
 };
 use commonfabric_core_ir::{
     identity::Id,
     plan::{PlanHash, PlanTable, ViewId},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::labels::LabelStore;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(in crate::directory) enum Released {
     Ready(Vec<u8>),
@@ -410,7 +416,7 @@ impl Subscription {
         Some(Preview {
             membership_position: live.core.membership_position(),
             reader: peer.reader(live),
-            checked: live.application.checked(&installed)?,
+            checked: installed.checked()?,
             classes,
             rows,
             policy: base.policy,
@@ -500,7 +506,7 @@ impl Subscription {
         let verified = if let Some(assets) = &assets {
             assets.root(installed.hash)?.installed.verified()
         } else {
-            checked = live.application.checked(&installed)?;
+            checked = installed.checked()?;
             checked.verified()
         };
         let request = self.subscription(live, demand, sub)?;
@@ -510,10 +516,7 @@ impl Subscription {
         let names = if installed.branch.is_some() {
             None
         } else {
-            let cached = live.application.executable.borrow();
-            let windows = cached.get(&self.hash).map(|code| &code.windows);
-            self.window
-                .sources(&request, windows.unwrap_or(&BTreeMap::new()))
+            self.window.sources(&request, installed.plan.windows())
         };
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
@@ -684,7 +687,7 @@ impl Subscription {
             && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
         {
-            let checked = live.application.checked(&installed)?;
+            let checked = installed.checked()?;
             let mut browser = self.browser.take()?;
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
@@ -878,7 +881,7 @@ impl PreviewRows {
 pub(in crate::directory) struct Preview {
     membership_position: u64,
     reader: Option<commonfabric_core_store::events::PrincipalId>,
-    checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
+    checked: std::sync::Arc<PlanAsset>,
     classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
     rows: PreviewRows,
     policy: client::BrowserPolicy,
@@ -1014,6 +1017,33 @@ pub(super) fn visible_pins(
     pins
 }
 
+/// The classes of the rows that a page of hits comes from, which are not
+/// loaded. It keeps each label that the search asked for. A label beyond the
+/// limit of a delegated reader refuses the search, as it does when the rows
+/// are loaded.
+struct StoredClasses<'a> {
+    store: &'a LabelStore,
+    peer: &'a Peer,
+    found: RefCell<BTreeMap<u32, TimedLabel>>,
+}
+
+impl Classes for StoredClasses<'_> {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        let mut found = self.found.borrow_mut();
+        if let Some(label) = found.get(&class) {
+            return Some(label.clone());
+        }
+        let shape = super::cursor::resolved_class(self.store, class)?;
+        let label = super::bindings::portable(shape)?;
+        if !self.peer.verified.admits_label(&label) {
+            return None;
+        }
+        let label = labels.intern(label).ok()?;
+        found.insert(class, label.clone());
+        Some(label)
+    }
+}
+
 impl Projection {
     /// Loads winning rows before the evaluator walks the mounted templates.
     /// Nested lists use their own authored bounds and no client cursor.
@@ -1071,11 +1101,7 @@ impl Projection {
                     super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
                 })
                 .ok()?
-                .map(|site| super::TextRead {
-                    query,
-                    site,
-                    classes: Default::default(),
-                })
+                .map(|site| super::TextRead { query, site })
         } else {
             search
         };
@@ -1109,6 +1135,11 @@ impl Projection {
             &query_bindings,
             &authority,
         );
+        let classes = StoredClasses {
+            store: &self.classes,
+            peer,
+            found: Default::default(),
+        };
         let result = live
             .reader
             .borrow_mut()
@@ -1117,7 +1148,7 @@ impl Projection {
                     snapshot,
                     sites: &sites,
                     expired: &Default::default(),
-                    classes: &search.classes,
+                    classes: &classes,
                 };
                 Ok(eval.prepare_search(
                     &source,
@@ -1140,14 +1171,10 @@ impl Projection {
         let Some(mut result) = result else {
             let mut site = sites[&query].clone();
             site.scan_only = true;
-            *scan = Some(super::TextRead {
-                query,
-                site,
-                classes: Default::default(),
-            });
+            *scan = Some(super::TextRead { query, site });
             return None;
         };
-        let mut resolved = search.classes;
+        let mut resolved = classes.found.into_inner();
         let mut selected = Vec::new();
         for row in result.rows.drain(..) {
             for &id in row
@@ -1196,10 +1223,7 @@ pub(in crate::directory) struct Fanout {
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
-type PublicationPlan = (
-    std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
-    Option<Vec<u8>>,
-);
+type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
 impl Fanout {
     // Only immutable code and its lock are common to this publication.

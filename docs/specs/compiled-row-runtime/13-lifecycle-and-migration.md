@@ -72,7 +72,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
-  than its inputs' or with integrity its inputs lacked.
+  than its inputs' or with integrity its inputs lacked. Whoever may know that
+  the new row exists may know the same of each row it came from, by the
+  rules of those rows' relations too.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover

@@ -59,6 +59,15 @@ struct PendingUse {
 /// of the outer walk. Only the IDs of assigned locals survive a replay.
 type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 
+/// The reads of a list item's row, and the reads that decide whether and where
+/// the list has the row. The row's columns carry the labels of the latter.
+struct ListItem {
+    function: FunctionId,
+    row: ValueId,
+    reads: Trace,
+    membership: Trace,
+}
+
 struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
@@ -96,12 +105,22 @@ struct Lower<'a, 'b> {
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
+    public_properties: Vec<flow::PublicProperty>,
+    /// Reads that belong to some of the parts of a record or list, but not to all.
+    partial_reads: Set<flow::ReadPlace>,
+    /// The value of each child input, without the conditions around the child.
+    passed: Map<InputId, Trace>,
+    /// The list item that is being lowered.
+    item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
+    /// The function of each `return` lowered before the end of a pure function.
+    /// Its value depends on what the earlier passes of a loop around it read.
+    early_returns: Vec<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -414,6 +433,7 @@ pub(crate) fn build(
     let collections = Rc::new(first_rows::collections(&patterns));
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
+    let mut passed = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
@@ -465,11 +485,16 @@ pub(crate) fn build(
             member_handlers: Map::new(),
             sinks: vec![],
             guest_writes: vec![],
+            public_properties: vec![],
+            partial_reads: Set::new(),
+            passed: Map::new(),
+            item: None,
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
+            early_returns: vec![],
             copies: Set::new(),
             sites,
             regions,
@@ -647,6 +672,13 @@ pub(crate) fn build(
             &Map::new(),
             l.graph.budget,
         )?;
+        flow::check_public(
+            &policies,
+            l.public_properties,
+            &l.partial_reads,
+            &passed,
+            l.graph.budget,
+        )?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
@@ -665,6 +697,10 @@ pub(crate) fn build(
         for (id, mut trace) in l.arguments {
             flow::expand(&mut trace, &inputs, l.graph.budget)?;
             inputs.entry(id).or_default().extend(trace);
+        }
+        for (id, trace) in l.passed {
+            let trace = flow::whole(trace, &l.partial_reads, &passed, l.graph.budget)?;
+            passed.entry(id).or_default().extend(trace);
         }
         graph = l.graph;
         lock = l.lock;

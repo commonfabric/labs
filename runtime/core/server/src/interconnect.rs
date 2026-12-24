@@ -1203,10 +1203,11 @@ pub trait InterconnectGate: Send + Sync + 'static {
     fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal>;
 
     /// Changes whenever the gate's answer or [`space_location`](Self::space_location)
-    /// for `space` may have changed, so an idle stream is refused and deferred
-    /// local work re-checks promptly. Implementations that override
-    /// `space_location` must signal `changes(space)` whenever its value
-    /// changes. Its sender lives as long as the gate.
+    /// for `space` may have changed, so an idle stream is refused, deferred
+    /// local work re-checks promptly and views of `space` follow its move.
+    /// Implementations that override `space_location` must signal
+    /// `changes(space)` whenever its value changes. Its sender lives as long as
+    /// the gate.
     fn changes(&self, space: &str) -> watch::Receiver<()>;
 
     /// Resolves once no admitted write to `space` is outstanding. It means

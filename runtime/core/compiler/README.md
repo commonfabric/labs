@@ -82,7 +82,8 @@ fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
 the kinds that a reviewer looks at first. The later compile has to start from
 the lock that the earlier one wrote. `refused` lists the earlier plans that this
 build's verifier no longer accepts. `deno task compare-row-plans` runs it over
-every pattern of the base commit.
+every pattern of the base commit, and over those of the language survey that
+tests install.
 
 ## Module exchange declarations
 
@@ -161,16 +162,17 @@ of them use is calculated once for each.
 
 ## Handler state bindings
 
-An edit to a `PerSession` draft can run locally even when its state type also
-lists a private `PerUser` field. The compiler omits unused implicit references
-to defaulted or optional value columns from handlers and their helpers. Passing
-a reference unchanged into a conditional arm or back to the start of a loop does
-not count as a use. Reading the field counts even when the handler discards the
-result.
+A handler's state type can list fields that the handler never uses. The compiler
+omits these fields from the handler and its helpers, as if the author had left
+them out of the type. So an edit to a `PerSession` draft runs in the browser
+even when the browser does not hold every other field of the state type, such as
+a list of people given as an input. Passing a reference unchanged into a
+conditional arm or back to the start of a loop does not count as a use. Reading
+the field counts even when the handler discards the result.
 
-Required inputs, explicit references, parent bindings, wishes, policy inputs and
-integrity requirements keep their bindings. The compiler derives the handler's
-effects and binds its verbs after assigning the remaining slots.
+An input that requires integrity (LABEL-93) keeps its binding, and so does a row
+that the handler captures. The compiler derives the handler's effects and binds
+its verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 
@@ -232,10 +234,25 @@ group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Their property bindings require public
-values. A preview URL must also pass the HTTP or HTTPS destination check.
-Component registration does not add a browser control implementation or extend
-the event payload types the verifier accepts.
+`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
+property takes public data only, unless `viewer_property` in the
+[verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
+viewer's page. The compiler refuses a `Confidential` value for any other
+property, even where the page shows it only under a condition or for some rows.
+A `cf-code-editor` can still be bound to a private `Text` with `$value`, because
+that text comes in the editor's own stream, whose readers the server checks. The
+compiler leaves a case to the server when it cannot be sure, such as:
+
+- a reference to a row or an instance, whose label is known only at run time;
+- a private `value` of a text control, which follows CLIENT-62;
+- a private list of an editor's decorations, for which the server sends an empty
+  one;
+- a part of a record or list that the pattern makes from public and private
+  values, and a result of a pattern called with both.
+
+A preview URL must also pass the HTTP or HTTPS destination check. Component
+registration does not add a browser control implementation or extend the event
+payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
