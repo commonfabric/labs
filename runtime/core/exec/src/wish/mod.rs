@@ -58,6 +58,14 @@ enum Offers {
     From(Arc<dyn Root>),
 }
 
+/// A wish of `plan` that asks for another type than `provider` offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Misfit {
+    pub plan: PlanHash,
+    pub input: InputId,
+    pub provider: PlanHash,
+}
+
 /// Sources are attached by the authenticated host. No source identifier comes
 /// from a plan parameter. Only the shape comparison survives a snapshot change.
 #[derive(Clone, Default)]
@@ -67,9 +75,8 @@ pub struct Sources {
     absent: BTreeSet<(PlanHash, InputId)>,
     withheld: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
-    /// The wishes found to ask for another type than the one on offer, until
-    /// the host reports them.
-    misfits: Rc<RefCell<Vec<(PlanHash, InputId)>>>,
+    /// Hears of a wish that asks for another type than the one on offer.
+    pub misfit: Option<Rc<dyn Fn(Misfit)>>,
 }
 
 impl Sources {
@@ -103,11 +110,6 @@ impl Sources {
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
         self.roots.insert(space, Offers::From(root));
-    }
-
-    /// The plan and the input of each misfit found since the last call.
-    pub fn take_misfits(&self) -> Vec<(PlanHash, InputId)> {
-        self.misfits.take()
     }
 }
 
@@ -190,9 +192,14 @@ impl Evaluator<'_> {
             .entry((self.plan.hash(), provider.hash(), id))
             .or_insert_with(|| {
                 let found = resolve(self.plan, def, spec, &provider);
-                if matches!(found, Err(Unavailable::Shape)) {
-                    let mut misfits = sources.misfits.borrow_mut();
-                    misfits.push((self.plan.hash(), id));
+                if matches!(found, Err(Unavailable::Shape))
+                    && let Some(report) = &sources.misfit
+                {
+                    report(Misfit {
+                        plan: self.plan.hash(),
+                        input: id,
+                        provider: provider.hash(),
+                    });
                 }
                 found
             });

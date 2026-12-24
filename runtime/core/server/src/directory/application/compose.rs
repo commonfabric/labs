@@ -3819,11 +3819,19 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             positions: None,
             include_changes: false,
             session_values: vec![],
+        };
+        let sized = SubscribeMessage {
+            sub_id: 2,
+            view: export("size"),
+            ..subscribe.clone()
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let press =
-            |nonce| ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce));
+        let subscribe = subscribe.encode_read(&ReadOptions::default()).unwrap();
+        let call = |verb, nonce| {
+            ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce))
+        };
+        let press = |nonce| call(verb, nonce);
         let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
         let before = batch();
         let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
@@ -3887,6 +3895,24 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
             );
             assert_eq!(batch(), before + commits);
         }
+
+        // The home's title is no number. The log names that wish once for an
+        // event and a page, and not again for the next event (VIEW-79).
+        let known = || shared.homes.misfits.lock().unwrap().clone();
+        shared.homes.misfits.lock().unwrap().clear();
+        let refused = settle(&mut socket, &call("measure", 35)).await;
+        assert!(
+            matches!(refused.outcomes[0].kind, Outcome::Refused { .. }),
+            "{refused:?}"
+        );
+        let found = known();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().unwrap().plan, desc.plan_hash);
+        shared.homes.misfits.lock().unwrap().clear();
+        assert_eq!(titles(exchange(&mut socket, sized).await), ["Unknown"]);
+        assert_eq!(known(), found);
+        settle(&mut socket, &call("measure", 36)).await;
+        assert_eq!(known(), found);
         stop.cancel();
         server.await??;
         return Ok(());

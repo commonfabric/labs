@@ -6,7 +6,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use crate::lifecycle::chain::Verified;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 enum Home {
     Unregistered,
@@ -24,9 +24,28 @@ enum Offers {
 pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
+    /// The wishes for another type than the one on offer. The log names each
+    /// once, because a page finds the same one at every refresh.
+    pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
 }
 
+/// How many misfits the server remembers. Past it, the log can repeat one.
+const MISFITS: usize = 1024;
+
 impl Homes {
+    fn report_misfits(&self, world: &mut World) {
+        let known = self.misfits.clone();
+        world.wishes.misfit = Some(std::rc::Rc::new(move |found| {
+            let mut known = known.lock().expect("reported misfits");
+            if known.len() >= MISFITS {
+                known.clear();
+            }
+            if known.insert(found) {
+                diagnostics::misfit(found.plan, found.input);
+            }
+        }));
+    }
+
     pub(super) fn park(&self, id: [u8; 32], snapshot: Arc<Snapshot>) {
         self.snapshots
             .write()
@@ -171,6 +190,7 @@ impl Homes {
         parts: &[lookups::Lookup],
         world: &mut World,
     ) -> WishInputs {
+        self.report_misfits(world);
         let address = address(actor);
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
