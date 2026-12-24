@@ -804,6 +804,7 @@ impl Host {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let shared = self.directory.shared.clone();
         let turn = shared.turn(self.home).await?;

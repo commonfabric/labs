@@ -308,7 +308,7 @@ impl Engine {
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
         bytes: &[u8],
-    ) -> Option<std::cell::Ref<'_, commonfabric_core_ir::plan::ExecutablePlan>> {
+    ) -> Option<std::cell::Ref<'_, crate::plans::verified::PlanAsset>> {
         std::cell::Ref::filter_map(self.core.borrow(), |core| core.matching_plan(hash, bytes)).ok()
     }
 }
@@ -1180,7 +1180,7 @@ pub(super) fn any_provider(
     peer: &Peer,
     instance: SpaceId,
     plan: &ExecutablePlan,
-    matches: impl Fn(&ExecutablePlan) -> bool,
+    matches: impl Fn(&crate::plans::verified::PlanAsset) -> bool,
 ) -> bool {
     use commonfabric_core_ir::{
         identity::Id,
@@ -1232,7 +1232,7 @@ pub(super) fn any_provider(
 }
 
 impl Live {
-    pub(super) fn attach_head(&self, directory: &Shared) -> HostResult<()> {
+    pub(super) fn attach_head(&mut self, directory: &Shared) -> HostResult<()> {
         let id = self.core.space_id();
         let mut engine = match self.application.space.take() {
             Some(engine) if engine.head_reader().load().is_none() => engine,
@@ -1243,7 +1243,7 @@ impl Live {
         };
         engine.open_directory(self.core.store(), id)?;
         if self.application.home {
-            engine.directory_home(&self.core, &directory.homes, &self.application.plans)?;
+            engine.directory_home(&mut self.core, &directory.homes, &self.application.plans)?;
         }
         directory.heads.insert(id, engine.head_reader());
         self.application.pages.replace(engine.pages());
@@ -1905,9 +1905,10 @@ impl Engine {
         let founder = store.root_founder()?.unwrap_or(actor);
         let space = SpaceInstance::open(store, policy.sender_role)?;
         let assets = PlanAssets::directory(&space, root, plans)?;
-        let seed = match root.and_then(|r| assets.root(r.plan)) {
-            Some(asset) => {
-                install::bindings(space.store(), asset.installed.verified().executable())?
+        let seed = match root.and_then(|r| Some((r.plan, assets.root(r.plan)?))) {
+            Some((hash, asset)) => {
+                let plan = asset.installed.verified().executable();
+                install::bindings(space.store(), plan, hash)?
             }
             None => Default::default(),
         };
@@ -1947,6 +1948,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());
@@ -2836,6 +2838,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         queue.request(session.clone(), request, 1)?;
         let (next, next_store, _, _) = engine.pump(store, 1, None)?;
@@ -2953,6 +2956,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
     };
 
@@ -3709,6 +3713,7 @@ mod recovery {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             })
         };
         let event = |n: u8| {
