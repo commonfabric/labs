@@ -167,6 +167,19 @@ impl ProfileCollection {
     }
 }
 
+/// The positions of the elements of an array in the order of `toSorted`.
+pub fn sorted_positions(array: Data, fuel: &mut Fuel) -> Result<Data> {
+    checked((), vec![array], fuel, |(), args, fuel| {
+        let Some(Data::Array(values)) = args.into_iter().next() else {
+            return Err(Error::InvalidOperands);
+        };
+        let order = array::sort_order(&values, false, fuel)?;
+        Ok(Data::Array(
+            order.into_iter().map(|i| Data::number(i as f64)).collect(),
+        ))
+    })
+}
+
 /// Runs a local operation and charges work before copying counted bytes.
 pub fn run(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     checked(op, args, fuel, |op, args, fuel| match family {
