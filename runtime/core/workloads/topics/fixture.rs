@@ -942,5 +942,6 @@ fn document<'a>(key: &'a search::RowKey, row: &Row, fields: &'a [Text]) -> searc
         contribution: row.labels.existence,
         equality: &[],
         fields,
+        tested: &[],
     }
 }

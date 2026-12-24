@@ -780,6 +780,10 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
+            if tag == 4 {
+                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
+                continue;
+            }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
             self.remove(key);
             if tag == 1 {
@@ -1038,6 +1042,35 @@ mod visibility_tests {
         assert_eq!(&patch[26..30], &u32::MAX.to_le_bytes());
         assert_eq!(&patch[30..34], &0u32.to_le_bytes());
         assert!(Visible::default().compact(&table, &ranges).is_none());
+    }
+
+    #[test]
+    fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
+        let (chosen, stored) = ([5; 32], [6; 32]);
+        // One value without a label or a reference table, for one event.
+        let mut result = 1u32.to_le_bytes().to_vec();
+        result.push(8);
+        result.extend([3; 32]);
+        for word in [1u32, 2, 4] {
+            result.extend(word.to_le_bytes());
+        }
+        result.extend([0, 1, 6]);
+        result.extend(chosen);
+        result.extend([0; 8]);
+        // A stored row without fields follows in the same delta.
+        let mut delta = 2u32.to_le_bytes().to_vec();
+        delta.push(4);
+        delta.extend((result.len() as u32).to_le_bytes());
+        delta.extend(result);
+        delta.push(0);
+        delta.extend(7u32.to_le_bytes());
+        delta.extend(stored);
+        delta.extend([0; 18]);
+        let mut view = Visible::default();
+        let mut delivered = vec![];
+        view.apply(&delta, true, &mut delivered).unwrap();
+        assert_eq!(delivered, [chosen, stored]);
+        assert!(view.contains(stored));
     }
 
     #[test]
