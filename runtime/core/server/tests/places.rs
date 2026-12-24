@@ -124,9 +124,14 @@ async fn an_output_reads_alike_in_every_place() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
+    let gaps = |step: Step| {
+        step.except(OneSpace, Shown(json!(null)), "9.9")
+            .except(TwoSpaces, Shown(json!(null)), "labs#11112")
+            .except(TwoServers, Shown(json!(null)), "9.9")
+    };
     let steps = [
-        wakes(Writer, "add", by(2), "total", json!(2)),
-        wakes(Writer, "add", by(3), "total", json!(5)).while_open(),
+        gaps(wakes(Writer, "add", by(2), "total", json!(2))),
+        gaps(wakes(Writer, "add", by(3), "total", json!(5)).while_open()),
     ];
     places(BOARD, &[("total", "number")], &steps).await;
 }

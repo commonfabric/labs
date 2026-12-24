@@ -241,6 +241,8 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
    needs no statement (`application/event/issues.rs:662`) and goes on.
+   A rule that reads another instance of its own space gets the same: today it
+   runs only at the next event in its own instance.
 10. Following needs only the releases and their source from `peers/`. First
     decide about `peers/client.rs` and `peers/node.rs`, which also use the
     leases, stages and subscriptions of `exec/src/remote/` and

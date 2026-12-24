@@ -26,13 +26,13 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_server::{
     directory::sharded_path,
-    interconnect::SessionDelegation,
+    interconnect::{ForwardedSession, SessionDelegation},
     peer_protocol::consumer::{Limits, RemoteExports},
     protocol::{Disposition, Outcome, ReasonClass, Refusal, ServerMessage},
 };
 use commonfabric_core_store::schema::Value;
 use serde_json::Value as Json;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::{
     cluster::{AUTHORITY, Cluster, Page, Peers, Session, browser},
@@ -274,7 +274,11 @@ pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
                 wrong.push(format!("{place:?}, step {}: {step}: {error}", n + 1));
             }
         }
-        let reads = |step: &Step| step.act == Act::Read && step.person != Owner;
+        // The owner's page has asked for its values before.
+        let reads = |step: &Step| {
+            let far = step.gaps.iter().any(|(place, ..)| *place == TwoServers);
+            step.act == Act::Read && step.person != Owner && !far
+        };
         if place == TwoServers && steps.iter().any(reads) && !stage.late.get() {
             let late = "A page waits for a value of another server now. Remove `Stage::late`.";
             wrong.push(late.into());
@@ -379,16 +383,28 @@ impl Stage {
         self.events = 1;
     }
 
-    /// A session of `person` at the page, or at the pattern itself. A new one
-    /// for each step, as an agent's delegation is short.
-    async fn session(&self, person: Person, at_page: bool, kind: &ClientKind) -> Session {
-        let (host, installed) = match (&self.far, at_page) {
+    /// Where the page is, or the pattern itself.
+    fn at(&self, page: bool) -> (&Host, &Installed) {
+        match (&self.far, page) {
             (Some(far), false) => (far, &self.pattern),
             (None, false) => (&self.near, &self.pattern),
             (_, true) => (&self.near, &self.page),
-        };
+        }
+    }
+
+    /// A session of `person` at the page, or at the pattern itself.
+    async fn session(&self, person: Person, at_page: bool, kind: &ClientKind) -> Session {
+        let evidence = self.evidence(person, at_page);
+        let (host, installed) = self.at(at_page);
+        host.session(&evidence, person.signer(), kind, installed)
+            .await
+    }
+
+    /// What proves that a session is of `person`. New for each step, as an
+    /// agent's delegation is short.
+    fn evidence(&self, person: Person, at_page: bool) -> ForwardedSession {
         let signer = person.signer();
-        let mut evidence = host.evidence(signer);
+        let mut evidence = self.at(at_page).0.evidence(signer);
         if person == Agent {
             let start = now() / 1000 * 1000;
             let link = Delegation::issue(
@@ -406,17 +422,28 @@ impl Stage {
             };
             evidence.delegation = Some(delegation.encode().unwrap());
         }
-        host.session(&evidence, signer, kind, installed).await
+        evidence
     }
 
     async fn run(&mut self, step: &Step) -> Result<(), String> {
-        let gap = step.gaps.iter().find(|(place, ..)| *place == self.place);
+        let mut wrong = vec![];
         if let (Some(away), TwoServers) = (&step.away, self.place) {
             self.cluster.hold(true);
             let seen = self.reads(step, away, None).await;
             self.cluster.hold(false);
-            seen.map_err(|error| format!("while the other server is away: {error}"))?;
+            if let Err(error) = seen {
+                wrong.push(format!("while the other server is away: {error}"));
+            }
         }
+        wrong.extend(self.answers(step).await.err());
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        Err(wrong.join("; then: "))
+    }
+
+    async fn answers(&mut self, step: &Step) -> Result<(), String> {
+        let gap = step.gaps.iter().find(|(place, ..)| *place == self.place);
         let instead = gap.map(|(_, answer, _)| answer);
         let expected = instead.unwrap_or(&step.answer);
         let answer = match &step.act {
@@ -534,11 +561,21 @@ impl Stage {
             Act::Look => browser(),
             _ => ClientKind::Row,
         };
-        let mut session = self.session(step.person, true, &kind).await;
+        // A page that is opened again has the authority that it had before.
+        let evidence = self.evidence(step.person, true);
+        let (host, installed) = self.at(true);
+        let open = || host.session(&evidence, step.person.signer(), &kind, installed);
+        let mut session = open().await;
         session.follow(step.export).await;
         let mut rows = Rows::default();
         let mut page = Page::default();
-        let mut last = None;
+        let start = Instant::now();
+        let mut seen: Vec<(Duration, Answer)> = vec![];
+        let mut sees = |answer: Answer| {
+            if seen.last().is_none_or(|(_, last)| *last != answer) {
+                seen.push((start.elapsed(), answer));
+            }
+        };
         let found = timeout(ANSWER, async {
             loop {
                 let mut message = session.next().await;
@@ -558,10 +595,10 @@ impl Stage {
                             return expected.clone();
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        session = self.session(step.person, true, &kind).await;
+                        session = open().await;
                         session.follow(step.export).await;
                     }
-                    last = Some(refused);
+                    sees(refused);
                     continue;
                 }
                 let answer = if step.act == Act::Look {
@@ -571,10 +608,11 @@ impl Stage {
                         Shown(Json::String(text)) => page.shows(text),
                         _ => false,
                     });
-                    match shown.next() {
-                        Some(answer) => answer.clone(),
-                        None => continue,
-                    }
+                    let Some(answer) = shown.next() else {
+                        sees(Shown(page.words().into()));
+                        continue;
+                    };
+                    answer.clone()
                 } else {
                     match &message {
                         ServerMessage::First(first) => {
@@ -596,11 +634,11 @@ impl Stage {
                 if leaked || answer == *expected || Some(&answer) == better {
                     return answer;
                 }
-                last = Some(answer);
+                sees(answer);
             }
         });
         let found = found.await;
-        found.map_err(|_| format!("expected {expected:?}, last saw {last:?}"))
+        found.map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
     }
 
     async fn stop(self) {

@@ -461,6 +461,23 @@ impl Page {
         self.painted.windows(text.len()).any(|part| part == text)
     }
 
+    /// The words that the page has painted, for the message of a failed test.
+    pub fn words(&self) -> Vec<String> {
+        let mut words = vec![String::new()];
+        let mut bytes = self.painted.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            let word = words.last_mut().unwrap();
+            if (b' '..=b'~').contains(&byte) && bytes.next_if_eq(&0).is_some() {
+                word.push(byte.into());
+            } else if word.len() < 3 {
+                word.clear();
+            } else {
+                words.push(String::new());
+            }
+        }
+        words
+    }
+
     /// Paints updates of the page until one paints `text`.
     pub async fn wait(&mut self, session: &mut Session, text: &str) {
         self.painted.clear();
