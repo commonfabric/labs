@@ -720,7 +720,6 @@ async fn a_button_saves_the_optional_draft_that_a_person_typed() {
     app.shutdown().await;
 }
 
-<<<<<<< HEAD
 /// The fixture of an optional draft, for a field of one tab or of one person.
 /// `save` stores the draft.
 fn optional_draft(scope: &str, save: &str) -> CompiledPlan {
@@ -779,8 +778,6 @@ async fn a_draft_has_the_author_of_the_session_that_sends_it() {
     app.shutdown().await;
 }
 
-=======
->>>>>>> origin/main
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }
