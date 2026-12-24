@@ -6,7 +6,7 @@
 //! [`unsupported`] finds it, so that a session is not offered a tool whose
 //! inputs the loop could not hold to their schema.
 
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cell::Cell, cmp::Ordering, collections::HashSet};
 
 use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Number, Value};
@@ -71,16 +71,86 @@ fn referenced<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
 /// of the schema may be a stranger to whoever runs the harness.
 const PATTERN_BYTES: usize = 64 * 1024;
 
+/// How much text the patterns of a schema are searched for in, in one check,
+/// in bytes. A text counts once for each pattern.
+const SEARCHED_BYTES: usize = 64 * 1024;
+
+/// What a search counts at least, since it compiles the pattern.
+const SEARCH_LEAST_BYTES: usize = 16;
+
+/// The characters of ECMAScript's `\s`, as members of a class.
+const SPACE: &str = concat!(
+    r"\t-\r\x20\xA0\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}",
+    r"\x{202F}\x{205F}\x{3000}\x{FEFF}"
+);
+
+/// The characters of ECMAScript's `\S`: all that `SPACE` does not hold.
+const NOT_SPACE: &str = concat!(
+    r"\x00-\x08\x0E-\x1F\x21-\x9F\xA1-\x{167F}\x{1681}-\x{1FFF}",
+    r"\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}",
+    r"\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}"
+);
+
 /// The regular expression of a `pattern`, which is found anywhere in a text.
 /// JSON Schema takes the syntax of ECMAScript. The part of it that a search
 /// in linear time has no form for, such as a back reference, is not
-/// supported, and neither is a pattern of more than `PATTERN_BYTES`. `\s` is
-/// the white space of ASCII.
+/// supported, and neither is a pattern of more than `PATTERN_BYTES`.
 fn expression(value: &Value) -> Option<Regex> {
-    RegexBuilder::new(value.as_str()?)
-        .size_limit(PATTERN_BYTES)
-        .build()
-        .ok()
+    let pattern = value.as_str()?;
+    let compiled = |pattern: &str| {
+        RegexBuilder::new(pattern)
+            .size_limit(PATTERN_BYTES)
+            .build()
+            .ok()
+    };
+    // A pattern with a class as the end of a range is refused as it stands.
+    // Written out, the range could end at the first member of the class.
+    compiled(pattern)?;
+    compiled(&written_out(pattern)?)
+}
+
+/// `pattern` with `\s`, `\S`, and `.` written out as the characters they stand
+/// for in ECMAScript, since `regex-lite` reads them otherwise. It also reads a
+/// `[` in brackets otherwise, and a `]` that is the first member of a class. A
+/// pattern that holds one of these has no form here.
+fn written_out(pattern: &str) -> Option<String> {
+    let mut written = String::with_capacity(pattern.len());
+    let mut in_class = false;
+    let mut rest = pattern.chars().peekable();
+    while let Some(next) = rest.next() {
+        match next {
+            '\\' => {
+                let members = match rest.next()? {
+                    's' => SPACE,
+                    'S' => NOT_SPACE,
+                    escaped => {
+                        written.extend(['\\', escaped]);
+                        continue;
+                    }
+                };
+                if in_class {
+                    written.push_str(members);
+                } else {
+                    written.extend(["[", members, "]"]);
+                }
+            }
+            '.' if !in_class => written.push_str(r"[^\n\r\x{2028}\x{2029}]"),
+            '[' if in_class => return None,
+            '[' => {
+                in_class = true;
+                written.push('[');
+                written.extend(rest.next_if_eq(&'^'));
+                if rest.peek() == Some(&']') {
+                    return None;
+                }
+            }
+            _ => {
+                in_class &= next != ']';
+                written.push(next);
+            }
+        }
+    }
+    Some(written)
 }
 
 /// The first keyword of `schema` that the check does not apply, with where
@@ -227,7 +297,11 @@ fn against_float(integer: i128, float: f64) -> Option<Ordering> {
 /// and none of the value's content.
 pub(crate) fn check(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
     let mut found = Vec::new();
-    Check { root: schema }.walk(schema, value, "", 0, &mut found);
+    Check {
+        root: schema,
+        searched: Cell::new(0),
+    }
+    .walk(schema, value, "", 0, &mut found);
     if found.is_empty() { Ok(()) } else { Err(found) }
 }
 
@@ -250,6 +324,8 @@ fn type_matches(name: &str, value: &Value) -> bool {
 
 struct Check<'a> {
     root: &'a Value,
+    /// How much text the patterns were searched for in, in bytes.
+    searched: Cell<usize>,
 }
 
 impl Check<'_> {
@@ -335,11 +411,18 @@ impl Check<'_> {
             }
             if bound("maxLength").is_some_and(|maximum| length > maximum) {
                 found.push(format!("{place}: is longer than the greatest length"));
-            }
-            if let Some(pattern) = object.get("pattern")
-                && !expression(pattern).is_some_and(|pattern| pattern.is_match(text))
-            {
-                found.push(format!("{place}: does not match the schema's `pattern`"));
+            } else if let Some(pattern) = object.get("pattern") {
+                let searched = self.searched.get() + text.len().max(SEARCH_LEAST_BYTES);
+                if searched > SEARCHED_BYTES {
+                    found.push(format!(
+                        "{place}: brings the text to search for a `pattern` over {SEARCHED_BYTES} bytes"
+                    ));
+                } else {
+                    self.searched.set(searched);
+                    if !expression(pattern).is_some_and(|pattern| pattern.is_match(text)) {
+                        found.push(format!("{place}: does not match the schema's `pattern`"));
+                    }
+                }
             }
         }
         if let Some(items) = value.as_array() {
@@ -592,6 +675,92 @@ mod tests {
                 Some("/pattern: the keyword's value is not of its form".into())
             );
         }
+    }
+
+    #[test]
+    fn a_pattern_is_read_as_ecmascript_reads_it() {
+        let found = |pattern: &str, text: &str| {
+            let schema = json!({ "pattern": pattern });
+            assert_eq!(unsupported(&schema), None, "{pattern}");
+            check(&schema, &json!(text)).is_ok()
+        };
+        let every = ('\0'..='\u{3100}')
+            .chain('\u{fe00}'..='\u{ffff}')
+            .chain([char::MAX]);
+        let space = |char: char| {
+            matches!(char, '\t'..='\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+        };
+        let line_end = |char: char| matches!(char, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        for (pattern, holds) in [
+            (r"\s", &space as &dyn Fn(char) -> bool),
+            (r"[\s]", &space),
+            (r"[^\S]", &space),
+            (r"\S", &|char| !space(char)),
+            (r"[\S]", &|char| !space(char)),
+            (r"[^\s]", &|char| !space(char)),
+            (r"[\s\S]", &|_| true),
+            (r"[\Sx ]", &|char| !space(char) || char == ' '),
+            (".", &|char| !line_end(char)),
+            (r"[.]", &|char| char == '.'),
+            (r"\.", &|char| char == '.'),
+        ] {
+            let regex = expression(&json!(pattern)).unwrap();
+            for char in every.clone() {
+                let found = regex.is_match(char.encode_utf8(&mut [0; 4]));
+                assert_eq!(found, holds(char), "{pattern} {char:?}");
+            }
+        }
+        // What is around a class keeps its meaning.
+        assert!(found(r"^\\s[\s\-]+\S$", "\\s \u{a0}-x"));
+        assert!(!found(r"^\S+$", "rye\u{a0}bread"));
+        // Forms that ECMAScript reads otherwise, and a class as the end of a
+        // range, are not supported.
+        for pattern in [
+            "[]a]",
+            "[^]a]",
+            "[[:alpha:]]",
+            r"[\x00-\s]",
+            r"[\s-z]",
+            "a\\",
+        ] {
+            assert_eq!(
+                unsupported(&json!({ "pattern": pattern })),
+                Some("/pattern: the keyword's value is not of its form".into()),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_patterns_of_a_schema_are_searched_for_in_a_bounded_text() {
+        let more = "brings the text to search for a `pattern` over 65536 bytes";
+        let long = "a".repeat(SEARCHED_BYTES);
+        let each = json!({ "items": { "pattern": "a" } });
+        assert_eq!(check(&each, &json!([long])), Ok(()));
+        assert_eq!(
+            check(&each, &json!([long, "a", 7])).unwrap_err(),
+            [format!("/1: {more}")]
+        );
+        // A text counts for each pattern, wherever the pattern stands.
+        let two = json!({ "pattern": "a", "allOf": [{ "pattern": "a$" }] });
+        assert_eq!(check(&two, &json!("a")), Ok(()));
+        assert_eq!(check(&two, &json!(long)).unwrap_err().len(), 1);
+        // A short text counts more than its length.
+        let many = vec!["a"; SEARCHED_BYTES / SEARCH_LEAST_BYTES + 1];
+        assert_eq!(check(&each, &json!(many[1..])), Ok(()));
+        assert_eq!(check(&each, &json!(many)).unwrap_err().len(), 1);
+        // A text over its greatest length is refused without a search, and
+        // one that no pattern is searched for in has no bound.
+        let short = json!({ "items": { "maxLength": 3, "pattern": "b" } });
+        assert_eq!(
+            check(&short, &json!([long, "b"])).unwrap_err(),
+            ["/0: is longer than the greatest length"]
+        );
+        assert_eq!(
+            check(&json!({ "type": "string" }), &json!(long + "a")),
+            Ok(())
+        );
     }
 
     #[test]
