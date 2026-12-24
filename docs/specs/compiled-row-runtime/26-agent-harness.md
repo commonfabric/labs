@@ -191,6 +191,10 @@ of a session of its own (AGENT-39).
   tool provider that fails in its setup, its containment, its mediation, or
   its persistence fails the run, and the detail reaches the operator and
   not the model (AH-TOOL-6).
+  The check of a value against a schema compares values as JSON Schema
+  does, so that `1` equals `1.0`. It is bounded in the steps it takes and
+  in the text it searches for patterns. A value whose check reaches a bound
+  is refused, and the failure says which.
 - **AGENT-51.** The record of every tool call holds the tool's name, a
   summary of its input within a stated bound, its outcome, when it started
   and ended, and the decisions of the gate and of the check of AGENT-27.
