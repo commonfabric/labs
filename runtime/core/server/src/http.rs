@@ -96,7 +96,7 @@ impl RetainedPlans {
 
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
-    pub(crate) installed: InstalledPlan,
+    pub(crate) installed: Arc<InstalledPlan>,
     executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
 }
 
@@ -266,17 +266,17 @@ impl PlanAssets {
             imports.dedup();
             let imports: Vec<_> = imports
                 .iter()
-                .map(|hash| &assets.entries[hash].installed)
+                .map(|hash| &*assets.entries[hash].installed)
                 .collect();
             #[cfg(feature = "measure")]
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = InstalledPlan::install_with_imports(
+            let installed = Arc::new(InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
-            )?;
+            )?);
             assets.order.push(ready);
             assets.entries.insert(
                 ready,

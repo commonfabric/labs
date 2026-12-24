@@ -13,6 +13,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
@@ -37,7 +38,7 @@ use crate::{
     lifecycle::now,
     protocol::Positions,
 };
-pub(crate) use bindings::Controls;
+pub(crate) use bindings::{Controls, Waiting};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -139,6 +140,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    pub(super) calls: event::calls::Calls,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
@@ -154,6 +156,8 @@ struct Sequencing {
     /// The first free position among the rows one owner holds in a relation.
     /// A commit that does anything but append to the relation drops it.
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+    /// The plans of recent commits that index rows by functions of them.
+    checked: crate::exec_core::Checked,
 }
 
 impl Sequencing {
@@ -493,6 +497,7 @@ impl Worker {
             identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
+            calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,
@@ -509,7 +514,6 @@ impl Worker {
 struct TextRead {
     query: QueryId,
     site: commonfabric_core_exec::eval::postings::Site,
-    classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
 #[derive(Default)]
@@ -691,7 +695,12 @@ impl Live {
         })?;
         if missing_site {
             let mut store = self.core.into_store()?;
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan.plan, plan.hash)?;
+            ExecSpaceCore::ensure_directory_text(
+                &mut store,
+                &plan.plan,
+                plan.hash,
+                &mut self.application.sequencing.checked,
+            )?;
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                 store,
                 settings.sender_role,
@@ -1486,6 +1495,7 @@ impl Execution<'_> {
             Ui {
                 inputs: None,
                 edits: Default::default(),
+                returned: Default::default(),
             }
             .bind(plan, &mut policy, &store, actor)?;
         }
@@ -1516,7 +1526,6 @@ impl Execution<'_> {
             .keys()
             .map(|id| policy.inputs.get(id).cloned())
             .collect::<Option<std::collections::BTreeSet<_>>>()?;
-        let mut search_classes = std::collections::BTreeSet::new();
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
             let viewer = cursor::Viewer {
@@ -1541,16 +1550,6 @@ impl Execution<'_> {
                     .ok()?
                 {
                     return None;
-                }
-            }
-            if let Some((_, site)) = &pending_search
-                && !site.scan_only
-            {
-                for (_, components) in reader
-                    .read(|s| s.text_classes_for(site.index, &instance))
-                    .ok()?
-                {
-                    search_classes.extend(components);
                 }
             }
         }
@@ -1702,7 +1701,6 @@ impl Execution<'_> {
         for &id in policy
             .bindings
             .values()
-            .chain(&search_classes)
             .chain(withheld_membership.iter().map(|(_, id)| id))
         {
             let shape = cursor::resolved_class(&store, id)?;
@@ -2102,11 +2100,7 @@ impl Execution<'_> {
             (None, world, origins, home_inputs)
         };
         if !mounted.sites.is_empty() {
-            mounted.classes = if pending_search.is_some() {
-                classes.clone()
-            } else {
-                std::mem::take(&mut classes)
-            };
+            mounted.classes = classes;
         }
         Some(Projection {
             requests,
@@ -2121,11 +2115,7 @@ impl Execution<'_> {
             pins,
             handles,
             mounted,
-            search: pending_search.map(|(query, site)| TextRead {
-                query,
-                site,
-                classes,
-            }),
+            search: pending_search.map(|(query, site)| TextRead { query, site }),
             seeks,
             configured,
             origins,

@@ -30,7 +30,7 @@ use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -204,7 +204,11 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;

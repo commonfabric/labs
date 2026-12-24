@@ -80,7 +80,8 @@ gets.
 | Trimmed | Retention removed the record (STORE-64) | No | The response `rejected`, with the reason `expired` (STORE-17) |
 
 A crash moves an admitted or a run event back to "not known", because
-nothing of it was durable (STORE-20). A settled event stays settled through
+nothing of it was durable (STORE-20). An event that made a call into another
+space stays admitted, because the call is durable (CALL-8). A settled event stays settled through
 a restart and through a restore that the restore journal covers
 (SERVER-49).
 
@@ -102,6 +103,11 @@ a restart and through a restore that the restore journal covers
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
+  An event that calls a verb in another space settles when that space has
+  answered (XSPACE-67). It stays admitted through a crash, because the call
+  is durable. A second sending waits for the same outcome, also after an
+  upgrade of the calling pattern. A refusal by the other space, `not-found`
+  included, is a recorded outcome of the event.
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
