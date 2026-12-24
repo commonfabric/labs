@@ -3794,7 +3794,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     let page = instance(&mut owner, space, &lock, 2, &inputs).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let mut tabs = vec![];
-    for features in [vec!["base", "list-reason"], vec!["base"]].repeat(2) {
+    for features in [&["base", "list-reason"][..], &["base"]].repeat(2) {
         let url = format!("ws://{}/ws", server.addr);
         let understands = features.iter().map(|name| name.to_string()).collect();
         let (mut tab, _) =
