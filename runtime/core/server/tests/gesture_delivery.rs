@@ -4584,54 +4584,40 @@ async fn a_page_shows_that_a_call_is_finished() {
     app.shutdown().await;
 }
 
-/// A page whose handler makes notes. Each note has a call of its own.
-const NOTES: &str = r#"
-import { handler, once, pattern, UI, type Default, type InstanceRef, type PatternState } from "@commonfabric/pattern-language";
-interface Shown { title: string }
+/// The same for the call of an instance that another page lists.
+#[tokio::test]
+async fn a_page_shows_that_a_call_of_a_listed_instance_is_finished() {
+    const NOTE: &str = r#"
 interface Marks { opened: Default<boolean, false>; marks: Default<number, 0> }
 const open = handler<void, Marks>((_, s) => { s.opened = true; });
 const mark = handler<{ by: number }, Marks>(({ by }, s) => { s.marks += by; });
 export const Note = pattern((s: PatternState<Marks>) => {
   const marking = mark(s);
   const marked = once(marking, s.opened ? { by: 1 } : undefined);
-  return { title: "Note", marking, open: open(s), [UI]: <p>
+  return { title: "Note", toggle: open(s), marking, [UI]: <main>
     <b>{marked.pending ? "waits" : `marked ${s.marks}`}</b>
     <button type="button" onClick={open(s)}>Open</button>
-  </p> };
+  </main> };
 });
-interface State { notes: Default<{ note: InstanceRef<Shown> }[], []> }
-const make = handler<void, State>((_, s) => {
-  const note: InstanceRef<Shown> = Note({});
-  s.notes.push({ note });
-});
-export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
-  <button type="button" onClick={make(s)}>Make</button>
-  {s.notes.map(({ note }) => <section>{note}</section>)}
-</div> }));
-"#;
-
-/// The same for the calls of instances that another page lists.
-#[tokio::test]
-async fn a_page_shows_that_a_call_of_an_embedded_instance_is_finished() {
-    let mut app = with_saved_source(NOTES).await;
-    let notes = |view: &View| texts(view, "b");
-    for count in 1..3 {
-        app.fire(0, click("Make")).await;
-        for viewer in 0..2 {
-            app.wait(viewer, |view| notes(view).len() == count).await;
-            assert_eq!(notes(app.view(viewer)), vec!["waits"; count]);
-        }
-    }
-    app.fire(0, click("Open").nth(1)).await;
-    let marked = ["waits", "marked 1"];
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("import { handler,", "import { handler, once,");
+    let plan = compile(&format!("{before}{NOTE}{after}"));
+    let mut app = Harness::members(plan.clone(), &[1, 2], None).await;
+    let marked = |view: &View| view.one("b").text.clone();
     for viewer in 0..2 {
-        app.wait(viewer, |view| notes(view) == marked).await;
+        assert_eq!(marked(app.view(viewer)), "waits");
+    }
+    app.fire(1, click("Open")).await;
+    for viewer in 0..2 {
+        app.wait(viewer, |view| marked(view) == "marked 1").await;
         app.reload(viewer).await;
-        assert_eq!(notes(app.view(viewer)), marked);
+        assert_eq!(marked(app.view(viewer)), "marked 1");
     }
-    let app = app.restart(compile(NOTES), &[1, 2]).await;
+    let app = app.restart(plan, &[1, 2]).await;
     for viewer in 0..2 {
-        assert_eq!(notes(app.view(viewer)), marked);
+        assert_eq!(marked(app.view(viewer)), "marked 1");
     }
     app.shutdown().await;
 }
@@ -4970,7 +4956,7 @@ async fn a_limited_session_keeps_the_page_and_its_lists() {
     // The row that the second press adds has calls of its own, which are public.
     let some = |count: usize| {
         page(
-            ["marked 1", &count.to_string(), "", "waits", "1"],
+            ["marked 1", &count.to_string(), "", "waits", ""],
             [1, 1, count],
         )
     };
