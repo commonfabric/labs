@@ -44,7 +44,6 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
     "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
-    "Local arrays and records are changed in place, and are read by index and with a rest.",
     "A parameter can have a default, and a record argument can leave out optional fields.",
 ];
 
