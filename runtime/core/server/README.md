@@ -379,7 +379,8 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   only `{"status":"ready"}`.
+   the status `ready` and two counts of the spaces that the server cannot open
+   now: `{"status":"ready","spaces":{"waiting":0,"damaged":0}}`.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.

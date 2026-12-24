@@ -76,6 +76,9 @@ interface Pending {
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
 
+  /** When this page took on the event, in milliseconds. */
+  readonly since: number;
+
   /** Number of send attempts whose replies still need to settle. */
   outstandingSends: number;
 
@@ -101,6 +104,33 @@ interface Transmission {
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
 }
+
+/** The actions of one space that have no final answer yet. */
+export interface WaitingActions {
+  /** The space whose server decides about them. */
+  readonly space: string;
+
+  /** The oldest action. The others wait behind it. */
+  readonly first: UnconfirmedAction;
+
+  /** How many there are, with the first. */
+  readonly count: number;
+
+  /** When this page took on the first one, in milliseconds. */
+  readonly since: number;
+}
+
+/**
+ * An answer to a question about one invocation. `busy` says that its space
+ * cannot answer now, and when to ask again.
+ */
+type Recovered =
+  | SettledState
+  | { kind: "rejected"; reason: { class: "not-found" } }
+  | { kind: "busy"; retryAfterMs: number };
+
+/** How long to wait before asking about an admitted invocation again. */
+const ADMITTED_MS = 100;
 
 /** Tracks unacknowledged events and their transmission state for one session. */
 export class PendingEvents {
@@ -196,6 +226,24 @@ export class PendingEvents {
       if (action && transmission) actions.push({ ...action });
     }
     return actions;
+  }
+
+  /** The actions without a final answer, grouped by space, oldest first. */
+  get waiting(): WaitingActions[] {
+    const spaces = new Map<string, WaitingActions>();
+    for (
+      const { action, transmission, space, since } of this.#events.values()
+    ) {
+      if (!action || !transmission) continue;
+      const known = spaces.get(space);
+      spaces.set(
+        space,
+        known
+          ? { ...known, count: known.count + 1 }
+          : { space, first: { ...action }, count: 1, since },
+      );
+    }
+    return [...spaces.values()];
   }
 
   /** Projects only unsettled wire images and their action labels. */
@@ -510,6 +558,7 @@ export class PendingEvents {
         ...(generation === undefined ? {} : { sentGeneration: generation }),
         label,
       },
+      since: Date.now(),
       outstandingSends: 0,
       transmission: {
         bytes,
@@ -592,6 +641,11 @@ export class PendingEventsStore {
     return this.#queue.actions;
   }
 
+  /** The actions without a final answer, grouped by space, oldest first. */
+  get waiting(): WaitingActions[] {
+    return this.#queue.waiting;
+  }
+
   /** Records a gesture before transport, including events paused for a plan. */
   track(event: EventMessage, label: string, generation?: bigint): void {
     if (!label.trim()) throw new TypeError("Invalid pending action");
@@ -653,11 +707,7 @@ export class PendingEventsStore {
   /** Recovers an uncertain action from its exact journaled invocation. */
   async recover(
     id: string,
-    query: (
-      event: EventMessage,
-    ) => Promise<
-      SettledState | { kind: "rejected"; reason: { class: "not-found" } }
-    >,
+    query: (event: EventMessage) => Promise<Recovered>,
   ) {
     if (!this.#loaded && !this.#queue.spaceFor(id)) await this.load();
     const epoch = this.#epoch;
@@ -686,6 +736,7 @@ export class PendingEventsStore {
     if (!current || epoch !== this.#epoch) return;
     switch (state.kind) {
       case "admitted":
+      case "busy":
       case "rejected":
         await hold(true);
         return state;
@@ -763,7 +814,11 @@ export class PendingEventsStore {
     this.#cancelCheck?.();
   }
 
-  /** Checks receipts serially and revisits admissions without resending them. */
+  /**
+   * Checks receipts serially. An action that the server is still running is
+   * asked about again and not sent. The actions of a space that cannot answer
+   * now wait for it, and those of the other spaces go on.
+   */
   async resume(
     query: Parameters<PendingEventsStore["recover"]>[1] | undefined,
     settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
@@ -774,10 +829,17 @@ export class PendingEventsStore {
     const epoch = this.#epoch;
     const { ids, unsent } = this.#queue.recoveryIds(this.#restored, !!query);
     this.#queue.resend();
+    const later = new Map<string, number>();
     const check = async (ids: string[]) => {
-      const admitted: string[] = [];
+      const closed = new Map<string, number>();
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
+        const space = this.#queue.spaceFor(id);
+        const opens = space === undefined ? undefined : closed.get(space);
+        if (opens !== undefined && !unsent.has(id)) {
+          later.set(id, opens);
+          continue;
+        }
         const result = unsent.has(id)
           ? { kind: "fresh-gesture-required" } as const
           : query
@@ -786,8 +848,14 @@ export class PendingEventsStore {
         if (!result || epoch !== this.#epoch) continue;
         switch (result.kind) {
           case "admitted":
-            admitted.push(id);
+            later.set(id, Date.now() + ADMITTED_MS);
             break;
+          case "busy": {
+            const at = Date.now() + result.retryAfterMs;
+            later.set(id, at);
+            if (space !== undefined) closed.set(space, at);
+            break;
+          }
           case "not-applied":
             break;
           case "fresh-gesture-required":
@@ -816,11 +884,14 @@ export class PendingEventsStore {
       }
       if (epoch !== this.#epoch) return;
       flush();
-      if (admitted.length) {
-        this.#cancelCheck = browserFrameScheduler.delay(() => {
-          check(admitted).catch(report);
-        }, 100);
-      }
+      if (!later.size) return;
+      let next = Infinity;
+      for (const at of later.values()) next = Math.min(next, at);
+      this.#cancelCheck = browserFrameScheduler.delay(() => {
+        const due = [...later].flatMap(([id, at]) => at <= next ? [id] : []);
+        for (const id of due) later.delete(id);
+        check(due).catch(report);
+      }, Math.max(0, next - Date.now()));
     };
     await check(ids);
   }

@@ -851,6 +851,83 @@ describe("Compiled-row shell", () => {
     original.close();
   });
 
+  it("sends an action again when the server cannot open its space yet", async () => {
+    using time = new FakeTime();
+    const { original, peer, events } = run(disk());
+    let attempts = 0;
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return ++attempts === 1
+        ? Promise.reject(new DirectoryBusy(250))
+        : Promise.resolve({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId: event.clientEventId,
+        });
+    };
+    await original.boot();
+    const receipt = original.invoke(events[0], "Edit");
+    await time.tickAsync(249);
+    expect([attempts, original.pending.length]).toEqual([1, 1]);
+    await time.tickAsync(1);
+    expect((await receipt).kind).toBe("undisclosed");
+    expect(attempts).toBe(2);
+    original.close();
+  });
+
+  it("gives up one waiting action with those that depend on it, and sends the others", async () => {
+    using time = new FakeTime(1000);
+    const { original, peer, events } = run(disk());
+    const sent: string[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event.clientEventId);
+      return true;
+    };
+    const shown: EventOutcome[] = [];
+    const detach = original.attach((outcome) => shown.push(outcome));
+    let changes = 0;
+    original.watch(() => changes++);
+    await original.boot();
+    expect(original.waiting).toEqual([]);
+    // The second action depends on the first.
+    for (const event of events) original.submit(event, "Edit");
+    original.submit(
+      { ...events[2], clientEventId: "e4", space: "cc" },
+      "Elsewhere",
+    );
+    await original.settle({
+      kind: "busy",
+      clientEventId: "e1",
+      retryAfterMs: 30_000,
+    });
+    time.tick(500);
+    const [here, elsewhere] = original.waiting;
+    expect([here.space, here.first.clientEventId, here.count, here.since])
+      .toEqual(["aa", "e1", 3, 1000]);
+    expect([elsewhere.space, elsewhere.count]).toEqual(["cc", 1]);
+    expect(changes).toBeGreaterThan(0);
+
+    sent.length = 0;
+    changes = 0;
+    expect(original.discard("e1")).toBe(2);
+    expect(sent).toEqual(["e3"]);
+    expect(shown.map(({ kind, clientEventId }) => [kind, clientEventId]))
+      .toEqual([["rejected", "e1"]]);
+    expect([original.discarded("e1"), original.discarded("e3")]).toEqual([
+      true,
+      false,
+    ]);
+    expect(original.waiting.map(({ count }) => count)).toEqual([1, 1]);
+    expect(changes).toBeGreaterThan(0);
+
+    detach();
+    expect(original.discard("e1")).toBe(0);
+    expect(shown).toHaveLength(1);
+    original.close();
+  });
+
   it("T-CLIENT-38: works off a long burst in order across a reconnection", async () => {
     const { original, peer, events } = run(disk());
     const burst = Array.from({ length: 45 }, (_, i) => ({

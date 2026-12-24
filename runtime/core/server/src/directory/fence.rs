@@ -570,6 +570,7 @@ mod tests {
         space.obstruct_journal()?;
         space.fail(&StoreError::WritePoisoned).await?;
         let shared = &space.directory.shared;
+        assert_eq!(shared.fenced_counts(), (1, 0));
         for _ in 0..3 {
             shared.reopen_fenced(shared.turn(space.id).await?);
             assert!(shared.fenced(space.id));
@@ -579,7 +580,9 @@ mod tests {
         // SQLite's own report rules out even an attempt.
         let mut space = Fixture::new()?;
         let grant = space.grant(5).await?;
+        assert_eq!(space.directory.shared.fenced_counts(), (0, 0));
         space.fail(&damage()).await?;
+        assert_eq!(space.directory.shared.fenced_counts(), (0, 1));
         assert_eq!(
             space.directory.shared.fenced_for_ms(space.id),
             Some(Faults::LONGEST_DELAY.as_millis() as u32)

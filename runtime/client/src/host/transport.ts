@@ -101,7 +101,8 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
-type Invocation = EventMessage | SavePattern;
+/** A write that the session signs for its space. */
+export type Invocation = EventMessage | SavePattern;
 
 interface Write {
   invocation: Invocation;
@@ -111,6 +112,13 @@ interface Write {
 interface Lookup {
   space: string;
   ready: PromiseWithResolvers<void>;
+}
+
+/** The server cannot open the space of a write now, so its key is not known. */
+class SpaceClosed extends Error {
+  constructor(readonly retryAfterMs: number) {
+    super("The space cannot be opened now");
+  }
 }
 
 /** Checks a SPACE-1 key against the digest used for routing. */
@@ -175,12 +183,15 @@ class SocketSigner {
         if (reply.reservedPlan) this.#plans.set(space, reply.reservedPlan);
       }
       if (!pending) return;
-      if (!reply.spaceKey) {
+      const { result } = reply;
+      if (!reply.spaceKey && result.kind !== "unavailable") {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
       this.skipped?.(reply.seq);
-      pending.ready.resolve();
+      if (!reply.spaceKey && result.kind === "unavailable") {
+        pending.ready.reject(new SpaceClosed(result.retryAfterMs));
+      } else pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
       const reply = decodeServerMessage(bytes);
@@ -763,6 +774,12 @@ export interface RowTransportListener {
 
   receive(bytes: Bytes): void;
   fail(error: Error): void;
+
+  /**
+   * Reports a write that was not sent, because its space cannot be opened now.
+   * The host sends it again after `retryAfterMs`, as after a `busy` answer.
+   */
+  busy?(request: Invocation, retryAfterMs: number): void;
 }
 
 /** A reconnectable, binary, ordered connection owned by one host. */
@@ -1072,6 +1089,7 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
@@ -1080,6 +1098,16 @@ export class WebSocketRowTransport implements RowTransport {
           return;
         }
         socket.send(signer.sign(invocation, false, createdAtMs));
+        sent = index + 1;
+      }
+    } catch (error) {
+      const listener = this.#listener;
+      if (!(error instanceof SpaceClosed) || !listener?.busy) throw error;
+      if (socket !== this.#socket) return;
+      // The host can send a write again while it handles the report.
+      this.#writes.delete(space);
+      for (const { invocation } of writes.slice(sent)) {
+        listener.busy(invocation, error.retryAfterMs);
       }
     } finally {
       if (this.#writes.get(space) === writes) this.#writes.delete(space);

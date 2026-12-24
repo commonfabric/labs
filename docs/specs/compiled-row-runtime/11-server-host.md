@@ -492,7 +492,9 @@ relies on are taken outside the code they measure:
 - **SERVER-40.** Counts, phases, fuel, and timings are available to an
   authenticated operator. They are never sent to a session and never visible
   to pattern code
-  ([LABEL-34](08-labels-and-policy.md#observations)).
+  ([LABEL-34](08-labels-and-policy.md#observations)). `GET /health` tells
+  anyone how many fenced spaces wait for another attempt to open them
+  (SERVER-64), and how many are damaged. It names no space and no cause.
 - **SERVER-41.** A log line or a metric holds identifiers and counts. It
   holds no field value of any row.
 

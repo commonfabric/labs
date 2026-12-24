@@ -1991,6 +1991,15 @@ impl Shared {
         Some(retry_ms(resident.reopen_at))
     }
 
+    /// How many fenced spaces wait for another attempt to open them, and how
+    /// many stay fenced until the server restarts.
+    pub(crate) fn fenced_counts(&self) -> (usize, usize) {
+        let registry = self.registry.lock().unwrap();
+        let fenced = || registry.slots.values().filter(|r| r.fenced);
+        let waiting = fenced().filter(|r| r.reopen_at.is_some()).count();
+        (waiting, fenced().count() - waiting)
+    }
+
     pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
         self.registry
             .lock()

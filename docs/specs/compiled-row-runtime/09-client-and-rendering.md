@@ -400,7 +400,14 @@ states what a committed outcome and a refusal carry:
   space, in order and with the same client event identifiers. An event the
   server had already admitted returns its recorded outcome. The server
   answers `busy`, and not a refusal, to an event that depends on one it
-  answered `busy`.
+  answered `busy`. An event that waits delays no event to another space, also
+  while the client asks for outcomes after a reconnection (CALL-18). Once an
+  event has had no outcome for ten seconds, the shell names the space that it
+  waits for, and says whether the server cannot open that space now
+  (SERVER-65) or is busy, and how many events wait. A person can discard the
+  oldest one there. The client then removes that event and its dependents as
+  after a refusal, and sends the others. The server can have committed a
+  discarded event before the discard, and the page then shows its result.
 - **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every
@@ -418,7 +425,9 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
+  another server. The client then subscribes again in the same way. A page
+  whose own space the server cannot open asks again until it opens, and says
+  so after ten seconds.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

@@ -1,0 +1,230 @@
+/** Says which space unsaved changes wait for, and lets a person discard one. */
+
+import type { RowSession, WaitingActions } from "@commonfabric/lib-shell/row";
+
+import { action, element } from "./controls.ts";
+
+/** How long a change or a page waits before the page says so. */
+export const SAY_SO_MS = 10_000;
+
+/** How long the page uses one answer about a space. */
+const KNOWN_MS = 2_000;
+
+/** The space that changes wait for, as a person knows it. */
+export interface Obstacle {
+  name: string;
+
+  /** Whether the server cannot open the space now. Otherwise it is busy. */
+  closed: boolean;
+}
+
+/** What the page can ask about a space, named by its identifier. */
+interface Spaces {
+  /** Whether the server cannot open it now. */
+  closed(did: string): Promise<boolean>;
+
+  /** Its name in the person's list of spaces. */
+  name(did: string): Promise<string>;
+}
+
+/**
+ * Finds what a change to `space` waits for. A change can read the Home of the
+ * person who made it, so a closed Home comes first.
+ */
+export async function findObstacle(
+  space: string,
+  home: string,
+  spaces: Spaces,
+): Promise<Obstacle> {
+  const closed = await spaces.closed(home);
+  if (closed || space === home) return { name: "Your Home", closed };
+  return {
+    closed: await spaces.closed(space),
+    name: "“" + await spaces.name(space) + "”",
+  };
+}
+
+/** The changes that wait for one space. */
+interface Group {
+  obstacle: Obstacle;
+  count: number;
+
+  /** The change that has waited longest, and when it began to. */
+  oldest: string;
+  since: number;
+}
+
+/** The sentence about one group, and the button that discards its oldest. */
+interface Line {
+  root: HTMLElement;
+  text: HTMLElement;
+  button: HTMLButtonElement;
+  oldest: string;
+}
+
+/** What a person reads about `count` changes that wait for a space. */
+export function waitingText({ name, closed }: Obstacle, count: number) {
+  return name + (closed ? " cannot be opened now. " : " is busy. ") +
+    (count === 1
+      ? "1 change is not saved yet."
+      : count + " changes are not saved yet.");
+}
+
+/**
+ * Shows a notice in `place()` while changes have waited for `quietMs`.
+ * `obstacle` says what the changes to a space wait for. It returns nothing
+ * while the page has no connection, and there is no notice then. The returned
+ * function ends this.
+ */
+export function showWaiting(
+  session: Pick<RowSession, "waiting" | "watch" | "discard">,
+  obstacle: (space: string) => Promise<Obstacle | undefined>,
+  place: () => Element,
+  report: (error: unknown) => void,
+  quietMs = SAY_SO_MS,
+) {
+  const notice = element("div");
+  notice.setAttribute("role", "status");
+  const lines = new Map<string, Line>();
+  const known = new Map<
+    string,
+    { until: number; answer: Promise<Obstacle | undefined> }
+  >();
+  let discarded: { text: HTMLElement; until: number } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let drawing = false;
+  let changed = false;
+  let stopped = false;
+
+  /** A person who types causes many changes, but not a question for each. */
+  function ask(space: string) {
+    const last = known.get(space);
+    if (last && Date.now() < last.until) return last.answer;
+    const answer = obstacle(space);
+    known.set(space, { until: Date.now() + KNOWN_MS, answer });
+    return answer;
+  }
+
+  /** The changes that have waited long enough. */
+  function due(): WaitingActions[] {
+    const now = Date.now();
+    return session.waiting.filter(({ since }) => now - since >= quietMs);
+  }
+
+  async function groups() {
+    const answers = new Map<string, Obstacle | undefined>();
+    await Promise.all(
+      due().map(async ({ space }) => {
+        answers.set(space, await ask(space));
+      }),
+    );
+    const result = new Map<string, Group>();
+    // The server can have saved some of them during the questions.
+    for (const { space, first, count, since } of due()) {
+      const obstacle = answers.get(space);
+      if (!obstacle) continue;
+      const key = waitingText(obstacle, 1);
+      const group = result.get(key);
+      if (!group) {
+        const oldest = first.clientEventId;
+        result.set(key, { obstacle, count, oldest, since });
+        continue;
+      }
+      group.count += count;
+      if (since < group.since) {
+        group.oldest = first.clientEventId;
+        group.since = since;
+      }
+    }
+    return result;
+  }
+
+  function newLine(): Line {
+    const root = element("p");
+    const text = element("span");
+    root.append(text);
+    const button = action(root, "", () => {
+      const count = session.discard(line.oldest);
+      discarded?.text.remove();
+      discarded = undefined;
+      if (count > 1) {
+        const text = element(
+          "p",
+          count + " changes are discarded, because the later ones build on " +
+            "the first.",
+        );
+        notice.append(text);
+        discarded = { text, until: Date.now() + quietMs };
+      }
+      refresh();
+      return Promise.resolve();
+    });
+    const line: Line = { root, text, button, oldest: "" };
+    return line;
+  }
+
+  async function draw() {
+    const waiting = await groups();
+    if (stopped) return;
+    for (const [key, { root }] of lines) {
+      if (waiting.has(key)) continue;
+      root.remove();
+      lines.delete(key);
+    }
+    for (const [key, { obstacle, count, oldest }] of waiting) {
+      let line = lines.get(key);
+      if (!line) {
+        lines.set(key, line = newLine());
+        notice.append(line.root);
+      }
+      line.oldest = oldest;
+      line.text.textContent = waitingText(obstacle, count);
+      line.button.textContent = count === 1
+        ? "Discard this change"
+        : "Discard the oldest change";
+    }
+    const now = Date.now();
+    if (discarded && now >= discarded.until) {
+      discarded.text.remove();
+      discarded = undefined;
+    }
+    if (!lines.size && !discarded) notice.remove();
+    else if (!notice.isConnected) place().append(notice);
+
+    let next = discarded?.until ?? Infinity;
+    for (const { since } of session.waiting) {
+      // Changes that are shown already are looked at again in a while.
+      const due = since + quietMs;
+      next = Math.min(next, due > now ? due : now + quietMs);
+    }
+    clearTimeout(timer);
+    if (next < Infinity) timer = setTimeout(refresh, Math.max(0, next - now));
+  }
+
+  function refresh() {
+    changed = true;
+    if (drawing || stopped) return;
+    drawing = true;
+    (async () => {
+      try {
+        while (changed && !stopped) {
+          changed = false;
+          await draw();
+        }
+      } catch (error) {
+        report(error);
+      } finally {
+        drawing = false;
+      }
+    })();
+  }
+
+  const release = session.watch(refresh);
+  refresh();
+  return () => {
+    stopped = true;
+    release();
+    clearTimeout(timer);
+    notice.remove();
+  };
+}

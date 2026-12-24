@@ -48,9 +48,11 @@ export async function directoryFor(
     result.space !== spaceDigest(did)
   ) {
     throw new Error(
-      result.kind === "unavailable"
-        ? "Directory unavailable"
-        : "Personal directory not installed",
+      result.kind !== "unavailable"
+        ? "Personal directory not installed"
+        : did === principal
+        ? "Your Home cannot be opened now."
+        : "Directory unavailable",
     );
   }
   return openDirectory(driver, principal, result.entity);

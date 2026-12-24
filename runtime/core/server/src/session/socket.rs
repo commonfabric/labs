@@ -32,8 +32,15 @@ use futures_util::{
     future::{BoxFuture, MaybeDone, maybe_done},
 };
 use tokio::sync::{mpsc, watch};
-pub(super) async fn alive() -> Response {
-    Json(serde_json::json!({"status":"ready"})).into_response()
+
+/// Says that the server runs, and how many spaces it cannot open now.
+pub(super) async fn alive(State(state): State<Arc<HttpState>>) -> Response {
+    let (waiting, damaged) = state.directory.shared.fenced_counts();
+    Json(serde_json::json!({
+        "status": "ready",
+        "spaces": {"waiting": waiting, "damaged": damaged},
+    }))
+    .into_response()
 }
 
 /// The authority a session from these headers binds, for the session socket

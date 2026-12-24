@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -337,6 +338,61 @@ describe("pending-events", () => {
       expect(queries).toEqual([later.clientEventId]);
       expect(problems).toEqual(["unknowable"]);
       expect(writes).toEqual([encodeMessage(branch), encodeMessage(later)]);
+    });
+
+    it("sends the changes of other spaces while one space cannot be opened", async () => {
+      using time = new FakeTime();
+      const queue = new PendingEventsStore("server", "actor", "tab", storage());
+      const [one, , three] = events().map((event) => ({
+        ...event,
+        dependencies: [],
+        evidence: undefined,
+      }));
+      const closed = { ...one, clientEventId: "c1", space: "cc" };
+      const behind = { ...one, clientEventId: "c2", space: "cc" };
+      const open = { ...three, space: "aa" };
+      for (const event of [closed, behind, open]) queue.track(event, "Edit");
+      const flushed: string[] = [];
+      const flush = () => {
+        queue.flush((bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") flushed.push(event.clientEventId);
+          return true;
+        }, Date.now());
+      };
+      flush();
+      flushed.length = 0;
+      let opened = false;
+      const asked: string[] = [];
+      await queue.resume(
+        (event) => {
+          asked.push(event.clientEventId);
+          return Promise.resolve(
+            opened || event.space === "aa"
+              ? { kind: "not-recorded", generation: 0n, trimmedBeforeMs: 0n }
+              : { kind: "busy", retryAfterMs: 1000 },
+          );
+        },
+        () => {
+          throw new Error("Nothing has settled");
+        },
+        flush,
+        (error) => {
+          throw error;
+        },
+      );
+      expect(flushed).toEqual([open.clientEventId]);
+      // One answer holds for every change to the space.
+      expect(asked).toEqual(["c1", open.clientEventId]);
+
+      opened = true;
+      await time.tickAsync(999);
+      expect(asked).toHaveLength(2);
+      await time.tickAsync(1);
+      await time.runMicrotasks();
+      expect(asked.slice(2)).toEqual(["c1", "c2"]);
+      expect(flushed).toEqual([open.clientEventId, "c1", "c2"]);
+      queue.stopRecovery();
     });
 
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {

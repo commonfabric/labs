@@ -145,7 +145,7 @@ export const shellStyles = `
     color:var(--font-color); background:var(--shell-surface);
     border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui
   }
-  > :where(nav, aside, section, .row-panel) {
+  > :where(nav, aside, section, .row-panel, [role=status]) {
     color:var(--font-color); font:14px/1.5 system-ui;
     & a { color:inherit; text-decoration:none }
     & button, & input, & select, & textarea {

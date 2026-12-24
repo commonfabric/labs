@@ -400,6 +400,14 @@ export class RowClientHost {
         this.#connectionChanged(connected, reason),
       receive: (bytes) => this.#receive(bytes),
       fail: (error) => this.#fail(error),
+      busy: (request, retryAfterMs) => {
+        if (request.kind === "save") {
+          this.#delaySource(request.requestId, retryAfterMs);
+          return;
+        }
+        const { clientEventId } = request;
+        this.#recovered({ kind: "busy", clientEventId, retryAfterMs });
+      },
     });
     if (this.#closing) this.#removeTransportListener();
   }

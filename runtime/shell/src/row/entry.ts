@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  DirectoryBusy,
   ensurePersonalRoot,
   invokeSettled,
   lookupSettled,
@@ -64,6 +65,7 @@ import {
   type Runtime,
   startSession,
 } from "./update-controller.ts";
+import { findObstacle, showWaiting } from "./waiting.ts";
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
@@ -608,6 +610,52 @@ async function browserRuntime(
     return false;
   }
 
+  const spaceNames = new Map<string, string>();
+
+  /** Names a space as the list of spaces does, or by its last characters. */
+  async function spaceName(did: string) {
+    if (!spaceNames.size) {
+      try {
+        const personal = await directoryFor(connect, principal);
+        for (const space of await personal.spaces()) {
+          spaceNames.set(space.did, space.name.trim());
+        }
+      } catch {
+        // The list is a help only. The change waits also without a name.
+      }
+    }
+    const here = current && localSpace(current.address) === did;
+    return spaceNames.get(did) || here && title || "Space · " + did.slice(-6);
+  }
+
+  /** What the changes to a space wait for, or nothing without a connection. */
+  async function obstacle(space: string) {
+    if (primary?.socket.readyState !== WebSocket.OPEN) return;
+    const { driver, socket } = primary;
+    try {
+      return await findObstacle(
+        didFromDigest(Uint8Array.fromHex(space)),
+        principal,
+        {
+          name: spaceName,
+          async closed(did) {
+            const address = `cf://${location.host}/${did}/~space`;
+            try {
+              return (await driver.resolve(address)).kind === "unavailable";
+            } catch (error) {
+              // A server without capacity says nothing about the space.
+              if (error instanceof DirectoryBusy) return false;
+              throw error;
+            }
+          },
+        },
+      );
+    } catch (error) {
+      // The notice asks again on the next connection.
+      if (socket.readyState === WebSocket.OPEN) throw error;
+    }
+  }
+
   const origin = document.querySelector<HTMLMetaElement>(
     "meta[name=embedding-origin]",
   )?.content;
@@ -624,8 +672,15 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const stopWaiting = showWaiting(
+        session,
+        obstacle,
+        () => document.querySelector(".row-shell") ?? document.body,
+        report,
+      );
       return () => {
         stopped = true;
+        stopWaiting();
         release();
         server.channels?.close();
       };
@@ -869,7 +924,7 @@ async function browserRuntime(
         const connection = await connect(
           didFromDigest(Uint8Array.fromHex(event.space)),
         );
-        return connection.driver.queryOutcome(event);
+        return connection.driver.askOutcome(event);
       },
       report,
       send(bytes) {
