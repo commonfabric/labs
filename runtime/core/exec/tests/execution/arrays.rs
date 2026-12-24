@@ -46,6 +46,10 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
         ),
         ("while (a.length > 0) a.shift(); a.pop(); a[0] = 4;", "[4]"),
         (
+            "const p: { w?: number }[] = [{}, { w: 44 }]; for (const x of p) { const q = { w: \"x\", ...x }; a.push(JSON.stringify(q).length); }",
+            "[3,1,2,9,8]",
+        ),
+        (
             "for (const [i, x] of a.entries()) if (i < 2) a[i + 1] = (a[i + 1] ?? 0) + x;",
             "[3,4,6]",
         ),

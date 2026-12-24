@@ -345,8 +345,12 @@
       "const box={weight:1}; const crate={weight:2,...box}"
     ],
     [
+      "ok",
+      "function weigh(box:{weight?:number}):{weight:string|number}{return {weight:'heavy',...box}}"
+    ],
+    [
       "Type error",
-      "function weigh(box:{weight?:number}){return {weight:'heavy',...box}}"
+      "function weigh(box:{weight?:number}):{weight:string}{return {weight:'heavy',...box}}"
     ],
     [
       "ok",
