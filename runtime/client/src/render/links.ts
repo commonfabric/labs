@@ -45,6 +45,7 @@ export function bindLink(
   const start = document.createComment("");
   const end = document.createComment("");
   let activate: ((newTab: boolean) => void) | undefined;
+  let outside: string | undefined;
   function show(visible: boolean) {
     const parent = end.parentNode!;
     if (visible && !anchor.parentNode) {
@@ -76,6 +77,17 @@ export function bindLink(
       anchor.style.setProperty("color", "inherit");
     }
   }
+  // The browser follows an anchor that has an `href` when a click ends. A
+  // control inside the anchor can stop the click before `listener` sees it, so
+  // the anchor has no `href` until the click has ended.
+  const presses = kind === "OutsideLink" ? ["click", "auxclick"] : [];
+  const hold = () => {
+    anchor.removeAttribute("href");
+    setTimeout(() => {
+      if (outside !== undefined) anchor.setAttribute("href", outside);
+    });
+  };
+  for (const type of presses) anchor.addEventListener(type, hold, true);
   const events = ["click", "auxclick", "keydown"];
   const listener: EventListener = (event) => {
     if (event.defaultPrevented) return;
@@ -85,7 +97,7 @@ export function bindLink(
         ? e.key !== "Enter"
         : e.button !== (e.type === "auxclick" ? 1 : 0)
     ) return;
-    // The browser would follow an `href` also for a click that a script makes.
+    // The browser makes a click from Enter on an anchor that has an `href`.
     event.preventDefault();
     if (
       !event.isTrusted || !activate || !live() || ("key" in e && e.repeat)
@@ -96,6 +108,7 @@ export function bindLink(
   return {
     write(value: unknown) {
       activate = undefined;
+      outside = undefined;
       if (typeof value === "string") {
         if (kind === "InsideLink") {
           if (insideAddress(value)) {
@@ -103,14 +116,16 @@ export function bindLink(
           }
         } else if (outsideUrl(value)) {
           activate = () => options.onOpenExternalUrl?.(value);
+          outside = value;
           anchor.setAttribute("href", value);
         }
       }
-      if (!activate) anchor.removeAttribute("href");
+      if (outside === undefined) anchor.removeAttribute("href");
       show(!!activate);
       return true;
     },
     dispose() {
+      for (const type of presses) anchor.removeEventListener(type, hold, true);
       for (const type of events) anchor.removeEventListener(type, listener);
     },
   };

@@ -643,9 +643,12 @@ timing the engine reports, and an audit record.
 
   Any other URL is withheld. A URL that code composed is withheld also where its
   labels admit everyone, because a value of a private space carries no label
-  that says so. Spaces around a stored URL are not part of it, and the viewer
-  is sent the URL without them. No surface of the host reviews a
-  URL, and nothing is sent before the person acts
+  that says so. A constant has the labels of what decided that it is drawn
+  (LABEL-116), such as those of the row that code draws it for. It is withheld
+  where they do not admit everyone, because a pattern could otherwise tell a
+  site a private value by which of its own URLs it shows. Spaces around a stored
+  URL are not part of it, and the viewer is sent the URL without them. No
+  surface of the host reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 
   A text counts as entered when it arrives: the event comes from a binding in
@@ -1203,24 +1206,26 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   of another writer. A principal whose role is `sender` publishes nothing and
   is sent nothing.
 - **T-LABEL-42. Links and labels.** Two members read a list of bookmarks, and
-  one of them may not read one row. That member's bytes hold neither the URL
-  nor a refusal that differs from an absent row's, in two worlds that differ
-  only in that row. The other member, whom the row's limit names, is sent the
-  URL. A URL that a person typed and a handler stored unchanged or trimmed is
-  sent, also after a check, in a loop, through a helper or as one arm of a
-  choice, as is a constant of the plan in a row that only the viewer may read,
-  and a `tel` and a `mailto` location. A typed URL that is stored with spaces
-  around it is sent without them. A URL that a caller supplied by the handler's export is not
-  sent, and one from a control bound to the same handler is. A choice by a value
-  that only somebody else may read withholds the typed URL that it chose. A URL that a
-  handler composed or cut out of a typed text, or that came from a connector's
+  one of them may not read one row. That member's bytes hold neither the URL nor
+  a refusal that differs from an absent row's, in two worlds that differ only in
+  that row. The other member, whom the row's limit names, is sent the URL. A URL
+  that a person typed and a handler stored unchanged or trimmed is sent, also
+  after a check, in a loop, through a helper or as one arm of a choice, as is a
+  constant of the plan, and a `tel` and a `mailto` location. A constant that a
+  view draws for each row of a list that only the viewer may read is not sent. A
+  typed URL that is stored with spaces around it is sent without them. An agent
+  whose reads are limited gets the rest of a view whose typed URL is outside of
+  its limit. A URL that a caller supplied by the handler's export is not sent,
+  and one from a control bound to the same handler is. A choice by a value that
+  only somebody else may read withholds the typed URL that it chose. A URL that
+  a handler composed or cut out of a typed text, or that came from a connector's
   response or a model's result, is not sent, also in a space that everyone may
   read. A trimmed text keeps the names of its writers, the limits of the text
-  and those of what chose it, and loses a receipt with a digest. A person whom one limit on a typed URL does not name is
-  not sent it. An inside link whose reference was taken from a list the
-  viewer may not read is refused though its target is public. A view can choose
-  between URLs that a person typed. No request leaves the client for any of
-  these before an activation.
+  and those of what chose it, and loses a receipt with a digest. A person whom
+  one limit on a typed URL does not name is not sent it. An inside link whose
+  reference was taken from a list the viewer may not read is refused though its
+  target is public. A view can choose between URLs that a person typed. No
+  request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
