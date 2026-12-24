@@ -185,8 +185,14 @@ async fn call(
 
 /// Installs a home for the caller and a profile in a space of its own.
 async fn home(server: &Server, caller: &mut Socket) -> [Space; 2] {
+    offer(server, caller, [(1, HOME), (11, PROFILE)]).await
+}
+
+/// Installs a home and a profile, each in its space, and adds the profile to
+/// the home.
+async fn offer(server: &Server, caller: &mut Socket, sources: [(u8, &str); 2]) -> [Space; 2] {
     let mut installed = vec![];
-    for (space, source) in [(1, HOME), (11, PROFILE)] {
+    for (space, source) in sources {
         let modules = [("main.tsx", source)];
         let (frame, _, _) =
             install_instance(server, space, "main.tsx", &modules, |_| [].into(), true).await;
@@ -367,17 +373,8 @@ impl Tab {
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"
         );
-        let render = tab.paint(&reply.encode().unwrap());
+        let render = paint(&mut tab.browser, &reply.encode().unwrap());
         (tab, render)
-    }
-
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
-        let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-        let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-        render
     }
 
     /// Waits until the open page has painted each text.
@@ -392,10 +389,20 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            let render = paint(&mut self.browser, &message);
             texts.retain(|text| !paints(&render, text));
         }
     }
+}
+
+/// What a browser paints once it has received the message.
+fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
 }
 
 fn paints(render: &[u8], text: &str) -> bool {
@@ -458,6 +465,51 @@ async fn a_part_finds_nothing_for_a_viewer_without_a_home() {
     for (page, app, lock) in installed(&mut owner, space).await {
         let (_, first) = Tab::open(&server, page.name, app, &lock).await;
         assert_eq!(shown(&first), page.without_home, "{}", page.name);
+    }
+}
+
+/// A profile that reads for a person has a home of its own, which offers its
+/// own profile and no name. The person's home offers the name.
+#[tokio::test]
+async fn a_part_finds_the_own_profile_of_a_viewer_that_reads_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":5}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    commit(
+        &mut owner,
+        space,
+        80,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    home(&server, &mut owner).await;
+    let own = HOME.replace(" title:s.title,", "");
+    let other = PROFILE.replace("Grace", "Hopper");
+    offer(&server, &mut owner, [(2, &own), (13, &other)]).await;
+    let both = PAGES.iter().filter(|page| {
+        ["both in a part of a part", "both, which the page passes on"].contains(&page.name)
+    });
+    let mut pages = vec![];
+    for (n, page) in both.enumerate() {
+        let n = 2 * n as u8 + 1;
+        let lock = pattern(&mut owner, space, &page.source(), n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        pages.push((page.name, app, lock));
+    }
+    assert_eq!(pages.len(), 2);
+    let session = observations::read_session(&server, &mut owner, 1, false).await;
+    for (page, app, lock) in pages {
+        let view = lock.views.active["entry#Page.[UI]"];
+        let request = subscription(app.0, app.1, view);
+        let reply = multiplex::routed(&mut owner, session, request).await;
+        let first = ServerMessage::decode(&reply).unwrap();
+        assert!(
+            matches!(first, ServerMessage::First(_)),
+            "{page}: {first:?}"
+        );
+        let render = paint(&mut Default::default(), &first.encode().unwrap());
+        assert_eq!(shown(&render), ["Ada", "Hopper"], "{page}");
     }
 }
 

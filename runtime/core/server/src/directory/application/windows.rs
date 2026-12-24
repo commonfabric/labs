@@ -233,7 +233,8 @@ impl mounts::Source for DirectoryWindows<'_> {
         let expiry = home.expiry(part, |id| open.contains(id), self.windows.time);
         self.windows.expiry.include(expiry);
         self.look_up_in_space(part, open, world)?;
-        home.supply(part, world, page.session, page.identity, labels, open)
+        let supplied = home
+            .supply(part, world, page.session, page.identity, labels, open)
             .ok()?;
         let mut handles = Handles::new();
         {
@@ -247,7 +248,8 @@ impl mounts::Source for DirectoryWindows<'_> {
                 &bindings,
                 &authority,
             );
-            wished_handles(&eval, labels, |id| open.contains(id), &mut handles).ok()?;
+            let selected = |id: &InputId| open.contains(id);
+            wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
         }
         // A branch has no projections of other instances.
         if handles.is_empty() || self.windows.branch.is_some() {

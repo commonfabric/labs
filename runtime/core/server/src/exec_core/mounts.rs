@@ -344,8 +344,13 @@ pub(crate) fn collect<'a>(
                         return None;
                     };
                     looks_up = !open.is_empty();
-                    if looks_up {
-                        source.look_up(&child, &open, eval, &mut world, labels)?;
+                    // A lookup that fails empties only its own part (LANG-92).
+                    if looks_up
+                        && source
+                            .look_up(&child, &open, eval, &mut world, labels)
+                            .is_none()
+                    {
+                        continue;
                     }
                     let view = if host.interface.ref_outputs.contains_key(sub_plan) {
                         let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
@@ -923,7 +928,8 @@ impl Source for Windows<'_, '_> {
         let read = self.read;
         let viewer = subject(read.actor.principal);
         set_floors(part, open, &viewer, page.session, world).ok()?;
-        read.roots
+        let supplied = read
+            .roots
             .look_up(
                 read.actor,
                 part,
@@ -947,7 +953,8 @@ impl Source for Windows<'_, '_> {
             &authority,
         );
         let mut handles = Handles::new();
-        wished_handles(&eval, labels, |id| open.contains(id), &mut handles).ok()?;
+        let selected = |id: &InputId| open.contains(id);
+        wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
         provider::project_handles(
             part,
             world,

@@ -1159,9 +1159,11 @@ impl BrowserBindings {
 /// value that named it.
 pub(crate) type Handles = BTreeMap<Id, Vec<(InterfaceId, TimedLabel)>>;
 
-/// Adds the instances that the `selected` wishes of a plan return.
+/// Adds the instances that the `selected` wishes of a plan return. `supplied`
+/// holds the wishes whose value does not come from the designated root.
 pub(crate) fn wished_handles(
     eval: &Evaluator,
+    supplied: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
     selected: impl Fn(&InputId) -> bool,
     handles: &mut Handles,
@@ -1175,13 +1177,21 @@ pub(crate) fn wished_handles(
         {
             continue;
         }
-        let Ok(datum) = eval.wish(input, labels) else {
-            continue;
+        let read;
+        let datum = match supplied.get(&input) {
+            Some(datum) => datum,
+            None => match eval.wish(input, labels) {
+                Ok(datum) => {
+                    read = datum;
+                    &read
+                }
+                Err(_) => continue,
+            },
         };
         commonfabric_core_exec::instances::visit_handles(
             plan,
             slot.ty,
-            &datum,
+            datum,
             &public,
             labels,
             &mut |id, interface, mark| {
@@ -1196,6 +1206,7 @@ pub(crate) fn wished_handles(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
+    supplied: &BTreeMap<InputId, Datum>,
     world: &mut commonfabric_core_exec::World,
     session: &commonfabric_core_exec::cfc::Session,
     identity: &SpaceIdentity,
@@ -1234,7 +1245,13 @@ pub(super) fn resolve_external_handles(
     let authority = BTreeMap::new();
     let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
     let unbound = |id: &InputId| !world.inputs.contains_key(id);
-    checked(wished_handles(&eval, labels, unbound, &mut handles))?;
+    checked(wished_handles(
+        &eval,
+        supplied,
+        labels,
+        unbound,
+        &mut handles,
+    ))?;
     project_handles(
         verified, world, session, labels, handles, homes, resolver, external, read,
     )

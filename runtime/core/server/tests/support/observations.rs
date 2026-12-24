@@ -1182,7 +1182,12 @@ export const Threads=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted: bool) -> u32 {
+pub(super) async fn read_session(
+    server: &Server,
+    owner: &mut Socket,
+    space: u8,
+    restricted: bool,
+) -> u32 {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     let grant = ReadDelegation::issue(
         &key(1),

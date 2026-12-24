@@ -340,7 +340,8 @@ impl WishInputs {
         self.bind_selected(plan, world, caller, identity, labels, None)
     }
 
-    /// Supplies the wishes `open` of a part. One without a value reads there as
+    /// Supplies the wishes `open` of a part, and returns those that the
+    /// designated root does not answer. One without a value reads there as
     /// unavailable, so only that part shows nothing (LANG-92).
     pub(crate) fn supply(
         &self,
@@ -350,13 +351,12 @@ impl WishInputs {
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         open: &BTreeSet<InputId>,
-    ) -> HostResult<()> {
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
         let read = |eval: &Evaluator, id: InputId, labels: &mut LabelDictionary| {
             let ty = &part.types[part.inputs[&id].ty.0 as usize];
             Ok(eval.looked_up(id, matches!(ty, TypeDef::Optional { .. }), labels))
         };
-        self.bind_values(part, world, session, identity, labels, Some(open), read)?;
-        Ok(())
+        self.bind_values(part, world, session, identity, labels, Some(open), read)
     }
 
     pub(super) fn bind_selected(
@@ -1153,7 +1153,7 @@ impl Roots {
         labels: &mut LabelDictionary,
         time: u64,
         demand: &mut Demand,
-    ) -> HostResult<()> {
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
         let homes = self.designate(actor, part, world);
         for id in open {
             if let Some(wish) = &part.inputs[id].wish {

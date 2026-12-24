@@ -470,7 +470,11 @@ impl Demand {
             for sub in child.sub_plans.values() {
                 let dependency = match sub.target {
                     SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                    SubPlanTarget::Reference { interface } => {
+                        let provider = assets.provider(interface);
+                        chosen.extend(provider);
+                        provider
+                    }
                 };
                 if let Some(dependency) = dependency
                     && children_plans.insert(dependency)

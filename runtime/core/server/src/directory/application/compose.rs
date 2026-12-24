@@ -1710,7 +1710,8 @@ impl Live {
                 &authority,
             );
             let unbound = |id: &InputId| !host.world.inputs.contains_key(id);
-            wished_handles(&eval, &mut current.labels, unbound, &mut wished).ok()?;
+            let supplied = &current.home_inputs;
+            wished_handles(&eval, supplied, &mut current.labels, unbound, &mut wished).ok()?;
         }
         if targets.is_empty() && wished.is_empty() {
             current.world = host.world;

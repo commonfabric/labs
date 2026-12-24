@@ -1381,6 +1381,7 @@ impl BrowserBindings {
         home_inputs.extend(direct);
         let externals = provider::resolve_external_handles(
             &verified,
+            &home_inputs,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
