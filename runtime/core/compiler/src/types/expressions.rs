@@ -1562,7 +1562,7 @@ impl<'a> Checker<'a, '_> {
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.either((*value).clone(), b, expected, s)?,
+                        T::Optional(value) => c.one_of((*value).clone(), b, expected, s)?,
                         // The fallback is never used.
                         value => value,
                     }
@@ -1586,7 +1586,7 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.either(value, b, expected, s)?,
+                        value => c.one_of(value, b, expected, s)?,
                     }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
@@ -1619,7 +1619,7 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                c.either(a, b, expected, s)?
+                c.one_of(a, b, expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a

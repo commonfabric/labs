@@ -2259,10 +2259,10 @@ impl<'a> Lower<'a, '_> {
             (yes, no)
         };
         if a.ty != b.ty {
-            let checked = self.graph.checked(&f.file, span)?;
+            let checked = &self.graph.checked(&f.file, span)?.clone();
             if let Ty::Record(_) = checked {
                 // One of the records can leave out optional fields.
-                let ty = self.scalar(&checked.clone())?;
+                let ty = self.scalar(checked)?;
                 for (arm, value, branch) in [
                     (&mut yes, &mut a, branches[0]),
                     (&mut no, &mut b, branches[1]),
@@ -2293,7 +2293,7 @@ impl<'a> Lower<'a, '_> {
                 a = self.stringify(&mut yes, a)?;
                 b = self.stringify(&mut no, b)?;
             } else {
-                let ty = self.scalar(&checked.clone())?;
+                let ty = self.scalar(checked)?;
                 a = self.cast_value(&mut yes, a, ty, branches[0].span())?;
                 b = self.cast_value(&mut no, b, ty, branches[1].span())?;
             }

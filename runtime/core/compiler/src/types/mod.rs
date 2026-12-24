@@ -1420,7 +1420,7 @@ impl<'a> Checker<'a, '_> {
     /// The type of an expression that gives `a` or `b`. One of two records can
     /// leave out optional fields of the other, or of the record that `expected`
     /// declares.
-    fn either(&mut self, a: Ty, b: Ty, expected: Option<&Ty>, s: Span) -> Result<Ty> {
+    fn one_of(&mut self, a: Ty, b: Ty, expected: Option<&Ty>, s: Span) -> Result<Ty> {
         for (all, some) in [(&a, &b), (&b, &a)] {
             if let (T::Record(fields), T::Record(fewer)) = (all, some)
                 && fields.len() > fewer.len()
