@@ -1754,6 +1754,52 @@ export default pattern((s: PatternState<State>) => {
     app.shutdown().await;
 }
 
+// VIEW-79. A list whose filter fails takes only itself away. It is not an empty
+// list, and it comes back when its filter has a value again.
+#[tokio::test]
+async fn a_list_that_fails_leaves_the_rest_of_the_page() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { orders: Default<Order[], []>; least: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: 3 }); });
+const lower = handler<void, State>((_, s) => { s.least = -1; });
+const raise = handler<void, State>((_, s) => { s.least = 1; });
+export default pattern((s: PatternState<State>) => {
+  const least = priced(s.least);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={lower(s)}>Lower</button><button onClick={raise(s)}>Raise</button>
+    <span>{s.least}</span>
+    <ol>{s.orders.map((o) => <li>{o.name}</li>)}</ol>
+    <ul>{s.orders.filter((o) => o.loaves > least).map((o) => <i>{o.name}</i>)}</ul>
+    {isUnavailable(least) ? <b>Check the amount</b> : <b>Fine</b>}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (press, least, rows, guard) in [
+        ("Add", "0", 1, "Fine"),
+        ("Lower", "-1", 0, "Check the amount"),
+        ("Raise", "1", 1, "Fine"),
+        ("Lower", "-1", 0, "Check the amount"),
+    ] {
+        let pressed = app.fire(0, click(press)).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{press}");
+            assert_eq!(view.one("span").text, least, "{press}");
+            assert_eq!(view.one("li").text, "Rye", "{press}");
+            assert_eq!(view.all("i").count(), rows, "{press}");
+            assert_eq!(view.one("b").text, guard, "{press}");
+        }
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
