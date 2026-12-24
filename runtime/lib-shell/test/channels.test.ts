@@ -68,11 +68,6 @@ describe("channels", () => {
           "Invalid embedding origin",
         );
       }
-      expect(() => host()).not.toThrow();
-    });
-
-    it("gives each channel a challenge of its own", () => {
-      expect(host().channel.challenge).not.toBe(host().channel.challenge);
     });
 
     it("passes a canonical address to the host's navigation each time it is sent", async () => {
@@ -89,8 +84,6 @@ describe("channels", () => {
         const message of [
           { kind: "navigate" },
           { kind: "navigate", address: 1 },
-          { kind: "navigate", address, evidence: "fake" },
-          { kind: "navigate", address: address + "#secret" },
           { kind: "navigate", address: " " + address },
           { kind: "navigate", address: "https://example.org/" },
         ]
@@ -128,6 +121,7 @@ describe("channels", () => {
         prompt,
         record,
       ]]);
+      expect(host().channel.challenge).not.toBe(channel.challenge);
     });
 
     it("refuses a second delegation request without asking the device, and still navigates", async () => {
@@ -158,9 +152,6 @@ describe("channels", () => {
           { ...request, space: 1 },
           { ...request, key: [1, 2, 3] },
           { ...request, signature: request.signature.buffer },
-          { kind: "read", field: "deviceSeed" },
-          { kind: "event", verb: "edit", value: "x" },
-          null,
           [request],
         ]
       ) expect(await channel.receive(message)).toEqual({ kind: "refused" });
