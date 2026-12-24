@@ -142,6 +142,15 @@ async fn installed(
     (space, instance, lock)
 }
 
+/// Looks an instance up by its address. A session does this before it sends the
+/// instance as an argument.
+async fn find(server: &Server, socket: &mut Socket, (space, instance): Space) {
+    let (space, instance) = (did(&space), hex::encode(instance));
+    let address = format!("cf://{}/{space}/cfrow1:{instance}", server.addr);
+    let found = lookup_address(socket, address).await;
+    assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+}
+
 async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
     let describe = Describe {
         request_id: 1,
@@ -198,17 +207,8 @@ impl Spaces {
         let (view_home, view, view_lock) = installed(&server, 11, source, inputs).await;
         let mut owner = server.connect(1).await;
         let mut tab = server.connect(2).await;
-        let address = format!(
-            "cf://{}/{}/cfrow1:{}",
-            server.addr,
-            did(&board.0),
-            hex::encode(board.1)
-        );
         for socket in [&mut owner, &mut tab] {
-            assert!(matches!(
-                lookup_address(socket, address.clone()).await,
-                Resolved::Found { .. }
-            ));
+            find(&server, socket, board).await;
         }
         let board_shape = described(&mut tab, board).await;
         let view_shape = described(&mut tab, view).await;
@@ -1913,7 +1913,9 @@ export const Board = pattern((s:PatternState<State>)=>({
     spaces.count(4.0).await;
 
     let server = spaces.server.as_ref().unwrap();
-    let (_, (space, instance), _) = installed(server, 12, BOARD, &[]).await;
+    let (_, other, _) = installed(server, 12, BOARD, &[]).await;
+    find(server, &mut spaces.tab, other).await;
+    let (space, instance) = other;
     let other = Argument::ExternalInstance { space, instance };
     let followed = spaces.direct("follow", vec![other]).await;
     assert_eq!(refused(&followed), None, "{followed:?}");
