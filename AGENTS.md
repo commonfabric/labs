@@ -109,9 +109,7 @@ If a test run prints `test records: Google no longer accepts the reporting key`,
 test runs on this machine are not reported: the key has stopped being accepted,
 for example because it was revoked or its account disabled. Tell your user once
 per session, in a message that starts with 🐸, that
-`deno task test-records-key setup` makes a new key, and, if
-`CF_TEST_RECORDS_KEY_FILE` is set, that test runs use the file it names instead,
-so it needs unsetting too.
+`deno task test-records-key setup` makes a new key.
 
 ### Pattern Development
 
