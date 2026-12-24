@@ -65,6 +65,21 @@ async function open(
   );
 }
 
+/** Lets a test advance the timer of a page, and not its date. */
+function advanceable() {
+  const now = performance.now.bind(performance);
+  let ahead = 0;
+  performance.now = () => now() + ahead;
+  addEventListener("advance", () => ahead += 500);
+}
+
+/** Makes what the page shows old enough for a press to count. */
+function settle(page: Page) {
+  return page.evaluate(() => {
+    dispatchEvent(new Event("advance"));
+  });
+}
+
 describe("shell boundaries", { ignore: unitOnly }, () => {
   it("T-CLIENT-24 signs a paired template action directly on Enter and click", async () => {
     const dir = await Deno.makeTempDir();
@@ -124,6 +139,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             );
             // Establish the directory's loopback origin before loading the test bundle.
             const mount = async (tab: Page) => {
+              await tab.addInitScript(advanceable);
               await tab.goto(origin + "/.well-known/cf-server");
               await tab.setContent(
                 '<!doctype html><main></main><script type="module" src="/review.js"></script>',
@@ -133,6 +149,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             const input = page.locator("cf-submit-input input");
             const main = page.locator("main");
             for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
+              await settle(page);
               await input.fill(note, { timeout: 10000 });
               expect(await main.getAttribute("data-request")).toBeNull();
               expect(await main.getAttribute("data-events")).toBe(
@@ -168,6 +185,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await mount(peer);
             const rename = peer.getByRole("button", { name: "Rename room" });
             const title = page.locator("main strong");
+            await settle(page);
             await input.fill("Held draft");
             await page.locator("cf-submit-input button").hover();
             await page.mouse.down();
@@ -180,6 +198,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             expect(await input.inputValue()).toBe("Held draft");
             expect(signed).toHaveLength(2);
             await input.fill("");
+            await settle(page);
             await page.getByRole("button", { name: "Water herbs" }).focus();
             await page.keyboard.down("Space");
             await rename.click();
@@ -188,6 +207,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             expect(await main.getAttribute("data-refusals")).toBe("2");
             expect(signed).toHaveLength(2);
 
+            await settle(page);
             await page.getByLabel("Native input").focus();
             await page.keyboard.down("Enter");
             await page.keyboard.down("Enter");
@@ -200,6 +220,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             // The inner button has no reviewed binding. Neither its
             // keyboard nor its pointer click can activate the outer action.
             const inner = page.locator("cf-message-input cf-button").last();
+            await settle(page);
             await inner.hover();
             await page.mouse.down();
             await rename.click();
@@ -212,6 +233,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             expect(await main.getAttribute("data-events")).toBe("3");
             expect(signed).toHaveLength(3);
             // An unrelated delivery leaves the reviewed title unchanged.
+            await settle(page);
             await page.locator("span", { hasText: "Pick mint" }).hover();
             await page.mouse.down();
             await peer.locator("cf-submit-input input").fill("Add compost");
@@ -220,6 +242,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.mouse.up();
             await page.locator("main p", { hasText: "Pick mint" }).waitFor();
             const message = page.locator("cf-message-input").first();
+            await settle(page);
             await message.locator("input").fill("Keep this draft");
             await message.locator("cf-button").hover();
             await page.mouse.down();
@@ -231,6 +254,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
               "Keep this draft",
             );
             expect(signed).toHaveLength(4);
+            await settle(page);
             await message.locator("cf-button").click();
             await page.locator("main p", { hasText: "Keep this draft" })
               .waitFor();
@@ -240,6 +264,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await custom.evaluate((element) =>
               element.setAttribute("tabindex", "0")
             );
+            await settle(page);
             await custom.focus();
             await page.keyboard.down("Space");
             await rename.click();
@@ -253,6 +278,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await radio.evaluate((element) =>
               element.setAttribute("tabindex", "0")
             );
+            await settle(page);
             await radio.focus();
             await page.keyboard.down("Space");
             await rename.click();
@@ -267,20 +293,24 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await message.locator("input").fill("Save seeds");
             await main.dispatchEvent("reconnect");
             await page.locator("main[data-reset=pending]").waitFor();
+            await settle(page);
             await message.locator("cf-button").click();
             expect(await message.locator("input").inputValue()).toBe(
               "Save seeds",
             );
             expect(await main.getAttribute("data-refusals")).toBe("5");
+            await settle(page);
             await message.locator("input").press("Enter");
             expect(await message.locator("input").inputValue()).toBe(
               "Save seeds",
             );
+            await settle(page);
             await message.locator("cf-button").press("Space");
             expect(await message.locator("input").inputValue()).toBe(
               "Save seeds",
             );
             await input.fill("Wait for the room");
+            await settle(page);
             await input.press("Enter");
             expect(await input.inputValue()).toBe("Wait for the room");
             expect(await main.getAttribute("data-refusals")).toBe("8");
@@ -289,8 +319,11 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await area.press("Enter");
             expect(await area.inputValue()).toBe("Keep editing\n");
             expect(await main.getAttribute("data-refusals")).toBe("8");
+            await settle(page);
             await area.press("Control+Enter");
+            await settle(page);
             await area.press("Meta+Enter");
+            await settle(page);
             await page.locator('cf-input[aria-label="Quick note"] input').press(
               "Enter",
             );
@@ -299,6 +332,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await main.dispatchEvent("release-reset");
             await rename.click();
             await title.filter({ hasText: "Mint room" }).waitFor();
+            await settle(page);
             await message.locator("cf-button").click();
             await page.locator("main p", { hasText: "Save seeds" }).waitFor();
             expect(signed).toHaveLength(6);

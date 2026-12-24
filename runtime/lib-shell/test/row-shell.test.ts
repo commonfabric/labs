@@ -1,6 +1,10 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
+import {
+  changedReview,
+  coveredReview,
+  scrolledReview,
+} from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
@@ -341,6 +345,15 @@ function first(generation: bigint, subId = 1): FirstMessage {
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(coveredReview)).toBe(
+      "Nothing happened, because something hides a part of what this confirms.",
+    );
+    expect(refusalMessage(scrolledReview)).toBe(
+      "A part of this was out of view. Look at it and press once more.",
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(

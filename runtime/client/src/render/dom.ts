@@ -77,7 +77,7 @@ export interface DomContainer extends DomNode {
   addEventListener(
     type: string,
     listener: EventListener,
-    capture?: boolean,
+    options?: boolean | AddEventListenerOptions,
   ): void;
   removeEventListener(
     type: string,

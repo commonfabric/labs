@@ -1103,6 +1103,25 @@ collaboration were compared against the real-time targets:
   returns. Unrelated deliveries leave the press valid. On reconnect,
   the browser refuses direct activations until the subscription has
   a confirmed view on the new connection.
+  A direct activation gives evidence only of what the person could see, so
+  the browser tests the page when a pointer or a key goes down, and at a
+  click without either, as a screen reader sends it. The drawn text of the
+  pressed control and each disclosed value has to be legible (at least 8
+  pixels high, and at least 40% of its color not lost to transparency or to
+  what lies over it), and not cut off. The control has to be in the
+  window. If it is only scrolled away, the page scrolls to it and asks for
+  another press. A disclosed value outside of the control may be scrolled
+  away. Neither the control nor a disclosed value may have appeared or
+  changed in the last 500 ms, which is the usual limit of a double press, and
+  no transition of the template may have moved or faded them in that time. A
+  pointer has to meet the control that was at that place before, unless the
+  person scrolled. A disclosed text that the person has just typed counts as
+  seen. Other text and other rows may change at any time. The message says
+  which of these happened, except for the second half of a double press,
+  which has no message. Text in the color of its background is not
+  recognized. If the pattern's label of a control leaves out a disclosed
+  value that the control shows, the renderer adds the value to the
+  accessible description.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -2004,7 +2023,10 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. When the disclosed title changes after signing and before
+  succeeds once the page has stayed the same for 500 ms. A press on a control
+  that is covered, transparent, cut off or out of view, or that confirms such a
+  value, signs nothing and says why, by pointer, by key and by a click
+  without either. When the disclosed title changes after signing and before
   the gesture commits, the action is
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a non-disclosed field

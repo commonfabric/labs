@@ -1,0 +1,410 @@
+/// <reference path="./review-press.fixture.ts" />
+/** Presses reviewed controls in Chrome that a person could not see. */
+
+import { expect } from "@std/expect";
+import type { Page } from "playwright-core";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import type { Change } from "../src/render/mod.ts";
+import { insert, mount, setHole } from "../test/fixtures.ts";
+import { chrome, run, serve, unitOnly } from "./browser.ts";
+
+const share = "section > button:nth-of-type(1)";
+const labeled = "section > button:nth-of-type(2)";
+
+/** How long a page has to stay the same before a press on it counts. */
+const SETTLED = 500;
+
+const list = { instance: 1, list: 0 };
+
+describe("review-press", { ignore: unitOnly }, () => {
+  it("counts a press only on what a person could see", async () => {
+    // One Chrome serves all cases. Each has a page and a clock of its own.
+    const script = await run(Deno.execPath(), [
+      "bundle",
+      "--platform",
+      "browser",
+      "runtime/client/integration/review-press.fixture.ts",
+    ]);
+    await serve(
+      () =>
+        new Response("<!doctype html><body style='margin:0'><main></main>", {
+          headers: { "content-type": "text/html" },
+        }),
+      (origin) =>
+        chrome(async (first) => {
+          const failures: Error[] = [];
+          for (const [name, check] of Object.entries(cases)) {
+            // The clock belongs to the context.
+            const context = await first.context().browser()!.newContext();
+            const page = await context.newPage();
+            await page.clock.install({ time: 0 });
+            await page.goto(origin);
+            await page.clock.pauseAt(3_600_000);
+            await page.addScriptTag({ type: "module", content: script });
+            await page.locator("body[data-ready]").waitFor({
+              state: "attached",
+            });
+            const press = new Press(page);
+            await press.apply([
+              mount(1, 1),
+              setHole(1, 0, "Send 20 euros"),
+              setHole(1, 1, "to Ana"),
+              setHole(1, 2, "3 waiting"),
+            ]);
+            try {
+              await check(press, page);
+            } catch (error) {
+              failures.push(new Error(name, { cause: error }));
+            }
+            await context.close();
+          }
+          if (failures.length) throw new AggregateError(failures);
+        }),
+    );
+  });
+});
+
+/** One page with its controls, and what the presses on it did. */
+class Press {
+  readonly #page: Page;
+
+  constructor(page: Page) {
+    this.#page = page;
+  }
+
+  apply(changes: Change[]) {
+    return this.#page.evaluate(
+      (changes) => document.pressApi.apply(changes),
+      changes,
+    );
+  }
+
+  wait(milliseconds: number) {
+    return this.#page.clock.runFor(milliseconds);
+  }
+
+  cover(selector: string, style: string, content = "") {
+    return this.#page.locator(selector).evaluate(
+      (element, [style, content]) =>
+        document.pressApi.cover(element, style, content),
+      [style, content],
+    );
+  }
+
+  /** Presses the middle of an element, whatever is over it. */
+  async click(selector: string) {
+    const box = (await this.#page.locator(selector).boundingBox())!;
+    await this.#page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  }
+
+  /** Moves the focus without the scroll that makes the element visible. */
+  focus(selector: string) {
+    return this.#page.locator(selector).evaluate((element) =>
+      (element as HTMLElement).focus({ preventScroll: true })
+    );
+  }
+
+  async style(selector: string, style: string) {
+    await this.#page.locator(selector).evaluate(
+      (element, style) => element.setAttribute("style", style),
+      style,
+    );
+  }
+
+  /** Expects what the presses since the last call did. */
+  async expect(expected: { pressed?: string[]; refused?: string[] }) {
+    const { pressed = [], refused = [] } = expected;
+    expect(
+      await this.#page.evaluate(() => {
+        const { pressed, refused } = document.pressApi;
+        return { pressed: pressed.splice(0), refused: refused.splice(0) };
+      }),
+    ).toEqual({ pressed, refused });
+  }
+}
+
+const sent = { pressed: ["Send 20 euros to Ana"] };
+const covered = { refused: ["covered"] };
+const changed = { refused: ["changed"] };
+
+const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
+  async "a control in plain sight, by pointer and by key"(press, page) {
+    await press.wait(SETTLED);
+    await press.click(share);
+    await press.expect(sent);
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+    await page.locator(share).press("Space");
+    await press.expect(sent);
+  },
+
+  async "a click without a press before it, as by a screen reader"(
+    press,
+    page,
+  ) {
+    await press.wait(SETTLED);
+    // Enter in a field of a form makes the browser click the button.
+    const button = page.locator(share);
+    await button.evaluate((element) => {
+      const form = document.createElement("form");
+      form.id = "form";
+      form.onsubmit = () => false;
+      const field = document.createElement("input");
+      field.setAttribute("form", "form");
+      element.setAttribute("form", "form");
+      document.body.append(form, field);
+    });
+    await page.locator("body > input").press("Enter");
+    await press.expect(sent);
+    await press.cover(share, "pointer-events:none;background:#fff");
+    await page.locator("body > input").press("Enter");
+    await press.expect(covered);
+    // A click by a script is not a press.
+    await button.evaluate((element) => (element as HTMLElement).click());
+    await press.expect({});
+  },
+
+  async "a cover that lets the pointer through"(press, page) {
+    await press.wait(SETTLED);
+    await press.cover(
+      share,
+      "pointer-events:none;background:#fff",
+      "Say hello",
+    );
+    await press.click(share);
+    await press.expect(covered);
+    await page.locator(share).press("Enter");
+    await press.expect(covered);
+    await page.locator(share).press("Space");
+    await press.expect(covered);
+  },
+
+  async "a cover that hides nothing"(press) {
+    await press.wait(SETTLED);
+    await press.cover(share, "pointer-events:none");
+    await press.click(share);
+    await press.expect(sent);
+  },
+
+  async "a covered value outside of the control"(press) {
+    await press.wait(SETTLED);
+    await press.cover("p", "background:#fff;width:40px");
+    await press.click(share);
+    await press.expect(covered);
+    // The second button does not confirm the amount.
+    await press.click(labeled);
+    await press.expect({ pressed: ["to Ana"] });
+  },
+
+  async "a shadow over the control"(press) {
+    await press.wait(SETTLED);
+    await press.cover(
+      "p",
+      "pointer-events:none;height:0;box-shadow:0 0 0 400px #ffffff",
+    );
+    await press.click(share);
+    await press.expect(covered);
+  },
+
+  async "a transparent, tiny or cut off value"(press, page) {
+    await press.wait(SETTLED);
+    for (
+      const style of [
+        "opacity:0",
+        "color:transparent",
+        "font-size:3px",
+        "visibility:hidden",
+        "display:none",
+        "width:30px;height:20px;overflow:hidden;white-space:nowrap",
+        "position:absolute;left:-900px",
+      ]
+    ) {
+      await press.style("p", style);
+      await page.locator(share).press("Enter");
+      await press.expect(covered);
+    }
+    await press.style("p", "opacity:0.6");
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+  },
+
+  async "a parent that cuts off the control"(press, page) {
+    await press.wait(SETTLED);
+    const { y, height } = (await page.locator(share).boundingBox())!;
+    await press.style(
+      "main",
+      `height:${y + height / 2}px;overflow:hidden`,
+    );
+    await press.focus(share);
+    await page.keyboard.press("Enter");
+    await press.expect(covered);
+  },
+
+  async "a control half out of view"(press, page) {
+    await press.style("section", "padding:700px 20px 900px");
+    await press.wait(SETTLED);
+    const { y, height } = (await page.locator(share).boundingBox())!;
+    const { height: view } = page.viewportSize()!;
+    await page.evaluate(
+      (top) => scrollTo(0, top),
+      y + height / 2 - view,
+    );
+    await press.focus(share);
+    await page.keyboard.press("Enter");
+    await press.expect({ refused: ["away"] });
+    await page.keyboard.press("Enter");
+    await press.expect(sent);
+  },
+
+  async "a value that is scrolled out of view"(press, page) {
+    await press.style("p", "margin-bottom:900px");
+    await press.wait(SETTLED);
+    await page.locator(share).scrollIntoViewIfNeeded();
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+  },
+
+  async "a control and a value that have just changed"(press, page) {
+    await press.wait(SETTLED - 1);
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await press.apply([setHole(1, 0, "Send 900 euros")]);
+    await press.wait(100);
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect({ pressed: ["Send 900 euros to Ana"] });
+  },
+
+  async "other text and other rows that change all the time"(press) {
+    await press.wait(SETTLED);
+    for (let count = 4; count < 14; count++) {
+      await press.apply([
+        setHole(1, 2, `${count} waiting`),
+        ...insert(list, count, `row ${count}`),
+        setHole(count, 0, `Row ${count}`),
+      ]);
+      await press.wait(50);
+      await press.click(share);
+      await press.wait(50);
+    }
+    await press.expect({
+      pressed: Array.from({ length: 10 }, () => sent.pressed[0]),
+    });
+  },
+
+  async "another row at the place of the pointer"(press) {
+    await press.apply([
+      ...insert(list, 2, "a"),
+      setHole(2, 0, "Ana"),
+      setHole(2, 1, "0"),
+      ...insert(list, 3, "b"),
+      setHole(3, 0, "Ben"),
+      setHole(3, 1, "0"),
+    ]);
+    await press.wait(SETTLED);
+    const row = "section > button:nth-of-type(3)";
+    await press.click(row);
+    await press.expect({ pressed: ["a Ana"] });
+    await press.wait(SETTLED);
+    // The page moves the row away, and another one takes its place.
+    await press.apply([{ kind: "ListMove", list, key: "b", before: "a" }]);
+    await press.wait(100);
+    await press.click(row);
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await press.click(row);
+    await press.expect({ pressed: ["b Ben"] });
+    // The first press moves the row. The second half says nothing.
+    await press.apply([{ kind: "ListMove", list, key: "a", before: "b" }]);
+    await press.wait(200);
+    await press.click(row);
+    await press.expect({});
+  },
+
+  async "text that the person typed just now"(press, page) {
+    await page.locator("main").evaluate((main) =>
+      main.append(document.createElement("input"))
+    );
+    await press.wait(SETTLED);
+    await page.locator("main > input").fill("Send 25 euros");
+    await press.apply([setHole(1, 0, "Send 25 euros")]);
+    await page.locator(share).press("Enter");
+    await press.expect({ pressed: ["Send 25 euros to Ana"] });
+  },
+
+  async "a fade that has not ended"(press, page) {
+    await press.style("section", "opacity:0.5;transition:opacity 60s linear");
+    await press.wait(SETTLED);
+    // Chrome starts the transition when it computes the style.
+    await page.locator("section").evaluate((section) => {
+      void getComputedStyle(section).opacity;
+      (section as HTMLElement).style.opacity = "1";
+      return getComputedStyle(section).opacity;
+    });
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    await page.locator("section").evaluate((section) => {
+      const ended = new Promise((resolve) =>
+        section.addEventListener("transitionend", resolve, { once: true })
+      );
+      for (const animation of section.getAnimations()) animation.finish();
+      return ended.then(() => undefined);
+    });
+    await press.wait(100);
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+  },
+
+  async "a button and a composer with parts of their own"(press, page) {
+    await press.apply([mount(9, 3), setHole(9, 0, "to Ana")]);
+    await press.wait(SETTLED);
+    const button = "article > cf-button";
+    await press.click(button);
+    await press.expect({ pressed: ["to Ana"] });
+    await press.cover(
+      button,
+      "pointer-events:none;background:#fff;width:20px",
+    );
+    await press.click(button);
+    await press.expect(covered);
+    const field = page.locator("cf-message-input input");
+    await field.fill("Hello");
+    await field.press("Enter");
+    await press.expect({ pressed: ["to Ana"] });
+    await field.fill("Hello again");
+    await page.locator("cf-message-input cf-button").click();
+    await press.expect({ pressed: ["to Ana"] });
+    await field.fill("Good bye");
+    await press.cover(
+      "cf-message-input cf-button",
+      "pointer-events:none;background:#fff",
+    );
+    await page.locator("cf-message-input cf-button").click();
+    await press.expect(covered);
+    expect(await field.inputValue()).toBe("Good bye");
+  },
+
+  async "a label that hides the value from a screen reader"(press, page) {
+    const button = page.locator(labeled);
+    expect(await button.ariaSnapshot()).toContain("Say hello");
+    const described = () =>
+      button.evaluate((element) =>
+        (element.getAttribute("aria-describedby") ?? "").split(" ").map((id) =>
+          document.getElementById(id)?.textContent
+        )
+      );
+    expect(await described()).toEqual(["to Ana"]);
+    await press.apply([setHole(1, 1, "to Ben")]);
+    expect(await described()).toEqual(["to Ben"]);
+    expect(await page.locator(share).getAttribute("aria-describedby"))
+      .toBeNull();
+  },
+};

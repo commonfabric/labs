@@ -1719,6 +1719,14 @@ activation signs the matching control directly. A control without
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
 
+A press counts only if the person could see the text of the control and every
+value in `discloses`. The page ignores a press on something covered,
+transparent, cut off or smaller than 8 pixels, and says so. After a disclosed
+value changes, a press counts again after half a second. Do not disclose a value
+that changes all the time, and do not place a sticky header or a badge over a
+disclosed value. Text that is not disclosed, such as a count of votes, can change
+at any time.
+
 Check the audience separately. The
 [Staged Publish example](../../../patterns/examples/cfc-staged-publish/main.tsx)
 uses public fields at every stage. Its `RequiresIntegrity` fields check for

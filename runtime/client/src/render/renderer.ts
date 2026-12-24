@@ -1,7 +1,11 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
-import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
+import {
+  ownsActivationPath,
+  type PressRefusal,
+  ReviewPresses,
+} from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
@@ -21,6 +25,7 @@ import type {
   RenderIssue,
 } from "./change.ts";
 import { observeTransitions } from "./css.ts";
+import { describeControl } from "./described.ts";
 import type {
   DomContainer,
   DomElement,
@@ -159,6 +164,13 @@ interface List {
 
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
+
+  /** When a value changed that a reviewed control discloses. */
+  readonly changedAt: Map<HoleId, number>;
+
+  /** Tells a screen reader what each reviewed control discloses. */
+  readonly describe: readonly (() => void)[];
+
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -358,6 +370,18 @@ export interface RendererOptions {
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
 
+/** Something hid a part of what a press would have confirmed. */
+export const coveredReview = { class: "evidence" } as const;
+
+/** A part of the control was out of view. The page has scrolled to it. */
+export const scrolledReview = { class: "evidence" } as const;
+
+const pressRefusals = {
+  changed: changedReview,
+  covered: coveredReview,
+  away: scrolledReview,
+} satisfies Record<PressRefusal, unknown>;
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
   readonly #presses?: ReviewPresses;
@@ -397,11 +421,11 @@ export class Renderer {
     this.#root = root;
     this.#options = options;
     if (options.onReviewPress && document === globalThis.document) {
-      this.#presses = new ReviewPresses(root, () => {
+      this.#presses = new ReviewPresses(root, (reason) => {
         options.onRefused?.({
           kind: "Refused",
           event: undefined,
-          reason: changedReview,
+          reason: pressRefusals[reason],
         });
       });
     }
@@ -461,6 +485,7 @@ export class Renderer {
       );
     }
     const issues: RenderIssue[] = [];
+    this.#presses?.remember();
     this.#applying = true;
     try {
       this.#pendingDisplays.suspend();
@@ -879,6 +904,7 @@ export class Renderer {
       drawing,
       items: new Map<ListKey, Mounted>(),
     }));
+    const describe: (() => void)[] = [];
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
@@ -960,7 +986,29 @@ export class Renderer {
                 ) &&
                 sameDelivery();
             };
-          }));
+          }, () => ({
+            nodes: review.discloses.map((id) =>
+              // Only a real document has controls that a person can press.
+              mounted.holes.get(id)!.map(({ node }) => node as unknown as Node)
+            ),
+            changedAt: Math.max(
+              ...review.discloses.map((id) =>
+                mounted.changedAt.get(id) ?? -Infinity
+              ),
+            ),
+          })));
+          describe.push(
+            describeControl(element, () =>
+              review.discloses.flatMap((id) => {
+                const value = mounted.shown.get(id);
+                const inside = mounted.holes.get(id)!.some(({ node }) =>
+                  element.contains(node as unknown as Node)
+                );
+                return inside && value !== undefined && String(value).trim()
+                  ? [String(value).trim()]
+                  : [];
+              })),
+          );
         }
         if (eventType === "click") reviewedClicks.add(element);
         element.addEventListener("keydown", preventRepeatedEnter, true);
@@ -1088,6 +1136,8 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
+      changedAt: new Map(),
+      describe,
       instance,
       templateKey,
       first,
@@ -1212,8 +1262,17 @@ export class Renderer {
       (typeof shown === "boolean" || typeof shown === "string" ||
         typeof shown === "number" || typeof shown === "bigint")
     ) {
+      if (this.#presses && mounted.describe.length) {
+        const old = mounted.shown.get(hole);
+        if (String(shown).trim() && !this.#presses.isTyped(String(shown))) {
+          if (old !== undefined && old !== shown) {
+            mounted.changedAt.set(hole, performance.now());
+          }
+        } else mounted.changedAt.delete(hole);
+      }
       mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
+    for (const describe of mounted.describe) describe();
   }
 
   /** Returns whether a value could replace newer text of a control. */

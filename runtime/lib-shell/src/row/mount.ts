@@ -4,7 +4,9 @@
  */
 
 import {
+  changedReview,
   componentBindings,
+  coveredReview,
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
@@ -15,6 +17,7 @@ import {
   type Reason,
   type RendererOptions,
   RowClientHost,
+  scrolledReview,
   type ViewSubscription,
   WebSocketRowTransport,
 } from "@commonfabric/client";
@@ -67,6 +70,15 @@ export function refusalMessage(reason: Reason): string {
   if (reason.class === "handler" && reason.detail) return reason.detail;
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";
+  }
+  if (reason === changedReview) {
+    return "The page changed while you pressed. Look again and press once more.";
+  }
+  if (reason === coveredReview) {
+    return "Nothing happened, because something hides a part of what this confirms.";
+  }
+  if (reason === scrolledReview) {
+    return "A part of this was out of view. Look at it and press once more.";
   }
   if (reason.class === "evidence") {
     return "The page changed before this action arrived. Check the page and try again.";
