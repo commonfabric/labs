@@ -409,7 +409,7 @@ pub struct BrowserCore {
     pending: Vec<Pending>,
     /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
-    unshown: PlanTable<session::Holder, session::Unshown>,
+    unshown: Vec<session::Unshown>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
@@ -675,7 +675,7 @@ impl BrowserCore {
         for snapshot in self.snapshots.values_mut() {
             snapshot.awaiting_resume = true;
         }
-        for unshown in self.unshown.values_mut() {
+        for unshown in &mut self.unshown {
             unshown.reconnect();
         }
     }

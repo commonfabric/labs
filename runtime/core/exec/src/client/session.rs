@@ -147,8 +147,10 @@ type Fields = PlanTable<(RowKey, FieldId), Datum>;
 /// this browser does not have. They wait for the first view of the instance.
 pub(super) struct Unshown {
     ordinal: u64,
+    space: Vec<u8>,
     partition: u32,
-    values: PlanTable<FieldUse, views::Field>,
+    /// The instance, its plan and the values, one for each field.
+    left: SessionResult,
     /// The fields whose values a new session of the server does not have. The
     /// browser cannot send them before it has the plan.
     lost: PlanKeys<FieldUse>,
@@ -157,12 +159,10 @@ pub(super) struct Unshown {
 impl Unshown {
     /// Marks the start of a new session on the server.
     pub(super) fn reconnect(&mut self) {
-        self.lost.extend(self.values.keys().cloned());
+        self.lost
+            .extend(self.left.values.iter().map(|(slot, _)| slot.clone()));
     }
 }
-
-/// The space, the instance and the plan that declares the fields.
-pub(super) type Holder = (Vec<u8>, [u8; 32], PlanHash);
 
 impl BrowserCore {
     /// Takes the values that the server's run left in the session fields of an
@@ -179,38 +179,41 @@ impl BrowserCore {
         if plans.contains_key(&result.plan) {
             return self.overlay(plans, ordinal, space, partition, &result);
         }
-        let holder = (space, result.instance, result.plan);
-        let unshown = self.unshown.entry(holder).or_insert(Unshown {
-            ordinal,
-            partition,
-            values: PlanTable::new(),
-            lost: PlanKeys::new(),
+        let earlier = self.unshown.iter_mut().find(|unshown| {
+            let left = &unshown.left;
+            unshown.space == space && left.instance == result.instance && left.plan == result.plan
         });
+        let Some(unshown) = earlier else {
+            self.unshown.push(Unshown {
+                ordinal,
+                space,
+                partition,
+                left: result,
+                lost: PlanKeys::new(),
+            });
+            return None;
+        };
         // Outcomes arrive in the order of their events.
         unshown.ordinal = ordinal;
         for (slot, value) in result.values {
             unshown.lost.remove(&slot);
-            unshown.values.insert(slot, value);
+            unshown.left.values.retain(|(held, _)| *held != slot);
+            unshown.left.values.push((slot, value));
         }
         None
     }
 
     /// Makes the values of instances final whose plan has arrived.
     pub(super) fn adopt_unshown(&mut self, plans: &PlanMap<PlanHash, Rc<InstalledPlan>>) {
-        for (holder, unshown) in std::mem::take(&mut self.unshown) {
-            if !plans.contains_key(&holder.2) {
-                self.unshown.insert(holder, unshown);
+        for unshown in std::mem::take(&mut self.unshown) {
+            if !plans.contains_key(&unshown.left.plan) {
+                self.unshown.push(unshown);
                 continue;
             }
-            let (space, instance, plan) = holder;
-            let result = SessionResult {
-                event: vec![],
-                instance,
-                plan,
-                values: unshown.values.into_iter().collect(),
-            };
             let (ordinal, partition) = (unshown.ordinal, unshown.partition);
-            if let Some(overlay) = self.overlay(plans, ordinal, space, partition, &result) {
+            if let Some(overlay) =
+                self.overlay(plans, ordinal, unshown.space, partition, &unshown.left)
+            {
                 self.finalize(overlay);
             }
         }
@@ -255,30 +258,39 @@ impl BrowserCore {
         handler: HandlerId,
         named: Option<Vec<[u8; 32]>>,
     ) -> Result<(Fields, Vec<SpareValue>), Refusal> {
-        let mut holders = PlanTable::<([u8; 32], PlanHash), Option<u32>>::new();
-        for state in self.session_local.iter().filter(|s| s.space == space) {
-            if let Ok(instance) = state.instance.as_slice().try_into() {
-                holders.insert((instance, state.plan), None);
+        // Each instance with its plan, and the subscription that shows it as a page.
+        let mut holders = Vec::<([u8; 32], PlanHash, Option<u32>)>::new();
+        let mut hold = |instance, plan, page| {
+            if !holders
+                .iter()
+                .any(|held| (held.0, held.1) == (instance, plan))
+            {
+                holders.push((instance, plan, page));
             }
-        }
-        for (member, &hash) in &policy.members {
-            holders.insert((*member.as_bytes(), hash), None);
-        }
+        };
         for (&id, snapshot) in &self.snapshots {
             let request = &snapshot.request;
             if request.space == space
                 && let Ok(instance) = request.instance.as_slice().try_into()
             {
-                holders.insert((instance, request.plan), Some(id));
+                hold(instance, request.plan, Some(id));
+            }
+        }
+        for (member, &hash) in &policy.members {
+            hold(*member.as_bytes(), hash, None);
+        }
+        for state in self.session_local.iter().filter(|s| s.space == space) {
+            if let Ok(instance) = state.instance.as_slice().try_into() {
+                hold(instance, state.plan, None);
             }
         }
         let (called, onward) =
-            self.called_reads(plan, handler, holders.keys().map(|h| h.1).collect());
+            self.called_reads(plan, handler, holders.iter().map(|held| held.1).collect());
         // An instance whose plan is not here can export the verb of another one.
         let direct = named.as_ref().is_some_and(|named| {
             named.iter().all(|named| {
-                let plans = holders.keys().filter(|(held, _)| held == named);
-                let mut plans = plans.map(|(_, hash)| hash).peekable();
+                let plans = holders.iter().filter(|held| held.0 == *named);
+                let mut plans = plans.map(|held| &held.1).peekable();
                 plans.peek().is_some()
                     && plans.all(|hash| self.plans.contains_key(hash) && !onward.contains(hash))
             })
@@ -290,25 +302,16 @@ impl BrowserCore {
         let pages = self.snapshots.iter();
         let pages = pages.filter(|(_, shown)| shown.request.space == space);
         let pages: PlanSet<u32> = pages.map(|(&id, _)| id).collect();
-        // Somebody can have changed the reference since the page showed it. The
-        // server then refuses the event if the instance is drawn here. For any
-        // other instance, the event names the values that this browser holds.
-        let painted = self.trees.instances(|id| pages.contains(&id));
-        let mut unseen = PlanSet::new();
-        let settled = self.session_local.iter();
-        let settled = settled.map(|s| (&s.space, &s.instance, s.plan));
-        let sent = self.pending.iter().map(|e| (&e.space, &e.instance, e.plan));
-        for (from, instance, plan) in settled.chain(sent) {
-            if from == space && !painted.contains(&(plan, instance)) {
-                unseen.insert((plan, instance.clone()));
-            }
-        }
+        // Names a field whose value this browser may not send.
+        let lacking = Datum::new(
+            Value::Reason(UnavailableReason::Refused),
+            self.labels.public(),
+        );
         let mut carried = PlanTable::new();
         let (mut edits, mut defaults) = (vec![], vec![]);
-        for ((instance, hash), page) in holders {
+        for (instance, hash, page) in holders {
             let needed = is_named(&instance);
-            let shown = page.is_some() || !unseen.contains(&(hash, instance.to_vec()));
-            if direct && !needed && shown {
+            if direct && !needed && page.is_some() {
                 continue;
             }
             let Some(reads) = called.get(&hash).filter(|reads| !reads.is_empty()) else {
@@ -322,39 +325,56 @@ impl BrowserCore {
                 }
                 None => None,
             };
-            let world = page
-                .as_ref()
-                .or(self.trees.drawn(hash, &instance, |id| pages.contains(&id)));
-            let drawn = world.is_some();
-            // The latest edit of each field, which a painted page can lack.
-            let settled = self
-                .session_local
-                .iter()
-                .map(|s| (&s.space, &s.instance, s.plan, &s.edits, s.returned));
-            let sent = self
-                .pending
-                .iter()
-                .map(|e| (&e.space, &e.instance, e.plan, &e.edits, false));
-            let mut edited = PlanTable::new();
-            for (from, owner, plan, edits, returned) in settled.chain(sent) {
-                if from != space || *owner != instance || plan != hash {
-                    continue;
-                }
-                for edit in edits {
-                    if let RowChange::Set(key, field, value) = &edit.change {
-                        edited.insert((key.clone(), *field), (value.clone(), returned));
-                    }
-                }
+            let painted = || self.trees.drawn(hash, &instance, |id| pages.contains(&id));
+            let world = page.as_ref().or_else(painted);
+            // The edits of its session fields, the latest last.
+            let settled = self.session_local.iter();
+            let settled = settled.map(|s| {
+                (
+                    &s.space,
+                    &s.instance,
+                    s.plan,
+                    s.edits.as_slice(),
+                    s.returned,
+                )
+            });
+            let sent = self.pending.iter();
+            let sent = sent.map(|e| (&e.space, &e.instance, e.plan, e.edits.as_slice(), false));
+            let edited: Vec<_> = settled
+                .chain(sent)
+                .filter(|(from, owner, plan, ..)| {
+                    *from == space && **owner == instance && *plan == hash
+                })
+                .flat_map(|(.., edits, returned)| edits.iter().map(move |edit| (edit, returned)))
+                .collect();
+            let last = |at: &(RowKey, FieldId)| {
+                edited
+                    .iter()
+                    .rev()
+                    .find_map(|(edit, returned)| match &edit.change {
+                        RowChange::Set(key, field, value) if (key, field) == (&at.0, &at.1) => {
+                            Some((value, *returned))
+                        }
+                        _ => None,
+                    })
+            };
+            // Somebody can have changed the reference since the page showed it.
+            // The server then refuses the event if the instance is drawn here. For
+            // any other instance, the event names the values that this browser
+            // holds.
+            if direct && !needed && (world.is_some() || edited.is_empty()) {
+                continue;
             }
+            let drawn = world.is_some();
             let plan = self.plans[&hash].clone();
             let plan = plan.verified();
             let mut fields = Fields::new();
-            let mut withheld = Fields::new();
             for slot in reads {
                 let key = session_key(instance, slot.relation, policy.partition);
                 let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
                 let at = (key.clone(), slot.field);
-                let edit = edited.get(&at);
+                // A painted page can lack it.
+                let edit = last(&at);
                 let held = edit.map(|(value, _)| value).or_else(|| {
                     let row = world?.rows.get(&key)?;
                     row.fields.get(&slot.field)
@@ -367,30 +387,26 @@ impl BrowserCore {
                     None => held.cloned(),
                 };
                 let declared = world.and_then(|w| w.field_labels.get(&(slot.relation, slot.field)));
-                let returned = edit.is_some_and(|(_, returned)| *returned);
+                let returned = edit.is_some_and(|(_, returned)| returned);
                 if let Some(value) = value
                     && (returned || redeclared(&value, declared, &self.labels))
                 {
                     fields.insert(at, value);
                 } else if edit.is_some() {
-                    let reason = Value::Reason(UnavailableReason::Refused);
-                    withheld.insert(at, Datum::new(reason, self.labels.public()));
+                    carried.insert(at, lacking.clone());
                 }
             }
             let fields = session_payload(&plan, fields, &mut self.labels)?;
-            carried.extend(withheld);
             if needed {
                 carried.extend(fields);
                 continue;
             }
             if direct {
-                let reason = Value::Reason(UnavailableReason::Refused);
-                let lacking = Datum::new(reason, self.labels.public());
                 carried.extend(fields.into_keys().map(|at| (at, lacking.clone())));
                 continue;
             }
             for (at, value) in fields {
-                let spare = if edited.contains_key(&at) {
+                let spare = if last(&at).is_some() {
                     &mut edits
                 } else {
                     &mut defaults
@@ -407,15 +423,10 @@ impl BrowserCore {
         edits.append(&mut defaults);
         // Which of these fields the verbs read is not known without the plan.
         // The server refuses the event if they read one.
-        for ((of, instance, _), unshown) in &self.unshown {
-            if of != space {
-                continue;
-            }
+        for unshown in self.unshown.iter().filter(|left| left.space == space) {
             for slot in &unshown.lost {
-                let key = session_key(*instance, slot.relation, unshown.partition);
-                let reason = Value::Reason(UnavailableReason::Refused);
-                let value = Datum::new(reason, self.labels.public());
-                carried.insert((key, slot.field), value);
+                let key = session_key(unshown.left.instance, slot.relation, unshown.partition);
+                carried.insert((key, slot.field), lacking.clone());
             }
         }
         Ok((carried, edits))
@@ -438,12 +449,13 @@ impl BrowserCore {
             plan.is_some_and(|plan| plan.verified().interface.delegate.is_some())
         };
         let mut onward: PlanSet<_> = held.iter().filter(delegates).copied().collect();
-        let mut seen = PlanSet::new();
+        let mut seen = vec![];
         let mut pending = vec![(plan, handler, false)];
         while let Some((hash, id, sent)) = pending.pop() {
-            if !seen.insert((hash, id, sent)) {
+            if seen.contains(&(hash, id, sent)) {
                 continue;
             }
+            seen.push((hash, id, sent));
             let Some(reader) = self.plans.get(&hash) else {
                 continue;
             };

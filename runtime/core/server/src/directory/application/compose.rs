@@ -3373,6 +3373,16 @@ fn advance_source(
     let mut writer = directory
         .available(write.space.as_slice().try_into()?)
         .unwrap();
+    advance(&mut writer, &directory, peer, write)
+}
+
+/// Commits and publishes a write in a space whose turn the caller holds.
+fn advance(
+    writer: &mut crate::directory::create::Turn,
+    directory: &crate::directory::Shared,
+    peer: &Peer,
+    write: crate::protocol::EventMessage,
+) -> HostResult<()> {
     writer.slot.update(|live| {
         let effects = live.application.effects.clone();
         let (mut live, _, publication) =
@@ -3942,7 +3952,25 @@ export const Page=pattern((s:PatternState<State>)=>({
             let hash = client.describe_labeled(&page).await?.plan_hash;
             let press = event(id, *instance, lock.handlers.active["entry#add"], hash, 70);
 
-            let leaf = shared.turn(space(&note)?).await.unwrap();
+            // The title changes, and its space stays in use. The page has to wait
+            // for the title.
+            let Some(Entity::Row(title)) = note.entity() else {
+                panic!()
+            };
+            let description = client.describe_labeled(&note).await?;
+            let mut verbs = description.exports.iter();
+            let rename = verbs.find(|export| export.name == "rename").unwrap();
+            let leaf = space(&note)?;
+            let rename = event(leaf, *title, rename.id, description.plan_hash, 60);
+            let peer = {
+                let page = shared.turn(id).await.unwrap();
+                let subscribers = &page.slot.live.as_ref().unwrap().subscribers;
+                let peer = subscribers.values().find_map(|s| s.peer.upgrade());
+                peer.expect("a page that the directory delivers")
+            };
+            let mut leaf = shared.turn(leaf).await.unwrap();
+            advance(&mut leaf, &shared, &peer, rename)?;
+
             let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
             reader.send(Message::Binary(bytes.into())).await?;
             let settled = loop {
@@ -3960,9 +3988,24 @@ export const Page=pattern((s:PatternState<State>)=>({
             for bytes in [&press.client_event_id, &left] {
                 assert!(delta.delta.windows(bytes.len()).any(|w| w == bytes));
             }
+            let after: Vec<u8> = "After".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(!delta.delta.windows(after.len()).any(|w| w == after));
             // The rows still wait: this frame has no policy.
             assert!(settled.dictionaries.identifiers.is_empty());
+            // The title follows once its space is free.
             drop(leaf);
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                    panic!("Expected the title")
+                };
+                if frame
+                    .deltas
+                    .iter()
+                    .any(|d| has_text(&d.delta, true, "After"))
+                {
+                    break;
+                }
+            }
             stop.cancel();
             server.await??;
             return Ok(());

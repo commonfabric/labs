@@ -1,7 +1,5 @@
 //! Finds where a handler takes the references to the instances it calls.
 
-use std::collections::BTreeSet;
-
 use commonfabric_core_ir::plan::*;
 
 use crate::{Datum, Reference, RowKey, Value, World};
@@ -19,16 +17,16 @@ pub enum Source {
 
 /// Returns every place that `handler` can take the instance it calls from.
 /// The set is empty if the handler calls none.
-pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> {
+pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> PlanKeys<Source> {
     let handler = plan.handlers.get(&handler).filter(|def| {
         let mut sends = def.effects.sends.iter();
         sends.any(|send| matches!(send, EventTarget::Member { .. }))
     });
-    handler.map_or_else(BTreeSet::new, |def| references(plan, def))
+    handler.map_or_else(PlanKeys::new, |def| references(plan, def))
 }
 
 /// The places that a handler can take an instance reference from.
-pub(crate) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
+pub(crate) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<Source> {
     let reads = &def.effects.reads;
     let events = match plan.types.get(def.argument_row_type.0 as usize) {
         Some(TypeDef::Row { fields }) => Some(fields),
@@ -91,7 +89,7 @@ pub(crate) fn callable(
                 RefKind::Instance { .. } | RefKind::Writable { .. } | RefKind::Verb { .. }
             )
         };
-        holds(plan, plan.inputs[input].ty, listed)
+        holds(plan, plan.inputs[input].ty, &listed)
     };
     if !reads.relations.is_empty()
         || !reads.queries.is_empty()
@@ -184,13 +182,13 @@ fn holds_instance(relation: &RelationDef, field: FieldId, plan: &ExecutablePlan)
 
 /// Whether a value of this type can hold an instance reference.
 fn is_instance(plan: &ExecutablePlan, ty: TypeId) -> bool {
-    holds(plan, ty, |kind| matches!(kind, RefKind::Instance { .. }))
+    holds(plan, ty, &|kind| matches!(kind, RefKind::Instance { .. }))
 }
 
 /// Whether a value of this type can hold a reference that meets `test`.
-fn holds(plan: &ExecutablePlan, ty: TypeId, test: impl Fn(&RefKind) -> bool) -> bool {
+fn holds(plan: &ExecutablePlan, ty: TypeId, test: &dyn Fn(&RefKind) -> bool) -> bool {
     let mut pending = vec![ty];
-    let mut seen = BTreeSet::new();
+    let mut seen = PlanKeys::new();
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
