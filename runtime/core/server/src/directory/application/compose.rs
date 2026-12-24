@@ -809,8 +809,12 @@ impl Live {
                 reader.hash(),
                 interface,
             );
-            if let Some(source) = worker.foreign.borrow().get(&key)
-                && let Some(head) = worker.directory.upgrade()?.heads.get(address.space)
+            let directory = worker.directory.upgrade()?;
+            let elsewhere = directory.elsewhere(address.space);
+            // The files of a space that left can still be open here.
+            if !elsewhere
+                && let Some(source) = worker.foreign.borrow().get(&key)
+                && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
@@ -904,8 +908,7 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            let directory = worker.directory.upgrade()?;
-            if directory.elsewhere(address.space) {
+            if elsewhere {
                 return self
                     .project_remote(
                         &directory,
@@ -2874,6 +2877,21 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 const LATE: &str = "The interval ended before the page was open";
 
 #[tokio::test]
+async fn demand_stays_warm_in_a_pattern_that_renders_another() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, generateText, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Badge=pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??s.name,[UI]:<div><Badge name={s.name}/></div>};
+});
+"#,
+        Check::Clock,
+    ).await
+}
+
+#[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
     // host can reach the end before the page is open, or while the page reads
@@ -4618,12 +4636,14 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
             };
             // A refresh either ends or waits for the gate. One that repeats
             // would keep the shelves in use.
-            let tasks = shared.tasks.len();
+            // Each space that a view reads has one more task, which follows it.
+            let idle = || shared.followed.lock().unwrap().len();
+            let tasks = shared.tasks.len() - idle();
             let quiet = async |waits: bool| {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
                 loop {
                     let gated = shared.gated.lock().unwrap().len();
-                    if (gated > 0) == waits && shared.tasks.len() <= tasks + gated {
+                    if (gated > 0) == waits && shared.tasks.len() <= tasks + idle() + gated {
                         break;
                     }
                     assert!(tokio::time::Instant::now() < deadline, "still refreshing");
