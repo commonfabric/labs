@@ -572,7 +572,8 @@ impl Live {
             left
         };
         // What the refusals of earlier changes record says nothing about this one.
-        let unrecorded = unrun && left.len() == earlier.len();
+        let earlier = earlier.into_iter().collect::<HashSet<_>>();
+        let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
         let refusals;
         (self, refusals) = self.refuse_issues(&cause.writer, left, settings)?;
         if !refusals.instances.is_empty() {
