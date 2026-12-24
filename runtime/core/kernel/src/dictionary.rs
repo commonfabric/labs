@@ -22,6 +22,14 @@ pub struct LabelId {
     index: u32,
 }
 
+/// The claim whose subject `principalOf` reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrincipalClaim {
+    AuthoredBy,
+    AuthoredFor,
+    Represents,
+}
+
 /// The canonical class shape. Use `resolve` on the dictionary for decisions.
 #[derive(Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
@@ -247,7 +255,7 @@ impl LabelDictionary {
         clearance: &Clearance,
         fields: impl IntoIterator<Item = &'a TimedLabel>,
         observation: &TimedLabel,
-        represents: bool,
+        claim: PrincipalClaim,
     ) -> Result<(Option<String>, TimedLabel), KernelFault> {
         use crate::IntegrityAtom;
         let mut subject: Option<String> = None;
@@ -259,9 +267,19 @@ impl LabelDictionary {
                 continue;
             }
             for atom in self.resolve(field)?.integrity() {
-                let name = match atom {
-                    IntegrityAtom::AuthoredBy { sender, .. } if !represents => sender,
-                    IntegrityAtom::RepresentsPrincipal { subject } if represents => subject,
+                let name = match (claim, atom) {
+                    // Direct authorship also answers the weaker question.
+                    (
+                        PrincipalClaim::AuthoredBy | PrincipalClaim::AuthoredFor,
+                        IntegrityAtom::AuthoredBy { sender, .. },
+                    ) => sender,
+                    (PrincipalClaim::AuthoredFor, IntegrityAtom::AuthoredFor { principal, .. }) => {
+                        principal
+                    }
+                    (
+                        PrincipalClaim::Represents,
+                        IntegrityAtom::RepresentsPrincipal { subject },
+                    ) => subject,
                     _ => continue,
                 };
                 if let Some(previous) = &subject {
@@ -275,12 +293,14 @@ impl LabelDictionary {
         Ok((subject.filter(|_| !ambiguous), label))
     }
 
-    /// Removes value-bound authorship when control flow selects a component.
+    /// Removes authorship from the shape of a value that is assembled again.
     pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(label)?;
-        let authored =
-            |atom: &crate::IntegrityAtom| matches!(atom, crate::IntegrityAtom::AuthoredBy { .. });
-        if !original.integrity().iter().any(authored) {
+        if !original
+            .integrity()
+            .iter()
+            .any(crate::IntegrityAtom::is_authorship)
+        {
             return Ok(label.clone());
         }
         self.intern(FactoredLabel::new(
@@ -289,7 +309,7 @@ impl LabelDictionary {
                 integrity: original
                     .integrity()
                     .iter()
-                    .filter(|atom| !authored(atom))
+                    .filter(|atom| !atom.is_authorship())
                     .cloned()
                     .collect(),
             },
@@ -297,23 +317,56 @@ impl LabelDictionary {
         )?)
     }
 
-    /// Adds the confidentiality of an observation to an unchanged value.
+    /// Whether a label restricts no reader. Its integrity does not matter.
+    pub fn is_public(&self, label: &TimedLabel) -> bool {
+        self.resolve(label).is_ok_and(|shape| {
+            shape.confidentiality().is_empty() && shape.exchange_units().is_empty()
+        })
+    }
+
+    /// Adds the confidentiality of an observation to an unchanged value. Evidence
+    /// of a transformation releases what the operation read. It cannot release
+    /// an observation, so a value loses it under one that has a module policy.
     pub fn observe(
         &mut self,
         value: &TimedLabel,
         observation: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.restrict(value, observation, true)
+    }
+
+    /// Adds the label that a plan declares for the place of an unchanged value.
+    /// It depends on no data, so the value keeps all its integrity.
+    pub fn declare(
+        &mut self,
+        value: &TimedLabel,
+        declared: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        self.restrict(value, declared, false)
+    }
+
+    fn restrict(
+        &mut self,
+        value: &TimedLabel,
+        observation: &TimedLabel,
+        observed: bool,
+    ) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
         }
-        let observed = original.join(self.resolve(observation)?);
+        let observation = self.resolve(observation)?;
+        let joined = original.join(observation);
+        let mut integrity = original.integrity().to_vec();
+        if observed && observation.has_module_policy() {
+            integrity.retain(|atom| !matches!(atom, crate::IntegrityAtom::TransformedBy(_)));
+        }
         self.intern(FactoredLabel::new(
             crate::Label {
-                confidentiality: observed.confidentiality().to_vec(),
-                integrity: original.integrity().to_vec(),
+                confidentiality: joined.confidentiality().to_vec(),
+                integrity,
             },
-            observed.exchange_units().to_vec(),
+            joined.exchange_units().to_vec(),
         )?)
     }
 
@@ -557,7 +610,9 @@ mod tests {
         let missing = field("", true);
         let public = labels.public();
         let mut get = |fields: Vec<&TimedLabel>, link| {
-            labels.principal_of(&clearance, fields, link, true).unwrap()
+            labels
+                .principal_of(&clearance, fields, link, PrincipalClaim::Represents)
+                .unwrap()
         };
         let redacted = get(vec![&private], &public);
         assert_eq!(redacted, get(vec![&other], &public));
@@ -569,6 +624,46 @@ mod tests {
         assert!(labels.resolve(&label).unwrap().integrity().is_empty());
         assert_eq!(labels.can_write_ids(&label, &public), Ok(false));
         assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
+    }
+
+    #[test]
+    fn evidence_of_a_transformation_does_not_cover_what_led_to_the_value() {
+        use crate::{IntegrityAtom, Operation, PolicyRef, TransformedBy};
+        let mut labels = LabelDictionary::new();
+        let evidence = IntegrityAtom::TransformedBy(TransformedBy {
+            chain: vec![Operation::CustodySeal],
+        });
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: None,
+        };
+        let value = Label {
+            integrity: vec![author.clone(), evidence.clone()],
+            ..Default::default()
+        };
+        let value = labels.intern(value).unwrap();
+        let policy = Atom::ModulePolicy(Box::new(PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        let person = Atom::User("did:alice".into());
+        for (atom, kept) in [(person, true), (policy, false)] {
+            let observation = labels.intern(readers(&[atom])).unwrap();
+            let observed = labels.observe(&value, &observation).unwrap();
+            assert!(!labels.is_public(&observed));
+            let observed = labels.resolve(&observed).unwrap();
+            assert!(observed.integrity().contains(&author));
+            assert_eq!(observed.integrity().contains(&evidence), kept);
+            // A plan declares the same label for everybody, whatever the data is.
+            let declared = labels.declare(&value, &observation).unwrap();
+            assert!(!labels.is_public(&declared));
+            let declared = labels.resolve(&declared).unwrap();
+            assert!(declared.integrity().contains(&author));
+            assert!(declared.integrity().contains(&evidence));
+        }
+        assert!(labels.is_public(&value));
     }
 
     fn readers(facts: &[Atom]) -> Label {

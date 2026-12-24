@@ -37,7 +37,9 @@ pub(crate) mod sender;
 pub use sender::SenderLimits;
 mod source;
 mod source_event;
+mod source_stage;
 pub(crate) mod steps;
+mod text;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -600,6 +602,16 @@ fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
+    Ok(db
+        .query(
+            "SELECT v FROM meta WHERE k=?",
+            [active_plan_key(lineage)],
+            |r| Ok(PlanHash(r.get(0)?)),
+        )?
+        .pop())
+}
+
 #[cfg(feature = "test-support")]
 static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
     std::sync::Mutex::new(BTreeMap::new());
@@ -626,14 +638,7 @@ pub fn pause_space_reads_for_test(
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
-        Ok(self
-            .db
-            .query(
-                "SELECT v FROM meta WHERE k=?",
-                [active_plan_key(lineage)],
-                |r| Ok(PlanHash(r.get(0)?)),
-            )?
-            .pop())
+        active_plan(&self.db, lineage)
     }
 
     /// Derives a stable mint from this database's private random instance key.
@@ -740,7 +745,7 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current = mode.as_slice() == ["wal"] && writable_metadata(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -849,7 +854,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         // A current store with a complete head needs no migration budget.
         // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(db)? {
+        if managed && writable_metadata(db)? {
             return validate(db);
         }
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
@@ -1403,6 +1408,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                changed_relations: RefCell::default(),
                 unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
@@ -1924,6 +1930,17 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
     WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
 }
 
+/// Whether a writer can use the store without a migration. A read lease can be
+/// promoted to a writer, so it has the same condition.
+fn writable_metadata(db: &Database) -> Result<bool> {
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!indexed.is_empty() && current_metadata(db)?)
+}
+
 /// Legacy sparse heads can write a verified position during validation.
 fn current_metadata(db: &Database) -> Result<bool> {
     if db
@@ -1984,6 +2001,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Relations whose rows changed during an administrative write.
+    pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
     /// Whether this transaction changed rows without a batch record.
     unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
@@ -2073,7 +2092,7 @@ impl Writer<'_> {
             false,
             None,
         )?;
-        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
+        self.advance_instances(plan, executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -2137,14 +2156,20 @@ impl Writer<'_> {
                         .intern_class_shape(&shape)
                         .map_err(invalid)
                 })?;
+                let lineage = item.plan.header.lineage;
+                // A save copies the values of the rows that it moves.
+                let copies = source.is_some();
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog, copies)?;
+                if source.is_some() {
+                    self.advance_instances(item.plan, hash)?;
+                }
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
                     "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                    params![active_plan_key(item.plan.header.lineage), hash.0],
+                    params![active_plan_key(lineage), hash.0],
                 )?;
                 if let Some(source) = source {
-                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,
@@ -2474,6 +2499,41 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
+    check_retained_fields(previous, schema, retirement)?;
+    if columns::add(db, key, plan, previous, schema)? {
+        return Ok(());
+    }
+    let staged = format!("{table}_migration");
+    db.batch(&schema.create_table(&staged))?;
+    let select = format!(
+        "SELECT {} FROM {table}",
+        previous.value_columns().join(", ")
+    );
+    for raw in rows::select_rows(db, &select, [], previous)? {
+        let hashes = raw.blob_hashes(catalog, table, previous)?;
+        let mut row = raw.decode(db, catalog, table, previous)?;
+        files::change(db, Some(&row), None)?;
+        convert_row(previous, schema, &mut row, |index, row| {
+            visibility(key, index, row)
+        })?;
+        files::change(db, None, Some(&row))?;
+        rows::upsert(db, catalog, table, &staged, schema, &row)?;
+        sender::refresh(db, key, schema, &row)?;
+        for hash in hashes {
+            release_blob(db, &hash)?;
+        }
+    }
+    db.batch(&format!(
+        "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
+    ))?;
+    for ddl in schema.create_indexes(table) {
+        db.batch(&ddl)?;
+    }
+    crate::labels::retire_bindings(db, key, previous, schema)
+}
+
+/// A stored field keeps its type and path until a migration function maps it.
+fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
@@ -2494,54 +2554,39 @@ fn migrate(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
-    if columns::add(db, key, plan, previous, schema)? {
-        return Ok(());
+    Ok(())
+}
+
+/// Fits a stored row to the next layout. Each value keeps its label, and only
+/// an index that the previous layout lacked gets a new visibility class.
+fn convert_row(
+    previous: &Schema,
+    schema: &Schema,
+    row: &mut Row,
+    mut visibility: impl FnMut(Index, &Row) -> Result<crate::LabelClassId>,
+) -> Result<()> {
+    row.fields
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.field_labels
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.reference_labels
+        .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
+    let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    schema
+        .normalize_values(&mut fields)
+        .map_err(Error::Format)?;
+    row.fields = fields.into_owned();
+    for (name, index) in &schema.indexes {
+        if previous.indexes.get(name) != Some(index) {
+            let class = visibility(index_id(name), row)?;
+            row.visibility.insert(index_id(name), class);
+        }
     }
-    let staged = format!("{table}_migration");
-    db.batch(&schema.create_table(&staged))?;
-    let select = format!(
-        "SELECT {} FROM {table}",
-        previous.value_columns().join(", ")
-    );
-    for raw in rows::select_rows(db, &select, [], previous)? {
-        let hashes = raw.blob_hashes(catalog, table, previous)?;
-        let mut row = raw.decode(db, catalog, table, previous)?;
-        files::change(db, Some(&row), None)?;
-        row.fields
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.field_labels
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.reference_labels
-            .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
-        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    row.visibility.retain(|index, _| {
         schema
-            .normalize_values(&mut fields)
-            .map_err(Error::Format)?;
-        row.fields = fields.into_owned();
-        for (name, index) in &schema.indexes {
-            if previous.indexes.get(name) != Some(index) {
-                row.visibility
-                    .insert(index_id(name), visibility(key, index_id(name), &row)?);
-            }
-        }
-        row.visibility.retain(|index, _| {
-            schema
-                .indexes
-                .contains_key(&crate::schema::index_name(*index))
-        });
-        files::change(db, None, Some(&row))?;
-        rows::upsert(db, catalog, table, &staged, schema, &row)?;
-        sender::refresh(db, key, schema, &row)?;
-        for hash in hashes {
-            release_blob(db, &hash)?;
-        }
-    }
-    db.batch(&format!(
-        "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
-    ))?;
-    for ddl in schema.create_indexes(table) {
-        db.batch(&ddl)?;
-    }
+            .indexes
+            .contains_key(&crate::schema::index_name(*index))
+    });
     Ok(())
 }
 
@@ -2628,7 +2673,7 @@ impl Writer<'_> {
             if !stale(&site)? {
                 continue;
             }
-            if id < 1 << 31 {
+            if id < crate::search::DIRECTORY_BASE {
                 self.write_op(|db| register_root_text_site(db, id))?;
             }
             self.start_text_reset(crate::search::Index { id, fields: 1 })?;
@@ -2682,8 +2727,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Reserves a posting index for one installed call site. Its definition
-    /// includes the verified executable, so incompatible keys need a rebuild.
+    /// Reserves a posting index for one installed call site. An index that is
+    /// published under another definition starts again from empty.
     pub fn prepare_text_site(
         &self,
         index: crate::search::Index,
@@ -2695,7 +2740,7 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
-            if index.id < 1 << 31 {
+            if index.id < crate::search::DIRECTORY_BASE {
                 register_root_text_site(db, index.id)?;
             }
             let existing = db.query(
@@ -2773,7 +2818,7 @@ impl Snapshot<'_> {
     }
 
     /// Resolves retirement by the complete directory definition. A changed
-    /// executable or storage format receives its own ordinal.
+    /// search or storage format receives its own ordinal.
     pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
         if !self.has_directory_text_sites()? {
             return Ok(None);

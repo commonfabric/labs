@@ -18,9 +18,29 @@ impl<'a> Lower<'a, '_> {
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
-            let RulePrincipal::Writer { scope, .. } = self.plan.rules[&id].principal else {
+            let RulePrincipal::Writer { scope, agent, .. } = self.plan.rules[&id].principal else {
                 continue;
             };
+            // The verifier refuses such a rule without naming its place in the
+            // source. Exports are known only once all are lowered.
+            if !agent
+                && self.plan.handlers[&self.plan.rules[&id].handler]
+                    .exported_verb
+                    .is_none()
+            {
+                let message = "Return the verb that `once` calls from the pattern";
+                let site = self
+                    .sites
+                    .iter()
+                    .find(|(_, path)| self.lock.relations.active.get(*path) == Some(&id.0));
+                return Err(match site {
+                    Some(((file, start), _)) => {
+                        self.graph
+                            .error(file, Span::new(*start, *start), "LANG-136", message)
+                    }
+                    None => Error::error("", "LANG-136", message),
+                });
+            }
             let (&query, q) = self
                 .plan
                 .queries
@@ -264,31 +284,42 @@ impl<'a> Lower<'a, '_> {
             let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
                 return Err(frame.fail("expected a verb event"));
             };
-            let mut values = Map::new();
             if self.undefined(frame, expr) {
                 let opt = self.optional(ty);
                 frame.push(opt, Operation::OptionalNone, Trace::new())
-            } else {
-                if matches!(expr.get_inner_expression(), Expression::ObjectExpression(_)) {
-                    for (name, e) in search::options(frame, expr)? {
-                        let field = *self.events[&handler]
-                            .get(&name)
-                            .ok_or_else(|| frame.fail("unknown event field"))?;
-                        let want = self.read_type(&fields[&field]);
-                        values.insert(field, self.expected(frame, e, want)?);
-                    }
-                } else if fields.len() == 1 && self.events[&handler].contains_key("value") {
-                    values.insert(
-                        FieldId(0),
-                        self.expected(frame, expr, fields[&FieldId(0)].ty)?,
-                    );
-                } else {
-                    let row = self.expr(frame, expr)?;
-                    for (name, field) in self.events[&handler].clone() {
-                        values.insert(field, self.member(frame, row.clone(), &name, expr.span())?);
-                    }
+            } else if matches!(expr.get_inner_expression(), Expression::ObjectExpression(_)) {
+                let mut values = Map::new();
+                for (name, e) in search::options(frame, expr)? {
+                    let field = *self.events[&handler]
+                        .get(&name)
+                        .ok_or_else(|| frame.fail("unknown event field"))?;
+                    let want = self.read_type(&fields[&field]);
+                    values.insert(field, self.expected(frame, e, want)?);
                 }
                 self.event_record(frame, ty, values)
+            } else {
+                let single = fields.len() == 1 && self.events[&handler].contains_key("value");
+                let value = if single {
+                    let want = self.optional(fields[&FieldId(0)].ty);
+                    self.expected(frame, expr, want)?
+                } else {
+                    self.expr(frame, expr)?
+                };
+                // An event that is undefined at run time is held.
+                self.map_optional(frame, value, |this, arm, value| {
+                    let mut values = Map::new();
+                    if single {
+                        let want = fields[&FieldId(0)].ty;
+                        values.insert(FieldId(0), this.convert_value(arm, value, want)?);
+                    } else {
+                        for (name, field) in this.events[&handler].clone() {
+                            let part = this.member(arm, value.clone(), &name, expr.span())?;
+                            let want = this.read_type(&fields[&field]);
+                            values.insert(field, this.convert_value(arm, part, want)?);
+                        }
+                    }
+                    Ok(this.event_record(arm, ty, values))
+                })?
             }
         };
         let key = if let Some(key) = key_expr {
@@ -515,7 +546,7 @@ impl<'a> Lower<'a, '_> {
             value.trace,
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         sink.dynamic = true;
         sink.destination.insert(dest);
         dispatch.effect(Operation::Enqueue {

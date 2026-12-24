@@ -27,6 +27,7 @@ import {
   type EventOutcome,
   interfaceExport,
   type ResolvedMessage,
+  viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -54,11 +55,7 @@ export function refusalMessage(reason: Reason): string {
 type MountCallbacks =
   & Pick<
     RendererOptions,
-    | "onOpenAddress"
-    | "onOpenExternalUrl"
-    | "onSpaceView"
-    | "onTitleChange"
-    | "urlParameters"
+    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange" | "urlParameters"
   >
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
@@ -230,8 +227,6 @@ export async function mountPattern(
           },
         },
         onSpaceAct,
-        onSpaceView: (element) =>
-          closed ? undefined : callbacks.onSpaceView?.(element),
         components: componentBindings,
         guests,
         files: sub.instance && sub.branch === undefined
@@ -299,8 +294,8 @@ export async function mountPattern(
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
-      onSubscriptionRefused: () =>
-        report(new Error("Pattern subscription refused")),
+      onSubscriptionRefused: (_id, bound) =>
+        report(new Error(viewRefusalMessage(bound))),
     });
     host.subscribe(sub);
     root.replaceChildren(provider);

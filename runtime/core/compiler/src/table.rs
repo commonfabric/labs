@@ -85,6 +85,7 @@ pub fn language() -> Table {
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("AuthoredForCurrentUser", "type", &[1][..]),
         ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
@@ -213,7 +214,9 @@ pub fn language() -> Table {
         ("exchangeRule", "function", &[1][..]),
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
+        ("decode", "function", &[1][..]),
         ("hasError", "function", &[0][..]),
+        ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
         ("members", "function", &[0][..]),
@@ -230,6 +233,7 @@ pub fn language() -> Table {
         ("nearest", "function", &[2][..]),
         ("pattern", "function", &[3, 2][..]),
         ("searchText", "function", &[1][..]),
+        ("sha256", "function", &[0][..]),
         ("toVector", "function", &[0][..]),
         ("unavailable", "function", &[1][..]),
         ("v", "function", &[0][..]),
@@ -331,6 +335,20 @@ pub fn language() -> Table {
             "random",
             Member {
                 signature: "readonly random: () => number;",
+                writes: false,
+            },
+        )]),
+    );
+    members.insert(
+        "PatternContext",
+        Names::from([(
+            "time",
+            Member {
+                signature: concat!(
+                    "readonly time: ( period: ",
+                    "| { readonly minutes: number; readonly hours?: never } ",
+                    "| { readonly hours: number; readonly minutes?: never }, ) => number;"
+                ),
                 writes: false,
             },
         )]),
@@ -502,13 +520,6 @@ pub fn language() -> Table {
                     "?readonly { role: string; subject: Principal }[]",
                 ),
             ]),
-        },
-    );
-    components.insert(
-        "cf-space-view",
-        Component {
-            element: "CFSpaceView",
-            attributes: Names::from([("address", "string")]),
         },
     );
     components.insert(
@@ -1140,9 +1151,10 @@ pub fn language() -> Table {
         );
     }
     let mut standard: Names<Names<Operation>> = Names::new();
-    // Positional signatures use n (number), i (bigint), s (string),
+    // Positional signatures use n (number), i (bigint), s (string), q (boolean),
     // r (string or regex), k (key), t (element), c (concat input),
-    // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
+    // f (callback), N (number or undefined), v (inferred value), b (bytes),
+    // o (constant options). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
     for (owner, name, signature, writes, op) in [
         ("String", "length", ":number", false, Some(Op::StringLength)),
@@ -1376,6 +1388,27 @@ pub fn language() -> Table {
             Some(Op::NumberParseInt),
         ),
         ("BigInt", "asIntN", "ni:bigint", false, Some(Op::IntAsInt64)),
+        (
+            "TimeZone",
+            "name",
+            "s:string?",
+            false,
+            Some(Op::TimeZoneName),
+        ),
+        (
+            "TimeZone",
+            "offset",
+            "sn:number?",
+            false,
+            Some(Op::TimeZoneOffset),
+        ),
+        (
+            "TimeZone",
+            "instant",
+            "snq:number?",
+            false,
+            Some(Op::TimeZoneInstant),
+        ),
         ("Math", "abs", "n:number", false, Some(Op::MathAbs)),
         ("Math", "ceil", "n:number", false, Some(Op::MathCeil)),
         ("Math", "floor", "n:number", false, Some(Op::MathFloor)),
@@ -1512,6 +1545,42 @@ pub fn language() -> Table {
             "v:entries",
             false,
             Some(Op::RecordEntries),
+        ),
+        (
+            "Uint8Array",
+            "fromBase64",
+            "so?:bytes",
+            false,
+            Some(Op::BytesFromBase64),
+        ),
+        (
+            "Uint8Array",
+            "fromHex",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromHex),
+        ),
+        (
+            "Bytes",
+            "toBase64",
+            "o?:string",
+            false,
+            Some(Op::BytesToBase64),
+        ),
+        ("Bytes", "toHex", ":string", false, Some(Op::BytesToHex)),
+        (
+            "TextEncoder",
+            "encode",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromText),
+        ),
+        (
+            "TextDecoder",
+            "decode",
+            "b:string",
+            false,
+            Some(Op::BytesToText),
         ),
         ("JSON", "parse", "s:decoded", false, None),
         ("JSON", "stringify", "v:string", false, None),

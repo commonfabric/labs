@@ -14,12 +14,14 @@ use std::{
 use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
-    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
-    Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
-    PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
-    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
-    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
-    label::KERNEL_FORMS, reencode, schema_revisions,
+    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Confidentiality,
+    ConnectParams, ConnectionSecret, ContextReplacement, DescribedContextReplacement,
+    DescribedLimits, DescribedNetwork, Digest, EffectClass, Ending, Event, INDEX_FILE, Label,
+    Limits, LoopClass, LoopTool, METHODS, Message, NetworkPosture, Owed, PartContent, Profile,
+    ProfileOwed, PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS,
+    Request, ResultSchema, RunOutcome, SchemaPlace, SecretDigest, SentEvent, SentReport,
+    SentRunOutcome, ShownEvent, Snapshot, TerminalReport, ToolEffect, ToolOutcome, WithheldEvent,
+    WorkerResult, bundle, index, label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -92,7 +94,7 @@ fn t_run_8_generated_schemas_equal_the_committed_ones() {
             text == rendered(schema),
             "`schemas/{file}` is not what the types generate. If the change to the types is \
              meant, give each changed record its next revision in `src/lib.rs`, then run \
-             `{WRITE}=1 cargo test -p harness-records --test schemas` from `runtime/core` \
+             `{WRITE}=1 cargo test --workspace --test schemas` from `runtime/core` \
              and commit the files it writes.",
         );
     }
@@ -355,6 +357,10 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
         IntegrityAtom::RepresentsPrincipal {
             subject: "did:key:ada".into(),
         },
+        IntegrityAtom::AuthoredFor {
+            principal: "did:key:ada".into(),
+            delegate: "did:key:agent".into(),
+        },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
     ]
 }
@@ -376,6 +382,7 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
         },
         IntegrityAtom::RuntimeImage { .. } => "runtime_image",
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
+        IntegrityAtom::AuthoredFor { .. } => "authored_for",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
     }
 }
@@ -418,6 +425,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "external_ingest: tool",
             "runtime_image",
             "represents_principal",
+            "authored_for",
             "prompt_slot_influence",
         ],
     );
@@ -1801,7 +1809,9 @@ fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
                 .collect();
             for tool in entry["tools"].as_array().unwrap().iter().map(text) {
                 assert!(described.contains(tool), "{file}: no descriptor of {tool}");
-                offered.insert(tool);
+                if provider["not_offered"].get(tool).is_none() {
+                    offered.insert(tool);
+                }
             }
         }
         assert_eq!(
@@ -2128,7 +2138,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
     };
     let mut seen = BTreeSet::new();
     for tool in LoopTool::ALL {
-        let descriptor = tool.descriptor();
+        let descriptor = tool.descriptor(&LoopTool::ALL);
         assert_eq!(descriptor.name.as_str(), tool.name());
         assert_eq!(LoopTool::named(tool.name()), Some(tool));
         assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
@@ -2160,7 +2170,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
         .map(|ending| serde_json::to_value(ending).unwrap())
         .collect();
     assert_eq!(
-        LoopTool::Finish.descriptor().input_schema["properties"]["how"]["enum"],
+        LoopTool::Finish.descriptor(&[]).input_schema["properties"]["how"]["enum"],
         Value::Array(endings)
     );
 }
@@ -2235,6 +2245,68 @@ fn the_public_label_is_the_one_with_no_clause_and_no_atom() {
         integrity: [integrity_atoms().remove(0)].into_iter().collect(),
     };
     assert!(!Label::from(vouched).is_public());
+}
+
+#[test]
+fn a_confidentiality_declaration_claims_no_integrity() {
+    let clauses = json!([[{ "user": "did:key:ada" }]]);
+    let declared: Confidentiality = serde_json::from_value(clauses.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(declared.label()).unwrap(),
+        json!({ "confidentiality": clauses, "integrity": [] })
+    );
+}
+
+#[test]
+fn a_connection_secret_is_not_shown_when_debugged() {
+    let params = ConnectParams {
+        secret: Some(ConnectionSecret("open-sesame".into())),
+        ..Default::default()
+    };
+    let shown = format!("{params:?}");
+    assert!(!shown.contains("open-sesame"), "{shown}");
+    assert!(shown.contains("ConnectionSecret(..)"), "{shown}");
+}
+
+/// Decodes a profile's member, describes it, and checks that a caller is
+/// told what the profile says.
+#[track_caller]
+fn described<P, D>(stated: Value)
+where
+    P: serde::de::DeserializeOwned,
+    D: for<'a> From<&'a P> + serde::Serialize,
+{
+    let profile: P = serde_json::from_value(stated.clone()).unwrap();
+    assert_eq!(serde_json::to_value(D::from(&profile)).unwrap(), stated);
+}
+
+#[test]
+fn run_2_a_description_states_the_limits_of_its_profile() {
+    let mut limits = json!({
+        "model_requests": 1,
+        "tool_calls": 2,
+        "elapsed_ms": 3,
+        "output_bytes": 4,
+        "model_attempts": 5,
+    });
+    described::<Limits, DescribedLimits>(limits.clone());
+    limits["context_tokens"] = json!(6);
+    limits["cost"] = json!({ "amount": 7.5, "currency": "USD" });
+    described::<Limits, DescribedLimits>(limits);
+
+    for network in [
+        json!({ "posture": "none" }),
+        json!({ "posture": "constrained", "destinations": ["bakery.example"] }),
+        json!({ "posture": "general" }),
+    ] {
+        described::<NetworkPosture, DescribedNetwork>(network);
+    }
+    for replacement in [
+        json!({ "when": "never" }),
+        json!({ "when": "at-share", "share": 0.5 }),
+    ] {
+        described::<ContextReplacement, DescribedContextReplacement>(replacement);
+    }
 }
 
 #[test]
@@ -2403,4 +2475,78 @@ fn a_malformed_prompt_declaration_refuses_the_profile() {
         assert!(validator.check("Profile", &p).is_err(), "{invalid}");
         assert!(serde_json::from_value::<Profile>(p.clone()).is_err());
     }
+}
+
+#[test]
+fn agent_15_a_result_schema_keeps_the_text_its_author_wrote() {
+    let text = r#"{ "type": "object", "required": ["b", "a"], "minProperties": 2.0 }"#;
+    let schema: ResultSchema = serde_json::from_str(text).unwrap();
+
+    assert_eq!(schema.text(), text);
+    assert_eq!(serde_json::to_string(&schema).unwrap(), text);
+    let value: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(*schema.value(), value);
+    // Two schemas are one where their texts are, and not only their values.
+    assert_eq!(schema, schema.clone());
+    let encoded = ResultSchema::from(value.clone());
+    assert_eq!(encoded.value(), schema.value());
+    assert_eq!(encoded.text(), value.to_string());
+    assert_ne!(encoded, schema);
+    assert!(format!("{schema:?}").contains("minProperties"));
+    // A text that JSON admits and a value cannot hold is no schema.
+    assert!(serde_json::from_str::<ResultSchema>(r#"{ "maximum": 1e999 }"#).is_err());
+}
+
+#[test]
+fn agent_15_a_profile_says_where_its_schema_is_shown_or_does_not() {
+    for (written, place) in [
+        (json!({ "schema": true }), None),
+        (
+            json!({ "schema": true, "shown": "instructions" }),
+            Some(SchemaPlace::Instructions),
+        ),
+        (
+            json!({ "schema": true, "shown": "prompt" }),
+            Some(SchemaPlace::Prompt),
+        ),
+    ] {
+        let owed: ProfileOwed =
+            serde_json::from_value(json!({ "result": written.clone() })).unwrap();
+        let ProfileOwed::Result { schema, shown } = &owed else {
+            panic!("{owed:?} is no result");
+        };
+        assert_eq!((schema.value(), *shown), (&json!(true), place));
+        assert_eq!(
+            serde_json::to_value(&owed).unwrap(),
+            json!({ "result": written })
+        );
+        // What the run owes is the same wherever the schema is shown.
+        assert_eq!(
+            Owed::from(owed),
+            Owed::Result {
+                schema: json!(true)
+            }
+        );
+    }
+    let receipt = ProfileOwed::Receipt {
+        name: "sent".into(),
+    };
+    assert_eq!(
+        Owed::from(receipt),
+        Owed::Receipt {
+            name: "sent".into()
+        }
+    );
+    let elsewhere = json!({ "result": { "schema": true, "shown": "tool" } });
+    assert!(serde_json::from_value::<ProfileOwed>(elsewhere).is_err());
+}
+
+#[test]
+fn agent_16_submit_result_says_that_it_ends_the_run_where_nothing_else_does() {
+    let ends = "an accepted submission ends the run after this turn";
+    let alone = LoopTool::SubmitResult.descriptor(&[LoopTool::SubmitResult]);
+    assert!(alone.description.contains(ends));
+    let beside = LoopTool::SubmitResult.descriptor(&LoopTool::ALL);
+    assert!(!beside.description.contains(ends));
+    assert_eq!(alone.input_schema, beside.input_schema);
 }

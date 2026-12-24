@@ -167,7 +167,7 @@ the shell serves the same build and holds no key of the person.
 | Load every file of its own build after an upgrade | CONN-20 | Files are served at locations that contain their digest for as long as the description lists the build. |
 | Detect a restored store | CONN-16 | A `first` and a `frame` state the generation, and a client that holds rows of another generation discards them. |
 | Show a first screen in one round trip | CLIENT-57, CLIENT-79, CONN-13 | One request that carries the session's token in a header returns plans, rows, and a filled change list. |
-| Put a space, an instance, and a place in it in the page's location | ADDR-21, ADDR-11 | The location holds the canonical address as one component, and the shell keeps its own state, such as a panel or an embedded mode, beside it. |
+| Put a space, an instance, and a place in it in the page's location | ADDR-21, ADDR-11 | The location holds the canonical address, without the authority of the deployment that serves the page, and the shell keeps its own state, such as a panel or an embedded mode, beside it. |
 | Join by a link | SHARE-6, SHARE-8, SHARE-9, SHARE-11 | The secret is in the fragment, the shell removes it before any request, shows the preview, and sends `redeem` when the person asks to join. |
 | Manage members and invitations as an owner | SPACE-16, SPACE-17, SPACE-18, SHARE-5, SHARE-7, SHARE-12 | The shell reads the owner views and sends `grant`, `revoke`, and `invite` with evidence of a gesture. |
 | Make a room in a space of its own, and add a member, from inside a pattern | CLIENT-93, SHARE-24, SHARE-23 | The view proposes the act through the space control, the shell shows it on its own surface and sends the person's own events, and the pattern is then sent an event to record the result. |
@@ -309,7 +309,7 @@ Swift decoder of CONN-2.
 | Decode values in Swift | CONN-2, READ-8 | The Swift decoder reads every vector of the published file, and a client in another language adds a decoder that reads the same vectors. |
 | Draw a view's fields natively and follow changes | READ-4, READ-11, READ-14 | CFS describes the instance, subscribes with a projection of the fields the view draws, and passes each change on. |
 | Send to a verb and get a definite result | CALL-8, CALL-9, CALL-18 | Every admitted event settles once, its outcome is sent after it is durable, and a repeated sending returns the recorded outcome. |
-| Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address as one component, with the variant beside it. |
+| Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address in a form of ADDR-21, with the variant beside it. |
 | Keep addresses in receipts, panels, and tiles | ADDR-4, ADDR-7 | A stored address holds identifiers, so it designates the same row after an upgrade, a rename, and a restore. |
 | Join from a link in the application | SHARE-6, SHARE-8, SHARE-9, ADDR-21 | Each link form holds the canonical address as one component and the secret in its fragment, and the application sends `redeem` when the person asks. |
 | Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Members are read from `members`, and owners read the cause of each change from `changes` and outstanding invitations from `invitations`. |

@@ -15,6 +15,7 @@ import {
   type FrameMessage,
   interfaceExport,
   type SubscribeMessage,
+  viewRefusalMessage,
 } from "../protocol/mod.ts";
 import type { Delivery } from "./connection.ts";
 
@@ -409,7 +410,7 @@ export class EngineView {
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
     for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
-      this.#opening.reject(new Error("Pattern subscription refused"));
+      this.#opening.reject(new Error(viewRefusalMessage()));
     }
     this.deliver(
       deltas.length === message.deltas.length &&
@@ -439,7 +440,10 @@ export class EngineView {
         this.#opening.resolve(message);
         this.#opening = undefined;
       } else if (message.kind === "refusal") {
-        this.#opening.reject(new Error("Pattern subscription refused"));
+        const bound = message.reason === "refused" && message.code === "budget"
+          ? message.bound
+          : undefined;
+        this.#opening.reject(new Error(viewRefusalMessage(bound)));
       } else if (message.kind === "first") {
         this.#opening.reject(new Error("Unexpected engine request"));
       }

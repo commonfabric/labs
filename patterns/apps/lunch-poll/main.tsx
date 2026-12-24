@@ -499,10 +499,6 @@ export const LunchPoll = pattern(
               <button type="button" onClick={cancelEdit(state)}>
                 Cancel edit
               </button>
-              <cf-file
-                aria-label="Option picture"
-                oncf-files={storeImage(state)}
-              />
               <button
                 type="button"
                 onClick={() => removeHere({ option: editing })}
@@ -592,6 +588,16 @@ export const LunchPoll = pattern(
                   >
                     Log visit
                   </button>
+                  {
+                    // The picker belongs to one option. It goes away when the
+                    // host turns to another one, which ends its upload.
+                    editing === option && (
+                      <cf-file
+                        aria-label="Option picture"
+                        oncf-files={storeImage(state)}
+                      />
+                    )
+                  }
                 </div>
               )}
             </article>

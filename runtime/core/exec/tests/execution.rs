@@ -144,6 +144,7 @@ fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() 
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1020,6 +1021,7 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1842,6 +1844,7 @@ fn only_value_producing_instructions_extend_the_block_slots() {
     .unwrap();
     assert_eq!(*run.result.unwrap().value, Value::Int(7));
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
@@ -1931,6 +1934,7 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     let writers = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let mut env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &reference,
         clearance: viewer.clearance(),
@@ -3414,6 +3418,9 @@ fn tick_composed_removes_only_the_expired_child() {
     ]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
+    // A renderer without slots refuses the frame and leaves all of it for
+    // the composed one.
+    assert!(matches!(core.tick(1999.), Err(Refusal::Missing)));
     let before = core.tick_composed(1999.).unwrap();
     assert!(
         before
@@ -3520,6 +3527,32 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
+fn a_page_is_due_when_a_row_expires_or_a_period_ends_that_its_view_reads() {
+    let due = |inputs: &[ViewInput], now_ms| {
+        let mut plan = fixture();
+        let view = plan.views.get_mut(&VIEW).unwrap();
+        view.inputs.extend(inputs.iter().cloned());
+        let mut first = baseline(&plan);
+        first.policy.time = 1;
+        first.rows[0].row.expiry = Some(2);
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        core.next_deadline(now_ms)
+    };
+    let date = ViewInput::CurrentDate;
+    let bucket = ViewInput::TimeBucket { seconds: 90 };
+    let both = [date.clone(), bucket.clone()];
+    // The row is current through second 2.
+    assert_eq!(due(&both, 1000.), Some(3));
+    assert_eq!(due(&both, 3000.), Some(90));
+    // A new period starts at the second that ends the one before.
+    assert_eq!(due(&[bucket], 90_000.), Some(180));
+    assert_eq!(due(&both, 86_399_000.), Some(86_400));
+    assert_eq!(due(&[date], 86_400_000.), Some(2 * 86_400));
+    assert_eq!(due(&[], 3000.), None);
 }
 
 fn mounted_siblings() -> (BrowserCore, First, First) {
@@ -4772,16 +4805,30 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 
 /// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
+    let bytes = [
+        BytesFromBase64,
+        BytesFromHex,
+        BytesFromText,
+        BytesToBase64,
+        BytesToHex,
+        BytesToText,
+        BytesSha256,
+    ];
     [
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
+    .into_iter()
+    .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
-    .into()
+    .collect()
 }
 
 fn oracle_query(
@@ -4796,6 +4843,7 @@ fn oracle_query(
         args.iter().map(oracle_value).collect(),
         &Environment {
             origin: Default::default(),
+            delegate: None,
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
@@ -4820,6 +4868,7 @@ fn oracle_run(
         function,
         args.iter().map(oracle_value).collect(),
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
@@ -6420,6 +6469,10 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/derived_requests.rs"]
+mod derived_requests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
@@ -6432,12 +6485,24 @@ mod session_draft;
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/bytes.rs"]
+mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/null.rs"]
 mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/foreign_files.rs"]
+mod foreign_files;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
@@ -7114,6 +7179,34 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             },
         },
     });
+    // The caller decides by a private value whether the operation runs.
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut body = PureBody::new(vec![boolean, INT]);
+    let arm = |instructions, value| {
+        Box::new(Arm {
+            arguments: vec![ValueId(1)],
+            body: Block {
+                parameters: vec![INT],
+                result: Some(INT),
+                instructions,
+                exit: Exit::Yield { value: Some(value) },
+            },
+        })
+    };
+    let call = Operation::Call {
+        function: id,
+        arguments: vec![ValueId(0)],
+    };
+    let value = body.add(
+        INT,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(vec![instruction(Some(INT), call)], ValueId(1)),
+            no: arm(vec![], ValueId(0)),
+        },
+    );
+    let caller = body.finish(&mut plan, INT, value);
+    plan.functions[caller.0 as usize].calls.insert(id);
     let module = [6; 32];
     let symbol = Text::from("tally");
     let policy = ModulePolicy {
@@ -7170,21 +7263,32 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
     let identity = SpaceIdentity::new(&[42; 32]);
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
-        let run = Evaluator::new(
-            &verified,
-            &world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .function(
-            id,
-            vec![Datum::new(Value::Int(3), private.clone())],
-            &mut labels,
-            1000,
-        )
-        .unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let arguments = vec![
+            Datum::new(Value::Bool(true), private.clone()),
+            Datum::new(Value::Int(3), labels.public()),
+        ];
+        let run = evaluator
+            .function(caller, arguments, &mut labels, 1000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(*result.value, Value::Int(3));
+        // The endorsement covers the operation and not the caller's choice.
+        assert_eq!(
+            labels.can_write_ids(&result.label, &labels.public()),
+            Ok(false)
+        );
+        let run = evaluator
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), private.clone())],
+                &mut labels,
+                1000,
+            )
+            .unwrap();
         let result = run.result.unwrap();
         assert_eq!(*result.value, Value::Int(3));
         assert_eq!(
@@ -7850,6 +7954,7 @@ fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
             labels.public(),
         ))],
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(&small),
             clearance: viewer.clearance(),
@@ -7948,6 +8053,7 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             HANDLER,
             vec![oracle_value(&arg)],
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&w),
                 clearance: viewer.clearance(),

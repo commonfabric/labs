@@ -41,6 +41,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
@@ -511,6 +512,7 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
         if (!current) {
@@ -607,7 +609,6 @@ async function browserRuntime(
                   }
                 },
               {
-                onSpaceView: history.onSpaceView,
                 urlParameters: sub.branch === undefined
                   ? urlParameters
                   : undefined,
@@ -703,7 +704,7 @@ async function browserRuntime(
               );
             },
           },
-          async (root, sub, address, onSpaceView) => {
+          async (root, sub, address) => {
             const active = await mountPattern(
               root,
               sub,
@@ -730,7 +731,7 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              { ...viewCallbacks(), onSpaceView },
+              viewCallbacks(),
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -901,6 +902,7 @@ export async function startRowShell(
       const state = personal
         ? "personal"
         : readLocation(new URL(location.href));
+      if (state !== "personal") showRowPath(state);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
       const app = await browserRuntime(server, login, state, assets);
       return app.runtime;

@@ -14,6 +14,16 @@ impl<'a> Checker<'a, '_> {
                         continue;
                     };
                     let value = self.expr(x, None)?.present();
+                    let mut inner = &value;
+                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+                        inner = item;
+                    }
+                    if *inner == T::Opaque {
+                        return Err(self.error(x.span(), UNKNOWN));
+                    }
+                    if let T::Temporal(kind) = inner {
+                        return Err(self.error(x.span(), &kind.text()));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
@@ -109,7 +119,7 @@ impl<'a> Checker<'a, '_> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
-                c.expr(&branch.test, None)?;
+                c.condition(&branch.test)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
@@ -168,6 +178,14 @@ impl<'a> Checker<'a, '_> {
                     &event.present(),
                     expr.span(),
                 )?;
+            }
+            // The view computes what such a function sends with the event.
+            if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
+                return Err(c.error(
+                    expr.span(),
+                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
+                     the server. Send the HTML, and convert it in the handler.",
+                ));
             }
             if !matches!(
                 ty.present(),
@@ -452,11 +470,6 @@ impl<'a> Checker<'a, '_> {
                 special.insert("value", "number | string");
             }
         }
-        if tag == "cf-space-view" {
-            // The shell draws this element. A view supplies only the address.
-            props.retain(|name, _| name == "address");
-            special.clear();
-        }
         let mut supplied = Set::new();
         let mut choices = 1usize;
         for attr in &open.attributes {
@@ -495,7 +508,7 @@ impl<'a> Checker<'a, '_> {
                              other than `panel`, `k` or one that begins with `cf-`",
                         ));
                     }
-                    if k == "discloses" && !matches!(tag, "" | "cf-space-view") {
+                    if k == "discloses" && !tag.is_empty() {
                         let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
                         else {
                             return Err(c.error(a.span, "expected an array of disclosed values"));
@@ -651,7 +664,7 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        if matches!(tag, "cf-space-act" | "cf-space-view") && !x.children.is_empty() {
+        if tag == "cf-space-act" && !x.children.is_empty() {
             return Err(c.error(open.span, "space controls have no children"));
         }
         if tag == "cf-url-param" && !x.children.is_empty() {

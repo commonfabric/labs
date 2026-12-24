@@ -65,14 +65,19 @@ const withholdWebRtc =
   "if(/^(?:webkit|moz)?RTC/.test(name))try{delete this[name]}catch{}";
 
 /** Matches the space and comments between two directives. */
-const gap = String.raw`(?:\s|//[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*`;
+const gap = String
+  .raw`(?:\s|//[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]|/\*(?:[^*]|\*(?!/))*\*/)*`;
+
+/** Matches one string, in which a backslash can precede any character. */
+const text = String
+  .raw`(?:"(?:[^"\\\n\r]|\\[^])*"|'(?:[^'\\\n\r]|\\[^])*')`;
 
 /**
  * Matches a script whose leading directives include `use strict`. Each part
  * begins with a different character, so a failed match takes linear time.
  */
 const strictScript = new RegExp(
-  String.raw`^${gap}(?:(?:"[^"\n]*"|'[^'\n]*')${gap}(?:;${gap})?)*?` +
+  String.raw`^${gap}(?:${text}${gap}(?:;${gap})?)*?` +
     `(?:"use strict"|'use strict')`,
 );
 

@@ -50,55 +50,19 @@ pub fn viewer_role_type() -> TypeDef {
     }
 }
 
-/// Whether a session sent the event a handler runs for. Only a session's
-/// own event states something new in its principal's name (LABEL-108).
+/// Who sent the event a handler runs for. Only a session's own event states
+/// something new in its principal's name (LABEL-108).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventOrigin {
     /// No session sent it (LABEL-99). A rule's firing, a connector's response
     /// and a model's tool call run as a principal who did not write their data.
     #[default]
     Engine,
-    /// An authenticated session sent it, or the host replays one it sent.
+    /// The principal's own session sent it, or the host replays one it sent.
     Session,
-}
-
-/// Provenance of field reads in one handler's entry block (LABEL-108).
-/// A read keeps the origin it saw even if the handler replaces the field again.
-#[derive(Default)]
-pub struct FieldProvenance {
-    derived: PlanKeys<(RelationId, crate::identity::Id, FieldId)>,
-    derived_reads: PlanKeys<usize>,
-}
-
-impl FieldProvenance {
-    /// Records whether the latest staged value is an unchanged copy.
-    pub fn write(
-        &mut self,
-        relation: RelationId,
-        row: crate::identity::Id,
-        field: FieldId,
-        copied: bool,
-    ) {
-        let key = (relation, row, field);
-        if copied {
-            self.derived.remove(&key);
-        } else {
-            self.derived.insert(key);
-        }
-    }
-
-    /// Binds a projection to the version visible at its result slot.
-    pub fn read(
-        &mut self,
-        relation: RelationId,
-        row: crate::identity::Id,
-        field: FieldId,
-        slot: usize,
-    ) {
-        if self.derived.contains(&(relation, row, field)) {
-            self.derived_reads.insert(slot);
-        }
-    }
+    /// A session that acts for the principal sent it (IDENT-13). It represents
+    /// the principal, who did not write its data.
+    Delegate,
 }
 
 impl Operation {
@@ -207,83 +171,25 @@ impl Operation {
 }
 
 impl Block {
-    /// A fixed copy needs both the destination and the source to follow
-    /// unchanged projections from parameters (LABEL-108).
-    pub fn copies_field(
-        &self,
-        pc: usize,
-        field: FieldId,
-        slots: usize,
-        provenance: &FieldProvenance,
-    ) -> bool {
-        use Operation::*;
-        match self.instructions[pc].operation {
-            RowSet {
-                row: reference,
-                value,
-                ..
-            }
-            | FieldSet { reference, value } => {
-                self.direct_source(pc, slots, provenance, reference, vec![])
-                    && self.direct_source(pc, slots, provenance, value, vec![])
-            }
-            RowCreate { record, .. } => {
-                self.direct_source(pc, slots, provenance, record, vec![field.0])
-            }
-            _ => false,
-        }
-    }
-
-    fn direct_source(
-        &self,
-        pc: usize,
-        slots: usize,
-        provenance: &FieldProvenance,
-        mut source: ValueId,
-        mut path: Vec<u32>,
-    ) -> bool {
-        use Operation::*;
-        if (source.0 as usize) < self.parameters.len() {
-            return true;
-        }
-        let results = self.instructions[..pc]
-            .iter()
-            .rev()
-            .filter(|i| i.result.is_some());
-        for (index, instruction) in (self.parameters.len()..slots).rev().zip(results) {
-            if source.0 as usize != index {
-                continue;
-            }
-            if provenance.derived_reads.contains(&index) {
-                return false;
-            }
-            source = match &instruction.operation {
-                RowGet { row, field } => {
-                    path.push(field.0);
-                    *row
+    /// Visits each instruction, also those of nested blocks.
+    pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
+        for instruction in &self.instructions {
+            visit(&instruction.operation);
+            match &instruction.operation {
+                Operation::Block { arm } => arm.body.operations(visit),
+                Operation::If { yes, no, .. } => {
+                    yes.body.operations(visit);
+                    no.body.operations(visit);
                 }
-                RecordGet { record, field } => {
-                    path.push(*field);
-                    *record
-                }
-                FieldGet { reference } => *reference,
-                RecordNew { fields } | RecordWith { fields, .. } => {
-                    let Some(&next) = path.last() else {
-                        return false;
-                    };
-                    if let Some(entry) = fields.iter().rev().find(|entry| entry.field == next) {
-                        path.pop();
-                        entry.value
-                    } else if let RecordWith { record, .. } = instruction.operation {
-                        record
-                    } else {
-                        return false;
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        arm.body.operations(visit);
                     }
                 }
-                _ => return false,
-            };
+                Operation::Loop { body, .. } => body.operations(visit),
+                _ => {}
+            }
         }
-        (source.0 as usize) < self.parameters.len()
     }
 
     /// Whether a viewer's membership is read anywhere in this structured body.
@@ -329,6 +235,16 @@ impl ExecutablePlan {
         self.functions
             .get(function.0 as usize)
             .is_some_and(|f| f.effects.reads == ReadSummary::default())
+    }
+
+    /// Whether a value of the type is a list, or a list that can be absent. A
+    /// view can show the elements of both.
+    pub fn is_list(&self, ty: TypeId) -> bool {
+        let ty = match self.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        matches!(self.types[ty.0 as usize], TypeDef::Array { .. })
     }
 
     /// A direct projection of members preserves SPACE-9 entry identity.
@@ -466,7 +382,9 @@ impl ExecutablePlan {
             || self.reads_member_operation(interface, Some(field), |kind| {
                 matches!(
                     kind,
-                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE
+                    LibraryOpId::MEMBER_VALUE
+                        | LibraryOpId::MEMBER_UNAVAILABLE
+                        | LibraryOpId::MEMBER_SYNCING
                 )
             })
         {
@@ -521,7 +439,7 @@ impl ExecutablePlan {
                             if matches!(
                                 op.member_parts(),
                                 Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
+                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
                                     _,
                                     _,
                                 ))
@@ -689,6 +607,8 @@ tagged! {
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        // The stored response to the request a demand rule's query computes for these rows.
+        110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 
@@ -849,6 +769,8 @@ impl LibraryOpId {
     pub const VIEW_UNAVAILABLE: u8 = 0xf5;
     pub const MEMBER_QUERY: u8 = 0xf6;
     pub const MEMBER_WINDOW: u8 = 0xf7;
+    /// Whether a member's source is still loading or cannot be reached.
+    pub const MEMBER_SYNCING: u8 = 0xf8;
     pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
     pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
@@ -857,19 +779,30 @@ impl LibraryOpId {
     pub const JSON_PARSE: Self = Self(0xffff_0108);
     /// Writes a value of the type that its constant operand describes.
     pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
+    /// Reads a value of type `unknown` as the type that its constant operand
+    /// describes. The result holds the value, or the reason that it does not fit.
+    pub const JSON_DECODE: Self = Self(0xffff_010a);
+
+    /// Reports whether the constant operand is the shape of a type.
+    pub fn is_json(self) -> bool {
+        matches!(
+            self,
+            Self::JSON_PARSE | Self::JSON_STRINGIFY | Self::JSON_DECODE
+        )
+    }
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the
     /// contract and field, so a handle cannot select its own contract.
     pub fn member(kind: u8, interface: TypeId, field: ExportFieldId) -> Option<Self> {
-        ((Self::MEMBER_VALUE..=Self::MEMBER_WINDOW).contains(&kind)
+        ((Self::MEMBER_VALUE..=Self::MEMBER_SYNCING).contains(&kind)
             && interface.0 < 4096
             && field.0 < 4096)
             .then_some(Self(((kind as u32) << 24) | (interface.0 << 12) | field.0))
     }
     pub fn member_parts(self) -> Option<(u8, TypeId, ExportFieldId)> {
         let kind = (self.0 >> 24) as u8;
-        (Self::MEMBER_VALUE..=Self::MEMBER_WINDOW)
+        (Self::MEMBER_VALUE..=Self::MEMBER_SYNCING)
             .contains(&kind)
             .then_some((
                 kind,

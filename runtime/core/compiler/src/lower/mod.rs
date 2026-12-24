@@ -9,28 +9,39 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty},
+    types::{Field, Fields, Key, TIME, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
-use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    rc::Rc,
+};
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;
 mod effects;
+mod first_rows;
 mod function;
 mod interface;
 mod issue;
 mod iteration;
 mod json;
 mod null;
+mod period;
 mod query;
 mod removal;
 mod schema;
+mod sites;
+mod temporal;
+mod text;
 mod view;
 use crate::LinkedPlan;
+use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
+use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
@@ -40,6 +51,8 @@ struct PendingUse {
     target: String,
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
+    /// Where the pattern is written as an element of a view.
+    element: Option<(String, Span)>,
 }
 
 /// Function IDs and block paths identify the same loop on each replay
@@ -52,6 +65,10 @@ struct Lower<'a, 'b> {
     applications: Map<(String, u32), Application>,
     positions: Vec<usize>,
     mounted: Set<SubPlanUseId>,
+    /// The collections each pattern takes as inputs, by the pattern's path.
+    collections: Rc<Map<String, Vec<schema::Row>>>,
+    /// The record types of the rows that a handler writes out for them.
+    first_rows: Map<TypeId, FirstRows>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -60,10 +77,16 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
     variants: Map<TypeId, Vec<Ty>>,
+    /// The types of matches, with the groups of their regular expressions.
+    matches: Map<TypeId, Rc<[Group]>>,
+    /// Whether each field of the `groups` of a match is always present.
+    named_groups: Map<TypeId, Vec<bool>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
@@ -76,6 +99,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -83,6 +108,7 @@ struct Lower<'a, 'b> {
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
+    request_inputs: Set<ViewInput>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
@@ -235,6 +261,29 @@ pub(crate) fn build(
     if patterns.is_empty() {
         return Ok(None);
     }
+    for pattern in patterns.values() {
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
+                return Err(graph.error(
+                    file,
+                    body.params.span,
+                    "PLAN-14",
+                    format!(
+                        "No instance can supply `{member}`, because it mixes record types. Declare \
+                         one record type with a field that names the kind and optional fields for \
+                         the rest, or one list or query for each record type."
+                    ),
+                ));
+            }
+        }
+    }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
         let root = &patterns[&selected];
@@ -261,7 +310,7 @@ pub(crate) fn build(
     // Keep the version 1 lock shape and preserve unmarked locks on replay.
     // Each reservation pairs a declaration path with a source field. Both
     // strings may contain punctuation, including the path separators.
-    if req.lock_mode != crate::LockMode::Check
+    if !req.lock_mode.keeps_numbers()
         || req
             .lock
             .as_ref()
@@ -288,7 +337,8 @@ pub(crate) fn build(
             }
         }
     }
-    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -311,11 +361,20 @@ pub(crate) fn build(
         .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
         .map_err(|e| {
             let message = match e {
-                lock::LockError::Changes(diff) => format!(
-                    "lock differs by {} additions and {} retirements",
-                    diff.added.len(),
-                    diff.retired.len()
-                ),
+                lock::LockError::Changes(diff) => {
+                    let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
+                    format!(
+                        "lock differs by {} additions and {} retirements{}",
+                        diff.added.len(),
+                        diff.retired.len(),
+                        if numbered {
+                            ". It numbers requests or children by their order. Update it once, \
+                             so that it names them"
+                        } else {
+                            ""
+                        }
+                    )
+                }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
                     "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
                     edit_names(&missing), edit_names(&added)
@@ -355,6 +414,7 @@ pub(crate) fn build(
                 .insert((h.at.file.as_str(), h.at.start), h);
         }
     }
+    let collections = Rc::new(first_rows::collections(&patterns));
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
@@ -382,6 +442,8 @@ pub(crate) fn build(
             applications,
             positions: Vec::new(),
             mounted: Set::new(),
+            collections: collections.clone(),
+            first_rows: Map::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
@@ -390,10 +452,13 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
             variants: Map::new(),
+            matches: Map::new(),
+            named_groups: Map::new(),
             row_types: Map::new(),
             handlers: Map::new(),
             events: Map::new(),
@@ -406,6 +471,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,
@@ -414,6 +480,7 @@ pub(crate) fn build(
             extra_arms: None,
             projection: None,
             request_parameters: vec![],
+            request_inputs: Set::new(),
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
@@ -424,7 +491,9 @@ pub(crate) fn build(
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows)?;
+        let declared = Span::new(origin.1, origin.1);
+        l.schema(&root, rows)
+            .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
                 return Err(error(
@@ -616,7 +685,21 @@ pub(crate) fn build(
     for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
-            let hash = installed[&child.target].verified().hash();
+            let target = installed[&child.target].verified();
+            if let Some((file, span)) = &child.element
+                && target
+                    .rules
+                    .keys()
+                    .any(|&rule| target.reply(rule).is_some())
+            {
+                return Err(graph.error(
+                    file,
+                    *span,
+                    "LANG-65",
+                    "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
+                ));
+            }
+            let hash = target.hash();
             targets.insert(child.target);
             plan.sub_plans.insert(
                 id,
@@ -686,6 +769,9 @@ pub(crate) fn build(
         }
     }
     let primary = primary.unwrap();
+    if req.lock_mode == crate::LockMode::NameSites {
+        lock.rename_sites(&decl.renames);
+    }
     Ok(Some(CompiledPlan {
         root: primary.root,
         plan_bytes: primary.plan_bytes,
@@ -706,7 +792,7 @@ impl Lower<'_, '_> {
     /// Attaches the innermost source location to failures from plan-only helpers.
     fn locate(&self, file: &str, span: Span, error: Error) -> Error {
         if (error.line, error.column) == (1, 1)
-            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14")
+            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14" | "PLAN-50")
             && (error.file.is_empty() || error.file == file)
         {
             self.graph.error(file, span, &error.rule, error.message)

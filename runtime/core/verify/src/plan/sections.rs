@@ -1590,18 +1590,6 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
-                if tag.index_key() == b"cf-space-view" {
-                    // The shell mounts another instance's view in this element.
-                    // Its address is the pattern's only contribution.
-                    require(
-                        !native
-                            && events.is_empty()
-                            && children.is_empty()
-                            && attributes.len() == 1
-                            && attributes.contains_key(&Text::from("address")),
-                        InvalidTemplate,
-                    )?;
-                }
                 if tag.index_key() == b"cf-url-param" {
                     // A link raises this event with no gesture, so its handler
                     // may change nothing outside the session.
@@ -1892,7 +1880,7 @@ impl Schema<'_> {
             TemplateNode::Hole { hole } => {
                 let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
-                    !matches!(self.ty(hole.ty)?, TypeDef::Principal)
+                    !matches!(self.ty(hole.ty)?, TypeDef::Principal | TypeDef::Opaque)
                         && matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
                 )?;
@@ -2485,15 +2473,18 @@ impl Schema<'_> {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
             let roles = [
-                (&policy.authorship, atom_kind::AUTHORED_BY),
+                (
+                    &policy.authorship,
+                    &[atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR][..],
+                ),
                 (
                     &policy.represented_principal,
-                    atom_kind::REPRESENTS_PRINCIPAL,
+                    &[atom_kind::REPRESENTS_PRINCIPAL],
                 ),
             ];
-            for (atom, kind) in roles {
+            for (atom, kinds) in roles {
                 require(
-                    atom.as_ref().is_none_or(|atom| atom.kind == kind),
+                    atom.as_ref().is_none_or(|atom| kinds.contains(&atom.kind)),
                     InvalidPolicy,
                 )?;
             }
@@ -2678,6 +2669,7 @@ impl Schema<'_> {
                     | atom_kind::HANDLER
                     | atom_kind::REVIEWED_HANDLER
                     | atom_kind::AUTHORED_BY
+                    | atom_kind::AUTHORED_FOR
                     | atom_kind::REPRESENTS_PRINCIPAL
                     | atom_kind::POLICY_CERTIFIED
             ),
@@ -2724,7 +2716,7 @@ impl Schema<'_> {
         }
         if matches!(
             atom.kind,
-            atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+            atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR | atom_kind::REPRESENTS_PRINCIPAL
         ) {
             require(
                 atom.evidence.is_empty()
@@ -2875,9 +2867,9 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
-        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-space-view
-        cf-submit-input cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea
-        cf-theme cf-url-param cf-vscroll cf-vstack
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names

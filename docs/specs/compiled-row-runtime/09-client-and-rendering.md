@@ -356,6 +356,17 @@ states what a committed outcome and a refusal carry:
   server had already admitted returns its recorded outcome. The server
   answers `busy`, and not a refusal, to an event that depends on one it
   answered `busy`.
+- **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
+  the server has read. The server reads the messages of a session in the
+  order they were sent, so a reply to an event shows that it has read every
+  event sent before it on that connection. Later events wait and are sent as
+  replies arrive. The bound also covers the events that are sent again after
+  a `busy` or a reconnection (CONN-15). A person who types or holds a key
+  faster than the space answers therefore falls behind and catches up. The
+  server holds 32 unread messages for a session, and ends the session with
+  `restart` when another arrives. A page that closes first sends as many of
+  its waiting events as fit into these 32 beside the messages that close its
+  views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
   marks the view as loading, and asks again after the stated time.
@@ -416,7 +427,7 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. No closure from the pattern runs on the main thread.
-- **CLIENT-135.** A template sets only the attributes listed for its
+- **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
   `aria-flowto`, `aria-modal` and `aria-owns`, which change how a screen
@@ -432,7 +443,7 @@ A template holds:
   `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
   on an `area`. A component takes its remaining values as properties, and
   the renderer lists those for each component.
-- **CLIENT-136.** A drawing is an `svg` element with the shapes `g`, `path`,
+- **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
   `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
   list of attributes: geometry, paint, opacity, `role`, `aria-label` and
   `aria-hidden`. It has no event, link, style, text or reference to another
@@ -561,7 +572,13 @@ the only source of confirmed state.
   says so.
 - **CLIENT-48.** On a refusal the core removes the pending event and its
   dependents, computes the visible state again, and returns a `Refused`
-  change with the reason, so the view or the shell can show it.
+  change with the reason, so the view or the shell can show it. A handler
+  that ends with a `throw`, or with a library call that refuses its
+  argument, when the client runs it refuses the gesture there, and nothing
+  is sent. The change has the class `handler` and carries the message if
+  the clearances of the session and of the display both admit the label of
+  the failure and that of the branch it is in. Otherwise it has the class
+  `policy`.
 - **CLIENT-49.** A prediction covers what the client holds:
   - The plan lists, for each event binding in a template, the lookups its
     handler performs, with the binding's arguments as parameters. The server
@@ -1060,11 +1077,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
   set, it requires an explicit binding or endorsement of the plan by hash
-  (or a valid succession chain under LABEL-97). Empty lists admit none.
-  With the flag off (the temporary default), the plan may declare its own
-  reviewed bindings. This exception applies only to the verified template
-  and grants no trust in the plan for other purposes. An explicitly
-  configured binding constrains the inputs in both modes.
+  (or a recompilation under LABEL-126, or a valid succession chain under
+  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  default), the plan may declare its own reviewed bindings. This exception
+  applies only to the verified template and grants no trust in the plan
+  for other purposes. An explicitly configured binding constrains the
+  inputs in both modes.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
@@ -1324,43 +1342,6 @@ collaboration were compared against the real-time targets:
   that only an owner may send declares that (SHARE-23). No handler, rule,
   effect, or tool sends `create` or a reviewed verb of a space instance
   (SPACE-4, SPACE-18). The name is a placeholder.
-
-- **CLIENT-134.** The component `cf-space-view` stands for the view of
-  another instance on the same deployment, in the same space or another. Any
-  pattern may use it. Its one attribute, `address`, names what to draw. It
-  takes no other attribute, no child and no event. The renderer passes the
-  address to the shell and writes nothing on the element, so no class name,
-  label, or text elsewhere in a view stands for one. The shell mounts the
-  view itself, with the person's own authority in the space that holds it, and
-  the surrounding pattern learns nothing about what it shows. An embedded view
-  can embed others, and its guest frames run. The shell refuses a view of an
-  instance that is already open around it, a fifth level of views, and a view
-  beyond 32 on one page.
-
-  The surrounding pattern decides where the view goes and how much room it
-  has, so it could try to have the person click on something they cannot
-  see. Before the view receives a click, a key, typed text, or a drop, the
-  shell checks that the person can see what they are using. Every element
-  around the view must be opaque. None may cut the view off or leave it a
-  scroll window too small to read, and the view must be at least 80 pixels
-  wide. No other element may cover more than a third of the view or of the
-  control used. A shadow counts as a cover, and so does an element that lets
-  clicks through. The styles a pattern can set hold no transform, so none
-  can scale a view down. A gesture that fails the check does nothing, and
-  the shell writes a warning to the console. Tab and Escape do not reach the
-  view either, but the browser still moves the focus and closes a dialog for
-  them. For a view inside another, every view around it is part of the
-  surroundings.
-
-  A gesture inside a guest frame never reaches the shell. The shell therefore
-  makes the same check of each frame in an embedded view four times a second.
-  A frame that fails takes no pointer and loses the focus until it passes. A
-  frame scrolled off the screen only loses the focus.
-
-  The check reads the page at one moment. It does not judge colors, which the
-  surrounding pattern's theme can change, or how long the view has been in
-  place, and a frame can be hidden for up to a quarter of a second before it
-  is taken out of use.
 
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
@@ -1678,8 +1659,7 @@ presence.
   the host mounts no more frames on a page than the bound it states. When the
   session may no longer read something a frame was given, an `update` removes
   it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
-  no trusted surface (CLIENT-73) and holds neither a space control
-  (CLIENT-93) nor an embedded view (CLIENT-134).
+  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
 
 ## Failure modes this design rules out
 
@@ -1721,6 +1701,7 @@ presence.
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
 | A guest sends a value it was given to a server it names, through an interface its policy does not govern | CLIENT-74 | T-CLIENT-16 | |
 | The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
+| A person types or holds a key faster than a space answers, the server's queue for the session fills, and the page sends the whole backlog again after each reconnection and never recovers | CLIENT-136 | T-CLIENT-38 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1738,10 +1719,9 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
-| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-38 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
-| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-39 | |
-| A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-136, CLIENT-62 | T-CLIENT-40 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
+| A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-40 | |
 
 ## Tests
 
@@ -1772,6 +1752,8 @@ run in a native application in place of a browser.
     person's edit to another field is pending. Both fields show.
   - An event names a dependency the server never saw. It is refused at once.
   - Two unrelated pending events: refusing the first leaves the second.
+  - A predicted handler throws. The page shows the handler's message, and
+    nothing is sent.
   - After any generated sequence of gestures by three clients, each client's
     visible state equals a fresh subscription's.
 - **T-CLIENT-5. Provisional identity.** A gesture creates a row and a second
@@ -1871,6 +1853,12 @@ run in a native application in place of a browser.
   signs in, a pattern with a guest frame is drawn and commits, and Members,
   History, Inspector, an update of the build, and the embedded form of the
   page work with no violation reported.
+- **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
+  server that answers one at a time. The server never holds more than 16 of
+  them unread, also after it answers some with `busy` and after the
+  connection is lost in the middle. Each event is applied once, and in the
+  order they were made where none was `busy`. The page then has no pending
+  event. A busy space does not delay the events of another one.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
@@ -2171,14 +2159,6 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
-- **T-CLIENT-38. An embedded view.** A pattern draws a counter from another
-  space, directly and inside a second embedded view, and a click on it
-  commits there. A guest frame in an embedded view does the same. A view
-  that would contain itself, a fifth level, and a thirty-third view on a
-  page are refused. A click, a key, typed text, and a drop each do nothing
-  while the view is transparent, cut off, too narrow, in a scroll window too
-  small to read, or covered, and a guest frame is out of use meanwhile. A
-  person can still use a view they have scrolled partly out of sight.
 - **T-CLIENT-39. Listed attributes.** The verifier refuses a new plan that
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the

@@ -33,12 +33,55 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
+impl Influence {
+    /// Whether this read, made on every path, is the read that `other` makes on
+    /// some of them. The two are neighbors in the order of influences, because
+    /// `dynamic` is the last field.
+    fn covers(&self, other: &Self) -> bool {
+        let Self {
+            file,
+            start,
+            length,
+            function,
+            read,
+            location,
+            calls,
+            input,
+            policy,
+            dynamic,
+        } = self;
+        !dynamic
+            && other.dynamic
+            && (start, length, function) == (&other.start, &other.length, &other.function)
+            && (input, policy) == (&other.input, &other.policy)
+            && (file, read, location, calls)
+                == (&other.file, &other.read, &other.location, &other.calls)
+    }
+}
+
 // Branches share immutable read locations and call paths. The work
 // budget counts one 64-bit reference per copied entry on every target.
 // Verdict construction charges the full strings when it materializes them.
 pub(crate) const TRACE_ENTRY_WORK: usize = crate::places::ENTRY_WORK;
 
 pub(crate) type Trace = BTreeSet<Rc<Influence>>;
+
+/// Joins the branch at a site with that of the earlier passes of its loops. A
+/// read made on every path covers the same read made on some of them.
+pub(crate) fn control(
+    branch: &Trace,
+    earlier: &Trace,
+    file: &str,
+    budget: &mut Budget,
+) -> Result<Trace, Error> {
+    budget.charge(file, TRACE_ENTRY_WORK * (branch.len() + earlier.len()))?;
+    let covered = |read: &Rc<Influence>| {
+        let before = branch.range::<Rc<Influence>, _>(..read).next_back();
+        before.is_some_and(|certain| certain.covers(read))
+    };
+    let earlier = earlier.iter().filter(|read| !covered(read));
+    Ok(branch.iter().chain(earlier).cloned().collect())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
@@ -75,13 +118,19 @@ pub(crate) struct Sink {
     pub value: Trace,
     pub destination: Trace,
     pub branch: Trace,
+    /// The branch at the end of the earlier passes of the loops around a write.
+    /// The first pass writes without these reads, so they cannot refuse the
+    /// write here. The final branch of the handler has them, and admission
+    /// checks each write against that one.
+    pub earlier: Trace,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
 }
 
 /// All the writes of a handler, including its helper invocations, share
 /// admission. A handler without a path report still has a final branch
-/// trace and the operands of its staged changes.
+/// trace and the operands of its staged changes. The final branch also holds
+/// what the earlier passes of each loop read.
 #[derive(Clone, Copy)]
 pub(crate) struct Batch<'a> {
     report: Option<&'a Report>,
@@ -283,6 +332,7 @@ pub(crate) fn check(
             .value
             .iter()
             .chain(&sink.branch)
+            .chain(&sink.earlier)
             .chain(&sink.destination)
             .any(|read| {
                 read.input
@@ -290,11 +340,23 @@ pub(crate) fn check(
             });
         let local = if linked {
             // A dynamic argument must never mask a forbidden local flow.
-            let local = verdict(definitions, sink.clone(), guest, source, None, budget)?;
-            for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
+            let local = verdict(
+                definitions,
+                sink.clone(),
+                guest,
+                source.as_ref(),
+                None,
+                budget,
+            )?;
+            for trace in [
+                &mut sink.value,
+                &mut sink.branch,
+                &mut sink.earlier,
+                &mut sink.destination,
+            ] {
                 expand(trace, bindings, budget)?;
             }
-            source.map(|_| local)
+            source.is_some().then_some(local)
         } else {
             None
         };
@@ -302,14 +364,17 @@ pub(crate) fn check(
             definitions,
             sink,
             guest,
-            source,
+            source.as_ref(),
             local.as_ref().map(|v| (v, bindings)),
             budget,
         )?;
         if write
             && result.decision == Decision::Allowed
             && let Some(batch) = batch
-            && (batch.live_admission || source.map_or(batch.restricted, |w| !w.admitted()))
+            && (batch.live_admission
+                || source
+                    .and_then(|write| write.admitted())
+                    .map_or(batch.restricted, |admitted| !admitted))
         {
             result.decision = Decision::DecidedAtRunTime;
         }
@@ -322,7 +387,7 @@ fn verdict(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sink: Sink,
     guest: bool,
-    source_write: Option<crate::explanation::CheckedWrite<'_>>,
+    source_write: Option<&crate::explanation::CheckedWrite<'_>>,
     linked: Option<(&Verdict, &BTreeMap<InputId, Trace>)>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {
@@ -333,7 +398,7 @@ fn verdict(
         .chain(&sink.branch)
         .chain(&sink.destination);
     let mut work = 0usize;
-    for read in inputs.clone() {
+    for read in inputs.clone().chain(&sink.earlier) {
         work = work.saturating_add(
             128 + read.file.len()
                 + read.read.len()
@@ -502,6 +567,7 @@ fn verdict(
         at.severity = Severity::Error;
         return Err(at);
     }
+    let branch = control(&sink.branch, &sink.earlier, &at.file, budget)?;
     Ok(Verdict {
         function: sink.site.function.0,
         block_path: sink.site.block_path,
@@ -514,7 +580,7 @@ fn verdict(
             .into_iter()
             .map(Rc::unwrap_or_clone)
             .collect(),
-        branch: sink.branch.into_iter().map(Rc::unwrap_or_clone).collect(),
+        branch: branch.into_iter().map(Rc::unwrap_or_clone).collect(),
         decision,
     })
 }
@@ -633,6 +699,7 @@ pub(crate) fn derive(
                         );
                     }
                 }
+                Operation::Block { arm } => blocks.push((&arm.body, forward(&arm.arguments))),
                 Operation::Loop { body, initial } => blocks.push((body, forward(initial))),
                 Operation::Switch { arms, default, .. } => {
                     blocks.extend(arms.values().map(|a| (&a.body, forward(&a.arguments))));
@@ -642,6 +709,15 @@ pub(crate) fn derive(
                 }
                 Operation::Query { query, .. } => {
                     effects.reads.queries.insert(*query);
+                }
+                Operation::Request { rule, .. } => {
+                    effects.reads.queries.insert(plan.rules[rule].query);
+                    let relation = RelationId(rule.0);
+                    effects.reads.relations.insert(relation);
+                    effects.reads.fields.insert(FieldUse {
+                        relation,
+                        field: ExecutablePlan::REPLY,
+                    });
                 }
                 Operation::SendVerb { reference, .. } => {
                     effects.sends.insert(EventTarget::VerbParameter {
@@ -788,6 +864,11 @@ pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error])
         while let Some((path, block)) = todo.pop() {
             for (i, ins) in block.instructions.iter().enumerate() {
                 match &ins.operation {
+                    Operation::Block { arm } => {
+                        let mut nested = path.clone();
+                        nested.extend([i as u32, 0]);
+                        todo.push((nested, &arm.body));
+                    }
                     Operation::Loop { body, .. } => {
                         let mut nested = path.clone();
                         nested.extend([i as u32, 0]);
@@ -878,7 +959,7 @@ pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error])
         );
     }
     DebugInfo {
-        compiler_version: env!("CARGO_PKG_VERSION").into(),
+        compiler_version: crate::VERSION.to_string(),
         files,
         spans,
         influences,

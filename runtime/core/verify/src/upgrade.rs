@@ -9,6 +9,8 @@ use commonfabric_core_kernel as kernel;
 
 use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod compare;
 mod writers;
 use UpgradeRejection::*;
 pub use writers::{WriterBinding, writer_changes};
@@ -305,6 +307,9 @@ pub struct ConsumerContract<'a> {
     pub bound: &'a PlanSchema<'a>,
     pub verbs: BTreeSet<VerbId>,
     pub views: BTreeMap<ViewId, BTreeSet<ExportFieldId>>,
+    /// The columns whose offered type the consumer's own declaration accepts.
+    /// The provider can then add and remove fields the consumer does not name.
+    pub read: BTreeSet<(ViewId, ExportFieldId)>,
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
 }
 
@@ -718,6 +723,7 @@ fn implies(proposed: &IntegrityExpr, required: &IntegrityExpr) -> bool {
     }
     match (proposed, required) {
         (_, None) => true,
+        (Atom { atom: proposed }, Atom { atom: required }) => proposed.implies(required),
         (_, All { terms }) => terms.iter().all(|term| implies(proposed, term)),
         (Any { terms }, _) => terms.iter().all(|term| implies(term, required)),
         // Descend one side at a time. Trying both decompositions at
@@ -827,33 +833,13 @@ fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
         }
     }
     for function in &plan.functions {
-        operations(&function.body, &mut |op| {
+        function.body.operations(&mut |op| {
             if let Operation::RowCreate { site, .. } = op {
                 sites.insert(*site);
             }
         });
     }
     sites
-}
-
-fn operations(block: &Block, visit: &mut impl FnMut(&Operation)) {
-    for instruction in &block.instructions {
-        visit(&instruction.operation);
-        match &instruction.operation {
-            Operation::Block { arm } => operations(&arm.body, visit),
-            Operation::If { yes, no, .. } => {
-                operations(&yes.body, visit);
-                operations(&no.body, visit);
-            }
-            Operation::Switch { arms, default, .. } => {
-                for arm in arms.values().chain(default.as_deref()) {
-                    operations(&arm.body, visit);
-                }
-            }
-            Operation::Loop { body, .. } => operations(body, visit),
-            _ => {}
-        }
-    }
 }
 
 impl MigrationFunction<'_> {
@@ -894,7 +880,7 @@ impl MigrationFunction<'_> {
                 return false;
             }
             let mut ambient = false;
-            operations(&f.body, &mut |op| {
+            f.body.operations(&mut |op| {
                 ambient |= matches!(
                     op,
                     Operation::Embedding { .. }
@@ -1058,7 +1044,9 @@ impl ConsumerContract<'_> {
                     let (Some(x), Some(y)) = (a.fields.get(column), b.fields.get(column)) else {
                         return false;
                     };
-                    accepts_field(old, &x.ty, next, &y.ty)
+                    presence_and_evidence(old, &x.ty, next, &y.ty)
+                        && (self.read.contains(&(*id, *column))
+                            || old.accepts_export(x.ty.ty, next, y.ty.ty))
                         && same_column_label(
                             old,
                             old.views[id].query,
@@ -1118,8 +1106,17 @@ pub fn accepts_field(
     writer: &PlanSchema<'_>,
     actual: &FieldType,
 ) -> bool {
-    (wanted.optional || !actual.optional)
+    presence_and_evidence(reader, wanted, writer, actual)
         && reader.accepts_export(wanted.ty, writer, actual.ty)
+}
+
+fn presence_and_evidence(
+    reader: &PlanSchema<'_>,
+    wanted: &FieldType,
+    writer: &PlanSchema<'_>,
+    actual: &FieldType,
+) -> bool {
+    (wanted.optional || !actual.optional)
         && requires(
             policy(writer, actual.requires_integrity),
             policy(reader, wanted.requires_integrity),

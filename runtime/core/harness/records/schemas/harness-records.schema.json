@@ -3379,6 +3379,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "authored_for": {
+              "additionalProperties": false,
+              "properties": {
+                "delegate": {
+                  "type": "string"
+                },
+                "principal": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "principal",
+                "delegate"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "authored_for"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "prompt_slot_influence": {
               "$ref": "#/$defs/PromptSlotInfluence"
             }
@@ -4109,6 +4134,31 @@
         }
       ]
     },
+    "NotOffered": {
+      "description": "Why the model of a session is not offered a tool that the profile allows.",
+      "oneOf": [
+        {
+          "const": "description-label",
+          "description": "The label of the tool's description is above the ceiling, or is not known (AGENT-28).",
+          "type": "string"
+        },
+        {
+          "const": "unbounded-change",
+          "description": "The tool changes something, and nothing bounds the change (AGENT-29).",
+          "type": "string"
+        },
+        {
+          "const": "input-schema",
+          "description": "The loop cannot check an input against the tool's schema (AGENT-29).",
+          "type": "string"
+        },
+        {
+          "const": "result-schema",
+          "description": "The loop cannot check a result against a schema that the tool declares (AGENT-15, AGENT-29).",
+          "type": "string"
+        }
+      ]
+    },
     "Notice": {
       "description": "A notice: sent to the callers that follow at that moment, not stored, and with no position (RUN-8). Everything a notice says is in a stored event that follows it or in `session.get`.",
       "oneOf": [
@@ -4670,6 +4720,17 @@
               "properties": {
                 "schema": {
                   "description": "The JSON Schema of the result."
+                },
+                "shown": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SchemaPlace"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Where the model reads the schema. A session opened with a profile that does not say is shown it after the instructions, and its snapshot says so. A snapshot that does not say was written before a schema had a place, and its model is shown none of the schema."
                 }
               },
               "required": [
@@ -5050,6 +5111,13 @@
         "name": {
           "$ref": "#/$defs/ProviderName",
           "description": "The provider's name in the profile."
+        },
+        "not_offered": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NotOffered"
+          },
+          "description": "Those of its tools that the profile allows and the session's model is not offered, each with why.",
+          "type": "object"
         },
         "sinks": {
           "additionalProperties": {
@@ -6023,6 +6091,21 @@
             "operator"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "SchemaPlace": {
+      "description": "Where the model reads the schema of the result its run owes (AGENT-15). The words of a schema are its author's, so the place follows from who wrote it.",
+      "oneOf": [
+        {
+          "const": "instructions",
+          "description": "After the profile's instructions and with their authority. The author of the profile wrote the schema.",
+          "type": "string"
+        },
+        {
+          "const": "prompt",
+          "description": "In a part of the prompt that the caller sends, with that part's label. Somebody else wrote the schema, so the instructions say that there is one and hold none of its words.",
+          "type": "string"
         }
       ]
     },

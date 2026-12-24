@@ -2681,161 +2681,22 @@ describe("row-assets", () => {
   });
 });
 
-/**
- * Upgrades Home in place to one that also shows two other spaces above its
- * tabs. The first is gone while the Favorites tab is open.
- */
-async function showInHome(
-  cli: Deployment["cli"],
-  first: string,
-  second: string,
-) {
-  const dir = await Deno.makeTempDir();
-  try {
-    const lock = join(dir, "home.lock");
-    const home = await cli("home", "setup", entry, "--lock", lock);
-    const source = fromFileUrl(new URL("patterns/system/home/", root));
-    for (const name of ["cards.tsx", "inbox.ts", "model.ts"]) {
-      await Deno.copyFile(join(source, name), join(dir, name));
-    }
-    const main = await Deno.readTextFile(join(source, "main.tsx"));
-    const parts = main.split("<cf-tabs");
-    expect(parts.length).toBe(2);
-    const file = join(dir, "main.tsx");
-    await Deno.writeTextFile(
-      file,
-      `${parts[0]}
-        {state.tab !== "favorites" &&
-          <cf-space-view address="${first}"/>}
-        <cf-space-view address="${second}"/>
-        <cf-tabs${parts[1]}`,
-    );
-    // The owner takes over the source from the deployment's releases.
-    await cli("unfollow", home.address, home.lineage);
-    // Following the releases has moved the revision that setup recorded.
-    const lineages = await cli("lineages", home.address);
-    const installed = lineages.edits.find((
-      edit: { op: string; fields?: Record<string, unknown> },
-    ) => edit.op === "update" && edit.fields?.[1] === home.lineage);
-    await cli(
-      "save",
-      home.address,
-      file,
-      "--lock",
-      lock,
-      "--update-lock",
-      "--revision",
-      String(installed.fields[3]),
-    );
-    return home;
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-}
-
-it("T-CLIENT-38 lets any pattern embed instances, which embed others in turn", () =>
-  withPatterns(async ({ page, cli, install, open }) => {
-    const dir = await Deno.makeTempDir();
-    /** Writes a pattern that embeds the given addresses. */
-    const embedding = async (name: string, ...addresses: string[]) => {
-      const file = join(dir, `${name}.tsx`);
-      await Deno.writeTextFile(
-        file,
-        `
-          import { pattern, UI, type PatternState } from "@commonfabric/pattern-language";
-          export default pattern((_: PatternState<{}>) => ({
-            [UI]: <div>
-              <p>${name}</p>
-              ${
-          addresses.map((address) => `<cf-space-view address="${address}"/>`)
-            .join("")
-        }
-              <div className="cf-inline-space" aria-label="${addresses[0]}"/>
-            </div>
-          }));
-        `,
-      );
-      return file;
-    };
-    try {
-      const counter = await install(
-        "patterns/examples/counter/main.tsx",
-        "root",
-      );
-      const guest = await install(
-        "patterns/examples/guest-counter/main.tsx",
-        "root",
-      );
-      const inner = await install(await embedding("Inner", counter), "root");
-      const outer = await install(
-        await embedding("Outer", inner, guest),
-        "root",
-      );
-      // A second instance in the same space embeds the first, which the
-      // first cannot do to itself.
-      const file = await embedding("Beside", outer);
-      const space = outer.slice(0, -"/~root".length);
-      const saved = await cli("save", space, file, "--first");
-      const beside = await cli("instantiate", space, saved.lineage);
-
-      await open(beside.instance);
-      for (const name of ["Beside", "Outer", "Inner"]) {
-        await page.getByText(name, { exact: true }).waitFor();
-      }
-      const increment = page.getByRole("button", { name: "+ Increment" });
-      await increment.waitFor();
-      await settled(page);
-      // Beside, Outer, Inner and the guest counter each embed what they name,
-      // and the class name draws nothing.
-      expect(await page.locator("cf-space-view").count()).toBe(4);
-      expect(await page.locator(".row-inline-space").count()).toBe(4);
-      await increment.click();
-      await page.getByText("Counter is the 1st number").waitFor();
-
-      const count = page.getByRole("status", { name: "Count" });
-      const step = page.frameLocator("cf-iframe iframe").frameLocator("iframe")
-        .locator("#step");
-      await step.click();
-      await count.getByText("1", { exact: true }).waitFor();
-
-      // The outermost pattern hides everything it embeds.
-      await page.getByText("Beside", { exact: true }).evaluate((line) => {
-        line.parentElement!.style.opacity = "0.01";
-      });
-      await page.waitForFunction(() =>
-        (document.querySelector("cf-iframe") as HTMLElement).inert
-      );
-      for (const control of [increment, step]) {
-        const box = (await control.boundingBox())!;
-        await page.mouse.click(box.x + 4, box.y + 4);
-      }
-      await settled(page);
-      await page.getByText("Counter is the 1st number").waitFor();
-      expect(await count.innerText()).toBe("1");
-    } finally {
-      await Deno.remove(dir, { recursive: true });
-    }
-  }));
-
 it("shares Home's engine with two inline counters and retires only the removed view", () =>
   withPatterns(async ({ page, cli, install, open }) => {
+    const home = await cli("home", "setup", entry);
     const left = await install("patterns/examples/counter/main.tsx", "root");
     const right = await install("patterns/examples/counter/main.tsx", "root");
-    const home = await showInHome(cli, left, right);
     const spaces = [left, right].map((address) =>
       spaceDigest(address.split("/")[3])
     );
-    const homeSpace = spaceDigest(home.address.split("/")[3]);
     const clients: string[] = [];
     const events = new Map<string, string>();
     const committed = new Set<string>();
-    const tabReceived = Promise.withResolvers<void>();
-    const held = Promise.withResolvers<() => Promise<void>>();
+    const held = Promise.withResolvers<() => void>();
     const removed = Promise.withResolvers<void>();
     let sockets = 0;
     let leftSub: number | undefined;
-    let tabEvent: string | undefined;
-    let holding = false;
+    let holdLeft = false;
     await page.routeWebSocket("**/*", (socket) => {
       sockets++;
       const server = socket.connectToServer();
@@ -2861,27 +2722,23 @@ it("shares Home's engine with two inline counters and retires only the removed v
         const signed = decodeSigned(bytes);
         if (signed.kind !== "event") return;
         const space = spaceDigest(didFromPublicKey(signed.spaceId));
-        const id = signed.clientEventId.toHex();
-        if (spaces.includes(space)) events.set(id, space);
-        if (holding && space === homeSpace) tabEvent ??= id;
+        if (spaces.includes(space)) {
+          events.set(signed.clientEventId.toHex(), space);
+        }
       });
       server.onMessage((payload) => {
-        if (holding) queued.push(() => socket.send(payload));
+        if (holdLeft) queued.push(() => socket.send(payload));
         else socket.send(payload);
         if (typeof payload === "string" || payload[5] !== 5) return;
         const frame = decodeServerMessage(new Uint8Array(payload));
         if (frame.kind !== "frame") return;
         for (const reply of frame.outcomes) {
-          if (reply.clientEventId === tabEvent) tabReceived.resolve();
           const space = events.get(reply.clientEventId);
           if (reply.kind !== "committed" || !space) continue;
           committed.add(reply.clientEventId);
-          if (holding && space === spaces[0]) {
-            const receipt = queued.length - 1;
-            held.resolve(async () => {
-              for (const send of queued.splice(0, receipt)) send();
-              await withStuckNet(removed.promise, "Remove inline counter");
-              holding = false;
+          if (holdLeft && space === spaces[0]) {
+            held.resolve(() => {
+              holdLeft = false;
               for (const send of queued.splice(0)) send();
             });
           }
@@ -2890,8 +2747,19 @@ it("shares Home's engine with two inline counters and retires only the removed v
     });
     await open(home.instance);
     const main = page.locator("main");
-    const views = main.locator("cf-space-view");
-    const [first, second] = [views.nth(0), views.nth(1)];
+    const heading = main.getByRole("heading", { name: "My Spaces" });
+    await heading.waitFor();
+    await settled(page);
+    await main.evaluate((root, addresses) => {
+      for (const address of addresses) {
+        const slot = document.createElement("div");
+        slot.className = "cf-inline-space";
+        slot.setAttribute("aria-label", address);
+        root.append(slot);
+      }
+    }, [left, right]);
+    const first = main.locator(`.cf-inline-space[aria-label="${left}"]`);
+    const second = main.locator(`.cf-inline-space[aria-label="${right}"]`);
     const increment = { name: "+ Increment" };
     await Promise.all([
       first.getByRole("button", increment).waitFor(),
@@ -2907,23 +2775,21 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(committed).toEqual(new Set(events.keys()));
 
     // The journal must settle the last receipt even when the issuing
-    // worker has gone away. Deliver the tab change that removes the view,
-    // then the receipt, and keep every message in wire order.
+    // worker has gone away. Keep every later delivery in wire order.
     expect(leftSub).toBeDefined();
-    holding = true;
-    await main.getByRole("tab", { name: "Favorites" }).click();
-    await withStuckNet(tabReceived.promise, "Tab receipt");
+    holdLeft = true;
     await first.getByRole("button", increment).click();
     const release = await withStuckNet(held.promise, "Inline counter receipt");
-    await release();
+    await first.evaluate((host) => host.remove());
+    await withStuckNet(removed.promise, "Unsubscribe removed inline counter");
+    release();
     await settled(page);
-    // Only the second counter is left.
-    await views.getByRole("button", increment).click();
-    await views.getByText("Counter is the 2nd number").waitFor();
+    await second.getByRole("button", increment).click();
+    await second.getByText("Counter is the 2nd number").waitFor();
     await settled(page);
     expect([...events.values()].sort()).toEqual([...spaces, ...spaces].sort());
     expect(committed).toEqual(new Set(events.keys()));
-    expect(await views.count()).toBe(1);
+    expect(await heading.isVisible()).toBe(true);
     expect(sockets).toBe(1);
     expect(clients).toEqual(["engine"]);
   }));

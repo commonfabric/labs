@@ -124,6 +124,17 @@ pub struct View {
     pub parameters: Option<String>,
 }
 
+#[derive(Args, Clone, Copy)]
+pub struct SessionOptions {
+    /// Start without a connection, and replace one that is lost. Requires a
+    /// pinned deployment
+    #[arg(long)]
+    pub recover: bool,
+    /// Let the host relay a person's decision about a reviewed action
+    #[arg(long)]
+    pub relay_review: bool,
+}
+
 #[derive(Args)]
 pub struct Invitation {
     pub space_instance: String,
@@ -147,8 +158,9 @@ pub enum Delegation {
     Issue {
         home: String,
         delegate: String,
-        /// Absolute Unix time in milliseconds for a device or agent link
-        #[arg(long, required_unless_present = "no_expiry")]
+        /// Absolute Unix time in milliseconds for a device or agent link.
+        /// An agent link lasts 30 days by default.
+        #[arg(long, required_unless_present_any = ["no_expiry", "acts_for"])]
         expires: Option<u64>,
         /// Give a person full control of a new profile until revocation.
         /// Verify access before discarding the profile key.
@@ -285,7 +297,7 @@ pub struct Serve {
 
 #[derive(Args)]
 pub struct Dev {
-    /// Issue a one-day delegation to a local agent
+    /// Issue a delegation to a local agent
     #[arg(long)]
     pub agent: bool,
     #[arg(long, default_value_t = 8090)]
@@ -449,7 +461,7 @@ pub enum Command {
     /// Read one window of a view
     Read(View),
     /// Multiplex JSON line requests over one signed connection
-    Session,
+    Session(SessionOptions),
     /// Stream a view, follow a publisher's lineage or record a standing follow
     Follow(Follow),
     /// Sign and publish the running compile

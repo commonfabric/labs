@@ -275,6 +275,8 @@ impl<'a> Schema<'a> {
                 }
                 | TypeDef::Blob
                 | TypeDef::Null => true,
+                // Only the operations of JSON read an unknown value (LANG-142).
+                TypeDef::Opaque => false,
                 _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
             };
             let mut unstorable =
@@ -283,7 +285,8 @@ impl<'a> Schema<'a> {
             let mut library_type = profile::is_scalar(ty)
                 || matches!(
                     ty,
-                    TypeDef::Record { .. }
+                    TypeDef::Bytes
+                        | TypeDef::Record { .. }
                         | TypeDef::Array { .. }
                         | TypeDef::Optional { .. }
                         | TypeDef::Null
@@ -593,7 +596,7 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
-            (TypeDef::Null, JsonShape::Scalar) => Ok(()),
+            (TypeDef::Opaque | TypeDef::Null, JsonShape::Scalar) => Ok(()),
             (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
                 numbered(types, 2)?;
                 require(
@@ -609,7 +612,7 @@ impl<'a> Schema<'a> {
                             shape: JsonShape::Nullable { .. },
                             ..
                         }
-                    ),
+                    ) && !matches!(self.ty(types[&1])?, TypeDef::Opaque),
                     InvalidConstant,
                 )
             }
@@ -647,8 +650,10 @@ impl<'a> Schema<'a> {
                     let Constant::Json { shape, .. } = self.constant(*id)? else {
                         return Err(InvalidConstant);
                     };
+                    // An opaque case would match every value.
                     require(
-                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. })
+                            && !matches!(self.ty(*ty)?, TypeDef::Opaque),
                         InvalidConstant,
                     )
                 })
@@ -1349,7 +1354,7 @@ impl<'a> Schema<'a> {
                 ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
                 ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
                 ParameterSource::TimeBucket { seconds } => {
-                    seconds > 0 && matches!(ty, TypeDef::Time)
+                    seconds >= MIN_PERIOD_SECONDS && matches!(ty, TypeDef::Time)
                 }
                 ParameterSource::Owner => matches!(
                     ty,

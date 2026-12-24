@@ -249,6 +249,7 @@ fn integrity_floors_preserve_each_required_atom() {
     };
     let terms = vec![
         term(atom_kind::AUTHORED_BY),
+        term(atom_kind::AUTHORED_FOR),
         term(atom_kind::REPRESENTS_PRINCIPAL),
     ];
     assert_eq!(
@@ -263,6 +264,9 @@ fn integrity_floors_preserve_each_required_atom() {
             IntegrityPattern::AuthoredBy {
                 sender: Some("viewer".into()),
                 message_id: None
+            },
+            IntegrityPattern::AuthoredFor {
+                principal: "viewer".into()
             },
             IntegrityPattern::RepresentsPrincipal {
                 subject: "viewer".into()
@@ -1197,5 +1201,70 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     assert!(read("piece")?.is_empty());
     // The refused handler wrote a title that no later event may read.
     assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    Ok(())
+}
+
+#[test]
+fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed() -> HostResult<()>
+{
+    use commonfabric_core_exec::space_instance::{Genesis, Session, SpaceInstance};
+
+    let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
+    let check = |space: &SpaceInstance| -> HostResult<()> {
+        let root = space.store().read(|s| s.root_instance())?;
+        let assets = PlanAssets::directory(space, root)?;
+        let mut core = ExecSpaceCore::new(assets, vec![owner], Default::default());
+        core.bind_directory_instances(space)?;
+        core.bindings.preflight(space.store())
+    };
+    for removed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let hashes = [1, 2].map(|n| {
+            let mut plan = fixture();
+            plan.header.lineage = LineageId([n; 32]);
+            write(dir.path(), &plan)
+        });
+        let paths = hashes.map(|hash| {
+            dir.path()
+                .join(format!("{}.plan", crate::auth::hex(&hash.0)))
+        });
+        let genesis = Genesis {
+            space_id: [7; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 0,
+        };
+        let mut store = SpaceInstance::create(Store::open(&path)?, genesis, true)?.into_store()?;
+        let assets = Arc::new(PlanAssets::load(&paths)?);
+        let mut core = ExecSpaceCore::new(assets, vec![owner], Default::default());
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        core.open(&mut store)?;
+        let instance = store.configured_instance(LineageId([2; 32]))?;
+
+        let mut space = SpaceInstance::open(store, true)?;
+        check(&space)?;
+        if removed {
+            let session = Session {
+                principal: owner,
+                session_signing_key: [0; 32],
+                acts_for: false,
+            };
+            space.remove(session, instance, 1).unwrap();
+            check(&space)?;
+        }
+        space.into_store()?.park()?;
+        let deleted = rusqlite::Connection::open(&path)?
+            .execute("DELETE FROM plans WHERE hash = ?", [hashes[1].0])?;
+        assert_eq!(deleted, 1);
+
+        let space = SpaceInstance::open(Store::open(&path)?, true)?;
+        let result = check(&space).map_err(|error| error.to_string());
+        if removed {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(result, Err("Missing installed lineage".into()));
+        }
+    }
     Ok(())
 }

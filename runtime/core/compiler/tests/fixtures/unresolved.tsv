@@ -1,6 +1,6 @@
 case	file	line	column	Unresolved type
 mixed-list	survey/mixed-list/main.tsx	196	36	object is outside LANG-100, write a record type or JSX.Element
-test/authoring-types.tsx	test/authoring-types.tsx	56	29	conditional type; write a concrete type
+test/authoring-types.tsx	test/authoring-types.tsx	57	29	conditional type; write a concrete type
 syntax-0	fixture.tsx	1	23	write a parameter type
 syntax-12	fixture.tsx	1	22	write a scalar, record or array type
 syntax-13	fixture.tsx	1	22	write a scalar, record or array type
@@ -26,14 +26,11 @@ syntax-42	fixture.tsx	1	1	write a synchronous function
 syntax-44	fixture.tsx	1	22	write a concrete type or narrow the value
 syntax-45	fixture.tsx	1	40	write a concrete type or narrow the value
 syntax-46	fixture.tsx	1	27	array hole
-syntax-48	fixture.tsx	1	41	unsupported statement
-syntax-50	fixture.tsx	1	19	unsupported statement
 syntax-51	fixture.tsx	1	19	unsupported statement
 syntax-52	fixture.tsx	1	19	unsupported statement
 syntax-53	fixture.tsx	1	1	write a record or function declaration
 syntax-54	fixture.tsx	1	1	write a record or function declaration
 syntax-59	fixture.tsx	1	21	unsupported type TemplateStringsArray; write a concrete type
-syntax-60	fixture.tsx	3	35	object is outside LANG-100, write a record type or JSX.Element
 syntax-61	fixture.tsx	4	18	write a scalar, record or array type
 syntax-62	fixture.tsx	1	44	write a scalar, record or array type
 syntax-65	fixture.tsx	1	1	write one function implementation without overloads
@@ -55,7 +52,6 @@ ArrayConstructor.[Symbol.species]	fixture.tsx	1	52	unresolved name Symbol
 ArrayConstructor.isArray	fixture.tsx	1	46	unsupported member isArray for Binding
 ArrayConstructor.of	fixture.tsx	1	46	unsupported member of for Binding
 ArrayConstructor.prototype	fixture.tsx	1	46	unsupported member prototype for Binding
-String.match	fixture.tsx	1	83	write an element type for the empty array
 String.[Symbol.iterator]	fixture.tsx	1	46	unresolved name Symbol
 String.anchor	fixture.tsx	1	40	unsupported member anchor for String
 String.big	fixture.tsx	1	40	unsupported member big for String
@@ -158,7 +154,6 @@ ObjectConstructor.preventExtensions	fixture.tsx	1	47	unsupported member preventE
 ObjectConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
 ObjectConstructor.seal	fixture.tsx	1	47	unsupported member seal for Binding
 ObjectConstructor.setPrototypeOf	fixture.tsx	1	47	unsupported member setPrototypeOf for Binding
-RegExp.exec	fixture.tsx	1	84	write an element type for the empty array
 RegExp.[Symbol.matchAll]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
 RegExp.[Symbol.match]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
 RegExp.[Symbol.replace]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
@@ -262,10 +257,10 @@ Uint8Array.toString	fixture.tsx	1	44	unsupported member toString for Bytes
 Uint8Array.valueOf	fixture.tsx	1	44	unsupported member valueOf for Bytes
 Uint8Array.values	fixture.tsx	1	44	unsupported member values for Bytes
 Uint8Array.with	fixture.tsx	1	44	unsupported member with for Bytes
-Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.from	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.of	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.prototype	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	51	unsupported member BYTES_PER_ELEMENT for Binding
+Uint8ArrayConstructor.from	fixture.tsx	1	51	unsupported member from for Binding
+Uint8ArrayConstructor.of	fixture.tsx	1	51	unsupported member of for Binding
+Uint8ArrayConstructor.prototype	fixture.tsx	1	51	unsupported member prototype for Binding
 Date.[Symbol.toPrimitive]	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDay	fixture.tsx	1	23	unsupported type Date; write a concrete type
@@ -314,6 +309,7 @@ DateConstructor.UTC	fixture.tsx	1	30	unresolved name Date
 DateConstructor.now	fixture.tsx	1	30	unresolved name Date
 DateConstructor.parse	fixture.tsx	1	30	unresolved name Date
 DateConstructor.prototype	fixture.tsx	1	30	unresolved name Date
+stdlib-spread arguments	fixture.tsx	1	69	write positional arguments
 stdlib-dynamic RegExp construction	fixture.tsx	1	39	unsupported constructor RegExp
 stdlib-untyped array element	fixture.tsx	1	24	write a concrete type or narrow the value
 stdlib-dynamic flatten depth	fixture.tsx	1	40	write a constant depth

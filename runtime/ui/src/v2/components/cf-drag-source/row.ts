@@ -219,8 +219,6 @@ export class RowCFDragSource extends BaseElement {
 
     const preview = document.createElement("div");
     preview.textContent = this.type ?? "";
-    // The shell does not count the preview as a cover over an embedded view.
-    preview.dataset.dragPreview = "";
     preview.style.cssText = "position:fixed;pointer-events:none;z-index:10000";
     this._preview = preview;
     document.body.appendChild(this._preview);

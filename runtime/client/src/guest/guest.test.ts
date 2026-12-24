@@ -206,6 +206,11 @@ describe("guest", () => {
     expect(mode("/**/".repeat(5000) + "42")).toBe(false);
     expect(mode('// banner\n/* license\n */ "use strict";42')).toBe(true);
     expect(mode("'use other';\"it's\" /**/\n'use strict';42")).toBe(true);
+    expect(mode("'it\\'s';\"\\\"\";'use strict';42")).toBe(true);
+    expect(mode("'a\\\r\nb';'use strict';42")).toBe(true);
+    for (const end of ["\r", "\u2028", "\u2029"]) {
+      expect(mode(`// banner${end}'use strict';42`)).toBe(true);
+    }
     expect(mode("'use other'+'use strict'")).toBe(false);
     expect(mode("#!/usr/bin/env node\n'use strict'")).toBe(true);
   });
