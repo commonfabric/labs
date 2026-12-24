@@ -1199,8 +1199,12 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
+    let changes = format!("{space}/~space/changes");
+    assert_eq!(s.ok(&["read", &changes, "--count", "1"])["more"], true);
+    assert_eq!(s.ok(&["read", &changes])["more"], false);
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["more"], false);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
         listed["edits"]
             .as_array()
