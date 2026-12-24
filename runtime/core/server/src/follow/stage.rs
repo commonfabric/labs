@@ -719,12 +719,14 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
                         .read(|s| Ok(s.image_positions()?.space_position + 1))?;
                     v.observed_digest = Some(p.release.digest);
                     v.number = None;
+                    dest.active();
                     mirror.changed.notify_one();
                 }
                 Ok(Some(_)) => refused(v, "guard".into()),
                 Err(err) if err.is::<migration::Restage>() => {
                     delay = delay.min(Duration::from_millis(25));
                     dest.reclaim(dir, LineageId(key.lineage))?;
+                    dest.active();
                     continue;
                 }
                 Err(err) => refused(v, err.to_string()),

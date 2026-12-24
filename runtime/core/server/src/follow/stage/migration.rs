@@ -19,6 +19,14 @@ impl Destination<'_> {
         Self::Automatic(Some(turn), awake)
     }
 
+    /// Starts the space's idle time again, because another attempt or the next
+    /// release can follow, and the space holds no lease until that begins.
+    pub(super) fn active(&mut self) {
+        if let Self::Automatic(Some(turn), _) = self {
+            turn.slot.last_activity = std::time::Instant::now();
+        }
+    }
+
     pub(super) fn live(&mut self) -> HostResult<&mut Live> {
         match self {
             Self::Held(live) => Ok(live),
@@ -183,7 +191,7 @@ impl std::error::Error for Restage {}
 #[cfg(test)]
 #[tokio::test]
 async fn a_space_parks_only_after_its_automatic_upgrade() {
-    use crate::directory::Directory;
+    use crate::directory::{CreationPolicy, Directory};
     use commonfabric_core_abi::space::{CreateResult, Genesis};
 
     let (owner, space) = (
@@ -197,7 +205,11 @@ async fn a_space_parks_only_after_its_automatic_upgrade() {
         r#"{"idle_ms":3600000,"sweep_ms":3600000}"#,
     )
     .unwrap();
-    let directory = Arc::new(Directory::open(root.path(), Default::default()).unwrap());
+    let policy = CreationPolicy {
+        default: Some(1),
+        ..Default::default()
+    };
+    let directory = Arc::new(Directory::open(root.path(), policy).unwrap());
     let shared = directory.shared.clone();
     shared
         .following

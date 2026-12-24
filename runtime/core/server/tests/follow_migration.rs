@@ -73,6 +73,9 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
+    // The upgrade takes much longer than an idle space stays in memory.
+    let parking = json!({"idle_ms":200,"sweep_ms":50});
+    fs::write(root.join("spaces/parking.json"), parking.to_string()).unwrap();
     let s = Server::start(root, &cli);
     let create = || {
         s.call(1, &["create"])["address"]

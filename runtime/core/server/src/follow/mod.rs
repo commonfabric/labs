@@ -395,6 +395,8 @@ impl Shared {
             .await??;
         let mut count = 0;
         for id in ids {
+            // The space stays in memory until its refresh has ended.
+            let _awake = self.lease(id);
             let turn = tokio::select! {
                 _ = self.stop.cancelled() => return Err("Directory stopped".into()),
                 turn = self.turn(id) => turn,
