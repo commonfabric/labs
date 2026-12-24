@@ -34,6 +34,8 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         r#"s.text = text.match(DAY)?.at(3) ?? "";"#,
         r#"s.text = text.match(DAY)?.at(HOUR) ?? DAY.exec(text)?.[HOUR] ?? "";"#,
         "const found = text.match(DAY); if (found) s.text = found[HOUR] ?? found[YEAR];",
+        "const found = text.match(DAY); if (found && found[HOUR]) s.text = found[HOUR];",
+        "const found = text.match(DAY); if (found?.[HOUR]) s.text = found[HOUR] + found[3];",
         "const found = DAY.exec(text); if (found !== null) s.size = found.index + found.length;",
         r#"const found = text.match(/(?<key>a)=(?<value>b)?/);
            s.text = (found?.groups?.key ?? "") + (found?.groups?.value ?? "") + (found?.input ?? "");"#,

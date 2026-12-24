@@ -1361,9 +1361,12 @@ impl<'a> Checker<'a, '_> {
         if let Some(path) = c.path(e)
             && let Some(t) = c.flow.facts.get(&path).cloned()
         {
-            // The lowering needs the type of what the value is read from too.
+            // The lowering needs the types of what the value is read from too.
             if let Some(m) = e.as_member_expression() {
                 c.expr(m.object(), None)?;
+                if let MemberExpression::ComputedMemberExpression(m) = m {
+                    c.expr(&m.expression, None)?;
+                }
             }
             return Ok(t);
         }
