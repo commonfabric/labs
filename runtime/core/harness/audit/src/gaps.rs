@@ -75,3 +75,77 @@ pub(crate) fn count(events: &[Event], gaps: &mut Vec<Gaps>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_records::Decision;
+    use serde_json::{Value, json};
+
+    /// The events of the records' example session, with `decided` in place of
+    /// its decisions.
+    fn session(decided: &[(Value, Verdict)]) -> Vec<Event> {
+        let mut events: Vec<Event> = include_str!("../../records/examples/Event.session.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let decision = events
+            .iter()
+            .find(|event| matches!(event.body, EventBody::Decision(_)))
+            .unwrap()
+            .clone();
+        events.retain(|event| !matches!(event.body, EventBody::Decision(_)));
+        events.extend(decided.iter().map(|(subject, verdict)| Event {
+            body: EventBody::Decision(Decision {
+                reason: None,
+                warning: None,
+                check: Check::Gate,
+                subject: serde_json::from_value(subject.clone()).unwrap(),
+                verdict: *verdict,
+                class: None,
+                raw: None,
+            }),
+            ..decision.clone()
+        }));
+        events
+    }
+
+    #[test]
+    fn gaps_are_counted_by_subject_and_tool_over_every_session() {
+        let order = json!({"call": "run_1:resp_2:0"});
+        let first = session(&[
+            (order.clone(), Verdict::Gap),
+            (order.clone(), Verdict::Refused),
+            (order.clone(), Verdict::Allowed),
+            (json!({"call": "run_1:resp_1:0"}), Verdict::Gap),
+            (json!({"call": "run_9:resp_1:0"}), Verdict::Gap),
+            (json!("prompt"), Verdict::Gap),
+            (json!({"prompt_part": 1}), Verdict::Gap),
+            (json!({"handle": "h_k3v9"}), Verdict::Gap),
+            (json!({"child": "research"}), Verdict::Gap),
+            (json!({"model_request": "att_1"}), Verdict::Gap),
+        ]);
+        let second = session(&[(order, Verdict::Gap)]);
+
+        let mut gaps = Vec::new();
+        count(&first, &mut gaps);
+        count(&second, &mut gaps);
+
+        let gap =
+            |subject: &str, count| json!({"check": "gate", "subject": subject, "count": count});
+        let call = |tool: &str, count| json!({"check": "gate", "subject": "call", "tool": tool, "count": count});
+        assert_eq!(
+            serde_json::to_value(gaps).unwrap(),
+            json!([
+                call("confirm_order", 2),
+                call("list_flavors", 1),
+                // No message of the model holds this call.
+                gap("call", 1),
+                gap("prompt", 2),
+                gap("handle", 1),
+                gap("child", 1),
+                gap("model-request", 1),
+            ])
+        );
+    }
+}
