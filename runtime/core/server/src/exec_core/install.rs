@@ -434,10 +434,11 @@ fn member_interface(plan: &ExecutablePlan, id: InputId) -> Option<InterfaceId> {
     }
 }
 
-/// Says why a new root of `plan` cannot have one of its collections of
-/// instances, and names the field. Returns `None` if it can have them all.
-/// `cf home setup` asks before it makes the home, because the server answers
-/// with a reason class alone.
+/// Says why the root of a new home cannot have one of the collections of
+/// instances in `plan`, and names the field. Returns `None` if it can have
+/// them all. `cf home setup` asks before it makes the home, because the server
+/// answers with a reason class alone. A root with a directory collection does
+/// not come here (`Inputs::directory_members`).
 pub fn collection_refusal(plan: &ExecutablePlan, lock: &PlanLock) -> Option<String> {
     let inputs = crate::directory::application::input_columns(plan, lock, &Default::default())?;
     inputs.keys().find_map(|&id| {
