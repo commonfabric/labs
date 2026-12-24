@@ -50,7 +50,6 @@ kind of session:
 | `directory/routing.rs`: `prepare_view`, the tests beside `Editor`, `FetchSource` and `DesignateRoot`; `directory/create.rs`: `bootstrap`; `server/src/files/access.rs`: `plan_file` | Pages, shared text editing, pattern source, choosing a root, files of a plan | Goes: role and verbs |
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
 | `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template, a rule's event to a verb; an optional wish is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
-| `application/event.rs`: the test of `exported_verb` for `Input::Issue` | An `agent` call that is due after an act of the session. The refusal is stored, so the call is not tried again for the same prompt | Goes: role and verbs |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
 | `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
 | `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
@@ -227,8 +226,8 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    it for every verb call, so the harness does too. _Then_ remove the two
    conditions on the session in `invocation`. An event without the mark is
    classified by the mount test, as a person's is. The rest of `invocation`, and
-   `authorize` in `application/event.rs`, stay. Remove the tests in rows 1 to 4
-   and 12 of the table. Change 3 of plan 11 names the agent as the writer of a
+   `authorize` in `application/event.rs`, stay. Remove the tests in rows 1 to 3
+   and 11 of the table. Change 3 of plan 11 names the agent as the writer of a
    row; this change does the same for shared text (`exec_core/editor.rs`).
    _Tests,_ `server/tests/{ui_windows,engine_verb_routing,source}.rs`: the
    person, their agent, their agent that only reads, and an agent of somebody
