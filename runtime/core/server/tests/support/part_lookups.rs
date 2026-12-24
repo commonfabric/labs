@@ -183,19 +183,25 @@ async fn call(
     }
 }
 
-/// Installs a home for the caller and a profile in a space of its own.
+/// Installs a home for the first person and a profile in a space of its own.
 async fn home(server: &Server, caller: &mut Socket) -> [Space; 2] {
-    offer(server, caller, [(1, HOME), (11, PROFILE)]).await
+    offer(server, 1, caller, [(1, HOME), (11, PROFILE)]).await
 }
 
-/// Installs a home and a profile, each in its space, and adds the profile to
-/// the home.
-async fn offer(server: &Server, caller: &mut Socket, sources: [(u8, &str); 2]) -> [Space; 2] {
+/// Installs a home and a profile, each in a space of `owner`, and adds the
+/// profile to the home. The caller is a session of that person.
+async fn offer(
+    server: &Server,
+    owner: u8,
+    caller: &mut Socket,
+    sources: [(u8, &str); 2],
+) -> [Space; 2] {
     let mut installed = vec![];
     for (space, source) in sources {
         let modules = [("main.tsx", source)];
+        let bindings = |_: &PlanLock| [].into();
         let (frame, _, _) =
-            install_instance(server, space, "main.tsx", &modules, |_| [].into(), true).await;
+            install_instance_of(server, owner, space, "main.tsx", &modules, bindings, true).await;
         let Value::Bytes(root) = result(&frame) else {
             panic!("{frame:?}")
         };
@@ -478,7 +484,7 @@ async fn a_part_finds_nothing_for_a_viewer_without_a_home() {
 #[tokio::test]
 async fn a_part_finds_the_own_profile_of_a_viewer_that_reads_for_a_person() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"), r#"{"default":5}"#).unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
     commit(
@@ -491,7 +497,8 @@ async fn a_part_finds_the_own_profile_of_a_viewer_that_reads_for_a_person() {
     home(&server, &mut owner).await;
     let own = HOME.replace(" title:s.title,", "");
     let other = PROFILE.replace("Grace", "Hopper");
-    offer(&server, &mut owner, [(2, &own), (13, &other)]).await;
+    let mut viewer = server.connect(2).await;
+    offer(&server, 2, &mut viewer, [(2, &own), (13, &other)]).await;
     let both = PAGES.iter().filter(|page| {
         ["both in a part of a part", "both, which the page passes on"].contains(&page.name)
     });
