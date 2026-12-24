@@ -14107,6 +14107,7 @@ export const List = pattern((s: PatternState<State>) => ({
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![0; 4],
             }))?;
             let first = ServerMessage::decode(&output.try_recv()?.0)?;
             let ServerMessage::First(first) = first else {
