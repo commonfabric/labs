@@ -2254,18 +2254,18 @@ export const Page = pattern((s: PatternState<State>) => ({
 /// address that code composed stays closed, also where everyone may read.
 #[tokio::test]
 async fn a_constant_link_opens_in_a_role_view_and_a_composed_one_does_not() {
-    const LINKS: &str = r#"<a href="https://example.org">Site</a><a href={"https://example.com/"+s.name}>Name</a>{myRole()==="owner"?"Owner":"Writer"}"#;
+    const LINKS: &str = r#"<a href="https://example.org">Site</a><a href={"https://example.com/"+myRole()}>Role</a>{myRole()==="owner"?"Owner":"Writer"}"#;
     let page = format!(
         r#"
-import {{myRole,pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
-export const Page = pattern((s: PatternState<{{name:Default<string,"garden">}}>) => ({{[UI]:<div>{LINKS}</div>}}));
+import {{myRole,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{{}}>) => ({{[UI]:<div>{LINKS}</div>}}));
 "#
     );
     check_role_link(&page, false).await;
     let mounted = format!(
         r#"
-import {{myRole,pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
-const Badge = pattern((s: PatternState<{{name:Default<string,"garden">}}>) => ({{[UI]:<div>{LINKS}</div>}}));
+import {{myRole,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{{}}>) => ({{[UI]:<div>{LINKS}</div>}}));
 const Panel = pattern((s: PatternState<{{}}>) => ({{[UI]:<section>{{myRole()==="writer" && <Badge/>}}</section>}}));
 export const Page = pattern((s: PatternState<{{}}>) => ({{[UI]:<div><Panel/></div>}}));
 "#
@@ -2515,7 +2515,7 @@ async fn check_role_link(source: &str, mounted: bool) {
         assert_value(rows, Value::text(&"Writer".into()));
         assert_value(rows, Value::Opaque(b"https://example.org".to_vec()));
         assert_value(rows, Value::Opaque(vec![]));
-        let composed = b"https://example.com/garden";
+        let composed = b"https://example.com/writer";
         assert!(!rows.windows(composed.len()).any(|bytes| bytes == composed));
         drop(writer);
     }
