@@ -545,7 +545,7 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
             }
         }
         for ty in &mut plan.types {
-            if let TypeDef::Row { fields } | TypeDef::Record { fields } = ty {
+            if let TypeDef::Row { fields } = ty {
                 for field in fields.values_mut() {
                     field.requires_integrity = None;
                 }
@@ -559,6 +559,9 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
                     event.prediction = Prediction::SessionLocal;
                 }
             }
+        }
+        if let Err(rejection) = commonfabric_core_verify::verify_plan(plan) {
+            panic!("The edited plan is refused: {rejection:?}");
         }
     });
     core.submit_with(typed(instance, "Milk"), 2., Ok)
