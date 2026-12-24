@@ -121,110 +121,120 @@ impl Relays {
     }
 }
 
-#[tokio::test]
-async fn a_change_reaches_the_calls_that_read_it_through_other_instances() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, peer, _out) = connect(&host);
-    let relays = Relays::new(&peer, RELAY, 4, None).await?;
-    // The third reads the second, and the second reads the first.
-    relays.link(1, 0).await?;
-    relays.link(2, 1).await?;
-    relays.send(0, "next", None).await?;
-    assert_eq!(relays.counts().await?, [1, 2, 3, 0]);
-    // Nothing is known of what a call reads after a restart.
-    relays.directory.park_idle(std::time::Duration::ZERO)?;
-    relays.send(0, "next", None).await?;
-    assert_eq!(relays.counts().await?, [2, 3, 4, 0]);
-    // A change of an instance that nobody reads causes no event.
-    let sent = relays.sent().await?;
-    relays.send(3, "next", None).await?;
-    assert_eq!(relays.sent().await?, sent);
-    Ok(())
+#[test]
+fn a_change_reaches_the_calls_that_read_it_through_other_instances() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let relays = Relays::new(&peer, RELAY, 4, None).await?;
+        // The third reads the second, and the second reads the first.
+        relays.link(1, 0).await?;
+        relays.link(2, 1).await?;
+        relays.send(0, "next", None).await?;
+        assert_eq!(relays.counts().await?, [1, 2, 3, 0]);
+        // Nothing is known of what a call reads after a restart.
+        relays.directory.park_idle(std::time::Duration::ZERO)?;
+        relays.send(0, "next", None).await?;
+        assert_eq!(relays.counts().await?, [2, 3, 4, 0]);
+        // A change of an instance that nobody reads causes no event.
+        let sent = relays.sent().await?;
+        relays.send(3, "next", None).await?;
+        assert_eq!(relays.sent().await?, sent);
+        Ok(())
+    });
 }
 
 /// An event that a handler passes on to another instance changes that one.
-#[tokio::test]
-async fn a_change_that_another_instance_makes_reaches_the_calls() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, peer, _out) = connect(&host);
-    let relays = Relays::new(&peer, RELAY, 3, None).await?;
-    relays.link(1, 0).await?;
-    relays.link(2, 0).await?;
-    relays.send(2, "push", None).await?;
-    assert_eq!(relays.counts().await?, [1, 2, 2]);
-    Ok(())
+#[test]
+fn a_change_that_another_instance_makes_reaches_the_calls() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let relays = Relays::new(&peer, RELAY, 3, None).await?;
+        relays.link(1, 0).await?;
+        relays.link(2, 0).await?;
+        relays.send(2, "push", None).await?;
+        assert_eq!(relays.counts().await?, [1, 2, 2]);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn an_instance_that_reads_several_changed_ones_is_evaluated_after_them() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, peer, _out) = connect(&host);
-    let relays = Relays::new(&peer, RELAY, 6, None).await?;
-    for n in 1..5 {
-        relays.link(n, 0).await?;
-        relays.link(5, n).await?;
-    }
-    let sent = relays.sent().await?;
-    relays.send(0, "next", None).await?;
-    assert_eq!(relays.counts().await?, [1, 2, 2, 2, 2, 3]);
-    // The four rows of the last instance each send their event once.
-    assert_eq!(relays.sent().await?, sent + 8);
-    Ok(())
+#[test]
+fn an_instance_that_reads_several_changed_ones_is_evaluated_after_them() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let relays = Relays::new(&peer, RELAY, 6, None).await?;
+        for n in 1..5 {
+            relays.link(n, 0).await?;
+            relays.link(5, n).await?;
+        }
+        let sent = relays.sent().await?;
+        relays.send(0, "next", None).await?;
+        assert_eq!(relays.counts().await?, [1, 2, 2, 2, 2, 3]);
+        // The four rows of the last instance each send their event once.
+        assert_eq!(relays.sent().await?, sent + 8);
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn two_instances_that_read_each_other_stop_at_the_hop_limit() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, peer, _out) = connect(&host);
-    let relays = Relays::new(&peer, RELAY, 2, Some(100)).await?;
-    relays.link(1, 0).await?;
-    let sent = relays.sent().await?;
-    relays.link(0, 1).await?;
-    // The event past the limit is refused and recorded.
-    let limit = HOP_LIMIT as usize;
-    assert_eq!(relays.sent().await?, sent + limit + 1);
-    let counts = relays.counts().await?;
-    assert_eq!(counts[0].abs_diff(counts[1]), 1, "{counts:?}");
-    Ok(())
+#[test]
+fn two_instances_that_read_each_other_stop_at_the_hop_limit() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let relays = Relays::new(&peer, RELAY, 2, Some(100)).await?;
+        relays.link(1, 0).await?;
+        let sent = relays.sent().await?;
+        relays.link(0, 1).await?;
+        // The event past the limit is refused and recorded.
+        let limit = HOP_LIMIT as usize;
+        assert_eq!(relays.sent().await?, sent + limit + 1);
+        let counts = relays.counts().await?;
+        assert_eq!(counts[0].abs_diff(counts[1]), 1, "{counts:?}");
+        Ok(())
+    });
 }
 
 /// A reader over its allowance sends the event with a retry, and the instance
 /// that reads the reader follows.
-#[tokio::test]
-async fn a_reader_over_its_allowance_goes_on_later() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, peer, _out) = connect(&host);
-    let relays = Relays::new(&peer, RELAY, 3, Some(1)).await?;
-    relays.link(1, 0).await?;
-    let start = crate::lifecycle::now() + 60_000;
-    let at = |time| {
-        let relays = &relays;
-        async move {
-            let mut turn = relays.turn(&relays.instances[0]).await?;
-            turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
-            HostResult::Ok(())
-        }
-    };
-    at(start).await?;
-    relays.send(0, "next", None).await?;
-    relays.link(2, 1).await?;
-    relays.send(0, "next", None).await?;
-    assert_eq!(relays.counts().await?, [2, 2, 3]);
-    let shared = &relays.directory.shared;
-    for _ in 0..4 {
-        let mut turn = relays.turn(&relays.instances[0]).await?;
-        let live = turn.slot.live.as_ref().unwrap();
-        let next = live.application.issue_deadlines.first_key_value();
-        let Some((&ingress, &at)) = next else {
-            break;
+#[test]
+fn a_reader_over_its_allowance_goes_on_later() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let relays = Relays::new(&peer, RELAY, 3, Some(1)).await?;
+        relays.link(1, 0).await?;
+        let start = crate::lifecycle::now() + 60_000;
+        let at = |time| {
+            let relays = &relays;
+            async move {
+                let mut turn = relays.turn(&relays.instances[0]).await?;
+                turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+                HostResult::Ok(())
+            }
         };
-        turn.slot.update(|mut live| {
-            live.application.issue_time = Some(at);
-            Ok(live
-                .drain_issue_scan(Some(ingress), None, &shared.policy)?
-                .0)
-        })?;
-    }
-    assert_eq!(relays.counts().await?, [2, 3, 4]);
-    Ok(())
+        at(start).await?;
+        relays.send(0, "next", None).await?;
+        relays.link(2, 1).await?;
+        relays.send(0, "next", None).await?;
+        assert_eq!(relays.counts().await?, [2, 2, 3]);
+        let shared = &relays.directory.shared;
+        for _ in 0..4 {
+            let mut turn = relays.turn(&relays.instances[0]).await?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let next = live.application.issue_deadlines.first_key_value();
+            let Some((&ingress, &at)) = next else {
+                break;
+            };
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(at);
+                Ok(live
+                    .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                    .0)
+            })?;
+        }
+        assert_eq!(relays.counts().await?, [2, 3, 4]);
+        Ok(())
+    });
 }
