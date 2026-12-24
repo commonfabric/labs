@@ -71,10 +71,14 @@ struct Shelves {
 impl Shelves {
     /// `shelf` is the pattern in the other space.
     async fn new(creator: &Arc<Peer>, shelf: &str, size: u64) -> HostResult<Self> {
+        Self::with(creator, shelf, READER, size).await
+    }
+
+    async fn with(creator: &Arc<Peer>, shelf: &str, reader: &str, size: u64) -> HostResult<Self> {
         let dir = tempfile::tempdir()?;
         let directory = open(dir.path())?;
         let shelf = RuleSpace::install(&directory, creator, shelf, |_| {}).await?;
-        let reader = RuleSpace::install_seeded(&directory, creator, 4, READER, |_| {}).await?;
+        let reader = RuleSpace::install_seeded(&directory, creator, 4, reader, |_| {}).await?;
         let this = Self {
             _dir: dir,
             directory,
@@ -233,48 +237,44 @@ fn finish(shared: &Arc<Shared>, turn: &mut Turn) -> HostResult<()> {
 
 /// Nobody has a subscription. The first evaluation loads the rows, and the next
 /// one after a change in the other space.
-#[test]
-fn a_call_keeps_the_rows_of_another_space_until_they_change() {
-    on_worker_stack(|| async {
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_a, creator, _out_a) = connect(&host);
-        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-        let mut loads = vec![];
-        for size in [20, 200] {
-            let shelves = Shelves::new(&creator, SHELF, size).await?;
-            shelves.admit(&member).await?;
-            let mut rows = vec![];
-            for n in 1..=5 {
-                if n == 4 {
-                    shelves.add(&creator, 2).await?;
-                }
-                rows.push(shelves.next(&member, n).await?);
+#[tokio::test]
+async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out_a) = connect(&host);
+    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+    let mut loads = vec![];
+    for size in [20, 200] {
+        let shelves = Shelves::new(&creator, SHELF, size).await?;
+        shelves.admit(&member).await?;
+        let mut rows = vec![];
+        for n in 1..=5 {
+            if n == 4 {
+                shelves.add(&creator, 2).await?;
             }
-            let changed = [rows.remove(0), rows.remove(2)];
-            assert!(changed.iter().all(|&rows| rows >= size as usize));
-            loads.push(rows);
-            assert_eq!(shelves.sent().await?, 2);
+            rows.push(shelves.next(&member, n).await?);
         }
-        assert_eq!(loads[0], loads[1]);
-        Ok(())
-    });
+        let changed = [rows.remove(0), rows.remove(2)];
+        assert!(changed.iter().all(|&rows| rows >= size as usize));
+        loads.push(rows);
+        assert_eq!(shelves.sent().await?, 2);
+    }
+    assert_eq!(loads[0], loads[1]);
+    Ok(())
 }
 
 /// The values of a list are not kept where the other pattern has calls itself.
-#[test]
-fn a_list_of_a_pattern_with_calls_is_loaded_each_time() {
-    on_worker_stack(|| async {
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_a, creator, _out_a) = connect(&host);
-        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-        let shelves = Shelves::new(&creator, CALLING_SHELF, 20).await?;
-        shelves.admit(&member).await?;
-        for n in 1..=2 {
-            assert!(shelves.next(&member, n).await? >= 20);
-            assert_eq!(shelves.kept().await?, 0);
-        }
-        Ok(())
-    });
+#[tokio::test]
+async fn a_list_of_a_pattern_with_calls_is_loaded_each_time() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out_a) = connect(&host);
+    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+    let shelves = Shelves::new(&creator, CALLING_SHELF, 20).await?;
+    shelves.admit(&member).await?;
+    for n in 1..=2 {
+        assert!(shelves.next(&member, n).await? >= 20);
+        assert_eq!(shelves.kept().await?, 0);
+    }
+    Ok(())
 }
 
 /// The creator leaves the other space while its rows are kept for the call.
@@ -293,6 +293,38 @@ async fn a_call_does_not_read_kept_rows_after_its_creator_left() -> HostResult<(
     shelves.add(&other, 2).await?;
     shelves.next(&creator, 2).await?;
     assert_eq!((shelves.kept().await?, shelves.sent().await?), (0, 1));
+    Ok(())
+}
+
+/// What a call makes of the rows of another space can be stored in a field that
+/// declares no readers where everyone may read that space.
+#[tokio::test]
+async fn a_call_stores_what_it_read_in_another_space() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out_a) = connect(&host);
+    let shelves = Shelves::new(&creator, SHELF, 3).await?;
+    let shared = &shelves.directory.shared;
+    let mut turn = shelves.turn(&shelves.shelf).await?;
+    shelves.shelf.edit(shared, &mut turn, |store| {
+        Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
+    })?;
+    drop(turn);
+    // The third evaluation loads the rows again.
+    for n in 1..=3 {
+        if n == 3 {
+            shelves.add(&creator, 2).await?;
+        }
+        shelves.next(&creator, n).await?;
+    }
+    let mut turn = shelves.turn(&shelves.reader).await?;
+    finish(shared, &mut turn)?;
+    let store = turn.slot.live.as_ref().unwrap().core.store();
+    let told = store.read(|s| s.scan_relation(shelves.reader.relation("note")))?;
+    let notes = told.iter().flat_map(|row| row.fields.values().cloned());
+    let notes = BTreeSet::from_iter(notes.map(|note| format!("{note:?}")));
+    let expected = ["3 items", "4 items"];
+    let expected = expected.map(|note| format!("{:?}", Value::text(&note.into())));
+    assert_eq!(notes, expected.into());
     Ok(())
 }
 
