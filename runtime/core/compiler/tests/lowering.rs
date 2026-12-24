@@ -4049,6 +4049,179 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
     }
 }
 
+/// The number of parameters of the function that makes the rows, if they share
+/// work. `rows` stands for the list in the page.
+fn row_parameters(rows: &str) -> Option<usize> {
+    let page = shared_page(&format!("<ul>{{{rows}}}</ul>"));
+    let (_, plan) = accepted(&page);
+    shared_parameters(&plan)
+}
+
+fn shared_page(ui: &str) -> CompileRequest {
+    let fields = numbered(62, "", |k| format!("f{k}:number;"));
+    request(&format!(
+        r#"
+import {{pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{ n:number }}
+interface Input {{ xs:Item[]; words:string[]; {fields} }}
+function count(items:readonly Item[],n:number):number {{let c=0;for(const item of items)if(item.n>n)c+=1;return c;}}
+export const App=pattern((s:PatternState<Input>)=>({{[UI]:<main>{ui}</main>}}));"#
+    ))
+}
+
+fn shared_parameters(plan: &ExecutablePlan) -> Option<usize> {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument};
+    let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+    let mut counts = nodes.filter_map(|node| match &node.operator {
+        Operator::Project {
+            arguments,
+            function,
+            ..
+        } if QueryArgument::shared_function(arguments).is_some() => {
+            Some(plan.functions[function.0 as usize].body.parameters.len())
+        }
+        _ => None,
+    });
+    counts.next()
+}
+
+fn numbered(count: usize, separator: &str, text: impl Fn(usize) -> String) -> String {
+    (0..count).map(text).collect::<Vec<_>>().join(separator)
+}
+
+#[test]
+fn rows_share_more_values_than_a_function_has_parameters() {
+    // The parameters are the words, the shared values and the row.
+    for (count, parameters) in [(61, 63), (62, 64), (63, 64), (200, 64)] {
+        let numbers = numbered(count, ",", |k| k.to_string());
+        let rows = format!(
+            "s.xs.map(x=><li>{{[{numbers}].map(k=><i>{{s.words.indexOf(`${{k}}`)+x.n}}</i>)}}</li>)"
+        );
+        assert_eq!(row_parameters(&rows), Some(parameters), "{count}");
+    }
+    let values = numbered(70, "", |k| format!("const v{k}=s.words.indexOf('{k}');"));
+    // One expression can hold only so many operators.
+    let groups = numbered(7, "", |group| {
+        let compared = numbered(10, "&&", |k| format!("x.n!==v{}", 10 * group + k));
+        format!("const g{group}={compared};")
+    });
+    let filter = format!(
+        "s.xs.filter(x=>{{{} {groups} return {};}}).map(x=><li>{{x.n}}</li>)",
+        values,
+        numbered(7, "&&", |group| format!("g{group}"))
+    );
+    assert_eq!(row_parameters(&filter), Some(64));
+}
+
+#[test]
+fn rows_share_values_beside_many_direct_inputs() {
+    // The parameters are the inputs, the words, the shared values and the row.
+    for (inputs, parameters) in [(60, Some(64)), (61, Some(64)), (62, None)] {
+        let direct = numbered(inputs, "", |k| format!("<i>{{s.f{k}+x.n}}</i>"));
+        let shared = "{s.words.indexOf('a')+x.n}{s.words.indexOf('b')+x.n}";
+        let rows = format!("s.xs.map(x=><li>{direct}{shared}</li>)");
+        assert_eq!(row_parameters(&rows), parameters, "{inputs}");
+    }
+}
+
+#[test]
+fn rows_share_many_values_on_either_side_of_a_step_that_can_throw() {
+    let values = numbered(70, "", |k| format!("const v{k}=s.words.indexOf('{k}');"));
+    let cells = numbered(70, "", |k| format!("<i>{{v{k}+x.n}}</i>"));
+    for (before, after) in [
+        ("if (s.words.length>9) throw new Error('long');", ""),
+        ("", "if (v0>3) throw new Error('late');"),
+    ] {
+        let rows = format!("s.xs.map(x=>{{{before}{values}{after} return <li>{cells}</li>;}})");
+        assert_eq!(row_parameters(&rows), Some(64), "{before}{after}");
+    }
+}
+
+#[test]
+fn rows_repeat_their_work_if_no_record_can_hold_it() {
+    // A list of rows can be longer than any list in a record.
+    for (count, parameters) in [(4, Some(6)), (63, None)] {
+        let lists = numbered(count, "", |k| {
+            format!("const l{k}=s.xs.filter(y=>y.n>{k});")
+        });
+        let cells = numbered(count, "", |k| format!("<i>{{count(l{k},x.n)}}</i>"));
+        let page = shared_page(&format!(
+            "{{s.xs.map(x=>{{{lists} return <li>{cells}</li>;}})}}"
+        ));
+        let (build, plan) = accepted(&page);
+        assert_eq!(shared_parameters(&plan), parameters, "{count}");
+        // The author learns that the work is repeated.
+        let notices = build
+            .diagnostics
+            .iter()
+            .map(|d| (&d.severity, d.rule.as_str()));
+        let expected = parameters
+            .is_none()
+            .then_some((&Severity::Notice, "PLAN-106"));
+        assert_eq!(notices.collect::<Vec<_>>(), Vec::from_iter(expected));
+    }
+}
+
+#[test]
+fn code_that_uses_too_many_values_is_refused_at_its_line() {
+    let compile = |count: usize, case: usize| {
+        let fields = numbered(count, "", |k| format!("f{k}:number;"));
+        let cells =
+            |of: &str, plus: &str| numbered(count, "", |k| format!("<i>{{{of}f{k}{plus}}}</i>"));
+        let parameters = numbered(count, ",", |k| format!("f{k}:number"));
+        let sum = numbered(count, "", |k| format!("t+=f{k};"));
+        let handled = numbered(count, "", |k| format!("s.sum+=s.f{k};"));
+        let arguments = numbered(count, ",", |k| k.to_string());
+        let (function, handler, page) = match case {
+            0 => (String::new(), String::new(), cells("s.", "")),
+            1 => (
+                String::new(),
+                String::new(),
+                format!("{{s.xs.map(x=><li>{}</li>)}}", cells("s.", "+x.n")),
+            ),
+            2 => (
+                format!(
+                    "function add({parameters}):number {{let t=0;for(const n of [1,2])t+=n;{sum}return t;}}"
+                ),
+                String::new(),
+                format!("{{add({arguments})}}"),
+            ),
+            3 => (
+                String::new(),
+                String::new(),
+                format!(
+                    "{{s.xs.filter(x=>[{}].includes(1)).map(x=><li>{{x.n}}</li>)}}",
+                    numbered(count, ",", |k| format!("s.f{k}+x.n"))
+                ),
+            ),
+            _ => (
+                String::new(),
+                format!("const save=handler<void,Input>((_,s)=>{{{handled}}});"),
+                "<button onClick={save(s)}>Save</button>".into(),
+            ),
+        };
+        request(&format!(
+            r#"import {{handler,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{ n:number }}
+interface Input {{ xs:Item[]; sum:number; {fields} }}
+{function}
+{handler}
+export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>
+{page}
+</ul>}}));"#
+        ))
+    };
+    // The page, a row in it, a function, a filter and a handler. A row is one
+    // value for its callback, and an event and `sum` are two for the handler.
+    let cases = [(6, 64), (7, 63), (4, 64), (7, 63), (5, 62)];
+    for (case, (line, most)) in cases.into_iter().enumerate() {
+        accepted(&compile(most, case));
+        let error = refused(&compile(most + 1, case), "PLAN-61");
+        assert_eq!(error.line, line, "{error:?}");
+        assert!(error.message.contains("at most 64"), "{error:?}");
+    }
+}
+
 #[test]
 fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument};

@@ -2432,13 +2432,7 @@ impl Shared {
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
             && live.inspect_plan(peer, instance, |_, plan| {
-                let reads_home = |p: &commonfabric_core_ir::plan::ExecutablePlan| {
-                    p.inputs.values().any(|i| {
-                        i.wish.as_ref().is_some_and(|w| {
-                            w.source == commonfabric_core_ir::plan::WishSource::Home
-                        })
-                    })
-                };
+                let reads_home = crate::plans::verified::PlanAsset::reads_home;
                 reads_home(plan)
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)

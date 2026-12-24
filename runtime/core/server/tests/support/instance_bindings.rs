@@ -117,7 +117,7 @@ async fn designate(owner: &mut Socket, root: Space) {
 
 /// Subscribes to a view. Another turn can hold a space that the view reads, and
 /// the server then says when to ask again.
-async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
+pub(super) async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
     loop {
         let reply = ServerMessage::decode(&exchange(tab, request.clone()).await).unwrap();
         let ServerMessage::Refusal(RefusalMessage {
@@ -3202,16 +3202,20 @@ struct Signer {
 
 impl Signer {
     async fn new(owner: &mut Socket, target: Space, board: Space) -> Self {
+        Self::with(SIGNER, owner, target, board).await
+    }
+
+    async fn with(source: &str, owner: &mut Socket, target: Space, board: Space) -> Self {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         use commonfabric_core_ir::plan::{TypeDef, decode_hashed_executable};
-        let lock = pattern(owner, target, SIGNER, 21).await;
+        let lock = pattern(owner, target, source, 21).await;
         let given = [("board", Value::Ref(board.1))];
         let app = instance(owner, target, &lock, 22, &given).await;
         let compiled = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), SIGNER.into())].into(),
+            modules: [("main.tsx".into(), source.into())].into(),
             lock: None,
             edits: Default::default(),
             lock_mode: LockMode::Init,
@@ -3375,6 +3379,216 @@ async fn a_readers_button_calls_an_instance_that_admits_readers() {
     server.stop().await;
 }
 
+/// A call of `sign` without the page.
+async fn sign(owner: &mut Socket, board: Space, n: u8) -> Outcome {
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::Type,
+    };
+    let description = describe_app(owner, board).await;
+    let mut exports = description.exports.iter();
+    let verb = exports.find(|export| export.name == "sign").unwrap();
+    let Some(Type::Record(fields)) = &verb.event else {
+        panic!("{verb:?}")
+    };
+    let from = Argument::Text("view".into());
+    let arguments = encode_arguments(&[(fields[0].id, from)].into()).unwrap();
+    let mut call = event(board, n, SpaceVerbId::Leave, arguments, None);
+    call.plan = Some(description.plan_hash.0);
+    call.handler = verb.id;
+    invoke(owner, call).await.outcomes[0].kind.clone()
+}
+
+// CLIENT-70. A deployment can list a verb that needs a reviewed press. A call
+// from a page in the same space gets the answer of a direct call.
+#[tokio::test]
+async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, SIGNED, 1).await;
+    let listed = instance(&mut owner, space, &lock, 2, &[]).await;
+    let last = lock.views.active["entry#Page.last"];
+    let other = SIGNED.replace("none", "nobody");
+    let other = pattern(&mut owner, space, &other, 3).await;
+    let unlisted = instance(&mut owner, space, &other, 4, &[]).await;
+    let signer = Signer::new(&mut owner, space, listed).await;
+    let action = serde_json::json!({
+        "plan": hex::encode(describe_app(&mut owner, listed).await.plan_hash.0),
+        "verb": lock.exports.active["verb:entry#Page.sign"],
+        "template": hex::encode([9; 32]),
+        "action": "confirm",
+        "purpose": "sign",
+        "inputs": {}
+    });
+    server.stop().await;
+    let settings = dir.path().join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = serde_json::json!([action]);
+    std::fs::write(&settings, policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+
+    let direct = sign(&mut owner, listed, 30).await;
+    let mut page = signer.page(&server, 1).await;
+    let pressed = signer.press(&mut page, listed, 31).await;
+    for refused in [direct, pressed] {
+        assert!(
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+            "{refused:?}"
+        );
+    }
+    let unsigned = rows(&mut owner, listed, last, None).await;
+    assert_value(&unsigned, text("none"));
+
+    // The deployment does not list the other board.
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 32, Value::Ref(unlisted.1)).await;
+    let signed = signer.press(&mut page, unlisted, 33).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    server.stop().await;
+}
+
+// CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
+// a reviewed press, or the writer of a field that does. No press causes the run
+// when a member joins, so it is refused. The person joins, and the space keeps
+// the refused event.
+#[tokio::test]
+async fn a_rule_on_joining_does_not_skip_the_review_that_a_verb_needs() {
+    use commonfabric_core_store::log::{EventOutcome, RefusalReason};
+    let source = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal}
+    from "@commonfabric/pattern-language";
+type State={history:Default<{count:number}[],[]>};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.history.push({count:members().length});});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,counts:s.history.map(row=>row.count)};
+});
+"#;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let writer = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal,
+    type TrustedActionUiContract,type TrustedActionWrite} from "@commonfabric/pattern-language";
+type State={last:TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.last="joined";});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,last:s.last};
+});
+"#;
+    // An event with this contract needs the press for any write.
+    let field = r#"TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">"#;
+    let event = r#"handler<TrustedActionUiContract<Entry,"Record","Joined">,"#;
+    let contract = writer
+        .replace(field, r#"Default<string,"none">"#)
+        .replace("handler<Entry,", event);
+    let writer = pattern(&mut owner, space, writer, 3).await;
+    let writer = instance(&mut owner, space, &writer, 4, &[]).await;
+    let contract = pattern(&mut owner, space, &contract, 5).await;
+    let contract = instance(&mut owner, space, &contract, 6, &[]).await;
+    let counts = lock.views.active["entry#Page.counts"];
+    let join = |n| SpaceVerb::Grant(person(n), Role::Reader);
+    commit(&mut owner, space, 230, join(3)).await;
+    let unlisted = rows(&mut owner, app, counts, None).await;
+    assert_eq!(ids(&unlisted).len(), 1);
+
+    let action = serde_json::json!({
+        "plan": hex::encode(describe_app(&mut owner, app).await.plan_hash.0),
+        "verb": lock.exports.active["verb:entry#Page.record"],
+        "template": hex::encode([9; 32]),
+        "action": "confirm",
+        "purpose": "record",
+        "inputs": {}
+    });
+    server.stop().await;
+    let settings = dir.path().join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = serde_json::json!([action]);
+    std::fs::write(&settings, policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    commit(&mut owner, space, 231, join(4)).await;
+    let mut member = server.connect(4).await;
+    let listed = rows(&mut member, app, counts, None).await;
+    assert_eq!(ids(&listed), ids(&unlisted));
+    server.stop().await;
+
+    let data = sharded_path(&dir.path().join("spaces/data"), space.0);
+    let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
+    let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
+        ORDER BY ingress DESC LIMIT 1";
+    for (instance, reason) in [
+        (app, ReasonClass::Evidence),
+        (writer, ReasonClass::Policy),
+        (contract, ReasonClass::Evidence),
+    ] {
+        let outcome: Vec<u8> = database
+            .query_row(last, [&instance.1[..]], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            EventOutcome::decode(&outcome).unwrap(),
+            EventOutcome::Refused(RefusalReason::class(reason))
+        );
+    }
+}
+
+/// A board whose verb is the only writer of `last`, and needs a reviewed press
+/// for that. The verb of a quiet board writes nothing.
+pub(super) const CONFIRMED: &str = r#"
+import {handler,pattern,type Default,type PatternState,type TrustedActionWrite,UI}
+    from "@commonfabric/pattern-language";
+type State={
+    last:TrustedActionWrite<Default<string,"none">,typeof sign,"Sign","Board">;
+    quiet:Default<boolean,false>;
+};
+const sign=handler<void,State>((_,s)=>{if (!s.quiet) s.last="view";});
+export const Page=pattern((s:PatternState<State>)=>({
+    last:s.last, sign:sign(s),
+    [UI]:<section data-ui-pattern="Board" data-ui-event-integrity="Board">
+        <p>{s.last}</p>
+        <button data-ui-action="Sign" discloses={[s.last]} onClick={sign(s)}>Sign</button>
+    </section>
+}));
+"#;
+
+// T-LABEL-38. A field that only a reviewed press may write keeps its value when
+// a page in the same space calls the verb that writes it. A call that does not
+// write that field commits.
+#[tokio::test]
+async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, CONFIRMED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let quiet = [("quiet", Value::Bool(true))];
+    let quiet = instance(&mut owner, space, &lock, 3, &quiet).await;
+    let source = SIGNER
+        .replace("Verb<{from:string}>", "Verb<void>")
+        .replace(r#"sign({from:"view"})"#, "sign()");
+    let signer = Signer::with(&source, &mut owner, space, board).await;
+    let mut page = signer.page(&server, 1).await;
+    let pressed = signer.press(&mut page, board, 31).await;
+    assert!(
+        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{pressed:?}"
+    );
+    let last = lock.views.active["entry#Page.last"];
+    let unsigned = rows(&mut owner, board, last, None).await;
+    assert_value(&unsigned, text("none"));
+
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 32, Value::Ref(quiet.1)).await;
+    let pressed = signer.press(&mut page, quiet, 33).await;
+    assert!(matches!(pressed, Outcome::Committed { .. }), "{pressed:?}");
+    server.stop().await;
+}
+
 // SHARE-22. A reader can send a declared verb from a page. A session that acts
 // for that reader gets no page, and cannot send the page's event without one.
 #[tokio::test]
@@ -3486,13 +3700,16 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<button onClick={ring(
 #[tokio::test]
 async fn a_mounted_child_can_replace_an_unavailable_member() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
-    let source = parent(
-        "card",
-        "{title:string,own:string}",
-        r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
-        "<Child source={s.card}/>",
-    );
-    let lock = pattern(&mut owner, near, &source, 10).await;
+    let mut locks = vec![];
+    for (n, title) in [(10, "title"), (30, "title?")] {
+        let source = parent(
+            "card",
+            &format!("{{{title}:string,own:string}}"),
+            r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
+            "<Child source={s.card}/>",
+        );
+        locks.push((title, n, pattern(&mut owner, near, &source, n).await));
+    }
     for (n, space) in [(1, near), (4, middle)] {
         let failing = pattern(&mut owner, space, FAILING, n).await;
         let digits = ("digits", Value::Number(200f64.to_bits()));
@@ -3503,13 +3720,17 @@ async fn a_mounted_child_can_replace_an_unavailable_member() {
         } else {
             address(&server, provider)
         };
-        let app = instance(&mut owner, near, &lock, n + 10, &[("card", card)]).await;
-        let ServerMessage::First(first) = open(&server, 2, app, &lock).await else {
-            panic!("the page is refused for provider {n}")
-        };
-        for expected in ["own", "gone"] {
-            let table = &first.dictionaries.identifiers;
-            assert!(child_shows(table, false, expected), "{expected} from {n}");
+        for (title, at, lock) in &locks {
+            let card = [("card", card.clone())];
+            let app = instance(&mut owner, near, lock, at + n, &card).await;
+            let ServerMessage::First(first) = open(&server, 2, app, lock).await else {
+                panic!("{title}: the page is refused for provider {n}")
+            };
+            for expected in ["own", "gone"] {
+                let table = &first.dictionaries.identifiers;
+                let shows = child_shows(table, false, expected);
+                assert!(shows, "{title}: {expected} from {n}");
+            }
         }
     }
     server.stop().await;

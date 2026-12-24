@@ -108,6 +108,8 @@ pub(super) struct Worker {
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
     pub(super) supplied: Arc<super::system::Supplied>,
+    /// The exported verbs that need a reviewed press in this deployment.
+    pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     pub(super) plans: SpacePlans,
@@ -160,6 +162,9 @@ struct Sequencing {
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
+    /// The plans of the instances that the space could not hold. The log
+    /// names each once.
+    misfits: std::collections::BTreeSet<PlanHash>,
 }
 
 impl Sequencing {
@@ -205,6 +210,7 @@ impl Worker {
             &installed.plan,
             request,
             installed.plan.windows(),
+            installed.plan.parts.composed(),
         )
     }
 
@@ -366,6 +372,7 @@ impl Worker {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         Ok(core)
     }
 
@@ -390,6 +397,7 @@ impl Worker {
             space: RefCell::new(Some(core)),
             response_writer: None,
             supplied: policy.supplied.clone(),
+            reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
@@ -749,6 +757,45 @@ impl Live {
             named,
         )?;
         self.compose_projection(peer, installed, skip, current, 0)
+    }
+}
+
+/// What the root of a space declares about one of its exports.
+#[derive(Clone, Copy)]
+enum Offer {
+    /// The space has no root.
+    NoRoot,
+    /// The root exports nothing by that name.
+    Missing(Id),
+    /// The declaration does not settle it.
+    Other,
+}
+
+impl Offer {
+    fn read(
+        reader: &mut commonfabric_core_store::binding::Reader,
+        live: &Live,
+        name: &Text,
+    ) -> Option<Self> {
+        let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
+            return Some(Self::NoRoot);
+        };
+        let label = reader.read(|s| s.instance_label(root.id)).ok()?;
+        if !live.core.live_instance(root.id) || label.unwrap_or(0) != 0 {
+            return Some(Self::Other);
+        }
+        let bytes = reader.read(|s| s.plan_bytes(root.plan)).ok()?;
+        let plans = &live.application.plans;
+        let plan = bytes.and_then(|bytes| plans.declared(live.core.store(), root.plan, &bytes));
+        let missing = plan.is_some_and(|plan| {
+            let mut outputs = plan.interface.outputs.values();
+            outputs.all(|output| output.name.current != *name)
+        });
+        Some(if missing {
+            Self::Missing(root.id)
+        } else {
+            Self::Other
+        })
     }
 }
 
@@ -1908,8 +1955,16 @@ impl Execution<'_> {
                 }
             }
             let homes = &self.application.homes;
-            let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
-            provider_expiry.include(fallback.expiry(plan, &policy));
+            let fallback = homes.attach(
+                actor,
+                peer.map(|p| &p.verified),
+                plan,
+                &installed.plan.parts.lookups,
+                &mut world,
+            );
+            // A bound input does not read its wish.
+            let unbound = |id: &InputId| !policy.inputs.contains_key(id);
+            provider_expiry.include(fallback.expiry(plan, unbound, policy.time));
             if plan.inputs.iter().any(|(input, slot)| {
                 !policy.inputs.contains_key(input)
                     && slot
@@ -1955,31 +2010,14 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-                        world.wishes.no_root(live.core.space_id());
-                        continue;
+                    let root = match Offer::read(&mut reader, live, &wish.name)? {
+                        Offer::NoRoot => {
+                            world.wishes.no_root(live.core.space_id());
+                            continue;
+                        }
+                        Offer::Missing(root) => root,
+                        Offer::Other => continue,
                     };
-                    let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
-                        continue;
-                    };
-                    let root_plan =
-                        live.application
-                            .plans
-                            .declared(live.core.store(), root.plan, &bytes)?;
-                    if !live.core.live_instance(root.id)
-                        || reader
-                            .read(|s| s.instance_label(root.id))
-                            .ok()?
-                            .unwrap_or(0)
-                            != 0
-                        || root_plan
-                            .interface
-                            .outputs
-                            .values()
-                            .any(|o| o.name.current == wish.name)
-                    {
-                        continue;
-                    }
                     if readable {
                         world.wishes.no_export(installed.hash, input);
                     }
@@ -1998,7 +2036,7 @@ impl Execution<'_> {
                             }
                         }
                     }
-                    dependencies.insert(*root.id.as_bytes());
+                    dependencies.insert(*root.as_bytes());
                 }
             }
             if let Some(person) = delegated.or(fallback.person) {
