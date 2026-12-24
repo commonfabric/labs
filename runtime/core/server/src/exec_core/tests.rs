@@ -1013,7 +1013,7 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
         let plans = SpacePlans::default();
         let imports = [LoggedArgument {
             value: encode_executable(import).unwrap(),
-            label: LabelClassId(0),
+            label: 0,
         }];
         let private = PrivatePlan {
             root: &bytes,
