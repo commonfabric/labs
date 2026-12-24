@@ -56,8 +56,11 @@ creates the personal space, saves the source and installs the root with its
 owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows each pending agent
-proposal with the target's own description of the action, and asks for a signed
-decision. An approval can be canceled there.
+proposal at once with a rejection, and adds the target's own description of the
+action when it can read the target. It offers an approval only if the person can
+open the target, may run the action, and the action takes the proposed values.
+Each decision is signed. An approval can be canceled there if the installed
+Proposals release has the `cancel` action.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 

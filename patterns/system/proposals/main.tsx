@@ -21,7 +21,10 @@ interface Proposal {
   delegate: string;
   status: string;
   settlement: string;
-  /** The plan of the target that the person was shown when they approved. */
+  /**
+   * The hash of the target's plan that the person was shown when they
+   * approved.
+   */
   plan: Default<string, "">;
   /**
    * The server's time of the last decision, in seconds, or 0 while the row is

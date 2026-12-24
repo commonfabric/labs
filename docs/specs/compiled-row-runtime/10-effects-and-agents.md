@@ -564,7 +564,8 @@ declared input and result types.
   of the four sessions until its proposal is rejected, and it delays the other
   approvals only once four such targets do so. Where a session ends, the shell
   says that its target cannot be read now, and reads it again only when the
-  person asks for that.
+  person asks for that. The further sessions end with the connection of the
+  page, and as soon as the page shows something else.
 
   The shell then shows the title and address of the space and of the instance
   that the address resolves to, and those of the instance that runs an
@@ -578,8 +579,8 @@ declared input and result types.
 
   The shell offers an approval only where the person can open the target, it
   has the verb, the person's role allows the verb, the arguments have the
-  names that the verb takes, and the browser can show each number as it is
-  stored. Otherwise it says which of these is missing. It
+  names and types that the verb takes, and the browser can show each number as
+  it is stored. Otherwise it says which of these is missing. It
   offers none for a target on another server either, because a page has a
   session with its own server only. That is a limit of the page and not a rule
   about servers. The plan in an approval is the one in the description. The
@@ -919,7 +920,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   if that target ends the session that asks for it. The shell asks for it
   again only when the person does. Once four targets that never answer keep
   all sessions, the rejection of one proposal lets the shell read the next
-  target.
+  target. All four sessions end with the connection, and also when the page
+  shows something else. The shell offers no approval for an argument of
+  another type than the verb declares.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

@@ -22,6 +22,7 @@ import {
   RowUnavailable,
 } from "../../../client/src/driver/mod.ts";
 import { instanceTitle, rootTitle } from "./membership.ts";
+import { proposedValues, readsNumbers } from "./proposed-values.ts";
 
 /** The text of a proposal, as its agent wrote it. */
 export interface ProposalText {
@@ -71,47 +72,14 @@ function shown(value: unknown) {
   );
 }
 
-/** The parts of `JSON` that TypeScript's library does not declare. */
-const json = JSON as unknown as {
-  parse(
-    text: string,
-    read: (key: string, value: unknown, token: { source: string }) => unknown,
-  ): unknown;
-  rawJSON?(text: string): unknown;
-};
-
-/** Tells whether this browser gives the text of a number that it parses. */
-function readsNumbers() {
-  let text: string | undefined;
-  json.parse("0", (_, __, token?) => text = token?.source);
-  return text === "0" && json.rawJSON !== undefined;
-}
-
-/**
- * Writes each proposed argument, and each optional one that is missing, or
- * returns nothing where the action does not take these arguments. A number is
- * shown as it is stored, because a parsed one can differ.
- */
-function argumentLines(fields: readonly InterfaceField[], text: string) {
-  let args: unknown;
-  try {
-    args = json.parse(
-      text,
-      (_, value, { source }) =>
-        typeof value === "number" ? json.rawJSON!(source) : value,
-    );
-  } catch {
-    return;
-  }
-  if (typeof args !== "object" || args === null || Array.isArray(args)) return;
-  const given = new Map(Object.entries(args));
-  const missing = fields.filter((field) => !given.has(field.name));
-  if (
-    fields.length - missing.length !== given.size ||
-    missing.some((field) => !field.optional)
-  ) return;
+/** Writes each value, and the name of each optional one that is missing. */
+function valueLines(
+  fields: readonly InterfaceField[],
+  values: ReadonlyMap<string, unknown>,
+) {
   return fields.map(({ name }) =>
-    shown(name) + (given.has(name) ? ": " + shown(given.get(name)) : " not set")
+    shown(name) +
+    (values.has(name) ? ": " + shown(values.get(name)) : " not set")
   );
 }
 
@@ -161,9 +129,10 @@ async function describeTarget(
   if (verb.callable === "doesNotMeet") {
     return "Your role in the space does not allow this action.";
   }
-  const lines = verb.event.kind === "record" &&
-    argumentLines(verb.event.fields, args);
-  if (!lines) return "The action does not take the proposed values.";
+  const fields = verb.event.kind === "record" ? verb.event.fields : undefined;
+  const values = fields && proposedValues(fields, args, address);
+  if (!values) return "The action does not take the proposed values.";
+  const lines = valueLines(fields, values);
   const { origin } = verb;
   const runsOn = origin
     ? formatAddress({
@@ -263,20 +232,28 @@ async function reviewTarget(
  * Opens a session that only reads targets. The server answers the requests of
  * one session in order, and ends the session of a request for a space that it
  * cannot open. The session that shows and decides proposals is not affected.
+ * The session ends with `ended`, if `close()` does not end it before.
  */
-export function targetSession(open: () => Promise<DeviceConnection>) {
-  const opening = open();
+export function targetSession(
+  open: () => Promise<DeviceConnection>,
+  ended: AbortSignal,
+) {
+  const opening = ended.aborted
+    ? Promise.reject(new RowDisconnected())
+    : open();
+  /** Ends the session, also one that is still opening. */
+  function close() {
+    ended.removeEventListener("abort", close);
+    opening.then(({ socket }) => socket.close(), () => {});
+  }
+  ended.addEventListener("abort", close);
   return {
+    close,
     read: (proposal: ProposalText) => reviewTarget(opening, proposal),
 
     /** Calls `next` once the session is open. It never opens after a failure. */
     opened(next: () => void) {
       opening.then(next, () => {});
-    },
-
-    /** Ends the session, also one that is still opening. */
-    close() {
-      opening.then(({ socket }) => socket.close(), () => {});
     },
   };
 }

@@ -477,6 +477,38 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
       expect(refusals).toEqual(["label", ...Array(8).fill("rate")]);
     }, await browserWasm()));
 
+  it("keeps long values inside the confirmation", () =>
+    open(async (page) => {
+      const long = "a".repeat(2000);
+      const review: Review = {
+        plan_hash: "plan",
+        template_hash: "template",
+        action_node: "Approve",
+        instance: "poll",
+        owning_row: "first",
+        positions: { space: 4 },
+        disclosed_bindings: { title: long },
+        inputs: [],
+        nonce: "nonce",
+      };
+      const values = { note: long };
+      for (
+        const decision of [
+          { values },
+          { values, details: [{ label: "Note", values: [long] }] },
+        ]
+      ) {
+        const hidden = await page.evaluate((data) => {
+          document.reviewApi.confirm(data).catch(() => {});
+          const dialog = [...document.querySelectorAll("dialog")].at(-1)!;
+          const { scrollWidth, clientWidth } = dialog;
+          dialog.close();
+          return scrollWidth - clientWidth;
+        }, { ...review, decision });
+        expect(hidden).toBe(0);
+      }
+    }));
+
   it("T-CLIENT-12 checks real shell signatures and commits the nonce with the handler", async () => {
     const cwd = new URL("runtime/core/", root);
     const bin = Deno.env.get("CF_TEST_BIN_DIR");

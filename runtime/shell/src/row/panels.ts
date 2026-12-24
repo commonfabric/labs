@@ -362,13 +362,18 @@ export async function registrationStatus(recording: Promise<boolean>) {
   }
 }
 
-/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+/**
+ * Mounts a fresh subscription, reusing the same event journal across
+ * reconnects. `drawn` ends once the page shows something else, also while this
+ * page is still being drawn.
+ */
 export async function displayPanels(
   state: RowLocation,
   device: DeviceIdentity,
   session: RowSession,
   connect: Connect,
   openFurther: () => Promise<DeviceConnection>,
+  drawn: AbortSignal,
   mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
@@ -510,7 +515,7 @@ export async function displayPanels(
   }
   const showProposals = async (connection: DeviceConnection) => {
     if (!state.embed && did === principal) {
-      await proposalsPanel(notices, device, connection, openFurther);
+      await proposalsPanel(notices, device, connection, openFurther, drawn);
     }
   };
   await showProposals(connection);

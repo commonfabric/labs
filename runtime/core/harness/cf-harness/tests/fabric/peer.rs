@@ -327,12 +327,14 @@ impl Peer {
                             },
                         }
                     }
-                    Case::Cancel | Case::CancelTrimmed if q.client_event_id == ACTION => {
+                    Case::Cancel | Case::CancelEpoch | Case::CancelTrimmed
+                        if q.client_event_id == ACTION =>
+                    {
                         SettledState::NotRecorded {
-                            trimmed_before_ms: if case == Case::Cancel {
-                                0
-                            } else {
-                                now() as i64 + 1
+                            trimmed_before_ms: match case {
+                                Case::Cancel => 0,
+                                Case::CancelEpoch => -1,
+                                _ => now() as i64 + 1,
                             },
                         }
                     }
@@ -899,6 +901,8 @@ enum Case {
     Decline,
     /// The person canceled the approval before the action ran.
     Cancel,
+    /// Like `Cancel`, on a server that keeps every outcome since before 1970.
+    CancelEpoch,
     /// The person canceled the approval after the action ran.
     CancelLate,
     /// Like `Cancel`, on a server that keeps no outcome of that time.
@@ -916,7 +920,7 @@ enum Case {
 impl Case {
     /// The person's approval names an event, which the harness looks up.
     fn approved(self) -> bool {
-        self.ran() || self.unknown() || self == Self::Cancel
+        self.ran() || self.unknown() || matches!(self, Self::Cancel | Self::CancelEpoch)
     }
 
     /// Nobody can say whether the action ran.
@@ -1018,6 +1022,7 @@ fn t_tool_14_only_the_person_places_an_order() {
         Case::Approve,
         Case::Decline,
         Case::Cancel,
+        Case::CancelEpoch,
         Case::CancelLate,
         Case::CancelTrimmed,
         Case::CancelGap,

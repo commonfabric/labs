@@ -237,15 +237,24 @@ export async function proposalEvent(
 /**
  * Keeps the inbox optional for personal spaces created without Home setup.
  * `open` opens a further session of this device, on which targets are read.
+ * These sessions end with the connection, or once `drawn` says that the page
+ * no longer shows the panel.
  */
 export async function proposalsPanel(
   parent: HTMLElement,
   device: DeviceIdentity,
   connection: DeviceConnection,
   open: () => Promise<DeviceConnection>,
+  drawn: AbortSignal,
 ) {
+  if (drawn.aborted) return;
   const panel = element("section");
   const { driver } = connection;
+  const ending = new AbortController();
+  const ended = ending.signal;
+  const end = () => ending.abort();
+  connection.socket.addEventListener("close", end, { signal: ended });
+  drawn.addEventListener("abort", end, { signal: ended });
   let cards = new Map<string, Card>();
   // Cards whose target is still to be read, and those being read now with a
   // function that gives up their place.
@@ -260,7 +269,7 @@ export async function proposalsPanel(
     for (const card of waiting) {
       waiting.delete(card);
       if (!session) {
-        session = targetSession(open);
+        session = targetSession(open, ended);
         // The next session opens after this one, so that a session for another
         // part of the page waits for one handshake at most.
         session.opened(read);
@@ -356,7 +365,7 @@ export async function proposalsPanel(
       const { proposal } = card;
       // The approval holds for the plan that the target has now.
       if (verb.name === "approve") {
-        const session = targetSession(open);
+        const session = targetSession(open, ended);
         const now = await session.read(proposal);
         session.close();
         if (now.retry) throw new Error(targetBusy);
@@ -487,6 +496,7 @@ export async function proposalsPanel(
       }
     };
     const first = await driver.subscribe(subscription, undefined, options);
+    if (ended.aborted) return;
     if (first.kind !== "first") return unavailable();
     // The rest of Home does not wait until the targets have answered.
     apply(decodeRows(first, subscription, api));
@@ -498,11 +508,7 @@ export async function proposalsPanel(
         unavailable();
       }
     });
-    connection.socket.addEventListener("close", () => {
-      release();
-      waiting.clear();
-      for (const leave of reading.values()) leave();
-    }, { once: true });
+    ended.addEventListener("abort", release);
   } catch {
     unavailable();
   }

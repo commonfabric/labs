@@ -13,6 +13,7 @@ import {
   type DeviceIdentity,
   didFromDigest,
   RowDisconnected,
+  SETTLE_BUDGET_MS,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -186,6 +187,9 @@ function delivery(
   };
 }
 
+/** The fields that hold a number, unless a release has another type. */
+const numbers = ["count", "decidedAt"];
+
 /** A record type. A name that ends with "?" is optional. */
 function record(names: readonly string[], type = "string") {
   return {
@@ -194,7 +198,7 @@ function record(names: readonly string[], type = "string") {
       id,
       name: name.replace("?", ""),
       optional: name.endsWith("?"),
-      type: { kind: "scalar", name: name === "decidedAt" ? "number" : type },
+      type: { kind: "scalar", name: numbers.includes(name) ? "number" : type },
     })),
   };
 }
@@ -223,6 +227,12 @@ function shop() {
       event: record(["kind", "count"]),
     }],
   };
+}
+
+/** Lets the bakery's action take other values. */
+function taking(event: object): Targets {
+  const [order] = shop().exports;
+  return { shop: () => ({ ...shop(), exports: [{ ...order, event }] }) };
 }
 
 /** How the bakery's server answers. */
@@ -425,11 +435,13 @@ async function show(
   });
   const page = new FakeElement();
   const socket = new EventTarget();
+  const drawing = new AbortController();
   await proposalsPanel(
     page as unknown as HTMLElement,
     device as unknown as DeviceIdentity,
     { driver, socket } as unknown as DeviceConnection,
     open,
+    drawing.signal,
   );
   const texts = (within = page) =>
     within.all().map((node) => node.textContent).filter(Boolean);
@@ -442,8 +454,17 @@ async function show(
     sent,
     sessions,
     signed,
-    socket,
     texts: () => texts(),
+
+    /** Ends Home's connection. */
+    disconnect() {
+      socket.dispatchEvent(new Event("close"));
+    },
+
+    /** Shows something else in place of Home. */
+    leave() {
+      drawing.abort();
+    },
 
     /** Changes what the server has, without a delivery. */
     change(rows: Partial<Row> | Partial<Row>[]) {
@@ -544,36 +565,35 @@ describe("proposalsPanel()", () => {
     using page = await showRead([supplied], {
       args: JSON.stringify({
         kind: "rye" + " ".repeat(600) + line,
-        count: "a\u3164b\u115fc\uffa0d\u034fe\u3000f\u2800g\u202eh\ni",
+        note: "a\u3164b\u115fc\uffa0d\u034fe\u3000f\u2800g\u202eh\ni",
       }),
-    });
+    }, taking(record(["kind", "note"])));
     const values = page.page.all().filter((node) => node.tag === "dd")
       .map((node) => node.textContent);
     expect(values).toContain(
       '"kind": "rye ' + "\\u{20}".repeat(599) + 'Action: \\"cancel\\""',
     );
     expect(values).toContain(
-      '"count": "a\\u{3164}b\\u{115f}c\\u{ffa0}d\\u{34f}e\\u{3000}f' +
+      '"note": "a\\u{3164}b\\u{115f}c\\u{ffa0}d\\u{34f}e\\u{3000}f' +
         '\\u{2800}g\\u{202e}h\\ni"',
     );
   });
 
   it("shows a number as it is stored", async () => {
+    const { fields } = record(["count", "loaves"]);
+    const [count, loaves] = fields;
+    const type = { kind: "array", element: count.type };
+    const event = { kind: "record", fields: [count, { ...loaves, type }] };
     using page = await showRead([supplied], {
-      args: '{"kind":[9007199254740993,-0],"count":1e400}',
-    });
-    expect(page.texts()).toContain('"kind": [9007199254740993,-0]');
-    expect(page.texts()).toContain('"count": 1e400');
+      args: '{"count":1e2,"loaves":[9007199254740993,-0]}',
+    }, taking(event));
+    expect(page.texts()).toContain('"count": 1e2');
+    expect(page.texts()).toContain('"loaves": [9007199254740993,-0]');
   });
 
   it("names an optional value that the proposal leaves out", async () => {
-    using page = await showRead([supplied], {}, {
-      shop() {
-        const [order] = shop().exports;
-        const event = record(["kind", "count", "note?"]);
-        return { ...shop(), exports: [{ ...order, event }] };
-      },
-    });
+    const event = record(["kind", "count", "note?"]);
+    using page = await showRead([supplied], {}, taking(event));
     expect(page.texts()).toContain('"note" not set');
     expect(page.texts()).toContain("Approve");
   });
@@ -725,7 +745,7 @@ describe("proposalsPanel()", () => {
       await time.runMicrotasks();
       busy = true;
       const pressed = page.press("Approve", cannotRead);
-      await time.tickAsync(15_000);
+      await time.tickAsync(SETTLE_BUDGET_MS);
       await pressed;
       expect(page.sent).toEqual([]);
       busy = false;
@@ -889,18 +909,43 @@ describe("proposalsPanel()", () => {
       expect(page.requests.resolved.length).toBe(2);
     });
 
-    it("starts no read after the connection has closed", async () => {
-      const answer = Promise.withResolvers<void>();
-      using page = await showRead([supplied], many, {
-        resolve: () => answer.promise.then(() => found()),
+    for (const [cause, leaves] of [["connection", false], ["page", true]]) {
+      it(`ends its sessions with the ${cause}`, async () => {
+        const answer = Promise.withResolvers<void>();
+        using page = await showRead([supplied], many, {
+          resolve: () => answer.promise.then(() => found()),
+        });
+        expect(page.sessions.open).toBe(4);
+        if (leaves) page.leave();
+        else page.disconnect();
+        await settled();
+        expect(page.sessions.open).toBe(0);
+        answer.resolve();
+        page.change([]);
+        page.deliver();
+        await settled();
+        expect(page.requests.resolved.length).toBe(4);
+        expect(page.cards().length).toBe(40);
+        await page.press("Read the target again");
+        await settled();
+        expect(page.sessions).toMatchObject({ open: 0, all: 4 });
       });
-      page.socket.dispatchEvent(new Event("close"));
-      await settled();
-      expect(page.sessions.open).toBe(0);
-      answer.resolve();
-      await settled();
-      expect(page.requests.resolved.length).toBe(4);
+    }
+  });
+
+  it("ends the session of an approval with the page", async () => {
+    let answers = true;
+    using page = await showRead([supplied], {}, {
+      resolve: () => answers ? found() : new Promise(() => {}),
     });
+    answers = false;
+    const approval = page.press("Approve", cannotRead);
+    await settled();
+    expect(page.sessions.open).toBe(1);
+    page.leave();
+    await approval;
+    expect(page.sessions.open).toBe(0);
+    expect(page.sent).toEqual([]);
   });
 
   it("waits while the target's space is not available", async () => {
@@ -926,7 +971,7 @@ describe("proposalsPanel()", () => {
       resolve: () => busy ? { kind: "unavailable", retryAfterMs: 0 } : found(),
     });
     using page = await showing;
-    await time.tickAsync(15_000);
+    await time.tickAsync(SETTLE_BUDGET_MS);
     await time.runMicrotasks();
     expect(page.texts()).toContain(cannotRead);
     expect(page.texts()).toContain("Reject");
@@ -1076,6 +1121,11 @@ describe("proposalsPanel()", () => {
       name: "a value that the action does not take",
       reason: wrongValues,
       row: { args: '{"kind":"rye","count":2,"price":1}' },
+    },
+    {
+      name: "a value of another type",
+      reason: wrongValues,
+      row: { args: '{"kind":"rye","count":"2"}' },
     },
     {
       name: "values that are not a record",

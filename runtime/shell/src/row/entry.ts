@@ -240,7 +240,10 @@ async function browserRuntime(
   });
   let activeSettled: (() => Promise<void>) | undefined;
   let panels: Panels | undefined;
+  let drawing = new AbortController();
   function release() {
+    drawing.abort();
+    drawing = new AbortController();
     // An untouched preview needs its discard sent before the socket closes.
     const drawn = panels;
     panels = undefined;
@@ -690,6 +693,7 @@ async function browserRuntime(
           // The end of a further session leaves the tab's session open.
           () =>
             connectDevice(server, device, principal, () => Promise.resolve()),
+          drawing.signal,
           async (root, sub, showTitle, history) => {
             const active = await mountPattern(
               root,

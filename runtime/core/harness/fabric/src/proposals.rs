@@ -162,8 +162,8 @@ impl Engine {
                     if canceled
                         && reply.json["journal_gap_gen"].is_null()
                         && reply.json["trimmed_before_ms"]
-                            .as_u64()
-                            .is_some_and(|t| t <= created) =>
+                            .as_i64()
+                            .is_some_and(|t| i128::from(t) <= i128::from(created)) =>
                 {
                     return Ok(declined(&self.ceiling));
                 }
