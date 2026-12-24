@@ -2984,8 +2984,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ("class={\"a\"}", "A drawing has no attribute `class`"),
         ("className=\"a\"", "A drawing has no attribute `class`"),
         (
-            "transform=\"scale(2)\"",
-            "A drawing has no attribute `transform`",
+            "transform=\"scale(2)deg\"",
+            "`transform` on `line` does not accept this value",
         ),
         (
             "style={{color:\"red\"}}",
@@ -3003,8 +3003,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ),
         ("class={`a${s.n}`}", "A drawing has no attribute `class`"),
         (
-            "transform={`rotate(${s.n})`}",
-            "A drawing has no attribute `transform`",
+            "fillRule={`${s.n}`}",
+            "A drawing has no attribute `fill-rule`",
         ),
         (
             "stroke={s.n > 1 ? \"red\" : \"url(#a)\"}",
