@@ -58,6 +58,10 @@ pub struct SeekResult {
 pub type Seek<'a> = dyn Fn(&KeyRange, usize, &mut LabelDictionary) -> Result<Option<SeekResult>, crate::Refusal>
     + 'a;
 
+/// Reads a stored row that the host left out of the world, with its position.
+pub type Fetch<'a> = dyn Fn(&RowKey, &mut LabelDictionary) -> Result<Option<(Row, Option<u64>)>, crate::Refusal>
+    + 'a;
+
 type Key = Vec<ScalarKey>;
 type Position = (bool, u64, RowKey);
 

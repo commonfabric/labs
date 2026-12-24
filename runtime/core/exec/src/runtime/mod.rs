@@ -5,7 +5,7 @@ mod invocation;
 mod keyed;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use keyed::ProviderIndexes;
-pub use keyed::{KeyRange, Seek, SeekResult};
+pub use keyed::{Fetch, KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
 pub use membership::{MemberSnapshot, SpaceMember};

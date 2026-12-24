@@ -3,7 +3,7 @@
 //! space commits without an outcome. A later turn records it, once the other
 //! space has answered.
 
-use super::{Execution, Live, Peer, Projection, Ui, owner};
+use super::{Execution, Live, Peer, Projection, Ui, by_key::ByKey, owner};
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
@@ -22,7 +22,7 @@ use crate::{
     queue::rejected,
 };
 use commonfabric_core_exec::{
-    Datum, Value,
+    Datum, RowKey, Value,
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
@@ -598,7 +598,7 @@ impl Live {
                         handler,
                         &queued,
                         &self.application.effects,
-                        true,
+                        false,
                         Some(&prefix),
                     )
                 })?;
@@ -2391,7 +2391,9 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
+            // The stored index does not have the changes of this batch.
+            let indexed = |relation| projection.seeks.keys().any(|&(r, _)| r == relation);
+            if rows.keys().any(|(key, _)| indexed(key.relation))
                 || !projection.borrowed.is_empty()
                 || !projection.external_fields.is_empty()
             {
@@ -2448,6 +2450,7 @@ impl Execution<'_> {
         }
         let Projection {
             seeks,
+            omitted,
             configured,
             origins,
             policy,
@@ -2734,118 +2737,28 @@ impl Execution<'_> {
         }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
         let recompute = full && super::cursor::check_loads();
+        let by_key = ByKey {
+            plan,
+            instance,
+            policy: &policy,
+            reader: self.reader,
+            classes: &classes,
+            clearance: caller.clearance(),
+            omitted: &omitted,
+            seeks: &seeks,
+            fetched: Default::default(),
+        };
         let seek = |range: &commonfabric_core_exec::runtime::KeyRange,
                     limit: usize,
                     dictionary: &mut commonfabric_core_kernel::LabelDictionary| {
-            use commonfabric_core_exec::{Refusal, runtime::SeekResult};
-            use commonfabric_core_store::schema::Index;
             if recompute && plan.relations[&range.relation].scope == Scope::PerSpace {
                 return Ok(Some(range.recompute(&world, limit)));
             }
-            let Some(ids) = seeks.get(&(range.relation, range.index)) else {
-                return Ok(None);
-            };
-            let relation = range.relation;
-            let key = RelationKey {
-                lineage: plan.header.lineage,
-                relation,
-            };
-            let index = Index::Declared(range.index.0);
-            let prefix = range
-                .fields
-                .iter()
-                .zip(&range.values)
-                .map(|(field, value)| {
-                    client::encode_field(plan, plan.relations[&relation].fields[field].ty.ty, value)
-                        .map(Some)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut result = SeekResult::default();
-            let mut mapped = BTreeMap::new();
-            for &id in ids {
-                let label = dictionary
-                    .intern(
-                        super::bindings::portable(
-                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
-                        )
-                        .ok_or(Refusal::Refused)?,
-                    )
-                    .map_err(|_| Refusal::Refused)?;
-                result.labels.push(label.clone());
-                mapped.insert(id, label);
-            }
-            if result.labels.iter().any(|l| {
-                !dictionary
-                    .can_access_id(caller.clearance(), l)
-                    .unwrap_or(false)
-            }) {
-                return Ok(Some(result));
-            }
-            let mut selected = vec![];
-            for &class in ids {
-                let rows = self
-                    .reader
-                    .borrow_mut()
-                    .read(|s| {
-                        s.scoped_window(
-                            key,
-                            binding::Window {
-                                index,
-                                class,
-                                prefix: &prefix,
-                                reverse: false,
-                                limit: limit as u32,
-                            },
-                            Some((&instance, policy.time as i64)),
-                        )
-                    })
-                    .map_err(|_| Refusal::InvalidInput)?;
-                for row in rows {
-                    if row.visibility.get(&index) != Some(&class) {
-                        return Err(Refusal::Refused);
-                    }
-                    for &id in row
-                        .field_labels
-                        .values()
-                        .chain([&row.labels.existence, &row.labels.derived])
-                    {
-                        if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
-                            let label = super::bindings::portable(
-                                super::cursor::resolved_class(&classes, id)
-                                    .ok_or(Refusal::Refused)?,
-                            )
-                            .ok_or(Refusal::Refused)?;
-                            slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
-                        }
-                    }
-                    selected.push(client::ConfirmedRow {
-                        relation,
-                        row: row.into(),
-                    });
-                }
-            }
-            let mut page = commonfabric_core_exec::World::default();
-            client::update_rows(
-                &mut page,
-                &policy,
-                plan,
-                selected,
-                &mapped,
-                &dictionary.public(),
-                &Default::default(),
-            )?;
-            let mut loaded = fetched.borrow_mut();
-            for (k, v) in &page.rows {
-                let order = page.row_order.get(k);
-                if let Some(p) = order {
-                    loaded.row_order.insert(k.clone(), p.clone());
-                }
-                loaded.rows.insert(k.clone(), v.clone());
-                result.rows.push((k.clone(), v.clone(), order.map(|p| p.0)));
-            }
-            Ok(Some(result))
+            by_key.seek(range, limit, dictionary)
+        };
+        let fetch = |key: &RowKey, dictionary: &mut commonfabric_core_kernel::LabelDictionary| {
+            by_key.fetch(key, dictionary)
         };
         let trigger;
         let mut evaluator = Evaluator::new(
@@ -2877,6 +2790,9 @@ impl Execution<'_> {
         evaluator.delegate = delegate.as_deref();
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
+        }
+        if !omitted.relations.is_empty() {
+            evaluator.fetch = Some(&fetch);
         }
         let mut values = BTreeMap::new();
         let allocations = Default::default();
@@ -3123,16 +3039,12 @@ impl Execution<'_> {
                 run.changes.extend(next.changes);
             }
         }
-        let fetched = fetched.into_inner();
-        world
-            .rows
-            .extend(fetched.rows.iter().map(|(k, v)| (k.clone(), v.clone())));
-        world.row_order.extend(
-            fetched
-                .row_order
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
+        let fetched = by_key.fetched.into_inner();
+        let rows = fetched.rows.iter().map(|(k, v)| (k.clone(), v.clone()));
+        let order = fetched.row_order.iter();
+        let order: Vec<_> = order.map(|(k, v)| (k.clone(), v.clone())).collect();
+        world.rows.extend(rows);
+        world.row_order.extend(order);
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
         if !full && !world.append_fits(&run.changes) {
@@ -3705,7 +3617,7 @@ impl Execution<'_> {
             },
         );
         for &relation in world.append_positions.keys() {
-            if seeks.keys().any(|(r, _)| *r == relation) {
+            if omitted.relations.contains(&relation) {
                 continue;
             }
             let next = changed

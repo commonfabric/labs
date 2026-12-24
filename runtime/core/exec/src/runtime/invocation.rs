@@ -1,8 +1,11 @@
 //! Checks authenticated event arguments and separates the observations in a receipt.
 
-use super::{Change, Datum, Destination, Reference, Run, RunFault, Value};
+use super::{Change, Datum, Destination, Reference, RowKey, Run, RunFault, Value};
 use crate::{Refusal, cfc, client, eval::Evaluator};
-use commonfabric_core_ir::plan::{HandlerId, Scope};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{HandlerId, Scope},
+};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::schema::outcome::{
     Detail, Disposition, Minted, Positions, Reason, ReasonClass, Shown,
@@ -30,10 +33,20 @@ impl Evaluator<'_> {
     pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
         match &*value.value {
             Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
+                if !self.in_scope(key) {
+                    return false;
+                }
+                let fetched;
+                let row = match (self.world.rows.get(key), self.fetch) {
+                    (None, Some(fetch)) => {
+                        fetched = fetch(key, labels).ok().flatten();
+                        fetched.as_ref().map(|(row, _)| row)
+                    }
+                    (row, _) => row,
+                };
+                row.is_some_and(|row| {
+                    labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
+                })
             }
             _ => value.children().all(|value| self.may_name(value, labels)),
         }
@@ -41,11 +54,26 @@ impl Evaluator<'_> {
 
     /// Tests the existence of an owner supplied separately from the arguments.
     pub fn may_name_owner(&self, id: &[u8], labels: &mut LabelDictionary) -> bool {
-        self.world.rows.iter().any(|(key, row)| {
+        let named = self.world.rows.iter().any(|(key, row)| {
             key.id.as_bytes() == id
                 && self.in_scope(key)
                 && labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-        })
+        });
+        named || self.may_name_fetched_owner(id, labels)
+    }
+
+    /// Does `may_name_owner` for a row that the host left out of the world.
+    fn may_name_fetched_owner(&self, id: &[u8], labels: &mut LabelDictionary) -> bool {
+        let Ok(id) = <[u8; 32]>::try_from(id) else {
+            return false;
+        };
+        let id = Id::from_bytes(id);
+        let public = labels.public();
+        self.fetch.is_some()
+            && self.plan().executable().relations.keys().any(|&relation| {
+                let row = Reference::Row(RowKey { relation, id });
+                self.may_name(&Datum::new(Value::Reference(row), public.clone()), labels)
+            })
     }
 
     /// Executes once, including the VM's write checks, and checks each

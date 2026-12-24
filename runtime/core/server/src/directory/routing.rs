@@ -15142,6 +15142,89 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
     }
 
     #[tokio::test]
+    async fn an_event_loads_only_the_rows_that_it_names_or_looks_up() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Task {title:string; kind:string; tags:string[]; parent?:Task}
+interface Link {from:Task; note:string}
+interface State {tasks:Default<Task[],[]>; links:Default<Link[],[]>; chosen?:PerSpace<Task>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.tasks.push({title:"copy",kind:"open",tags:["a"]});});
+const add=handler<void,State>((_,s)=>{s.tasks.push({title:"parent",kind:"open",tags:["b","c"]});});
+const child=handler<void,State>((_,s)=>{
+ const parent=s.tasks.find((t)=>t.title==="parent");
+ if(parent)s.tasks.push({title:"child",kind:"open",tags:["d"],parent});
+});
+const link=handler<void,State>((_,s)=>{const from=s.tasks.find((t)=>t.title==="child");if(from)s.links.push({from,note:"linked"});});
+const byLink=handler<void,State>((_,s)=>{
+ const task=s.tasks.find((t)=>t.title==="child");
+ s.seen=`link ${s.links.filter((l)=>l.from===task).map((l)=>l.from.title).join(" ")}`;
+});
+const follow=handler<void,State>((_,s)=>{
+ const task=s.tasks.find((t)=>t.title==="child");
+ if(task&&task.parent){task.parent.kind="followed";s.seen=`follow ${task.parent.tags.join(" ")}`;}
+});
+const choose=handler<void,State>((_,s)=>{s.chosen=s.tasks.find((t)=>t.title==="child");});
+const chosen=handler<void,State>((_,s)=>{if(s.chosen&&s.chosen.parent)s.seen=`chosen ${s.chosen.parent.kind}`;});
+const named=handler<{task:Task},State>(({task},s)=>{task.kind="named";s.seen=`named ${task.title}`;});
+const drop=handler<void,State>((_,s)=>{const task=s.tasks.find((t)=>t.kind==="followed");if(task)s.tasks.remove(task);s.seen="dropped";});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ fill:fill(s),add:add(s),child:child(s),link:link(s),byLink:byLink(s),follow:follow(s),choose:choose(s),chosen:chosen(s),named:named(s),drop:drop(s)
+}));"#;
+        let mut loads = vec![];
+        for size in [20, 200] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, 1, &first, "fill")?;
+            space.copies(shared, &mut turn, space.relation("title"), 0..size, true)?;
+            for (n, verb, seen) in [
+                (2, "add", ""),
+                (3, "child", ""),
+                (4, "link", ""),
+                (5, "byLink", "link child"),
+                (6, "follow", "follow b c"),
+                (7, "choose", "follow b c"),
+                (8, "chosen", "chosen followed"),
+                (9, "drop", "dropped"),
+            ] {
+                let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))
+                    .map_err(|error| format!("{verb}: {error}"))?;
+                loads.push(rows);
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                let rows = core
+                    .store()
+                    .read(|s| s.scan_relation(space.relation("seen")))?;
+                let expected = Value::text(&seen.into());
+                let shown = |v: &Value| *v == expected;
+                assert!(
+                    seen.is_empty() || rows[0].fields.values().any(shown),
+                    "{verb}: {rows:?}"
+                );
+            }
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let tasks = core
+                .store()
+                .read(|s| s.scan_relation(space.relation("title")))?;
+            assert_eq!(tasks.len() as u64, size + 2);
+        }
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(loads[..8], loads[8..]);
+            assert!(loads.iter().all(|&rows| rows < 10), "{loads:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_rule_loads_only_the_lists_that_it_reads() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
@@ -15174,11 +15257,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             .await?;
             // The handler of the rule reads a list through an index.
             let rule = space.plan.rules.values().next().unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let reads = commonfabric_core_exec::eval::indexed::handler_reads(
                 &space.plan,
                 &space.plan.handlers[&rule.handler],
             );
-            assert_eq!(seeks.unwrap().len(), 1);
+            assert_eq!(reads.unwrap().seeks.len(), 1);
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             let start = crate::lifecycle::now();

@@ -1155,14 +1155,24 @@ impl Evaluator<'_> {
     }
 }
 
-/// Returns the handler's equality indexes, excluding any relation also
-/// reached by a scan or a move. Nested arms and called helpers count.
-pub fn handler_seeks(
+/// How the body of a handler reaches the rows of its relations.
+pub struct HandlerReads {
+    /// The indexes of its equality lookups. They leave out a relation that the
+    /// handler also goes through.
+    pub seeks: BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>,
+    /// The relations whose rows it goes through or reorders. It reaches a row of
+    /// another relation only by an index or by a reference.
+    pub scanned: BTreeSet<RelationId>,
+}
+
+/// Returns how `handler` reads its relations. Nested arms and called helpers
+/// count.
+pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
-) -> Option<BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>> {
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
-    let mut mandatory = BTreeSet::new();
+    let mut scanned = BTreeSet::new();
     let effects = &handler.effects;
     let mut functions = vec![handler.function];
     let mut visited = BTreeSet::new();
@@ -1182,9 +1192,9 @@ pub fn handler_seeks(
                         seeks.insert((*relation, *index));
                     }
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
-                        mandatory.insert(*relation);
+                        scanned.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::RowMoveAfter { .. } => scanned.extend(&effects.removes),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),
@@ -1196,6 +1206,6 @@ pub fn handler_seeks(
             }
         }
     }
-    seeks.retain(|(r, _)| !mandatory.contains(r));
-    Some(seeks)
+    seeks.retain(|(r, _)| !scanned.contains(r));
+    Some(HandlerReads { seeks, scanned })
 }

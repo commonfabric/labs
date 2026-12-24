@@ -1422,11 +1422,11 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 .values()
                 .find(|v| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let reads = commonfabric_core_exec::eval::indexed::handler_reads(
                 &plan,
                 &plan.handlers[&verb.handler],
-            )
-            .unwrap();
+            );
+            let seeks = reads.unwrap().seeks;
             assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
         }
         let key = lock.fields[&number].active["key"];

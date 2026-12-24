@@ -592,11 +592,25 @@ pub fn materialize(
     dictionary: &mut LabelDictionary,
     classes: &PlanTable<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
+    materialize_with(policy, plan, rows, dictionary, classes, Default::default())
+}
+
+/// Decodes rows that can refer to rows which are not among them. `targets` has
+/// the relation of each of those.
+pub fn materialize_with(
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = ConfirmedRow>,
+    dictionary: &mut LabelDictionary,
+    classes: &PlanTable<u32, TimedLabel>,
+    targets: PlanTable<[u8; 32], RelationId>,
+) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
-    let references = reference_map(&rows)?;
+    let mut references = reference_map(&rows)?;
+    references.extend(targets);
     update_rows(
         &mut world,
         policy,

@@ -55,6 +55,25 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Asks the host for a row that it left out of the world.
+    pub(super) fn fetch(&mut self, key: &RowKey) -> Step<()> {
+        if let Some(fetch) = self.environment.fetch
+            && !self.environment.world.rows.contains_key(key)
+            && !self.environment.world.references.contains_key(key)
+            && !self.overlay.rows.contains_key(key)
+            && !self.overlay.fetched.contains_key(key)
+            && self.environment.in_scope(key)
+            && let Some((row, position)) =
+                fetch(key, self.labels).map_err(|_| Failure::read_refused())?
+        {
+            if let Some(position) = position {
+                self.overlay.fetched_order.insert(key.clone(), position);
+            }
+            self.overlay.fetched.insert(key.clone(), row);
+        }
+        Ok(())
+    }
+
     /// Observes the label of data that the run's own space stores.
     pub(super) fn use_read_label(&mut self, label: &TimedLabel) -> Step<()> {
         self.overlay.reads.stored = true;
@@ -102,6 +121,7 @@ impl Machine<'_, '_, '_> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
         }
+        self.fetch(key)?;
         let row = self.row_existence(key)?;
         Self::join(self.labels, &row, &link.label)
     }
@@ -1587,6 +1607,7 @@ impl Machine<'_, '_, '_> {
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }
+        self.fetch(&key)?;
         if self.row(&key).is_some() {
             return Err(Failure::invalid_value());
         }

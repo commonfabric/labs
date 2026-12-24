@@ -879,7 +879,7 @@ pub(super) fn dependencies(
     visited
 }
 
-pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+pub(crate) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);

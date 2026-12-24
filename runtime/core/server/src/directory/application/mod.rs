@@ -1,6 +1,7 @@
 //! Executes directory instances at the space writer's durable prefix. Only
 //! checked projections and durable receipts cross the socket boundary.
 
+mod by_key;
 mod compose;
 pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
@@ -534,6 +535,8 @@ struct Projection {
     mounted: MountedSearch,
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
+    /// The rows that `by_key` reads for an event.
+    omitted: by_key::Omitted,
     configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
@@ -997,6 +1000,7 @@ impl Execution<'_> {
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
+        let mut keyed = std::collections::BTreeSet::new();
         let mut pending_windows = Vec::new();
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
@@ -1075,7 +1079,7 @@ impl Execution<'_> {
             let granted = peer.is_some_and(|p| p.verified.has_read_grant());
             loaded = named.and_then(|mut named| {
                 if peer.is_none() {
-                    named = named.scanning();
+                    named = named.without_session();
                 }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
@@ -1089,17 +1093,18 @@ impl Execution<'_> {
                 )?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
-                if (!load.seeks.is_empty() || load.search.is_some())
-                    && delegated.is_none()
-                    && granted
-                {
-                    return None;
+                if granted && delegated.is_none() {
+                    if load.search.is_some() {
+                        return None;
+                    }
+                    load.scan_keyed();
                 }
                 if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
-                        || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
+                        || peer.is_none()
+                        || load.windows.is_empty() && load.search.is_none() && load.keyed.is_empty()
                     {
                         return None;
                     }
@@ -1107,7 +1112,7 @@ impl Execution<'_> {
                         .extend(plan.relations.keys().copied().filter(|r| {
                             !load.windows.contains_key(r)
                                 && load.search.is_none_or(|(_, id)| id != *r)
-                                && !load.seeks.iter().any(|(id, _)| id == r)
+                                && !load.keyed.contains(r)
                         }));
                 }
                 Some(load)
@@ -1206,7 +1211,8 @@ impl Execution<'_> {
                                 }
                                 continue;
                             }
-                            if loaded.seeks.iter().any(|(r, _)| *r == relation) {
+                            if loaded.keyed.contains(&relation) {
+                                keyed.insert(relation);
                                 for &(r, index) in &loaded.seeks {
                                     if r == relation {
                                         let classes = snapshot.projection_classes(
@@ -1220,9 +1226,14 @@ impl Execution<'_> {
                                         seeks.insert((r, index), classes);
                                     }
                                 }
-                                let position =
-                                    snapshot.seek_append_position(key, &instance, time as i64)?;
-                                append_positions.insert(relation, position);
+                                if loaded.appends.contains(&relation) {
+                                    let position = snapshot.seek_append_position(
+                                        key,
+                                        &instance,
+                                        time as i64,
+                                    )?;
+                                    append_positions.insert(relation, position);
+                                }
                                 continue;
                             }
                             // A window reads the rows at the start of its
@@ -1442,8 +1453,9 @@ impl Execution<'_> {
             .keys()
             .map(|id| policy.inputs.get(id).cloned())
             .collect::<Option<std::collections::BTreeSet<_>>>()?;
-        if !seeks.is_empty() || pending_search.is_some() {
-            let peer = peer?;
+        if let Some(peer) = peer
+            && (!keyed.is_empty() || pending_search.is_some())
+        {
             let viewer = cursor::Viewer {
                 store: &store,
                 clearance: &clearance,
@@ -1452,11 +1464,8 @@ impl Execution<'_> {
                 admits: &|l| peer.verified.admits_label(l),
                 delegated: &|l| peer.verified.admits_read_label(l),
             };
-            for relation in seeks
-                .keys()
-                .map(|&(relation, _)| relation)
-                .chain(pending_search.iter().map(|(_, site)| site.relation))
-            {
+            let searched = pending_search.iter().map(|(_, site)| site.relation);
+            for relation in keyed.iter().copied().chain(searched) {
                 let key = RelationKey {
                     lineage: plan.header.lineage,
                     relation,
@@ -1811,6 +1820,7 @@ impl Execution<'_> {
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
         let mut requests = None;
+        let mut omitted = by_key::Omitted::default();
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1822,7 +1832,13 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+            omitted = by_key::Omitted::new(keyed, &rows);
+            let targets = reader
+                .read(|s| omitted.targets(s, plan.header.lineage, &instance, &rows))
+                .ok()?;
+            let mut world =
+                client::materialize_with(&policy, plan, rows, &mut labels, &classes, targets)
+                    .ok()?;
             inputs::apply_references(plan, &references, &mut world, &mut labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
@@ -2035,6 +2051,7 @@ impl Execution<'_> {
             mounted,
             search: pending_search.map(|(query, site)| TextRead { query, site }),
             seeks,
+            omitted,
             configured,
             origins,
             borrowed,
