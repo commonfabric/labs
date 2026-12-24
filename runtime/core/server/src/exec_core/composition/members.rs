@@ -3,7 +3,7 @@
 use super::*;
 use crate::exec_core::diagnostics;
 use commonfabric_core_exec::availability::Reason;
-use commonfabric_core_exec::eval::member::failure_label;
+use commonfabric_core_exec::eval::member::FailedRead;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_verify::MemberResult;
@@ -589,20 +589,6 @@ impl Frame {
         }
     }
 
-    /// Returns the reason that stands for an export with too many values. Its
-    /// size decided that, so the reason has the label of everything that was
-    /// counted.
-    fn over_limit(
-        column: Option<FieldId>,
-        output: &QueryOutput,
-        floor: Option<&TimedLabel>,
-        contents: bool,
-        labels: &mut LabelDictionary,
-    ) -> HostResult<Datum> {
-        let label = checked(failure_label(column, output, floor, contents, labels))?;
-        Ok(Datum::new(Value::Reason(UnavailableReason::Error), label))
-    }
-
     /// Resolve both representations of an array in the provider's dictionary,
     /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
@@ -676,14 +662,17 @@ impl Frame {
                 labels,
                 &mut 16_777_216,
             ) {
-                // Too many rows end the count before it reaches their contents.
-                Err(commonfabric_core_exec::Refusal::Limit) => {
+                // A reason stands for an export with too many values. What was
+                // counted decided that, so the reason has its label.
+                Err(FailedRead {
+                    refusal: commonfabric_core_exec::Refusal::Limit,
+                    label,
+                }) => {
                     report_export(decl, view, true);
-                    let contents =
-                        output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
-                    Self::over_limit(shape.column, &output, floor, contents, labels)?
+                    let label = checked(label)?.unwrap_or_else(|| labels.public());
+                    Datum::new(Value::Reason(UnavailableReason::Error), label)
                 }
-                value => checked(value)?,
+                value => checked(value.map_err(|failed| failed.refusal))?,
             };
             return self.projection(view, datum, labels);
         }
