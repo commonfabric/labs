@@ -109,9 +109,9 @@ impl ExecSpaceCore {
             host.roots.limit(actor).as_ref(),
         )?;
         if !host.roots.can_read(actor)
-            || !crate::describe::visible(
+            || !host.roots.sees(
+                actor,
                 read.store(),
-                actor.principal,
                 read.labels,
                 Id::from_bytes(policy.instance),
                 policy.access.limit.as_ref(),

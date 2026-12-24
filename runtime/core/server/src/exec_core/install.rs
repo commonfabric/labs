@@ -132,18 +132,21 @@ impl DirectoryInputs {
         self.references.is_some()
     }
 
-    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
-        // What the page reads through a binding keeps the label of the binding, so
-        // the limit of the session applies to those values.
-        let clearance = crate::describe::clearance_at(principal, labels, time, None);
+    /// Whether a reader, whose labels `admits` holds, may have every input.
+    pub fn readable(
+        &self,
+        admits: impl Fn(&FactoredLabel) -> bool,
+        labels: &LabelStore,
+        time: u64,
+    ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
-            _ => inputs::readable(b, labels, &clearance).is_some(),
+                .is_some_and(|r| r.readable(&admits, time)),
+            _ => inputs::readable(b, labels, &admits).is_some(),
         })
     }
 

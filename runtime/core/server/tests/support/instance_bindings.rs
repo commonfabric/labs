@@ -7812,7 +7812,9 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     for (name, app, lock) in &pages {
         // The owner, the owner's agent, a reader of both spaces, and a session of
         // that reader which reads the first space for the owner. A limit names
-        // nobody or the owner.
+        // nobody or the owner. An agent and a session with a limit are programs,
+        // because the server opens no page for them in a browser (change 8.2 of
+        // docs/plans/runtime-layers).
         let sessions = [
             (1, vec![], None, None),
             (1, vec![], limit(vec![]), None),
@@ -7833,7 +7835,12 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
                 let open = socket::open_with_reader(url, signer, kind, Some(&grant));
                 open.await.0
             } else {
-                let (kind, base) = (socket::browser(), vec!["base".into()]);
+                let kind = if chain.is_empty() && scope.is_none() {
+                    socket::browser()
+                } else {
+                    ClientKind::Row
+                };
+                let base = vec!["base".into()];
                 let open =
                     open_enrolled(server.addr, signer, kind, chain, scope, vec![], base, None);
                 open.await.0

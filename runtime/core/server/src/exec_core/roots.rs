@@ -1009,8 +1009,25 @@ impl Roots {
         role(actor.principal, &self.roles).max(person.map(|_| Role::Reader))
     }
 
-    /// Whether the session may know of an instance: as itself, or as the person
-    /// whom it reads for, within the bound of that grant.
+    /// The labels that the session's profile or the person whom it reads for may
+    /// read here (IDENT-24). It asks no limit: the values of an instance's inputs
+    /// keep their labels, and the limits apply to those.
+    pub(super) fn admits(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        time: u64,
+    ) -> impl Fn(&FactoredLabel) -> bool + use<> {
+        let readers = [Some(actor.principal), self.reader(actor)]
+            .into_iter()
+            .flatten();
+        let readers: Vec<_> = readers
+            .map(|reader| crate::describe::clearance_at(reader, labels, time, None))
+            .collect();
+        move |label| readers.iter().any(|reader| reader.allows(label))
+    }
+
+    /// Whether the session may know of an instance.
     pub(super) fn sees(
         &self,
         actor: ActingSession,

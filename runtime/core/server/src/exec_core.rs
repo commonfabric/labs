@@ -813,7 +813,8 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time, limit);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            if !directory.readable(actor.principal, labels, policy.time) {
+            let admits = self.roots.admits(actor, labels, policy.time);
+            if !directory.readable(admits, labels, policy.time) {
                 return Ok(None);
             }
             self.roots
