@@ -101,7 +101,12 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         branch: None,
         now_ms: 11,
     };
-    let first = space.save(session(owner), request, || Ok(compiled(&old, "1", None)));
+    let session = Session {
+        principal: owner,
+        session_signing_key: owner.0,
+        acts_for: false,
+    };
+    let first = space.save(session, request, || Ok(compiled(&old, "1", None)));
     let SaveResult::Saved(first) = first.map_err(|e| format!("{e:?}"))? else {
         return Err("The first version was not saved".into());
     };

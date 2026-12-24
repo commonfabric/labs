@@ -8,7 +8,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
 use commonfabric_core_verify::{
-    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, PlanSchema, verify_plan,
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, verify_plan,
 };
 
 // The oracle depends on verify. Build its plan interpreter in this test crate
@@ -336,8 +336,10 @@ fn reject(mut plan: ExecutablePlan, narrower: LabelExpr) {
         PlanRejection::UnderivableFlow
     );
     // Its rows can have too open a label, so no later plan takes them over.
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(
-        PlanSchema::stored(&plan, executable_hash(&plan).unwrap()).unwrap_err(),
+        commonfabric_core_verify::PlanSchema::stored(&plan, executable_hash(&plan).unwrap())
+            .unwrap_err(),
         PlanRejection::UnderivableFlow
     );
 }
