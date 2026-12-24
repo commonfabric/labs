@@ -122,13 +122,11 @@ impl PlanSchema<'_> {
                 .is_some()
             && types.reversed().translate(have.ty, want.ty, 0).is_some()
     }
-}
 
-impl VerifiedPlan<'_> {
     pub fn member_query(
         &self,
         contract: &ContractQuery,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberQuery> {
         let [required] = contract.parameters.as_slice() else {
             return None;
@@ -160,7 +158,7 @@ impl VerifiedPlan<'_> {
 
     /// Whether the provider's column has exactly the shape the reader states.
     /// An optional wrapper can belong to the reader alone.
-    pub fn copies_field(&self, field: &ContractField, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn copies_field(&self, field: &ContractField, provider: &PlanSchema<'_>) -> bool {
         self.array_type(field).is_none()
             && provider.interface.outputs.iter().any(|(view, out)| {
                 !provider.interface.sequences.contains(view)
@@ -178,7 +176,7 @@ impl VerifiedPlan<'_> {
     pub fn array_result(
         &self,
         field: &ContractField,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
         self.array_type(field)?;
         self.field_result(field, provider)
@@ -193,7 +191,7 @@ impl VerifiedPlan<'_> {
     pub fn field_result(
         &self,
         field: &ContractField,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
         let ty = self.present_type(field);
         let array = self.array_type(field).is_some();
@@ -257,7 +255,7 @@ impl VerifiedPlan<'_> {
     pub(super) fn forwarded_field(
         &self,
         required: &ContractField,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         supplied: &ContractField,
     ) -> bool {
         self.reads_type(required.ty.ty, provider, supplied.ty.ty)
@@ -281,7 +279,7 @@ impl VerifiedPlan<'_> {
         &self,
         name: &ExportName,
         ty: TypeId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
         let mut matches = provider
             .interface
@@ -414,10 +412,9 @@ impl<'a> Match<'a> {
             &mut self.whole,
             None,
             &self.budget,
-            target,
-            to,
-            source,
-            from,
+            (target, to),
+            (source, from),
+            true,
         );
         if !matches!(same, Ok(true)) {
             // A failed search leaves pairs that it did not finish.
