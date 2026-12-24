@@ -1092,20 +1092,35 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one. To run a call
+as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
+own change or first look then sends that person's event, and the event may read
+fields in `PerUser`.
+
+A creator who can no longer write to the space, or read the instance, stops
+these calls for everyone. An event that becomes due then is not sent. Its call
+has the `error` `creator-lost-access` and keeps it, because an event that was
+refused is not tried again. Other events are sent once the creator has access. A
+creator who can no longer write to the space also stops the `agent` calls of the
+instance and the calls in the scope of a person, with the error `policy`. To go
+on without the creator, another person makes a new instance.
+
+An order can be private to some members, so that the creator may not read it.
+Write the callback so that this does not stop the other rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
-  its own. An order that the person may not read, or whose text cannot be
+  its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event, as
-  the person who made that change.
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
-  person may not read then stops every event, and each event has the readers of
+  creator may not read then stops every event, and each event has the readers of
   the whole list. Where each row needs a text made from another list, let the
   handler that changes that list also store the text in a single field, and read
   the field.
