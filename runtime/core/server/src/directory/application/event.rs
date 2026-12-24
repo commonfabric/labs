@@ -1348,30 +1348,33 @@ impl Live {
                         {
                             destination = self.progress_marker(id, &overlay.0, &mut overlay.2)?;
                         }
-                        staged_issues = self.stage_issues(
-                            &queued,
-                            (actor, Some(peer)),
-                            instance,
-                            &installed,
-                            &mut overlay.0,
-                        )?;
-                        if let Some((target, plan)) = &overlay.2.destination
-                            && *target != instance
-                        {
-                            staged_issues |= self.stage_issues(
+                        let person = (actor, Some(peer));
+                        if self.starts_issues(peer) {
+                            staged_issues = self.stage_issues(
                                 &queued,
-                                (actor, Some(peer)),
-                                *target,
-                                plan,
+                                person,
+                                instance,
+                                &installed,
+                                &mut overlay.0,
+                            )?;
+                            if let Some((target, plan)) = &overlay.2.destination
+                                && *target != instance
+                            {
+                                staged_issues |= self.stage_issues(
+                                    &queued,
+                                    person,
+                                    *target,
+                                    plan,
+                                    &mut overlay.0,
+                                )?;
+                            }
+                            staged_issues |= self.stage_created_issues(
+                                &queued,
+                                person,
+                                &overlay.2,
                                 &mut overlay.0,
                             )?;
                         }
-                        staged_issues |= self.stage_created_issues(
-                            &queued,
-                            (actor, Some(peer)),
-                            &overlay.2,
-                            &mut overlay.0,
-                        )?;
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
                                 || message.handler == REQUESTS.verb("recordResult")

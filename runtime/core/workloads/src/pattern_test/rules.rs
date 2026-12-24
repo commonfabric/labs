@@ -489,8 +489,8 @@ impl Runner<'_> {
     ) -> Result<()> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
-        // The act of a sender or a reader starts no event of theirs and refuses
-        // none of the creator. A writer's later act does.
+        // An answer or a first look can be for a reader. It starts no event of
+        // theirs and refuses none of the creator.
         let writes = self.role(cause).is_some_and(space::Role::can_write);
         let runner = self.runner(cause, index, principal);
         let Some(actor) = runner
