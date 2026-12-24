@@ -2284,7 +2284,7 @@ impl Execution<'_> {
         // `ReasonClass` cannot say that the server does not support a request, so
         // the log says it (change 1.1 of docs/plans/runtime-layers).
         let name = String::from_utf8_lossy(name.index_key());
-        eprintln!("Refused a request to the service {name:?}: {reason}");
+        crate::connectors::note_refusal(&name, reason);
         Err(ReasonClass::Policy)
     }
 
@@ -2566,23 +2566,23 @@ impl Execution<'_> {
             )?;
         }
         for (&id, effect) in &plan.effects {
-            if let Some(service) = registry.service(&effect.sink)
-                && (!effect.repeatable || service.spec.repeatable)
-            {
-                let ceiling = labels
-                    .intern(commonfabric_core_kernel::Label {
-                        confidentiality: service.spec.ceiling.clone(),
-                        ..Default::default()
-                    })
-                    .map_err(|_| ReasonClass::Policy)?;
-                world.destinations.insert(
-                    Destination::Effect(id),
-                    WritePolicy {
-                        ceiling,
-                        integrity: None,
-                    },
-                );
-            }
+            // `Self::service` gives the reason for a missing service, if the
+            // handler makes the request at all.
+            let service = registry.service(&effect.sink);
+            let confidentiality = service.map_or_else(Vec::new, |s| s.spec.ceiling.clone());
+            let ceiling = labels
+                .intern(commonfabric_core_kernel::Label {
+                    confidentiality,
+                    ..Default::default()
+                })
+                .map_err(|_| ReasonClass::Policy)?;
+            world.destinations.insert(
+                Destination::Effect(id),
+                WritePolicy {
+                    ceiling,
+                    integrity: None,
+                },
+            );
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
         if let Some(creator) = self.core.and_then(|core| {
@@ -4259,38 +4259,41 @@ impl Response {
 
     /// Finds the plan that settles the row of an answer whose own plan is
     /// gone. The row then shows an error, and its view can ask again.
-    fn lose(&mut self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+    fn lose(&mut self, live: &Live) -> HostResult<Option<InstancePlan>> {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let Some(instance) = live.reader.borrow_mut().read(|s| s.instance(id))? else {
             return Ok(None);
         };
         let sent = std::mem::replace(&mut self.queued.plan_hash, instance.plan.0);
-        let installed = self.installation(live, registry)?;
+        let installed = self.installation(live)?;
         if installed.is_none() {
             self.queued.plan_hash = sent;
         }
         Ok(installed)
     }
 
-    fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+    /// The plan that this answer runs in. An answer for a row only ends the wait
+    /// of that row, so it needs nobody who may write. Without this, a page would
+    /// show the request as pending for ever. A handler runs for the person who
+    /// made the request. Neither needs the service any more.
+    fn installation(&self, live: &Live) -> HostResult<Option<InstancePlan>> {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let actor = self.request.principal;
-        if !live.core.live_instance(id) || !live.core.role(actor).is_some_and(Role::can_write) {
-            return Ok(None);
-        }
         let hash = PlanHash(self.queued.plan_hash);
-        let Some(installed) = live.installation(id, actor, hash)? else {
-            return Ok(None);
+        let installed = if !live.core.live_instance(id) {
+            None
+        } else if self.target.owning_row.is_some() {
+            live.installed_plan(id, hash)?
+        } else if live.core.role(actor).is_some_and(Role::can_write) {
+            live.installation(id, actor, hash)?
+        } else {
+            None
         };
-        if !installed.plan.effects.values().any(|effect| {
-            effect.receiver.0 == self.target.handler
-                && registry
-                    .service(&effect.sink)
-                    .is_some_and(|service| service.spec.sink_id == self.request.sink_id)
-        }) {
-            return Ok(None);
-        }
-        Ok(Some(installed))
+        let receives = |installed: &InstancePlan| {
+            let mut effects = installed.plan.effects.values();
+            effects.any(|effect| effect.receiver.0 == self.target.handler)
+        };
+        Ok(installed.filter(receives))
     }
 }
 
@@ -4679,34 +4682,25 @@ impl Live {
             let person = reply.causes.iter().find(writes).or(reply.causes.first());
             let person = person.copied().unwrap_or(reply.request.principal);
             self.application.response_writer = Some(RuleWriter::new(person, None));
-            let mut installed = reply.installation(&self, registry)?;
+            let mut installed = reply.installation(&self)?;
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
-                installed = reply.lose(&self, registry)?;
+                installed = reply.lose(&self)?;
             }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
-                && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
-                    super::demand::resolve(
-                        &self,
-                        installed,
-                        reply.target.instance,
-                        id,
-                        reply.queued.admitted_at_ms,
-                    )
-                    .filter(|(site, installer, binding)| {
-                        site.receiver == reply.target.handler
-                            && *installer == reply.request.principal
-                            && binding.sink_id == reply.request.sink_id
-                    })
-                })
+                && let Some(site) = super::demand::answered_by(
+                    &self,
+                    installed,
+                    reply.target.instance,
+                    reply.target.handler,
+                )
                 && self
                     .reader
                     .borrow_mut()
                     .read(|s| s.get(site.relation, &row))?
                     .is_some_and(|r| r.owner == reply.target.instance)
             {
-                let requests = commonfabric_core_exec::outbox::DerivedRequests::new(site, binding);
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
@@ -4717,12 +4711,8 @@ impl Live {
                     &mut overlay,
                 )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
-                let report = requests.receive_with_firings(
-                    &mut outbox,
-                    reply.queued,
-                    &overlay.rule_firings,
-                    lost,
-                )?;
+                let report =
+                    site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
                 let store = Self::install_batch(
                     &mut self.engine,
                     &mut self.application,

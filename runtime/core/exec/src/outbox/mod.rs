@@ -298,7 +298,8 @@ impl OutboxCheck<'_> {
         )
     }
 
-    /// Checks the roles again on every attempt, including crash retries.
+    /// Checks the roles again on every attempt, including crash retries. The
+    /// connector decides whether the service still takes such a request.
     pub fn verify(
         &self,
         store: &Store,
@@ -314,21 +315,20 @@ impl OutboxCheck<'_> {
         if !request.digest_matches() {
             return Err(Failure::Digest);
         }
+        let roles = SpaceRoles::new(store.members());
+        // Nobody asks any more. The page of a derived request can ask again for
+        // somebody else, because its row goes with the canceled request.
+        if !authorized(&roles, request.principal) {
+            return Err(Failure::Canceled);
+        }
         let sink = self
             .sinks
             .get(&request.sink_id)
+            .filter(|sink| sink.sink_id == request.sink_id && sink.serves(&roles))
             .ok_or(Failure::Destination)?;
         let labels = current_labels(store).map_err(|_| Failure::Denied)?;
         let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
-        let roles = SpaceRoles::new(store.members());
-        if sink.sink_id != request.sink_id
-            || sink.idempotent != request.binding.idempotent
-            || sink.repeatable != request.repeatable
-            || !sink.fits(&source)
-            || sink.stamp(&source) != request.binding.response_label
-            || !sink.serves(&roles)
-            || !authorized(&roles, request.principal)
-        {
+        if !sink.fits(&source) || sink.stamp(&source) != request.binding.response_label {
             return Err(Failure::Denied);
         }
         Ok(sink)

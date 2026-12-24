@@ -383,8 +383,14 @@ impl Registry {
     }
 
     pub(crate) fn is_harness(&self, sink: &SinkId) -> bool {
-        self.harnesses.contains_key(sink)
-            || self.names.get(AGENTS).is_some_and(|(id, _)| id == sink)
+        self.harnesses.contains_key(sink) || self.untaken() == Some(*sink)
+    }
+
+    /// The queue whose requests wait until somebody takes them. No instance
+    /// receives them.
+    pub(super) fn untaken(&self) -> Option<SinkId> {
+        let (id, _) = self.names.get(AGENTS)?;
+        (!self.harnesses.contains_key(id)).then_some(*id)
     }
 }
 
@@ -397,8 +403,15 @@ impl OutboxDispatcher {
         registry: &Registry,
         deadline: &mut Option<i64>,
     ) -> HostResult<bool> {
-        *deadline = None;
-        for id in self.outbox.ready()? {
+        let untaken = registry.untaken();
+        *deadline = match untaken {
+            Some(sink) => self.outbox.first_expiry(&sink)?,
+            None => None,
+        };
+        for (id, sink) in self.outbox.ready_sinks()? {
+            if untaken == Some(sink) {
+                continue;
+            }
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
@@ -412,15 +425,15 @@ impl OutboxDispatcher {
         Ok(true)
     }
 
-    /// Ends an agent request that nobody took in time, or whose person may not
-    /// ask any more. Returns `false` while it waits.
-    pub(super) fn waits_for_a_worker(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+    /// Ends an agent request that nobody took in time, or that is canceled.
+    pub(super) fn end_untaken(&mut self, id: RequestId, now: i64) -> HostResult<()> {
+        let request = self.outbox.request(id)?.ok_or("Missing effect request")?;
         let check = OutboxCheck { sinks: &self.sinks };
-        let Err(reason) = check.verify(self.outbox.store(), request, now) else {
-            return Ok(false);
-        };
-        self.outbox.settle(request, OutboxResponse::Error(reason))?;
-        Ok(true)
+        if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
+            self.outbox
+                .settle(&request, OutboxResponse::Error(reason))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn take_publications(&mut self) -> BTreeSet<[u8; 32]> {

@@ -17,13 +17,10 @@ use commonfabric_core_exec::outbox::{
 };
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
-use commonfabric_core_server::{
-    auth::did,
-    connectors::{
-        Connector, OutboxDispatcher, Progress,
-        http::{HttpConfig, HttpConnector, HttpRequest, HttpResponse},
-        model::ModelConnector,
-    },
+use commonfabric_core_server::connectors::{
+    Connector, OutboxDispatcher, Progress,
+    http::{HttpConfig, HttpConnector, HttpRequest, HttpResponse},
+    model::ModelConnector,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -499,6 +496,45 @@ async fn model_streams_labeled_deltas_before_the_next_event_and_settles_once() {
     );
 }
 
+/// The request that states its own limit asked for a text of that length.
+#[tokio::test]
+async fn a_text_that_ends_at_the_default_limit_is_not_an_answer() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    let body = completion("Once upon").replace("stop", "length");
+    let part = part("Once upon").replace("\"index\"", "\"finish_reason\":\"length\",\"index\"");
+    let answers = [
+        ("application/json", body),
+        ("text/event-stream", format!("{part}data: [DONE]\n\n")),
+    ];
+    for (kind, answer) in answers {
+        for limit in [None, Some(2)] {
+            let mut payload = json!({ "prompt": "test" });
+            let mut sent: Value = serde_json::from_slice(MODEL_BODY).unwrap();
+            if let Some(limit) = limit {
+                payload["maxTokens"] = json!(limit);
+                sent["max_completion_tokens"] = json!(limit);
+            }
+            let mut effect = Effect::commit(payload.to_string().into_bytes());
+            effect.dispatch(&mut connector);
+            let sent = sent.to_string();
+            let (mut socket, _) = peer.receive(effect.id, "/generate", sent.as_bytes()).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+                answer.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            while effect.next(&connector).await != Progress::End {}
+            let expected = match limit {
+                None => OutboxResponse::Error(Failure::Decode),
+                Some(_) => OutboxResponse::Ok(br#"{"text":"Once upon"}"#.to_vec()),
+            };
+            assert_eq!(effect.outcome(), expected, "{kind} {limit:?}");
+        }
+    }
+}
+
 /// A gateway can choose the provider by a header.
 #[tokio::test]
 async fn a_header_repeats_the_model_and_an_optional_property_is_not_strict() {
@@ -588,7 +624,8 @@ async fn a_service_of_everyone_gets_nothing_from_a_space_that_became_private() {
         let request = effect.d.outbox().request(effect.id).unwrap().unwrap();
         assert_eq!(request.attempt > 0, reader.is_some());
         if reader.is_none() {
-            assert_eq!(effect.outcome(), OutboxResponse::Error(Failure::Denied));
+            let failure = OutboxResponse::Error(Failure::Destination);
+            assert_eq!(effect.outcome(), failure);
         }
     }
 }

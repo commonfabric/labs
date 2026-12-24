@@ -29,7 +29,7 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
-use super::{Connector, Delivery, Frame, Reply};
+use super::{Connector, Delivery, Frame, Reply, note_refusal};
 use crate::auth::hex;
 
 /// Host-only binding. Fetch uses an origin, model generation a full endpoint.
@@ -176,27 +176,39 @@ impl HttpConnector {
         Ok(self)
     }
 
-    /// Decodes a request and the names of the response headers it asks for.
-    fn request<'a>(&self, bytes: &'a [u8]) -> Option<(Request<&'a [u8]>, BTreeSet<String>)> {
-        let (head, body) = decode::<HttpRequest>(bytes)?;
-        let method = head.method.parse::<Method>().ok()?;
-        if !self.methods.contains(&method) || !safe_target(&head.path) {
-            return None;
+    /// Decodes a request and the names of the response headers it asks for. The
+    /// error is a reason for the log, which gets no path, because that can hold
+    /// data of the space.
+    fn request<'a>(
+        &self,
+        bytes: &'a [u8],
+    ) -> Result<(Request<&'a [u8]>, BTreeSet<String>), String> {
+        let (head, body) =
+            decode::<HttpRequest>(bytes).ok_or("it takes web requests, and this is another one")?;
+        let method = head.method.parse::<Method>().ok();
+        let method = method
+            .filter(|method| self.methods.contains(method))
+            .ok_or_else(|| {
+                let name: String = head.method.chars().take(100).collect();
+                format!("its \"methods\" do not list {name:?}")
+            })?;
+        if !safe_target(&head.path) {
+            return Err("the path must begin with one slash, without spaces and \"#\"".into());
         }
         if let Some(name) = head
             .response_headers
             .difference(&self.response_headers)
             .next()
         {
-            eprintln!(
-                "A request asks the service {:?} for the response header {name:?}, which its \
-                 `response_headers` do not list",
-                self.endpoint.config.name
-            );
-            return None;
+            let name: String = name.chars().take(100).collect();
+            return Err(format!("its \"response_headers\" do not list {name:?}"));
         }
         let mut request = Request::builder().method(method).uri(head.path);
         for (name, value) in head.headers {
+            let refused = || {
+                let name: String = name.chars().take(100).collect();
+                format!("a pattern cannot set the header {name:?}")
+            };
             if !matches!(
                 name.as_str(),
                 "accept"
@@ -205,17 +217,20 @@ impl HttpConnector {
                     | "if-none-match"
                     | "if-modified-since"
             ) {
-                return None;
+                return Err(refused());
             }
-            let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-            if self.endpoint.config.headers.contains_key(&name)
-                || self.endpoint.config.idempotency_header == name
+            let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| refused())?;
+            if self.endpoint.config.headers.contains_key(&header)
+                || self.endpoint.config.idempotency_header == header
             {
-                return None;
+                return Err(refused());
             }
-            request = request.header(name, value);
+            request = request.header(header, value);
         }
-        Some((request.body(body).ok()?, head.response_headers))
+        let request = request
+            .body(body)
+            .map_err(|_| "the value of a header is invalid")?;
+        Ok((request, head.response_headers))
     }
 }
 
@@ -225,11 +240,13 @@ impl Connector for HttpConnector {
     }
 
     fn accepts(&self, bytes: &[u8]) -> bool {
-        self.request(bytes).is_some()
+        self.request(bytes)
+            .inspect_err(|reason| note_refusal(&self.endpoint.config.name, reason))
+            .is_ok()
     }
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        let (request, headers) = self.request(delivery.bytes).unzip();
+        let (request, headers) = self.request(delivery.bytes).ok().unzip();
         let request = request.map(|r| r.map(<[u8]>::to_vec));
         let headers = headers.unwrap_or_default();
         self.endpoint

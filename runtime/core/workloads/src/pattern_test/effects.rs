@@ -420,7 +420,7 @@ impl Runner<'_> {
                         sink_id: *sink_id,
                         parameters: vec![],
                         allow_demand: true,
-                        payer: Some(PayerConfig::Installer(installer)),
+                        payer: PayerConfig::Installer(installer),
                         expires_at_ms: i64::MAX,
                         debounce_ms: 0,
                         max_requests: plan.rules[&id].budget.effects,
@@ -466,7 +466,6 @@ impl Runner<'_> {
             let requests = requests.ok_or("missing request site")?;
             let error = match requests.refusal(key) {
                 None => continue,
-                Some(DerivedFailure::MissingPayer) => "MissingPayer",
                 Some(DerivedFailure::Budget) => {
                     requests.release(demand(key));
                     full.insert((id, class));

@@ -1611,7 +1611,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
-        payer: Some(PayerConfig::Viewer),
+        payer: PayerConfig::Viewer,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,

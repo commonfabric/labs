@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Connector, Delivery, Reply,
     http::{Endpoint, ExchangeFailure, HttpConfig, Response, reserved},
+    note_refusal,
 };
 
 /// The length of an answer to a request that states none. Some providers write
@@ -128,14 +129,20 @@ impl ModelConnector {
         })
     }
 
-    /// Reads a payload that names a model of this service or none.
-    fn parse(&self, bytes: &[u8]) -> Option<ModelRequest> {
-        let mut input: ModelRequest = serde_json::from_slice(bytes).ok()?;
-        if input.prompt.is_some() != input.messages.is_empty() {
-            return None;
-        }
+    /// Reads a payload that names a model of this service or none. The error is a
+    /// reason for the log.
+    fn parse(&self, bytes: &[u8]) -> Result<ModelRequest, String> {
+        let input = serde_json::from_slice::<ModelRequest>(bytes);
+        let mut input = input
+            .ok()
+            .filter(|input| input.prompt.is_some() == input.messages.is_empty())
+            .ok_or("it answers models, and this is another request")?;
         let name = input.model.get_or_insert_with(|| self.models[0].clone());
-        self.models.contains(name).then_some(input)
+        if !self.models.contains(name) {
+            let name: String = name.chars().take(100).collect();
+            return Err(format!("its \"models\" do not list {name:?}"));
+        }
+        Ok(input)
     }
 
     fn request(&self, input: &ModelRequest) -> Option<Request<Vec<u8>>> {
@@ -155,15 +162,20 @@ impl Connector for ModelConnector {
     }
 
     fn accepts(&self, bytes: &[u8]) -> bool {
-        self.parse(bytes).is_some()
+        self.parse(bytes)
+            .inspect_err(|reason| note_refusal(&self.endpoint.config.name, reason))
+            .is_ok()
     }
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        let input = self.parse(delivery.bytes);
+        let input = self.parse(delivery.bytes).ok();
         let request = input.as_ref().and_then(|input| self.request(input));
         let asked = Asked {
             service: self.endpoint.config.name.clone(),
             structured: input.as_ref().is_some_and(|input| input.schema.is_some()),
+            limited: input
+                .as_ref()
+                .is_some_and(|input| input.max_tokens.is_some()),
             model: input.and_then(|input| input.model).unwrap_or_default(),
         };
         self.endpoint
@@ -196,19 +208,32 @@ fn settled(content: &str, structured: bool) -> Result<Vec<u8>, ExchangeFailure> 
     serde_json::to_vec(&json!({ "text": content })).map_err(|_| ExchangeFailure::DecodeError)
 }
 
+/// What a model wrote.
+struct Written {
+    text: String,
+
+    /// Whether the model reached the limit of the request before the end.
+    cut: bool,
+}
+
 /// The text of a chat completion.
-fn completion(bytes: &[u8]) -> Result<String, ExchangeFailure> {
+fn completion(bytes: &[u8]) -> Result<Written, ExchangeFailure> {
     let mut value: Value =
         serde_json::from_slice(bytes).map_err(|_| ExchangeFailure::DecodeError)?;
+    let cut = is_cut(&value["choices"][0]);
     let content = value
         .pointer_mut("/choices/0/message/content")
         .map(Value::take);
     match content {
-        Some(Value::String(content)) if value.get("error").is_none_or(Value::is_null) => {
-            Ok(content)
+        Some(Value::String(text)) if value.get("error").is_none_or(Value::is_null) => {
+            Ok(Written { text, cut })
         }
         _ => Err(ExchangeFailure::DecodeError),
     }
+}
+
+fn is_cut(choice: &Value) -> bool {
+    choice["finish_reason"] == "length"
 }
 
 /// What the answer to one request has to be, and the names for the log.
@@ -216,6 +241,9 @@ struct Asked {
     service: String,
     model: String,
     structured: bool,
+
+    /// Whether the request states its own limit. Its text can then end there.
+    limited: bool,
 }
 
 impl Asked {
@@ -239,20 +267,33 @@ impl Asked {
                 ExchangeFailure::Transport
             });
         }
-        let text = generate(response).await?;
-        let answer = settled(&text, self.structured);
-        if answer.is_err() {
-            eprintln!(
-                "The model {model:?} of the service {service:?} did not answer in the form of the \
-                 schema. It does not accept one, or the answer was too long"
-            );
-        }
-        answer
+        let written = generate(response).await;
+        let (fault, failure) = match written {
+            Ok(Written { cut: true, .. }) if !self.limited => (
+                format!("wrote more than {MAX_TOKENS} tokens"),
+                ExchangeFailure::DecodeError,
+            ),
+            Ok(Written { text, .. }) => match settled(&text, self.structured) {
+                Ok(answer) => return Ok(answer),
+                Err(failure) => (
+                    "did not answer in the form of the schema. It does not accept one, or its \
+                     answer was too long"
+                        .into(),
+                    failure,
+                ),
+            },
+            Err(failure @ ExchangeFailure::DecodeError) => {
+                ("sent an answer without text".into(), failure)
+            }
+            Err(failure) => return Err(failure),
+        };
+        eprintln!("The model {model:?} of the service {service:?} {fault}");
+        Err(failure)
     }
 }
 
 /// Reads the text that the model wrote.
-async fn generate(mut response: Response) -> Result<String, ExchangeFailure> {
+async fn generate(mut response: Response) -> Result<Written, ExchangeFailure> {
     let mime = response
         .headers
         .get(CONTENT_TYPE)
@@ -282,6 +323,7 @@ struct Stream {
     text: Vec<u8>,
     done: bool,
     received: bool,
+    cut: bool,
 }
 
 impl Stream {
@@ -320,6 +362,7 @@ impl Stream {
         if !event["error"].is_null() || !event["choices"].is_array() {
             return Err(ExchangeFailure::DecodeError);
         }
+        self.cut |= is_cut(&event["choices"][0]);
         if let Some(part) = event["choices"][0]["delta"]["content"].as_str() {
             self.received = true;
             response.publish(&mut self.text, part.as_bytes()).await?;
@@ -328,7 +371,7 @@ impl Stream {
     }
 }
 
-async fn stream(mut response: Response) -> Result<String, ExchangeFailure> {
+async fn stream(mut response: Response) -> Result<Written, ExchangeFailure> {
     let mut stream = Stream::default();
     let mut pending = Vec::new();
     while let Some(part) = response.read().await? {
@@ -348,5 +391,9 @@ async fn stream(mut response: Response) -> Result<String, ExchangeFailure> {
         return Err(ExchangeFailure::DecodeError);
     }
     response.flush(&stream.text).await?;
-    String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)
+    let text = String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)?;
+    Ok(Written {
+        text,
+        cut: stream.cut,
+    })
 }

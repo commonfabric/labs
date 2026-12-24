@@ -171,6 +171,24 @@ impl Default for Registry {
     }
 }
 
+/// Names in the log why a service gets no request. Each line is written once, and
+/// not more than `LINES` in all, because anybody who may write in a space can
+/// cause many of them.
+pub(crate) fn note_refusal(service: &str, reason: &str) {
+    const LINES: usize = 1000;
+    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let service: String = service.chars().take(100).collect();
+    let line = format!("Refused a request to the service {service:?}: {reason}");
+    let mut written = WRITTEN.lock().unwrap_or_else(|poison| poison.into_inner());
+    if written.len() < LINES && !written.contains(&line) {
+        eprintln!("{line}");
+        written.insert(line);
+        if written.len() == LINES {
+            eprintln!("The server names no more refused requests until it starts again");
+        }
+    }
+}
+
 /// How long an agent request waits for somebody who takes it.
 const AGENT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -592,9 +610,21 @@ impl OutboxDispatcher {
                 Progress::End => {}
             }
         }
+        let untaken = registry.untaken();
         let mut advanced = false;
+        if let Some(sink) = untaken {
+            for id in self.outbox.ended(&sink, now)? {
+                if advanced && Instant::now() >= sends_until {
+                    wake.wake_by_ref();
+                    unsent = true;
+                    break;
+                }
+                self.end_untaken(id, now)?;
+                advanced = true;
+            }
+        }
         for (id, sink) in self.outbox.ready_sinks()? {
-            if self.active.contains_key(&id) {
+            if self.active.contains_key(&id) || untaken == Some(sink) {
                 continue;
             }
             if registry.connectors.contains_key(&sink) {
@@ -609,7 +639,6 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None if registry.is_harness(&sink) => self.waits_for_a_worker(&request, now)?,
                     None => {
                         self.outbox
                             .settle(&request, OutboxResponse::Error(Failure::Destination))?;

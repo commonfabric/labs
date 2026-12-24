@@ -225,12 +225,40 @@ pub enum OutboxResponse {
 
 /// How the answer is stored, captured from the accepted event.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "StoredBinding")]
 pub struct Binding {
     pub idempotent: bool,
     pub response_label: Label,
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
+}
+
+/// Servers without services by name cannot read a request without the field
+/// `grant`, and then do not send the other requests of the space either. With the
+/// field they answer this one with `Destination`, because they do not know its
+/// service.
+#[derive(Serialize)]
+struct StoredBinding {
+    grant: [u8; 32],
+    idempotent: bool,
+    response_label: Label,
+    instance: [u8; 32],
+    handler: u32,
+    owning_row: Option<[u8; 32]>,
+}
+
+impl From<Binding> for StoredBinding {
+    fn from(binding: Binding) -> Self {
+        Self {
+            grant: [0; 32],
+            idempotent: binding.idempotent,
+            response_label: binding.response_label,
+            instance: binding.instance,
+            handler: binding.handler,
+            owning_row: binding.owning_row,
+        }
+    }
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -248,29 +276,13 @@ pub fn bind(
         let changed = db.execute(
             "UPDATE outbox SET enqueued_at_ms=?,repeatable=?,binding=?
                     WHERE batch=? AND idempotency_key=? AND binding IS NULL",
-            params![time, repeatable, encode_binding(binding)?, batch, key],
+            params![time, repeatable, encode(binding)?, batch, key],
         )?;
         if changed != 1 {
             return Err(Error::Format("Missing committed outbox entry"));
         }
         Ok(())
     })
-}
-
-/// Servers without services by name cannot read a request without the field
-/// `grant`, and then do not send the other requests of the space either. With the
-/// field they answer this one with `Destination`, because they do not know its
-/// service.
-fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct Stored<'a> {
-        grant: [u8; 32],
-        #[serde(flatten)]
-        binding: &'a Binding,
-    }
-
-    let grant = [0; 32];
-    encode(&Stored { grant, binding })
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -528,6 +540,28 @@ impl Outbox {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
+    }
+
+    /// The unanswered requests for this sink that are canceled or whose time is
+    /// over at `now`.
+    pub fn ended(&self, sink: &SinkId, now: i64) -> Result<Vec<RequestId>> {
+        self.store().db().query(
+            "SELECT idempotency_key FROM outbox WHERE binding IS NOT NULL AND state IN (0,1)
+            AND sink_id=? AND (canceled OR expires_at_ms<=?) ORDER BY batch,idempotency_key",
+            params![sink, now],
+            |r| r.get(0),
+        )
+    }
+
+    /// When the first unanswered request for this sink expires.
+    pub fn first_expiry(&self, sink: &SinkId) -> Result<Option<i64>> {
+        let mut first = self.store().db().query(
+            "SELECT min(expires_at_ms) FROM outbox
+            WHERE binding IS NOT NULL AND state IN (0,1) AND sink_id=?",
+            [sink],
+            |r| r.get(0),
+        )?;
+        Ok(first.pop().flatten())
     }
 
     pub fn fenced(&self) -> Result<Vec<RequestId>> {
@@ -885,9 +919,11 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
     Ok(())
 }
 
+/// The binding is stored with the request, with each reservation, and with each
+/// attempt in the restore journal.
 #[test]
 fn an_older_server_reads_a_stored_binding() -> Result<()> {
-    #[derive(Deserialize)]
+    #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
     struct Older {
         grant: [u8; 32],
@@ -897,6 +933,15 @@ fn an_older_server_reads_a_stored_binding() -> Result<()> {
         handler: u32,
         owning_row: Option<[u8; 32]>,
     }
+    #[derive(Deserialize)]
+    struct Reserved {
+        binding: Older,
+    }
+    #[derive(Deserialize)]
+    struct Attempted {
+        reservation: Reserved,
+    }
+
     let binding = Binding {
         idempotent: true,
         response_label: Label::default(),
@@ -904,17 +949,34 @@ fn an_older_server_reads_a_stored_binding() -> Result<()> {
         handler: 2,
         owning_row: Some([3; 32]),
     };
-    let bytes = encode_binding(&binding)?;
-    let older: Older = decode(&bytes)?;
-    assert_eq!(older.grant, [0; 32]);
-    let read = Binding {
-        idempotent: older.idempotent,
-        response_label: older.response_label,
-        instance: older.instance,
-        handler: older.handler,
-        owning_row: older.owning_row,
+    let expected = Older {
+        grant: [0; 32],
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
     };
-    assert_eq!(read, binding);
-    assert_eq!(decode::<Binding>(&bytes)?, binding);
+    let reservation = Reservation {
+        idempotency_key: [4; 32],
+        sink_id: [5; 32],
+        digest: [6; 32],
+        principal: [7; 32],
+        binding: binding.clone(),
+        reserved_at_ms: 8,
+    };
+    let attempt = Attempt {
+        number: 1,
+        reservation: reservation.clone(),
+        egress: None,
+    };
+    assert_eq!(decode::<Older>(&encode(&binding)?)?, expected);
+    assert_eq!(
+        decode::<Reserved>(&encode(&reservation)?)?.binding,
+        expected
+    );
+    let journal = decode::<Attempted>(&encode(&attempt)?)?;
+    assert_eq!(journal.reservation.binding, expected);
+    assert_eq!(decode::<Attempt>(&encode(&attempt)?)?, attempt);
     Ok(())
 }

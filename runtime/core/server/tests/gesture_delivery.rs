@@ -2780,14 +2780,9 @@ async fn serve_requests(
 ) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_ir::plan::PlanHash;
-    use commonfabric_core_kernel::Atom;
     use commonfabric_core_server::launch;
-    use commonfabric_core_store::{
-        binding::Store,
-        labels::{Grant, LabelStore},
-    };
+    use commonfabric_core_store::binding::Store;
     use commonfabric_core_verify::InstalledPlan;
-    use socket::{hex, key};
     use tokio::net::TcpListener;
 
     std::fs::create_dir_all(root.join("public")).unwrap();

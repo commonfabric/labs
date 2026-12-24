@@ -17,7 +17,7 @@ use commonfabric_core_ir::{
     plan::{ExecutablePlan, Text, decode_executable},
 };
 use commonfabric_core_kernel::{Atom, Label, make_principal};
-use commonfabric_core_server::{auth::did, connectors::OutboxDispatcher};
+use commonfabric_core_server::connectors::OutboxDispatcher;
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
@@ -135,7 +135,7 @@ impl Space {
             sink_id: FIRST.sink_id,
             parameters: FIRST.parameters(),
             allow_demand: true,
-            payer: Some(PayerConfig::SpaceBudget([9; 32])),
+            payer: PayerConfig::SpaceBudget([9; 32]),
             expires_at_ms: 100_000,
             debounce_ms: 0,
             max_requests: ROWS,

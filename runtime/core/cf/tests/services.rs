@@ -31,6 +31,18 @@ const LLM: &str = concat!(
     "/../../../patterns/examples/llm/main.tsx"
 );
 
+/// Shows how the request for the last question ended.
+const ANSWER: &str = r#"import { generateText, handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { question: Default<string, ""> }
+const ask = handler<{ detail: { message: string } }, State>(({ detail }, s) => { s.question = detail.message; });
+export const Answer = pattern((s: PatternState<State>) => {
+  const answer = generateText({ prompt: `Q: ${s.question}` });
+  return {
+    ask: ask(s),
+    answer: answer.error !== undefined ? `failed: ${answer.error}` : answer.result ?? "waiting",
+  };
+});"#;
+
 /// Asks a model about a note that only its writer may read, and about a title.
 const NOTE: &str = r#"import { generateText, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState } from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
@@ -43,7 +55,7 @@ export const Note = pattern((s: PatternState<State>) => {
   return {
     write: write(s),
     name: name(s),
-    note: about.error !== undefined ? "refused" : about.result ?? "waiting",
+    note: about.error !== undefined ? `refused: ${about.error}` : about.result ?? "waiting",
     title: named.result ?? "waiting",
   };
 });"#;
@@ -57,7 +69,7 @@ const post = handler<{ text: string }, State>(({ text }) => {
 });
 export const Web = pattern((s: PatternState<State>) => {
   const found = fetchText({ url: `/weather/${s.place}` });
-  return { post: post(s), weather: found.error !== undefined ? "refused" : found.result ?? "waiting" };
+  return { post: post(s), weather: found.error !== undefined ? `refused: ${found.error}` : found.result ?? "waiting" };
 });"#;
 
 fn did(person: u8) -> String {
@@ -91,7 +103,7 @@ struct Provider {
     address: SocketAddr,
     requests: Receiver<String>,
 
-    /// Whether a request gets no answer until its connection ends.
+    /// While this is set, a request gets no answer.
     silent: Arc<AtomicBool>,
 }
 
@@ -132,9 +144,8 @@ impl Provider {
         reader.read_exact(&mut body).unwrap();
         let body = String::from_utf8(body).unwrap();
         let _ = requests.send(format!("{}\n{body}", head.lines().next().unwrap()));
-        if silent.load(Ordering::SeqCst) {
-            let _ = reader.read(&mut [0]);
-            return;
+        while silent.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
         }
         let (kind, reply) = if head.starts_with("POST /v1/chat/completions ") {
             let head = head.to_ascii_lowercase();
@@ -175,6 +186,7 @@ struct Host {
     dir: TempDir,
     deployment: String,
     server: Option<(Process, String)>,
+    log: Receiver<String>,
 }
 
 impl Host {
@@ -192,17 +204,23 @@ impl Host {
         let origin = format!("http://{}", provider.address);
         let credential = json!({ "origin": origin, "bearer": "TOKEN" });
         fs::write(root.join("model.json"), credential.to_string()).unwrap();
-        let config = root.join("server.json");
-        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        settings["services"] = services;
-        fs::write(config, settings.to_string()).unwrap();
         let mut host = Self {
             dir,
             deployment: init["deployment"].as_str().unwrap().to_owned(),
             server: None,
+            log: channel().1,
         };
+        host.configure(services);
         host.restart();
         host
+    }
+
+    /// Sets the services that the server offers from its next start.
+    fn configure(&self, services: Value) {
+        let config = self.dir.path().join("server.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["services"] = services;
+        fs::write(config, settings.to_string()).unwrap();
     }
 
     /// Ends the server without notice, if one runs, and starts it.
@@ -226,8 +244,20 @@ impl Host {
                 break address.trim().to_owned();
             }
         };
-        thread::spawn(move || log.iter().for_each(|line| eprintln!("{line}")));
+        let (sender, lines) = channel();
+        thread::spawn(move || {
+            for line in log.iter() {
+                eprintln!("{line}");
+                let _ = sender.send(line);
+            }
+        });
+        self.log = lines;
         self.server = Some((process, format!("ws://{address}")));
+    }
+
+    /// Waits for a line of the server's log that holds `text`.
+    fn logs(&self, text: &str) {
+        while !self.log.recv_timeout(LIMIT).expect(text).contains(text) {}
     }
 
     fn command(&self, person: u8, args: &[&str]) -> Command {
@@ -271,12 +301,9 @@ impl Host {
         reply
     }
 
-    /// Lets `subject` read the space.
-    fn admits(&self, person: u8, space: &str, subject: &str) {
-        self.done(
-            person,
-            &["grant", space, subject, "reader", "--confirm-stdin"],
-        );
+    /// Gives `subject` a role in the space.
+    fn admits(&self, person: u8, space: &str, subject: &str, role: &str) {
+        self.done(person, &["grant", space, subject, role, "--confirm-stdin"]);
     }
 
     fn save(&self, person: u8, space: &str, source: &Path) -> Value {
@@ -297,10 +324,20 @@ impl Host {
     fn install(&self, person: u8, source: &Path) -> (String, String) {
         let space = self.cf(person, &["create"]);
         let space = space["address"].as_str().unwrap();
+        (space.into(), self.instantiate(person, space, source))
+    }
+
+    fn instantiate(&self, person: u8, space: &str, source: &Path) -> String {
         let saved = self.save(person, space, source);
         let lineage = saved["lineage"].as_str().unwrap();
         let made = self.done(person, &["instantiate", space, lineage]);
-        (space.into(), made["instance"].as_str().unwrap().into())
+        made["instance"].as_str().unwrap().into()
+    }
+
+    /// Asks a question in an instance of `LLM`.
+    fn ask(&self, person: u8, instance: &str, question: &str) {
+        let argument = json!({ "detail": { "message": question } }).to_string();
+        self.done(person, &["call", &format!("{instance}/ask"), &argument]);
     }
 
     /// Opens a view and keeps it open.
@@ -361,8 +398,7 @@ fn people_ask_a_model_in_their_own_spaces() {
     let provider = Provider::start();
     let mut host = Host::start(&provider, json!({ "model": model(&provider) }));
     let ask = |host: &Host, person, instance: &str, question: &str| {
-        let argument = json!({ "detail": { "message": question } }).to_string();
-        host.done(person, &["call", &format!("{instance}/ask"), &argument]);
+        host.ask(person, instance, question);
         provider.receives(question);
     };
     let mut spaces = vec![];
@@ -377,7 +413,7 @@ fn people_ask_a_model_in_their_own_spaces() {
     let response = format!("{instance}/response");
 
     // Somebody who may read the space reads the same answer.
-    host.admits(1, &space, &did(3));
+    host.admits(1, &space, &did(3), "reader");
     host.page(3, &response)
         .shows("Answer to Why is the sky blue?");
 
@@ -414,7 +450,7 @@ fn a_model_receives_no_text_that_only_its_writer_may_read() {
         host.done(1, &["call", &format!("{instance}/{verb}"), &argument]);
     };
     call("write", "My secret");
-    note.shows("refused");
+    note.shows("refused: Denied");
     call("name", "Plans");
     title.shows("Answer to Plans");
     let requests = provider.requests.try_iter().collect::<Vec<_>>();
@@ -430,21 +466,107 @@ fn a_service_that_everyone_can_read_takes_requests_only_from_public_spaces() {
         json!({
             "http": { "kind": "http", "address": origin, "recipient": "everyone" },
             "board": {
-                "kind": "post", "address": format!("{origin}board"), "recipient": "everyone",
+                "kind": "post", "address": format!("{origin}board?room=1"), "recipient": "everyone",
             },
         }),
     );
     let (space, instance) = host.install(1, &host.file(WEB));
     let weather = format!("{instance}/weather");
     let post = ["call", &format!("{instance}/post"), r#"{"text":"Hello"}"#];
-    host.page(1, &weather).shows("refused");
+    host.page(1, &weather).shows("refused: Unsupported");
     assert_ne!(host.cf(1, &post)["status"], "committed");
+    host.logs("to the service \"board\": it takes requests only from a space that everybody");
     provider.received_nothing_else();
 
-    host.admits(1, &space, "everyone");
+    host.admits(1, &space, "everyone", "reader");
     host.page(1, &weather).shows("Sunny");
     provider.receives("GET /weather/Lisbon ");
     host.done(1, &post);
-    provider.receives("POST /board HTTP/1.1\nHello");
+    provider.receives("POST /board?room=1 HTTP/1.1\nHello");
+    provider.received_nothing_else();
+}
+
+/// Ben made the pattern, and the server asks for him. He leaves while the model
+/// works.
+#[test]
+fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
+    let provider = Provider::start();
+    let host = Host::start(&provider, json!({ "model": model(&provider) }));
+    let space = host.cf(1, &["create"]);
+    let space = space["address"].as_str().unwrap();
+    host.admits(1, space, &did(2), "writer");
+    let instance = host.instantiate(2, space, &host.file(ANSWER));
+    let page = host.page(1, &format!("{instance}/answer"));
+    provider.receives("Q: ");
+    page.shows("Answer to Q: ");
+
+    provider.silent.store(true, Ordering::SeqCst);
+    host.ask(1, &instance, "Who are you?");
+    provider.receives("Who are you?");
+    host.done(1, &["revoke", space, &did(2)]);
+    provider.silent.store(false, Ordering::SeqCst);
+    page.shows("Answer to Q: Who are you?");
+
+    // The server asks for the owner from now on.
+    host.ask(1, &instance, "And now?");
+    provider.receives("And now?");
+    page.shows("Answer to Q: And now?");
+    provider.received_nothing_else();
+}
+
+#[test]
+fn a_request_ends_when_the_operator_removes_its_service() {
+    let provider = Provider::start();
+    let mut host = Host::start(&provider, json!({ "model": model(&provider) }));
+    let (_, instance) = host.install(1, &host.file(ANSWER));
+    let answer = format!("{instance}/answer");
+    let page = host.page(1, &answer);
+    page.shows("Answer to Q: ");
+    provider.silent.store(true, Ordering::SeqCst);
+    host.ask(1, &instance, "Who are you?");
+    provider.receives("Q: \"");
+    provider.receives("Who are you?");
+    drop(page);
+    host.server = None;
+    provider.silent.store(false, Ordering::SeqCst);
+
+    host.configure(json!({}));
+    host.restart();
+    host.page(1, &answer).shows("failed: MissingService");
+
+    // The request is over, and a new question gets an answer.
+    host.configure(json!({ "model": model(&provider) }));
+    host.restart();
+    let page = host.page(1, &answer);
+    page.shows("failed: Unknown");
+    host.ask(1, &instance, "And now?");
+    page.shows("Answer to Q: And now?");
+}
+
+#[test]
+fn the_log_names_what_a_person_does_not_see() {
+    let provider = Provider::start();
+    let origin = format!("http://{}/", provider.address);
+    let services = json!({
+        "http": {
+            "kind": "http", "address": origin, "recipient": "deployment", "methods": ["POST"],
+        },
+        "model": model(&provider),
+    });
+    let host = Host::start(&provider, services);
+    let (_, instance) = host.install(1, &host.file(WEB));
+    let post = ["call", &format!("{instance}/post"), r#"{"text":"Hello"}"#];
+    assert_ne!(host.cf(1, &post)["status"], "committed");
+    host.logs("to the service \"board\": the server has no service with this name");
+    host.page(1, &format!("{instance}/weather"))
+        .shows("refused: Destination");
+    host.logs("to the service \"http\": a page can only read, with GET");
+
+    let other = ANSWER.replace("prompt:", "model: \"huge\", prompt:");
+    assert_ne!(ANSWER, other);
+    let (_, instance) = host.install(1, &host.file(&other));
+    host.page(1, &format!("{instance}/answer"))
+        .shows("failed: Destination");
+    host.logs("to the service \"model\": its \"models\" do not list \"huge\"");
     provider.received_nothing_else();
 }

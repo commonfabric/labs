@@ -299,7 +299,10 @@ impl Service {
             max_response_bytes: limits.max_response_bytes,
             recipient,
         };
-        let path = address.path().to_owned();
+        let path = address
+            .path_and_query()
+            .map_or("/", |target| target.as_str())
+            .to_owned();
         let url = match self.kind {
             Kind::Post => {
                 let mut origin = address.into_parts();

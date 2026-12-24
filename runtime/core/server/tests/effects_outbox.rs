@@ -422,7 +422,7 @@ fn losing_the_writer_role_stops_dispatch() {
                 .unwrap()
         },
         1010,
-        Failure::Denied,
+        Failure::Canceled,
     );
 }
 
@@ -944,12 +944,16 @@ fn restoring_a_pre_send_backup_recovers_egress_without_a_second_effect() {
 }
 
 #[test]
-fn a_changed_idempotency_contract_requires_a_new_request() {
-    stopped(
-        |d, _| d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false,
-        1010,
-        Failure::Denied,
-    );
+fn a_waiting_request_is_sent_once_to_a_service_that_stopped_recognizing_repeats() {
+    let (dir, mut d, id, mut sink) = fixture();
+    d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false;
+    sink.mode = Mode::Deferred;
+    d.dispatch(&mut sink, 1010).unwrap();
+    drop(d);
+    let mut d = open(dir.path(), spec(false));
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 1);
+    assert_settled(&d, id, State::Fenced, OutboxResponse::Unknown);
 }
 
 #[test]
@@ -1034,7 +1038,7 @@ fn an_interrupted_idempotent_attempt_rechecks_authority_before_resending() {
         &d,
         id,
         State::Canceled,
-        OutboxResponse::Error(Failure::Denied),
+        OutboxResponse::Error(Failure::Canceled),
     );
 }
 

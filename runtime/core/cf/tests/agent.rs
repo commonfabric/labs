@@ -19,7 +19,6 @@ use commonfabric_core_client::{
 };
 use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_server::{
     auth::Auth,

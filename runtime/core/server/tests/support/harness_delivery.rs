@@ -8,7 +8,7 @@ use commonfabric_core_exec::{
     space_instance::{Session, SpaceInstance},
 };
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, IntegrityAtom};
 use commonfabric_core_server::{
     auth::Auth,
     connectors::{Harness, Registry},
