@@ -6653,7 +6653,7 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
 }
 
 #[test]
-fn templates_accept_only_known_html_components_and_static_geometry() {
+fn templates_accept_only_known_html_components_and_drawings() {
     let mut plan = query_fixture();
     plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
     let element = |name: &str, children| TemplateNode::Element {
@@ -6753,6 +6753,123 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         attributes.insert(name.into(), Attribute::Constant { value: constant });
         plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
+#[test]
+fn drawings_take_checked_holes_regions_and_lists() {
+    const ARM: TemplateId = TemplateId(9001);
+    const NESTED: TemplateId = TemplateId(9002);
+    let element = |name: &str, children| TemplateNode::Element {
+        tag: name.into(),
+        attributes: PlanTable::new(),
+        events: PlanTable::new(),
+        children,
+    };
+    let mut plan = query_fixture();
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let maybe = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    for (id, ty, optional) in [(1, STRING, false), (2, INT, true)] {
+        let ty = FieldType {
+            optional,
+            ..field(ty)
+        };
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(FieldId(id), ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        column.ty = ty;
+        column.default = None;
+        relation.fields.insert(FieldId(id), column);
+    }
+    let hole = HoleId(0);
+    let holes = |field, ty, sink| {
+        let field = FieldId(field);
+        PlanTable::from([(hole, Hole { field, ty, sink })])
+    };
+    let attribute = |name: &str| {
+        let mut shape = element("path", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut shape else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Hole { hole });
+        shape
+    };
+    for (name, sink, valid) in [
+        ("d", SinkClass::Attribute, true),
+        ("fill", SinkClass::Attribute, true),
+        ("aria-label", SinkClass::Attribute, true),
+        ("role", SinkClass::Attribute, false),
+        ("style", SinkClass::Attribute, false),
+        ("href", SinkClass::Attribute, false),
+        ("transform", SinkClass::Attribute, false),
+        ("class", SinkClass::Attribute, false),
+        ("fill", SinkClass::Style, false),
+        ("fill", SinkClass::Text, false),
+        ("fill", SinkClass::Url, false),
+    ] {
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes = holes(1, STRING, sink.clone());
+        template.root = element("svg", vec![attribute(name)]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {sink:?}");
+    }
+
+    // One hole cannot fill both a style and a drawing.
+    let mut styled = element("p", vec![]);
+    let TemplateNode::Element { attributes, .. } = &mut styled else {
+        unreachable!()
+    };
+    attributes.insert("style".into(), Attribute::Hole { hole });
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes(1, STRING, SinkClass::Attribute);
+    for shared in [false, true] {
+        let mut children = vec![styled.clone()];
+        if shared {
+            children.push(element("svg", vec![attribute("fill")]));
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("div", children);
+        assert_eq!(verify_plan(&plan).is_ok(), !shared, "{shared}");
+    }
+
+    // The template of a region is checked as a part of the drawing around it,
+    // also through a region of its own.
+    let holes = holes(2, maybe, SinkClass::Text);
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes.clone();
+    let region = |arm| TemplateNode::Region {
+        selector: hole,
+        arms: Default::default(),
+        default: Some(arm),
+    };
+    let view = plan.templates[&TEMPLATE].view;
+    for (outer, middle, inner, valid) in [
+        ("svg", "g", "path", true),
+        ("div", "p", "b", true),
+        ("svg", "g", "b", false),
+        ("svg", "p", "path", false),
+        ("div", "p", "path", false),
+        ("div", "g", "path", false),
+        ("div", "svg", "path", true),
+    ] {
+        let mut plan = plan.clone();
+        for (id, root) in [
+            (NESTED, element(inner, vec![])),
+            (ARM, element(middle, vec![region(NESTED)])),
+        ] {
+            let holes = holes.clone();
+            plan.templates.insert(id, TemplateDef { view, root, holes });
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element(outer, vec![region(ARM)]);
+        assert_eq!(
+            verify_plan(&plan).is_ok(),
+            valid,
+            "{outer} {middle} {inner}"
+        );
+        // A template that is empty in both places still has one namespace.
+        plan.templates.get_mut(&TEMPLATE).unwrap().root =
+            element("div", vec![element("svg", vec![region(ARM)]), region(ARM)]);
+        assert!(verify_plan(&plan).is_err(), "{outer} {middle} {inner}");
     }
 }
 

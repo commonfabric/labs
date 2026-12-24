@@ -361,6 +361,11 @@ over authenticated peer connections as follows:
      call whose verb reads a third space waits while that space is in use.
   3. The calling space records the outcome in the batch that removes the
      call, and answers the sessions that wait for it.
+  4. The evidence of a reviewed press covers the calling verb and does not go
+     with the call. While the call waits, no other event can use that evidence.
+     The batch of step 3 consumes it if the call committed, as LABEL-77 says.
+     After a refusal or a fault the person can use it again, and after an
+     outcome that does not say whether the verb ran, nobody can.
 
   One person's calls from one space to another run in the order they were
   made. They do not wait for the calls of another person or to another space,
