@@ -6056,6 +6056,101 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 }
 
 #[test]
+fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let principal = TypeId(plan.types.len() as u32);
+    let argument = TypeId(principal.0 + 1);
+    plan.types.extend([
+        TypeDef::Principal,
+        TypeDef::Row {
+            fields: [(FIELD, field(principal))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    let pick = |name: &str| EventBinding {
+        target: EventBindingTarget::Handler { handler: HANDLE },
+        argument_row_type: argument,
+        arguments: [(FIELD, EventArgument::Payload { name: name.into() })].into(),
+        lookups: vec![],
+        session_reads: Default::default(),
+        prediction: Prediction::ConfirmedOnly,
+    };
+    let finder = |tag: &str, event: &str, binding: EventBinding| TemplateNode::Component {
+        component: tag.into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [(event.into(), binding)].into(),
+    };
+    let root = |plan: &mut ExecutablePlan, node| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = node;
+    };
+    // A finder's pick of a profile is the one principal the viewer chose,
+    // as a principal input's change is.
+    root(
+        &mut plan,
+        finder("cf-person-input", "cf-pick-principal", pick("value")),
+    );
+    verify_plan(&plan).unwrap();
+    let mut input = plan.clone();
+    root(
+        &mut input,
+        finder("cf-principal-input", "cf-change", pick("value")),
+    );
+    verify_plan(&input).unwrap();
+    // It is read from the pick and from nothing else the event could hold,
+    // and no other event of either control carries one.
+    for (tag, event, name) in [
+        ("cf-person-input", "cf-pick-principal", "address"),
+        ("cf-person-input", "cf-pick-address", "value"),
+        ("cf-person-input", "cf-change", "value"),
+        ("cf-principal-input", "cf-pick-principal", "value"),
+        ("cf-people", "cf-pick-principal", "value"),
+    ] {
+        mutation(&plan, InvalidEventBinding, |p| {
+            root(p, finder(tag, event, pick(name)));
+        });
+    }
+    // A finder and a group draw only what the viewer's host answers: neither
+    // holds children of the pattern's, and a principal input holds none.
+    let group = TemplateNode::Component {
+        component: "cf-people".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: Default::default(),
+    };
+    root(
+        &mut plan,
+        TemplateNode::Fragment {
+            children: vec![
+                finder("cf-person-input", "cf-pick-principal", pick("value")),
+                group,
+                finder("cf-principal-input", "cf-change", pick("value")),
+            ],
+        },
+    );
+    for index in 0..3 {
+        mutation(&plan, InvalidTemplate, |p| {
+            let TemplateNode::Fragment { children } =
+                &mut p.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            let TemplateNode::Component { children, .. } = &mut children[index] else {
+                unreachable!()
+            };
+            children.push(TemplateNode::Text {
+                value: "a name the pattern wrote".into(),
+            });
+        });
+    }
+}
+
+#[test]
 fn dynamic_style_accepts_a_string_attribute_only_for_exclusive_style_uses() {
     let mut plan = query_fixture();
     let style = FieldId(1);
