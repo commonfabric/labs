@@ -40,7 +40,8 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
-    /// Whether the page or one of its parts shows a value of another instance.
+    /// Whether the page or one of its parts shows a value of another instance,
+    /// and none of them draws an instance.
     pub reads_members: bool,
     /// How many instances the last projection read for the ones that it shows.
     pub nested: usize,
@@ -567,10 +568,22 @@ impl Demand {
         let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
-        let reads_in_parts = children_plans.iter().any(|hash| {
-            let part = assets.entries[hash].installed.verified().executable();
-            part.shows_member_exports(part.views.keys().copied())
-        });
+        let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
+        // A session draws no instance of its own space that a row names. A page
+        // that reads such an instance and also draws one is refused, so that it
+        // does not open with an empty place.
+        let draws_members = !member_interfaces.is_empty()
+            || children_plans.iter().map(part).any(|part| {
+                let mut templates = part.templates.values();
+                templates.any(|template| {
+                    let sites = client::projected::sites(&template.root);
+                    let mut sites = sites.into_iter();
+                    sites.any(|node| matches!(node, TemplateNode::MemberView { .. }))
+                })
+            });
+        let reads_in_parts = !draws_members
+            && (children_plans.iter().map(part))
+                .any(|part| part.shows_member_exports(part.views.keys().copied()));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || reads_in_parts) && !keeps_field
@@ -586,7 +599,7 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        let shows_members = plan.shows_member_exports(mounted.iter().copied());
+        let shows_members = !draws_members && plan.shows_member_exports(mounted.iter().copied());
         let reads_members = shows_members || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.

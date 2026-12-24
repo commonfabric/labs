@@ -6391,3 +6391,29 @@ async fn a_part_of_a_root_reads_the_instance_that_it_was_given() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_page_that_draws_an_instance_does_not_open_without_it() {
+    for source in [FRONT.into(), editing_front()] {
+        let read = "<p>{s.shown.title}</p>";
+        let source = source.replace(read, "<div>{s.shown.title}{s.shown}</div>");
+        assert!(source.contains("{s.shown}"));
+        each_front(move |rooted, elsewhere| {
+            let source = source.clone();
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+                front.show_note(20).await;
+                for viewer in [1, 2] {
+                    if let ServerMessage::First(first) = front.open(viewer).await {
+                        let table = &first.dictionaries.identifiers;
+                        let drawn =
+                            commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+                        assert!(drawn.ids.contains(&front.note.1));
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
