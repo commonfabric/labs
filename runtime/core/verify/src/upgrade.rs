@@ -381,12 +381,12 @@ pub enum Target {
     Index(RelationId, SearchIndexId),
 }
 
-/// Work on existing rows. A raised floor also requires a header rewrite
-/// and verification by migration or at every read (LABEL-53).
+/// Work on existing rows. A tightened confidentiality label needs none, because
+/// each read adds the installed declaration to the labels that a row stores.
+/// A raised floor needs evidence that a row may lack (LABEL-53).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowWork {
     NoRowRewrite,
-    RewriteRowHeaders,
     RequiresIntegrityVerification,
     RequiresTransformingMigration,
 }
@@ -431,12 +431,12 @@ impl SchemaChange {
     pub fn row_work(&self) -> RowWork {
         match self.change {
             Change::Transform => RowWork::RequiresTransformingMigration,
-            Change::TightenedConfidentiality => RowWork::RewriteRowHeaders,
             Change::RaisedIntegrityFloor => RowWork::RequiresIntegrityVerification,
             Change::AddedRelation
             | Change::AddedField { .. }
             | Change::BuildIndexInBackground
             | Change::Renamed
+            | Change::TightenedConfidentiality
             | Change::LoosenedConfidentiality
             | Change::LoosenedIntegrity
             | Change::ReauthorizedWriters { .. }
@@ -455,6 +455,10 @@ pub struct UpgradePlan {
     /// made the others. Empty where the basis is the installed plan, which
     /// does not tell the two apart.
     pub by_runtime: Vec<SchemaChange>,
+
+    /// Targets with a new rule that names the person who acts. For a stored row
+    /// that is whoever reads it, so the rule keeps nobody from such a row.
+    pub open_to_reader: Vec<Target>,
 
     pub kept_sites: BTreeSet<SiteId>,
     pub added_sites: BTreeSet<SiteId>,
@@ -524,6 +528,7 @@ fn compare_plans(
     let mut report = UpgradePlan {
         changes: Vec::new(),
         by_runtime: Vec::new(),
+        open_to_reader: Vec::new(),
         kept_sites: before.intersection(&after).copied().collect(),
         added_sites: after.difference(&before).copied().collect(),
         retired_sites: before.difference(&after).copied().collect(),
@@ -687,6 +692,15 @@ impl UpgradePlan {
         let source = recompiled
             .filter(|plan| Declared::of(plan, target).is_some())
             .map(|plan| label_changes(plan, input.candidate, target));
+        if total.contains(&Change::TightenedConfidentiality)
+            && let Some(old) = Declared::of(input.current, target)
+            && let Some(new) = Declared::of(input.candidate, target)
+            && new.clauses().any(|clause| {
+                names_actor(clause) && !old.clauses().any(|installed| installed == clause)
+            })
+        {
+            self.open_to_reader.push(target);
+        }
         for change in total {
             let kind = std::mem::discriminant(&change);
             if source
@@ -835,6 +849,14 @@ impl<'a> Declared<'a> {
         })
     }
 
+    /// The rules about who may read.
+    fn clauses(&self) -> impl Iterator<Item = &'a PolicyClause> {
+        let policies = self.policies.iter().copied().chain([self.writers]);
+        policies
+            .flatten()
+            .flat_map(|policy| &policy.confidentiality.clauses)
+    }
+
     fn changes(&self, next: &Self, target: Target) -> Vec<Change> {
         let mut pairs: Vec<_> = self
             .policies
@@ -884,6 +906,19 @@ impl<'a> Declared<'a> {
         }
         changes
     }
+}
+
+fn names_actor(clause: &PolicyClause) -> bool {
+    clause.alternatives.iter().any(|atom| {
+        atom.parameters.iter().any(|parameter| {
+            matches!(
+                parameter,
+                AtomParameter::Context {
+                    value: ContextValue::Principal
+                }
+            )
+        })
+    })
 }
 
 // The kernel compares atoms by equality except for absolute expiry. Intern

@@ -377,8 +377,7 @@ impl<'s> UpgradeSpace<'s> {
             }
             _ => return Err(Error::StalePlan),
         };
-        let mut classes = labels::Classes::open(home)?;
-        classes.defaults(&plan)?;
+        let classes = labels::Classes::open(home)?;
         Ok(Self {
             home,
             space_id,
@@ -487,7 +486,7 @@ impl<'s> UpgradeSpace<'s> {
                 ))
             })?;
             if let Some(mut row) = row {
-                self.classes.project(&self.plan, relation, &mut row)?;
+                labels::project(&self.plan, relation, &mut row)?;
                 return Ok(Some(row));
             }
             if deleted {
@@ -496,7 +495,7 @@ impl<'s> UpgradeSpace<'s> {
         }
         let row = base.reader()?.read(|s| s.get(self.key(relation), &id))?;
         row.map(|mut row| {
-            self.classes.project(&self.plan, relation, &mut row)?;
+            labels::project(&self.plan, relation, &mut row)?;
             Ok(row)
         })
         .transpose()

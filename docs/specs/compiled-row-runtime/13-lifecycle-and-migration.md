@@ -64,11 +64,12 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
-- **LIFE-6.** A default supplied for old rows carries the declared label of
-  its field and none of the integrity that a write by a principal carries.
+- **LIFE-6.** A default supplied for old rows has the declared label of its
+  field, as each read adds it, and none of the integrity that a write by a
+  principal carries. A field that requires such integrity needs a migration.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
@@ -111,9 +112,12 @@ source with the plan.
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
-  tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8). A tightened confidentiality label needs one too, although its author
-  writes no function.
+  raised integrity floor or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs none and applies to stored
+  rows from the save on. The exception is a rule that names the current
+  principal. In a declaration that is whoever reads, so such a rule closes no
+  stored row, and the answer to the save and to its check says which fields and
+  lists it leaves as they were.
   A new index can still change how a relation is stored. The save then copies
   each row unchanged. Where the changed relations hold more rows than one commit
   should rewrite, the save copies them into private tables in earlier commits,
@@ -247,10 +251,10 @@ source with the plan.
   it ships, and the releases of a follow, against the plan the space runs
   alone.
 
-  Which rows need work follows from the plan the space runs alone, so a
-  label that the compiler tightened still needs its rows rewritten. A
-  looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A handler that
+  Which rows need work follows from the plan the space runs alone. A label
+  that the compiler tightened or loosened applies to stored rows too, and no
+  row is rewritten for it. A label that a row stores with its value stays. A
+  handler that
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
@@ -303,12 +307,9 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-96 and LIFE-97 are. LIFE-90
-  also needs a change in how an upgrade tightens a label. It joins the new
-  clauses into the labels that each row stores, and a later correction
-  cannot tell them there from labels of other data. The upgrade has to keep
-  the two apart, or a correction does not reach the rows that a mistaken
-  compiler tightened.
+  the four is built. LIFE-96 and LIFE-97 are. An upgrade that tightens a label
+  writes nothing into the rows, so a later correction reaches every row that a
+  mistaken compiler closed.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
@@ -1018,7 +1019,7 @@ an outcome, a retry key, and a place in the batch log
   space, for a lineage with a follow and for one without. The follow and
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
-  label installs, and stored rows carry the tighter label. A compiler that
+  label installs, and the tighter label holds for stored rows. A compiler that
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
@@ -1058,7 +1059,9 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. Where a
+  tightens it, and a field of a row written before the save is closed to
+  whoever the new label leaves out, on a page, in a search, on a branch from
+  before or after the save, and to an instance in another space. Where a
   newer compiler gave a stricter label, a save by an older one keeps it. A
   stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a

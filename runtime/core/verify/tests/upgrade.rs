@@ -419,7 +419,7 @@ fn label_53_checks_both_axes_even_under_unchanged_policy_ids() {
                 change: Change::TightenedConfidentiality
             }]
         );
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
         let report = compare(&b, &c, &lock, &lock).unwrap();
         assert_eq!(
             report.changes,
@@ -1143,10 +1143,10 @@ fn undoing_what_the_compiler_tightened_is_no_loosening() {
         let narrow = labeled(target, policy(&["a"], evidence("a")));
         assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
 
-        // Existing rows need the tighter label even if no source changed.
+        // The tighter label holds for existing rows, although none is rewritten.
         let report = judge(&wide, &narrow, &narrow).unwrap();
         assert_eq!(report.by_runtime, report.changes);
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
     }
 }
 

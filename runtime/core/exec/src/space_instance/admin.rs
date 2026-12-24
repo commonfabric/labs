@@ -38,7 +38,7 @@ use commonfabric_core_verify::{
     InstalledPlan, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
-        RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection, verify_upgrade,
     },
     verify_plan,
 };
@@ -150,10 +150,9 @@ impl SaveRefusal {
 #[derive(Debug, Eq, PartialEq)]
 pub struct SaveCheck {
     pub diagnostics: Vec<String>,
-    pub changes: Vec<SchemaChange>,
 
-    /// The label changes among `changes` that the compiler made.
-    pub by_runtime: Vec<SchemaChange>,
+    /// Holds the changes alone where the comparison refuses the plan.
+    pub comparison: UpgradePlan,
 
     pub refusal: Option<SaveRefusal>,
 }
@@ -173,10 +172,10 @@ pub struct Saved {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum SaveResult {
-    Saved(Saved),
+    /// The comparison is empty where an earlier delivery made the save.
+    Saved(Saved, UpgradePlan),
     Checked(SaveCheck),
-    /// The changes, and those among them that the compiler made.
-    Rehearsed(Saved, Vec<SchemaChange>, Vec<SchemaChange>),
+    Rehearsed(Saved, UpgradePlan),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1382,10 +1381,11 @@ impl SpaceInstance {
                 if let Some((index, event)) =
                     branch_save(branch.events(), actor, request.client_event_id)
                 {
-                    return Ok(SaveResult::Saved(rehearsal(event, index)?.0));
+                    let (saved, ..) = rehearsal(event, index)?;
+                    return Ok(SaveResult::Saved(saved, Default::default()));
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
-                return Ok(SaveResult::Saved(saved));
+                return Ok(SaveResult::Saved(saved, Default::default()));
             }
         }
         let compiled = match compile() {
@@ -1393,8 +1393,7 @@ impl SpaceInstance {
             Err(diagnostics) => {
                 return Ok(SaveResult::Checked(SaveCheck {
                     diagnostics,
-                    changes: vec![],
-                    by_runtime: vec![],
+                    comparison: Default::default(),
                     refusal: Some(SaveRefusal::Compile),
                 }));
             }
@@ -1573,18 +1572,18 @@ impl SpaceInstance {
             broken_binding(&candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
-        let (changes, by_runtime, mut refusal) = match comparison {
-            Ok(report) => (report.changes, report.by_runtime, None),
+        let (comparison, mut refusal) = match comparison {
+            Ok(report) => (report, None),
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
                 use commonfabric_core_verify::upgrade::Target;
-                let mut changes = vec![];
+                let mut report = UpgradePlan::default();
                 if let UpgradeRejection::MissingDefault(target @ Target::Field(relation, field)) =
                     reason
                 {
                     let slot = &candidate.relations[&relation].fields[&field];
-                    changes.push(SchemaChange {
+                    report.changes.push(SchemaChange {
                         target,
                         change: SchemaEdit::AddedField {
                             default: slot.default,
@@ -1592,11 +1591,12 @@ impl SpaceInstance {
                         },
                     });
                 }
-                (changes, vec![], Some(SaveRefusal::Upgrade(reason)))
+                (report, Some(SaveRefusal::Upgrade(reason)))
             }
         };
         // A source installation can only apply changes that need no
         // per-row migration. Never bypass the migration engine's floors.
+        let changes = &comparison.changes;
         if changes
             .iter()
             .any(|c| c.row_work() != RowWork::NoRowRewrite)
@@ -1625,8 +1625,7 @@ impl SpaceInstance {
         if request.check {
             return Ok(SaveResult::Checked(SaveCheck {
                 diagnostics: compiled.diagnostics,
-                changes,
-                by_runtime,
+                comparison,
                 refusal: claim.or(refusal),
             }));
         }
@@ -1722,7 +1721,7 @@ impl SpaceInstance {
                 signer.map(|s| *s),
                 provenance,
             )?;
-            return Ok(SaveResult::Rehearsed(saved, changes, by_runtime));
+            return Ok(SaveResult::Rehearsed(saved, comparison));
         }
         let pending = Pending {
             actor,
@@ -1744,7 +1743,7 @@ impl SpaceInstance {
             } else {
                 provenance.clone()
             },
-            changes: crate::upgrade::record_writer_changes(&changes),
+            changes: crate::upgrade::record_writer_changes(changes),
         };
         let receipt = Self::save_entry(
             &self.admin,
@@ -1776,9 +1775,8 @@ impl SpaceInstance {
             }
         }
         self.admin.apply(pending)?;
-        Ok(SaveResult::Saved(
-            self.admin.current(lineage).ok_or(INVALID)?,
-        ))
+        let saved = self.admin.current(lineage).ok_or(INVALID)?;
+        Ok(SaveResult::Saved(saved, comparison))
     }
 }
 
@@ -3290,7 +3288,7 @@ impl ReplaySave<'_> {
             },
         )?;
         match result {
-            SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
+            SaveResult::Saved(saved, _) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
             _ => Err(AdminError::Save(SaveRefusal::Compile)),
         }
     }

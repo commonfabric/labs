@@ -35,7 +35,7 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{
     InstalledPlan,
-    upgrade::{LabelDifference, SchemaChange, UpgradeRejection, label_difference},
+    upgrade::{LabelDifference, Target, UpgradePlan, UpgradeRejection, label_difference},
     with_plan_imports,
 };
 
@@ -1109,7 +1109,7 @@ impl Live {
                     .map(|plan| (plan, diagnostics))
             }
         };
-        let (compiled, notices) = match compiled {
+        let (compiled, mut notices) = match compiled {
             Ok((plan, notices)) if notices.iter().all(|d| d.severity == Severity::Notice) => {
                 (plan, diagnostics(&bundle.entry, notices))
             }
@@ -1266,12 +1266,13 @@ impl Live {
                 },
             )
         });
-        let report = |changes: Vec<SchemaChange>, by_runtime: Vec<SchemaChange>| Report {
+        let report = |comparison: &UpgradePlan| Report {
             plan_hash: Some(prepared.hash),
-            changes: changes
+            changes: comparison
+                .changes
                 .iter()
                 .map(|c| {
-                    let cause = if by_runtime.contains(c) {
+                    let cause = if comparison.by_runtime.contains(c) {
                         " (runtime update)"
                     } else {
                         ""
@@ -1284,7 +1285,8 @@ impl Live {
         let unjudged = basis.as_ref().err().copied().flatten();
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
-                reply.options.report = Some(report(check.changes, check.by_runtime));
+                reply.options.report = Some(report(&check.comparison));
+                notices.extend(open_rows(&files, &check.comparison));
                 let bytes = if let Some(r) = check.refusal {
                     reply.save_refusal(r, unjudged)
                 } else {
@@ -1297,11 +1299,15 @@ impl Live {
                 };
                 return Ok((bytes, false));
             }
-            Ok(core::SaveResult::Rehearsed(saved, changes, by_runtime)) => {
-                reply.options.report = Some(report(changes, by_runtime));
+            Ok(core::SaveResult::Rehearsed(saved, comparison)) => {
+                reply.options.report = Some(report(&comparison));
+                notices.extend(open_rows(&files, &comparison));
                 saved
             }
-            Ok(core::SaveResult::Saved(s)) => s,
+            Ok(core::SaveResult::Saved(saved, comparison)) => {
+                notices.extend(open_rows(&files, &comparison));
+                saved
+            }
             Err(AdminError::Save(SaveRefusal::Claim { actual })) => {
                 return Ok((
                     reply.failure(
@@ -1356,6 +1362,46 @@ impl Live {
         }
         Ok((Some(bytes), true))
     }
+}
+
+/// Tells the owner which new rules do not close the rows that are stored.
+fn open_rows(files: &SourceFiles, comparison: &UpgradePlan) -> Vec<wire::Diagnostic> {
+    let lock = std::str::from_utf8(&files.lock)
+        .ok()
+        .and_then(|json| PlanLock::parse(json).ok());
+    let name = |target: &Target| {
+        let lock = lock.as_ref()?;
+        let find = |names: &std::collections::BTreeMap<String, u32>, id| {
+            let mut names = names.iter();
+            names.find_map(|(name, &n)| (n == id).then(|| name.clone()))
+        };
+        match *target {
+            Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => {
+                find(&lock.relations.active, r.0)
+            }
+            Target::Field(r, field) => {
+                let relation = find(&lock.relations.active, r.0)?;
+                let field = find(&lock.fields.get(&r.0)?.active, field.0)?;
+                Some(format!("{relation}.{field}"))
+            }
+        }
+    };
+    let names: std::collections::BTreeSet<_> =
+        comparison.open_to_reader.iter().filter_map(name).collect();
+    names
+        .into_iter()
+        .map(|name| wire::Diagnostic {
+            file: files.entry.clone(),
+            line: 1,
+            column: 1,
+            rule: "stored-rows".into(),
+            severity: wire::Severity::Notice,
+            message: format!(
+                "`{name}` now names `CurrentPrincipal` as a reader. Rows that are already stored \
+                 stay as readable as before: for them the rule means the person who reads."
+            ),
+        })
+        .collect()
 }
 
 type Declaration = (
@@ -1744,7 +1790,7 @@ impl Live {
             )
         });
         match result {
-            Ok(core::SaveResult::Saved(_)) => Ok(()),
+            Ok(core::SaveResult::Saved(..)) => Ok(()),
             other => Err(format!("System save failed: {other:?}").into()),
         }
     }
