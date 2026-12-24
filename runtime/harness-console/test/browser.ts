@@ -5,8 +5,9 @@ const build = await new Deno.Command("cargo", {
   args: [
     "build",
     "--locked",
-    "-p",
-    "harness-binary",
+    "--workspace",
+    "--bin",
+    "cf-harness",
     "--message-format=json-render-diagnostics",
   ],
   stderr: "inherit",

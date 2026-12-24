@@ -17,8 +17,7 @@ cmp "$entry" "$tmp/$entry"
 )
 (
   cd runtime/core
-  cargo run --quiet --locked -p commonfabric-core-compiler \
-    --example plan_facts -- "$tmp/input.plan" > "$tmp/facts.json"
+  cargo run --quiet --locked --example plan_facts -- "$tmp/input.plan" > "$tmp/facts.json"
 )
 deno run --frozen --allow-read --allow-env runtime/core/tests/compiler/trace.ts \
   "$tmp/input.plan" "$tmp/input.lock" "$tmp/facts.json" > "$tmp/trace.json"
