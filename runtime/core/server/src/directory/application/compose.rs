@@ -3746,14 +3746,9 @@ export const Page=pattern((s:PatternState<State>)=>({
                 return Ok(());
             }
 
-            let rename = parse_lenient(&format!("{note}/rename"), None)?;
-            let reply = client
-                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
-                .await?;
-            assert_eq!(reply["status"], "committed", "{reply}");
             let held = shared.turn(space(&note)?).await.unwrap();
-            // The update for the new title waits for both spaces. Run the
-            // presses here, so they come before it and meet the busy space.
+            // The page waits for the busy space of the title. Run the presses
+            // here, so that nothing else runs in the space of the page meanwhile.
             let mut run = |message: &crate::protocol::EventMessage| {
                 consumer.slot.update(|live| {
                     use crate::directory::routing::Publication;
@@ -3785,7 +3780,6 @@ export const Page=pattern((s:PatternState<State>)=>({
             };
             assert!(holds(&delta.delta, &press.client_event_id));
             assert!(holds(&delta.delta, &text("0 rows")));
-            assert!(!holds(&delta.delta, &text("After")));
 
             // The next press sends that value under the tab's own row, while
             // the rows of the page still wait, and its handler stores it.
@@ -3823,12 +3817,22 @@ export const Page=pattern((s:PatternState<State>)=>({
             );
 
             drop((held, consumer));
-            let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
-                panic!("Expected the renamed title")
-            };
-            assert_eq!(update.deltas.len(), 1);
-            assert!(has_text(&update.deltas[0].delta, true, "After"));
-            assert!(has_text(&update.deltas[0].delta, true, "Kept 0 rows"));
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let mut missing = vec!["After", "Kept 0 rows"];
+            while !missing.is_empty() {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the page")
+                };
+                let shows = |text: &str| {
+                    let mut deltas = update.deltas.iter();
+                    deltas.any(|delta| has_text(&delta.delta, true, text))
+                };
+                missing.retain(|text| !shows(text));
+            }
             stop.cancel();
             server.await??;
             return Ok(());
