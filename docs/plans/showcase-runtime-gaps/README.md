@@ -17,7 +17,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ✅ | #10989 | `dd7a842f75` | ✅ | ✅ | merged as `84fdfc5521` |
-| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | `f034f2df12` | ☐ | ☐ | handed over again: a home wish that does not fit is logged now; only the log is left to check |
+| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | `f034f2df12` | ✅ | ☐ | confirmed at `f034f2df12`; can be merged |
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
@@ -192,7 +192,7 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [x] With `picture?: BlobRef` added, the name of a person with a profile is shown, and a person without one reads as absent.
 - [x] A page that offers to make a profile does not offer it to a person whose profile does not fit.
 - [x] When the home changes to a shape that fits, the open page shows the value.
-- [ ] The log names the plan, the input's number and "shape", and no text of the pattern. The number leads to the right wish in
+- [x] The log names the plan, the input's number and "shape", and no text of the pattern. The number leads to the right wish in
   a page with two wishes.
 - [x] The same cases with a wish for a value of the space.
 - [x] A person who may not read the offered value cannot tell from the page or from `cf read` whether it exists, unless the
@@ -200,16 +200,20 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [x] A page whose list filters by the wished profile keeps its page, list included, for a person without a profile. For a
   profile of another shape the whole page is still lost; that is item 29.
 
-**Result at `59cb79d9d3`** (own server, Chrome, three people). One point is open, the rest passes. At `eeb85089c1` the
+**Result at `59cb79d9d3`** (own server, Chrome, three people). All points but the log passed. At `eeb85089c1` the
 item's code for views and handlers is the same. Its check in `exec_core/outbox.rs` is gone, because `main` deleted that unused
 file (#11171). Effects were not checked here.
-- **Open: a home wish that does not fit is not logged.** `take_misfits` is called only in `server/src/exec_core/projection.rs`. A
+- **Repaired since: a home wish that does not fit was not logged.** `take_misfits` is called only in `server/src/exec_core/projection.rs`. A
   page that wishes from the home is composed in `server/src/directory/application`, which never reports the misfits. The
   unchanged `profile-wish` page shows its text to all three people and leaves no line in the log. This is the case that SHOW-41
   was about. For a wish from the space the line is there, and its number is the one in the page's `.lock`, also with two such
   wishes on a page.
 - A new shape on an open page was checked with a value of the space, and with a profile that was added to a home. A home's root
   follows the system's source, so its shape was not changed here.
+
+**Result at `f034f2df12`:** the log is right for a home wish too, for a page and for an event. Each misfit is there once per start
+of the server, its number is the one in the page's `.lock`, and no name of a wish is in it. The rest of the list was not repeated
+at this commit. No test covers a wish without a value in the answer to an effect. By the code, it takes the same path as a press.
 
 ### 24. A page can wish for some of the fields of a record
 
