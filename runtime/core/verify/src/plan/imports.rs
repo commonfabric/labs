@@ -806,34 +806,37 @@ impl PlanSchema<'_> {
 
 /// Compares the types of stored fields between two versions of one pattern.
 ///
-/// A stored reference names a row and holds nothing of it (DATA-1), so it stays
-/// good while its relation's rows have the type that the new field refers to.
+/// A stored reference designates a row (DATA-10) and holds nothing of it, so it
+/// stays good while its relation's rows have the type that the new field refers to.
 /// What may change in those rows is decided where their relation is compared.
 pub(crate) struct StoredTypes<'a> {
     old: &'a PlanSchema<'a>,
     new: &'a PlanSchema<'a>,
-    /// Each old row type with the new one of the same relations.
+    /// Each old row type with the new one that the same relations have.
     kept: TypePairs,
 }
 
 impl<'a> StoredTypes<'a> {
     /// A relation keeps its number through a change of its name or its fields
-    /// (LIFE-2), so the number says which row types belong together. A row type
-    /// is left out where one of its relations is gone, or where the new version
-    /// gives them different types.
+    /// (LIFE-2). So an old row type and a new one belong together if the same
+    /// relations have them. Relations without fields can share a type, and if
+    /// others share it now, it no longer says whose row a reference names.
     pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
-        let mut rows = std::collections::BTreeMap::new();
-        for (id, relation) in &old.plan.relations {
-            let next = new.plan.relations.get(id).map(|r| r.row_type);
-            let kept = rows.entry(relation.row_type).or_insert(next);
-            if *kept != next {
-                *kept = None;
+        let relations = |schema: &PlanSchema<'_>| {
+            let mut owners = std::collections::BTreeMap::<TypeId, Vec<RelationId>>::new();
+            for (id, relation) in &schema.plan.relations {
+                owners.entry(relation.row_type).or_default().push(*id);
             }
-        }
+            owners
+        };
+        let after: std::collections::BTreeMap<_, _> = relations(new)
+            .into_iter()
+            .map(|(row, owners)| (owners, row))
+            .collect();
         let mut kept = TypePairs::new();
-        for (before, after) in rows {
-            if let Some(after) = after {
-                kept.insert((before, after), true);
+        for (before, owners) in relations(old) {
+            if let Some(after) = after.get(&owners) {
+                kept.insert((before, *after), true);
             }
         }
         Self { old, new, kept }

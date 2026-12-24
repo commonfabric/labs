@@ -374,6 +374,12 @@ fn a_new_field_needs_nothing_where_a_stored_reference_names_its_row() {
             }],
             ADDED,
         ),
+        (
+            vec![TypeDef::Union {
+                cases: [(0, TO_ROW), (1, INT)].into(),
+            }],
+            ADDED,
+        ),
     ];
     for (added, link) in held {
         let a = linked(&[(F, field(INT))], &added, link);
@@ -452,7 +458,8 @@ fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
     assert_eq!(compare(&to(TO_LINKS), &to(TO_ROW), &lock, &lock), refused);
 
     // One row type of two relations without fields does not say whose row a
-    // reference names. Only while both keep one type does it fit either.
+    // reference names. A reference to it fits only while both have one type
+    // before and after.
     let twins = |first: &[(FieldId, FieldType)], second: TypeId| {
         let mut p = linked(
             &[(F, field(INT))],
@@ -485,6 +492,12 @@ fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
     assert!(compare(&same, &same, &before, &before).is_ok());
     let split = twins(&[(FieldId(14), optional(BOOL))], TypeId(7));
     assert_eq!(compare(&same, &split, &before, &after), refused);
+    let joined = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), None),
+    ]);
+    assert_eq!(compare(&split, &same, &after, &joined), refused);
 }
 
 #[test]
