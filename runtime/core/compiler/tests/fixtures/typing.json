@@ -580,7 +580,7 @@
   "substitutions_and_guards": [
     [
       "ok",
-      "function f<T,U>(a:T[],g:(x:T)=>U):U|undefined{const x=a[0];return x===undefined?undefined:g(x)}const n:number=f(['x'],x=>x.length)??0;"
+      "function f<T,U>(a:T[],g:(x:T|undefined)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x?.length??0);"
     ],
     [
       "Type error",
