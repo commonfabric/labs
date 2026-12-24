@@ -20,6 +20,8 @@ use commonfabric_core_server::{
     http::serve,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use harness_kit::wire::{Item, read_request};
+use harness_records::WireFormat;
 use request_queue::*;
 use serde_json::Value as Json;
 use serde_json::json;
@@ -284,8 +286,8 @@ async fn read_inputs(world: &World, mut command: std::process::Command) {
 }
 
 async fn run_stock(scenario: Scenario) {
-    // LABEL-108 keeps the author on direct field copies. A lookup or a
-    // conditional prompt drops the author.
+    // A text that is passed on unchanged keeps its author (LABEL-116), and a
+    // text that the pattern composes has none.
     let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
 interface State {
@@ -574,11 +576,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed
-        | Scenario::Fired
-        | Scenario::Inputs
-        | Scenario::Delegated
-        | Scenario::Recorded => {
+        Scenario::Composed | Scenario::Fired | Scenario::Delegated | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
@@ -928,6 +926,26 @@ export const Work=pattern((s:PatternState<State>)=>{
                 .any(|entry| String::from_utf8_lossy(&entry.body).contains("private pepper")),
             scenario == Scenario::Private
         );
+    }
+    // The pattern's result type names the member `answer`. The words of the
+    // type are the pattern's, so the model reads them in the prompt.
+    for entry in world.gateway.recorded() {
+        let view = read_request(WireFormat::Responses, &entry.body).unwrap();
+        assert!(!view.instructions.unwrap_or_default().contains("answer"));
+        for tool in &view.tools {
+            assert!(!tool.parameters.to_string().contains("answer"), "{tool:?}");
+        }
+        let holders: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Message { role, text, .. } if text.contains("\"answer\"") => {
+                    Some(role.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(holders, ["user"], "{:?}", view.items);
     }
     if scenario != Scenario::Private {
         let mut other = outsider.read(&run, Read::default()).await.unwrap();

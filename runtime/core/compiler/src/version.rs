@@ -24,6 +24,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A function in a pattern body takes only the context values that it uses.",
     "A child cannot take a list whose rows have no fields and no `interface`.",
     "A handler can hold each form of loop, with `break` and `continue`.",
+    "A row repeats nothing for a check that the rows of its list share.",
     "The lock names requests and applied references by what holds them.",
 ];
 
