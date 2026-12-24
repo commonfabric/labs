@@ -258,7 +258,7 @@ async fn read_bytes(
     exchange(s, bytes).await
 }
 
-fn preview_parameters(id: [u8; 16], secret: Option<[u8; 32]>) -> Vec<u8> {
+fn preview_parameters(id: impl Into<Vec<u8>>, secret: Option<[u8; 32]>) -> Vec<u8> {
     let mut parameters = one(id);
     parameters.drain(4..8);
     if let Some(secret) = secret {
@@ -3063,6 +3063,7 @@ fn contains_value(rows: &[u8], value: Value) -> bool {
     rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+#[track_caller]
 fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }

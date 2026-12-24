@@ -175,6 +175,9 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             ["draft", "revision"],
         ),
         ("div", "aria-label", Attribute, ["one", "two"]),
+        // A drawing takes each of its attributes on every element.
+        ("svg", "fill", Attribute, ["#27476b", "red"]),
+        ("svg", "d", Attribute, ["M0 0h1", "M0 0h2"]),
         ("div", "style", Style, ["width: 65%", "width: 10%"]),
         ("div", "style", Attribute, ["width: 65%", "width: 10%"]),
         ("button", "style", Style, ["padding:10px", "padding:8px"]),
@@ -688,7 +691,7 @@ mod outside_links {
             &labels,
             1,
             // A person can paste spaces around an address.
-            [(KEY, Value::Text(format!(" {INPUT}\n").into()))],
+            [(KEY, Value::Text(format!(" {INPUT}\n").as_str().into()))],
         );
         let direct = Label {
             integrity: vec![commonfabric_core_kernel::links::direct_event(

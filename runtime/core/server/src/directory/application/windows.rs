@@ -80,7 +80,6 @@ impl Windows {
             display,
             image,
             labels,
-            audience,
             with_members,
         )
     }
