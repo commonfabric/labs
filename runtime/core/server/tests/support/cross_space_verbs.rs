@@ -1294,7 +1294,7 @@ async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
                 reader:Principal; title:Default<string,"Letter">;
                 text:Confidential<string,readonly [UserRole<"reader">]>;
             };
-            export const Letter = pattern<LetterState,Shown>((s:PatternState<LetterState>)=>({
+            export const Letter = pattern((s:PatternState<LetterState>)=>({
                 title:s.title,text:s.text,[UI]:<p>{s.text}</p>
             }));
             type State = {letters:Default<{letter:InstanceRef<Shown>}[],[]>;"#,
