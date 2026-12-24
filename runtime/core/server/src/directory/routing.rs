@@ -16598,9 +16598,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     demand_installer: model.then_some(creator.session.principal),
                 }];
                 if name == "harness" {
-                    // What a delegated session causes is private to its person.
-                    let person = crate::auth::did(&creator.session.principal.0);
-                    spec.ceiling = vec![vec![commonfabric_core_kernel::Atom::User(person)]];
                     spec.integrity =
                         vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
                             policy_id: name.into(),
@@ -16670,13 +16667,10 @@ export const Relay=pattern((s:PatternState<State>)=>{
             Ok(sent)
         }
 
-        /// For whom the agents here have started, with the delegate of the session
-        /// or `None` for the person alone.
-        async fn agents(
-            &self,
-            shared: &Arc<Shared>,
-        ) -> HostResult<Vec<(PrincipalId, Option<PrincipalId>)>> {
-            use commonfabric_core_store::{log::read_batch, outbox::Outbox, schema::Value};
+        /// For whom the agents here have started. A call that was refused has made
+        /// no request.
+        async fn agents(&self, shared: &Arc<Shared>) -> HostResult<Vec<PrincipalId>> {
+            use commonfabric_core_store::schema::Value;
             let mut turn = shared.turn(self.id).await.unwrap();
             turn.slot.wake(shared, self.id)?;
             let store = turn.slot.live.as_ref().unwrap().core.store();
@@ -16691,17 +16685,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     else {
                         panic!("{marker:?}")
                     };
-                    if request.is_empty() {
-                        continue;
+                    if !request.is_empty() {
+                        agents.push(PrincipalId(person.as_slice().try_into()?));
                     }
-                    let person = PrincipalId(person.as_slice().try_into()?);
-                    let request = Outbox::lookup(store, request.as_slice().try_into()?)?.unwrap();
-                    let batch = store.read(|s| {
-                        let generation = s.image_positions()?.generation;
-                        read_batch(s, generation, request.batch)
-                    })?;
-                    let started = store.event_provenance(batch.unwrap().events[0].ingress)?;
-                    agents.push((person, started.map(|session| session.delegate)));
                 }
             }
             Ok(agents)
@@ -17216,14 +17202,15 @@ export const Reader=pattern((s:PatternState<State>)=>{
             Session(fn(&RuleSpace) -> AuthorityCase),
         }
         let writers = [
-            (By::Writer(|peer| RuleWriter::new(person(peer), None)), 1),
-            (By::Writer(|peer| RuleWriter::ended(person(peer))), 0),
+            (By::Writer(|peer| RuleWriter::new(person(peer), None)), 1, 1),
+            (By::Writer(|peer| RuleWriter::ended(person(peer))), 0, 0),
             // The session was still open when it changed the board.
-            (By::Writer(limited), 0),
-            (By::Session(|_| AuthorityCase::DelegateWriter), 1),
-            (By::Session(|board| AuthorityCase::Within(board.id)), 0),
+            (By::Writer(limited), 0, 0),
+            // The server refuses each agent's call of a delegate.
+            (By::Session(|_| AuthorityCase::DelegateWriter), 1, 0),
+            (By::Session(|board| AuthorityCase::Within(board.id)), 0, 0),
         ];
-        for (n, (by, agents)) in writers.into_iter().enumerate() {
+        for (n, (by, calls, agents)) in writers.into_iter().enumerate() {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, peer, _output) = connect(&host);
             let dir = tempfile::tempdir()?;
@@ -17255,10 +17242,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             drop(turn);
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7]);
-            assert_eq!(reader.events(dir.path())?, [2, agents], "writer {n}");
-            let session = session.and_then(|(_, peer, _)| peer.provenance());
-            let started = (person(&peer), session.map(|session| session.delegate));
-            let started = vec![started; agents];
+            assert_eq!(reader.events(dir.path())?, [2, calls], "writer {n}");
+            let started = vec![person(&peer); agents];
             assert_eq!(reader.agents(shared).await?, started, "writer {n}");
         }
         Ok(())
@@ -17295,21 +17280,25 @@ export const Reader=pattern((s:PatternState<State>)=>{
  saved:once(send,kind?{kind}:undefined,s.text??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
-        use AuthorityCase::{DelegateWriter, Device, Direct, ReadsFor};
-        for (limits, meanwhile, agents) in [
-            (Direct, BeforeAnswer::Nothing, 1),
-            (Direct, BeforeAnswer::Ended, 1),
-            (Direct, BeforeAnswer::Restart, 1),
-            (Direct, BeforeAnswer::PersonAlone, 0),
-            (Device, BeforeAnswer::Nothing, 1),
-            (Device, BeforeAnswer::Ended, 1),
-            (Device, BeforeAnswer::TakenBack, 1),
+        use AuthorityCase::{DelegateWriter, Device, Direct, ReadsFor, Within};
+        let here = SigningKey::from_seed(&[3; 32]).did().digest();
+        for (limits, meanwhile, calls, agents) in [
+            (Direct, BeforeAnswer::Nothing, 1, 1),
+            (Direct, BeforeAnswer::Ended, 1, 1),
+            (Direct, BeforeAnswer::Restart, 1, 1),
+            (Direct, BeforeAnswer::PersonAlone, 0, 0),
+            (Device, BeforeAnswer::Nothing, 1, 1),
+            (Device, BeforeAnswer::Ended, 1, 1),
+            (Device, BeforeAnswer::TakenBack, 1, 1),
             // To read as another person too is not a limit.
-            (ReadsFor(5, [9; 32]), BeforeAnswer::Ended, 1),
-            (DelegateWriter, BeforeAnswer::Nothing, 1),
-            (DelegateWriter, BeforeAnswer::Ended, 0),
-            (DelegateWriter, BeforeAnswer::TakenBack, 0),
-            (DelegateWriter, BeforeAnswer::Restart, 0),
+            (ReadsFor(5, [9; 32]), BeforeAnswer::Ended, 1, 1),
+            (Within(here), BeforeAnswer::Nothing, 1, 1),
+            (Within(here), BeforeAnswer::Ended, 0, 0),
+            (Within(here), BeforeAnswer::Restart, 0, 0),
+            // The server refuses each agent's call of a delegate.
+            (DelegateWriter, BeforeAnswer::Nothing, 1, 0),
+            (DelegateWriter, BeforeAnswer::Ended, 0, 0),
+            (DelegateWriter, BeforeAnswer::TakenBack, 0, 0),
         ] {
             let case = format!("{limits:?}, meanwhile: {meanwhile:?}");
             let config = crate::lifecycle::SessionConfig::default();
@@ -17361,9 +17350,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             directory.shared.deliver(turn);
             rules_have_run(&directory.shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7], "{case}");
-            assert_eq!(space.events(dir.path())?, [1, agents], "{case}");
-            let session = peer.provenance().map(|session| session.delegate);
-            let started = vec![(peer.session.principal, session); agents];
+            assert_eq!(space.events(dir.path())?, [1, calls], "{case}");
+            let started = vec![peer.session.principal; agents];
             assert_eq!(space.agents(&directory.shared).await?, started, "{case}");
         }
         Ok(())
@@ -17396,26 +17384,29 @@ export const Tasks=pattern((s:PatternState<State>)=>({
  run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending,
  [UI]:<p>{generateText({prompt:"Name a fruit"}).result}</p>
 }));"#;
-        use AuthorityCase::{DelegateWriter, Device, Direct};
+        use AuthorityCase::{DelegateWriter, Device, Direct, Within};
+        let here = Within(SigningKey::from_seed(&[3; 32]).did().digest());
         // The sessions belong to the creator, or to another person.
-        for (asks, limits, person, ends, agents) in [
-            (Asks::Handler, DelegateWriter, 2, false, 1),
-            (Asks::Handler, DelegateWriter, 2, true, 0),
-            (Asks::Handler, Device, 2, true, 1),
+        for (asks, limits, person, ends, calls, agents) in [
+            (Asks::Handler, here, 2, false, 1, 1),
+            (Asks::Handler, here, 2, true, 0, 0),
+            (Asks::Handler, Device, 2, true, 1, 1),
+            // The server refuses each agent's call of a delegate.
+            (Asks::Handler, DelegateWriter, 2, false, 1, 0),
             // The merge makes the request, and the session has no part in that.
-            (Asks::Branch, DelegateWriter, 2, false, 0),
-            (Asks::Branch, Device, 2, false, 1),
-            (Asks::Merge, DelegateWriter, 2, false, 1),
-            (Asks::Merge, DelegateWriter, 2, true, 0),
-            (Asks::Merge, Device, 2, true, 1),
+            (Asks::Branch, DelegateWriter, 2, false, 0, 0),
+            (Asks::Branch, Device, 2, false, 1, 1),
+            (Asks::Merge, here, 2, false, 1, 1),
+            (Asks::Merge, here, 2, true, 0, 0),
+            (Asks::Merge, Device, 2, true, 1, 1),
             // The agent works for who wrote the event, and not for who merges.
-            (Asks::Merge, DelegateWriter, 5, false, 0),
-            (Asks::Merge, Direct, 5, false, 1),
-            (Asks::View, DelegateWriter, 2, false, 1),
-            (Asks::View, DelegateWriter, 2, true, 0),
-            (Asks::View, Device, 2, true, 1),
+            (Asks::Merge, here, 5, false, 0, 0),
+            (Asks::Merge, Direct, 5, false, 1, 1),
+            (Asks::View, here, 2, false, 1, 1),
+            (Asks::View, here, 2, true, 0, 0),
+            (Asks::View, Device, 2, true, 1, 1),
             // The request of a view is sent in the name of the creator here.
-            (Asks::View, DelegateWriter, 5, true, 1),
+            (Asks::View, here, 5, true, 1, 1),
         ] {
             let case = format!("{asks:?}, {limits:?} of {person}, ends: {ends}");
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -17467,10 +17458,8 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             shared.deliver(turn);
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [service], "{case}");
-            assert_eq!(space.events(dir.path())?[1], agents, "{case}");
-            let session = peer.provenance().filter(|_| !ends);
-            let session = session.map(|session| session.delegate);
-            let started = vec![(creator.session.principal, session); agents];
+            assert_eq!(space.events(dir.path())?[1], calls, "{case}");
+            let started = vec![creator.session.principal; agents];
             assert_eq!(space.agents(shared).await?, started, "{case}");
         }
         Ok(())
