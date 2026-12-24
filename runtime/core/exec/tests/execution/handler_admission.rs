@@ -148,6 +148,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 }
                 ("reply", _) => (Value::Text("old".into()), public.clone()),
                 ("visible" | "target", _) => (Value::Number(Number::new(0.)), public.clone()),
+                ("list", _) => (Value::Array(Default::default()), public.clone()),
                 _ => panic!("unexpected field {name} in {input:?}"),
             };
             fields.insert(field, Datum::new(value, label));
@@ -257,6 +258,34 @@ fn a_mixed_notice_preserves_live_admission_on_all_three_paths() {
         WriteRefused,
         WriteRefused,
     );
+}
+
+/// The number of the elements may be stored where the element may not
+/// (LABEL-117). The array as a whole has the label of every element.
+#[test]
+fn a_handler_stores_the_length_of_an_array_with_a_private_element() {
+    let declaration = r#"
+type State = { visible: number; list: number[] };
+const run = handler<{ n: number }, State>(({ n }, s) => { const own: number[] = []; BODY });"#;
+    for (body, stored) in [
+        ("own.push(n); s.visible = own.length;", true),
+        ("own.push(1, n); s.visible = own[0] ?? 0;", true),
+        ("own.push(1); s.list = own;", true),
+        ("if (n === 0) own.push(1); s.visible = own.length;", false),
+        ("own.push(1, n); s.visible = own[1] ?? 0;", false),
+        ("own.push(n); s.visible = Math.max(...own);", false),
+        ("own.push(n); s.list = own;", false),
+    ] {
+        eprintln!("{body}");
+        let handler = Handler::new(&declaration.replace("BODY", body));
+        handler.check(Observation::Event, false, PublicWrites(1));
+        let private = if stored {
+            PublicWrites(1)
+        } else {
+            WriteRefused
+        };
+        handler.check(Observation::Event, true, private);
+    }
 }
 
 #[test]

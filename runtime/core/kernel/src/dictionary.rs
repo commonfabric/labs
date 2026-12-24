@@ -333,6 +333,28 @@ impl LabelDictionary {
         self.restrict(value, observation, true)
     }
 
+    /// Takes away the integrity that `other` lacks, as a join does, but adds none
+    /// of its confidentiality.
+    pub fn shared_integrity(
+        &mut self,
+        label: &TimedLabel,
+        other: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        if self.resolve(label)?.integrity().is_empty() {
+            return Ok(label.clone());
+        }
+        let joined = self.join_ids(label, other)?;
+        let integrity = self.resolve(&joined)?.integrity().to_vec();
+        let original = self.resolve(label)?;
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: original.confidentiality().to_vec(),
+                integrity,
+            },
+            original.exchange_units().to_vec(),
+        )?)
+    }
+
     /// Adds the label that a plan declares for the place of an unchanged value.
     /// It depends on no data, so the value keeps all its integrity.
     pub fn declare(

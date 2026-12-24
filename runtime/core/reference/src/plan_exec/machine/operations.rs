@@ -73,13 +73,13 @@ impl Machine<'_, '_, '_> {
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
-        let shape = self.operands.clone();
-        for field in fields {
-            let value = self.arg(frame, field.value)?;
-            entries.insert(field.field, self.record_field(ty, field.field, value)?);
-        }
-        self.operands = shape;
-        Ok(entries)
+        self.members(|vm| {
+            for field in fields {
+                let value = vm.arg(frame, field.value)?;
+                entries.insert(field.field, vm.record_field(ty, field.field, value)?);
+            }
+            Ok(entries)
+        })
     }
 
     pub(super) fn operation(
@@ -246,12 +246,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
-            OptionalSome { value } => {
-                let shape = self.operands.clone();
-                let child = self.arg(frame, *value)?;
-                self.operands = shape;
-                Value::Some(child)
-            }
+            OptionalSome { value } => Value::Some(self.members(|vm| vm.arg(frame, *value))?),
             OptionalIsSome { value } => {
                 let value = self.arg(frame, *value)?;
                 self.branch_on()?;
@@ -270,9 +265,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             UnionNew { tag, value } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.arg(frame, *value))?;
                 Value::Union { tag: *tag, payload }
             }
             UnionTag { value } => {

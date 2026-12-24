@@ -199,13 +199,14 @@ impl Machine<'_, '_, '_> {
             }
         };
         self.charge(entries.len() as u64)?;
-        let shape = self.operands.clone();
-        for entry in entries {
-            // A failed property leaves the others available (VIEW-79).
-            let value = self.datum(frame.slot(entry.value)?)?;
-            fields.push((entry.field, self.record_field(ty, entry.field, value)?));
-        }
-        self.operands = shape;
+        self.members(|vm| {
+            for entry in entries {
+                // A failed property leaves the others available (VIEW-79).
+                let value = vm.datum(frame.slot(entry.value)?)?;
+                fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
+            }
+            Ok(())
+        })?;
         Ok(Value::Record(crate::table(fields)))
     }
 
@@ -973,9 +974,7 @@ impl Machine<'_, '_, '_> {
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.arg(frame, *value))?;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),

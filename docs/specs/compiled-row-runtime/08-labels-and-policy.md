@@ -428,6 +428,19 @@ the meaning. In summary:
   another one is a new value too, and each field keeps what it had. A constant
   chosen by a condition has no author either, also where a person wrote what
   the condition reads.
+- **LABEL-117.** An array, a record, a `Map`, or a `Set` that a function makes
+  has a label of its own, and each value in it keeps the label it came with.
+  The container's own label covers how many values it holds and where they
+  are. It carries the labels of what decided that: the position given to
+  `list[i] = value`, the position and the count given to `splice`, the key of
+  a `Map`, and each value of a `Set`, which leaves out a value that it holds
+  already. The branch label covers a change under a condition (LABEL-30). So
+  `own.push(text)` leaves `own.length` public if `text` is private, and
+  `if (text === "x") own.push("a")` makes it private. A use of the whole
+  container carries the label of everything in it. Examples are a text from
+  `join` or `JSON.stringify`, a stored field, and an argument of an event.
+  This follows CFC §8.5.6.1, which keeps the confidentiality of a container's
+  members apart from that of its structure, and §8.5.4.3.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
