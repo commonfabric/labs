@@ -7950,7 +7950,8 @@ export const Page=pattern((s:PatternState<State>)=>({
     [UI]:<div>EDITOR<button onClick={call(s)}>Call</button></div>
 }));
 "#;
-    let holds = |frame: &FrameMessage, bytes: &[u8]| {
+    let holds = |frame: &FrameMessage, text: &str| {
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut deltas = frame.deltas.iter();
         deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
     };
@@ -7996,9 +7997,8 @@ export const Page=pattern((s:PatternState<State>)=>({
             press.plan = Some(plan);
             let frame = invoke(&mut tab, press).await;
             let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
-            let left: Vec<u8> = "left".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let labeled = holds(&frame, reader.as_bytes());
-            if !committed || !holds(&frame, &left) || labeled != protected {
+            let labeled = holds(&frame, reader);
+            if !committed || !holds(&frame, "left") || labeled != protected {
                 wrong.push((editing, protected, format!("{frame:?}")));
             }
             drop(tab);

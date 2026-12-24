@@ -3628,9 +3628,10 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
     on_a_server_stack(Check::Press { rule: false });
 }
 
-// The page can wait for the title without a delay for the outcome of a call.
+// An event with a call reads every input of the page. While one is in use, the
+// server answers `busy`, and the call has left nothing yet.
 #[test]
-fn a_busy_source_does_not_hold_back_what_a_call_left_in_the_tab() {
+fn a_call_that_was_busy_leaves_its_values_when_it_is_sent_again() {
     on_a_server_stack(Check::Call);
 }
 
@@ -4278,8 +4279,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             let hash = client.describe_labeled(&page).await?.plan_hash;
             let press = event(id, *instance, lock.handlers.active["entry#add"], hash, 70);
 
-            // The title changes, and its space stays in use. The page has to wait
-            // for the title.
+            // The title changes, and its space stays in use.
             let Some(Entity::Row(title)) = note.entity() else {
                 panic!()
             };
@@ -4297,40 +4297,44 @@ export const Page=pattern((s:PatternState<State>)=>({
             let mut leaf = shared.turn(leaf).await.unwrap();
             advance(&mut leaf, &shared, &peer, rename)?;
 
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            let holds = |frame: &crate::protocol::FrameMessage, bytes: &[u8]| {
+                let mut deltas = frame.deltas.iter();
+                deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+            };
             let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
-            reader.send(Message::Binary(bytes.into())).await?;
+            let mut leaf = Some(leaf);
+            let (mut answers, mut title) = (0, false);
             let settled = loop {
-                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
-                    panic!("Expected the outcome")
+                reader.send(Message::Binary(bytes.clone().into())).await?;
+                let answer = loop {
+                    let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                        panic!("Expected the outcome")
+                    };
+                    title |= holds(&frame, &text("After"));
+                    if !frame.replies.is_empty() {
+                        break frame;
+                    }
                 };
-                if !frame.replies.is_empty() {
-                    break frame;
+                if !matches!(answer.outcomes[0].kind, Outcome::Busy { .. }) {
+                    break answer;
                 }
+                assert!(!holds(&answer, &text("Added")), "{answer:?}");
+                // The client sends the same event again once the space is free.
+                answers += 1;
+                leaf.take();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             };
-            let [delta] = &settled.deltas[..] else {
-                panic!("Expected what the press left: {settled:?}")
-            };
-            let left: Vec<u8> = "Added".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            for bytes in [&press.client_event_id, &left] {
-                assert!(delta.delta.windows(bytes.len()).any(|w| w == bytes));
-            }
-            let after: Vec<u8> = "After".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            assert!(!delta.delta.windows(after.len()).any(|w| w == after));
-            // The rows still wait: this frame has no policy.
-            assert!(settled.dictionaries.identifiers.is_empty());
-            // The title follows once its space is free.
-            drop(leaf);
-            loop {
-                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
-                    panic!("Expected the title")
-                };
-                if frame
-                    .deltas
-                    .iter()
-                    .any(|d| has_text(&d.delta, true, "After"))
-                {
-                    break;
-                }
+            assert!(answers > 0, "{settled:?}");
+            assert!(title, "{settled:?}");
+            assert!(
+                matches!(settled.outcomes[0].kind, Outcome::Committed { .. }),
+                "{settled:?}"
+            );
+            for bytes in [&press.client_event_id, &text("Added")] {
+                assert!(holds(&settled, bytes), "{settled:?}");
             }
             stop.cancel();
             server.await??;
