@@ -463,7 +463,7 @@ impl Machine<'_, '_, '_> {
                     .resolve(&written.label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| atom.is_authorship())
+                    .filter(|atom| atom.is_of_one_value())
                     .cloned(),
             );
         }
@@ -805,10 +805,10 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship and transformations belong to the previous value.
+        // Authorship, a press and transformations belong to the previous value.
         // A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            atom.is_authorship()
+            atom.is_of_one_value()
                 || matches!(atom, IntegrityAtom::TransformedBy(_))
                 || replacement.binary_search(atom).is_ok()
         }))

@@ -93,10 +93,12 @@ impl PolicyDef {
         contract.is_none().then_some(id)
     }
 
-    /// The control whose press this policy requires for a write.
-    pub fn action(&self) -> Option<UiContract> {
-        self.condition(atom_kind::UI_ACTION)
-            .and_then(PolicyAtom::ui_contract)
+    /// The controls whose presses this policy names for a write. Each can be a
+    /// condition of its own or belong to one of the writers.
+    pub fn actions(&self) -> impl Iterator<Item = UiContract> {
+        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
+        let atoms = clauses.flat_map(|clause| &clause.alternatives);
+        atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
     }
 
     /// Returns a mandatory write condition independently of handler alternatives.

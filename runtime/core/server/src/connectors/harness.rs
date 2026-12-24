@@ -78,10 +78,11 @@ impl AgentPayload {
 }
 
 /// Only a host constructs this envelope, from the admitted typed event.
+/// `instance` is the one whose rule asks for the run.
 pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
-    space: [u8; 32],
+    (space, instance): ([u8; 32], [u8; 32]),
     unbounded: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
@@ -114,13 +115,20 @@ pub fn agent_bytes(
         .map(|v: &Datum| {
             let label = labels.resolve(&v.label).ok()?;
             label.exchange_units().is_empty().then_some(())?;
+            // The person pressed a control of one instance. Another instance
+            // that reads the text can put other words beside it (LABEL-129).
+            let mut integrity = label.integrity().to_vec();
+            integrity.retain(|atom| match atom {
+                IntegrityAtom::PromptSlotBound(press) => press.instance == instance,
+                _ => true,
+            });
             Some((
                 string(&v.value)?,
                 Label {
                     // VIEW-68 applies to the firing. Authorship belongs to
                     // the bytes of this part alone (AGENT-50).
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
+                    integrity,
                 },
             ))
         })
@@ -758,7 +766,46 @@ mod tests {
             payload(vec![], labels.public()),
             payload(vec![text("Summarize")], trigger),
         ] {
-            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+            assert!(agent_bytes(&request, &labels, ([1; 32], [2; 32]), true).is_none());
+        }
+    }
+
+    #[test]
+    fn a_press_is_a_command_only_in_the_instance_of_its_control() {
+        let press = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            instance: [2; 32],
+            event_id: "e1".into(),
+            value_digest: [3; 32],
+        };
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:ada".into(),
+            message_id: None,
+        };
+        let mut labels = LabelDictionary::new();
+        let given = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone(), IntegrityAtom::PromptSlotBound(press.into())],
+        };
+        let label = labels.intern(given.clone()).unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let order = Datum::new(V::Text(Text::from("Order bread")), label);
+        let payload = datum(V::Record(
+            [
+                (0, datum(V::Array(vec![order]))),
+                (1, datum(V::Array(vec![]))),
+                (2, datum(V::Text(Text::from("")))),
+                (3, datum(V::Bool(false))),
+                (4, datum(V::Text(Text::from("{}")))),
+            ]
+            .into(),
+        ));
+        for (instance, integrity) in [([2; 32], given.integrity), ([4; 32], vec![author])] {
+            let bytes = agent_bytes(&payload, &labels, ([1; 32], instance), true).unwrap();
+            let task = AgentPayload::decode(&bytes).unwrap();
+            assert_eq!(task.parts[0].1.integrity, integrity);
         }
     }
 
@@ -784,7 +831,7 @@ mod tests {
             .into(),
         ));
         let space = [1; 32];
-        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, (space, [2; 32]), true).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
         assert_eq!(
             task.inputs["task"],

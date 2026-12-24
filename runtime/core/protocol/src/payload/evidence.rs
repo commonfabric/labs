@@ -124,6 +124,7 @@ fields!(CommandCapture {
     kernel_name,
     subject,
     surface,
+    instance,
     event_id,
     value_digest
 });
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn preserves_evidence_and_rejects_trailing_bytes() {
-        let label = Label {
+        let mut label = Label {
             confidentiality: vec![
                 vec![
                     Atom::User("a😀".into()),
@@ -366,6 +367,16 @@ mod tests {
                 value_digest: "digest".into(),
             })],
         };
+        label
+            .integrity
+            .push(IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+                kernel_name: "commonfabric-server".into(),
+                subject: "did:ada".into(),
+                surface: "bakery".into(),
+                instance: [1; 32],
+                event_id: "e1".into(),
+                value_digest: [2; 32],
+            })));
         let mut output = Writer::payload();
         encode(&mut output, &label).unwrap();
         let mut bytes = output.finish();

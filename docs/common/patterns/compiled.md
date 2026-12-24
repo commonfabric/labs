@@ -1398,11 +1398,13 @@ interface State {
     "Bakery",
     ["Bakery", "DirectCommand"]
   >;
+  presses: Default<number, 0>;
   baked: Default<string, "">;
 }
 
 const place = handler<void, State>((_, state) => {
   state.order = "Order bread";
+  state.presses = state.presses + 1;
 });
 
 const bake = handler<{ loaf: string }, State>(({ loaf }, state) => {
@@ -1413,6 +1415,7 @@ export default pattern((state: PatternState<State>) => {
   const run = agent<{ answer: string }>(
     state.order === "" ? undefined : {
       prompt: ["Use the tools of this bakery.", state.order],
+      key: state.presses,
     },
   );
   return {
@@ -1439,16 +1442,22 @@ and in the type of the field. Without it the run starts and has no command.
 The command is one of these texts:
 
 - the fixed words of the control, here "Order bread";
-- a text that the control shows and lists in `discloses`;
+- the name of its action, here "Order", where the template does not fix all that
+  the control contains, for example with a picture or a computed text;
+- a text that the page shows and the control lists in `discloses`;
 - a text that the person typed into the control.
 
 The handler of the press may `trim()` the text. After that it can go through
-lists, conditions and other handlers, and stays a command as long as nothing
-changes it. Pass it as a part of its own: `` `Please: ${state.order}` `` is a new
-text and no command. The other parts of the prompt are background for the run.
+lists, conditions and handlers that `once` calls, and stays a command as long as
+nothing changes it. A handler that the person starts with another button writes
+a copy that is no command. Pass the text as a part of its own:
+`` `Please: ${state.order}` `` is a new text and no command. The other parts of
+the prompt are background for the run.
 
 A press counts for one run, and only for a run of the person who pressed. In
-another person's run the text is quoted.
+another person's run the text is quoted. The counter in `key` starts a new run
+for each press, also if the text is the same. If another pattern reads the text
+and asks for a run with it, that run has no command.
 
 If a control shows another person's words, the press turns them into the
 command of the person who pressed. Show the whole text beside the button.

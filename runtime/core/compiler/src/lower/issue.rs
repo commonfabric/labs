@@ -524,10 +524,13 @@ impl<'a> Lower<'a, '_> {
             part => vec![part],
         };
         for part in parts {
-            let Some((name, contract)) = self
-                .action_of(f, part)
-                .filter(|(_, contract)| !contract.gives_commands())
-            else {
+            let Some((name, controls)) = self.controls_of(f, part) else {
+                continue;
+            };
+            if controls.iter().any(UiContract::gives_commands) {
+                continue;
+            }
+            let Some(contract) = controls.into_iter().next() else {
                 continue;
             };
             let mut names = contract.required_event_integrity;
@@ -544,14 +547,23 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// The control whose press writes the stored field that `part` reads. Only
-    /// a part that is the field itself can hold the command of that press.
-    fn action_of(&self, f: &Frame, part: &Expression) -> Option<(String, UiContract)> {
+    /// The stored field that `part` reads and the controls whose presses write
+    /// it. Only a part that is the field itself can hold the command of a press.
+    fn controls_of(&self, f: &Frame, part: &Expression) -> Option<(String, Vec<UiContract>)> {
         let part = part.get_inner_expression();
         let (relation, field, name) = match (self.binding(f, part), part) {
             (Some(Binding::Field(name)), _) => {
                 let slot = self.state.get(&name)?;
                 (slot.relation, slot.field?, name)
+            }
+            // A local constant that is another name for the field.
+            (Some(Binding::Local(value)), _) => {
+                let mut fields = self.state.iter();
+                let (name, slot) = fields.find(|(name, _)| {
+                    let read = f.slots.get(name.as_str());
+                    read.is_some_and(|read| read.id == value.id)
+                })?;
+                (slot.relation, slot.field?, name.clone())
             }
             (_, Expression::StaticMemberExpression(member)) => {
                 let Some(Binding::Local(row)) = self.binding(f, &member.object) else {
@@ -567,7 +579,7 @@ impl<'a> Lower<'a, '_> {
         let relation = &self.plan.relations[&relation];
         let written = relation.fields.get(&field)?.write_ceiling;
         let policy = written.or(relation.policies.write_ceiling)?;
-        Some((name, self.plan.policies[&policy].action()?))
+        Some((name, self.plan.policies[&policy].actions().collect()))
     }
 
     #[allow(clippy::too_many_arguments)]

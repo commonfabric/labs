@@ -807,7 +807,8 @@ even if `endorsed_plans` has entries. It grants no space permissions or authorit
 A surface with `DirectCommand` in its `data-ui-event-integrity` lets its
 controls give commands to agents. The agent of the person who presses such a
 control may then change something for them. Before you approve such a plan, check
-that each of its controls shows the whole command. See
+that the page shows the whole command beside each of its controls. The name of
+the action is the command of a control with a picture or a computed text. See
 [Let a button start an agent](../common/patterns/compiled.md#let-a-button-start-an-agent).
 
 For example, a reviewer can approve a private order for the same team.
@@ -854,7 +855,7 @@ together before endorsing a particular use.
 | Lobby | `LeaveLobby`, `RemoveParticipant`, `ToggleAdmin`, `SetAdminPolicy`, `ReopenLobby` | Who gains or loses membership or administrative rights? Is the effect on existing members visible? |
 | Save, draft, review and publish surfaces, Authorized Save and Staged Publish | `TrustedSaveTitle`, `TrustedSaveDraft`, `TrustedReviewSnapshot`, `TrustedPublishSnapshot` | Is the released snapshot the one reviewed, with evidence for the earlier stages? |
 | Audience, conversation, forwarding, recipient and sharing surfaces | `TrustedPrepareAudiencePublish`, `TrustedPublishAudiencePost`, `TrustedConversationSend`, `TrustedPrepareForward`, `TrustedForwardNote`, `TrustedConfirmRecipientRelease`, `TrustedSaveSharePolicy` | Which people can receive which content, and does the recipient see more than the preview? |
-| Direct command and long-running job surfaces | `TrustedCaptureDirectCommand`, `TrustedPrepareResearchBrief`, `TrustedAuthorizeResearchSend`, `TrustedAuthorizeLongRunningJob`, `TrustedCancelLongRunningJob` | What work is authorized, for how long, and which gesture permits sending the result? Does the button that captures a command show all of it? |
+| Direct command and long-running job surfaces | `TrustedCaptureDirectCommand`, `TrustedPrepareResearchBrief`, `TrustedAuthorizeResearchSend`, `TrustedAuthorizeLongRunningJob`, `TrustedCancelLongRunningJob` | What work is authorized, for how long, and which gesture permits sending the result? Does the page show the whole command beside the button that captures it? |
 | Disclaimer, fact check, provenance, redaction, safe link and song identification surfaces | `TrustedAcknowledgeDisclaimer`, `TrustedApproveFactCheckGate`, `TrustedReviewProvenance`, `TrustedReleaseRedactedContent`, `TrustedPrepareSafeLink`, `TrustedReleaseSafeLink`, `TrustedRecordSongId` | Which displayed material and transformation justify each requested certification? |
 
 For a new survey, follow each `data-ui-action` to its writer contract.

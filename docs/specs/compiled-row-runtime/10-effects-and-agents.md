@@ -383,7 +383,7 @@ leaves from a handler's commit.
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. A part is a direct command
   where its label has the evidence that the requester gave this text by a press
-  (LABEL-129). Authorship is not enough: it states who wrote a value and not
+  in the instance that asks for the run (LABEL-129). Authorship is not enough: it states who wrote a value and not
   what it was written for. A part whose label names another person or an outside
   source is quoted material, and so is one that another person gave as a
   command. Every other part is context, including one the
@@ -576,7 +576,7 @@ and the server treats its events as it treats any session's.
   A prompt taken directly from a person's authenticated event keeps that
   person's authorship. Generated text gains no such witness. Neither makes the
   text a direct command to the run. Only the evidence of a press does
-  (LABEL-129, RUN-15).
+  (LABEL-129, RUN-15), and only a request of `agent` carries it.
   The row's `requester` is the outbox principal in both cases. Workers
   follow `requests` in a session for the requester (RUN-15). A configured
   signing key can `claim` a pending row or one whose lease has expired.

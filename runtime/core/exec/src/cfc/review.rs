@@ -46,7 +46,7 @@ impl GivenCommand {
         let captures = texts
             .into_iter()
             .flat_map(|text| {
-                let trimmed = text.trim_matches(|c| is_whitespace(c.into()));
+                let trimmed = text.trim_matches(|c: char| is_whitespace(c.into()));
                 [trimmed.to_owned(), text]
             })
             .filter(|text| !text.is_empty())
@@ -389,5 +389,41 @@ impl Session {
                 && &r.row == row
                 && &r.contract == contract
         })
+    }
+}
+
+#[test]
+fn a_press_gives_each_text_as_it_is_and_trimmed() {
+    let press = CommandCapture {
+        kernel_name: "commonfabric-server".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        instance: [1; 32],
+        event_id: "e1".into(),
+        value_digest: [0; 32],
+    };
+    // JavaScript's `trim()` also removes a byte order mark.
+    let texts = ["\u{feff} Order rye\n", "Order rye", "", "  "];
+    let given = GivenCommand::new(&press, texts.map(String::from));
+    let digests: std::collections::BTreeSet<_> = ["\u{feff} Order rye\n", "Order rye", "  "]
+        .iter()
+        .map(|text| sha256(text.as_bytes()))
+        .collect();
+    assert_eq!(
+        given
+            .captures
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        digests
+    );
+    for (digest, capture) in given.captures {
+        assert_eq!(
+            capture,
+            CommandCapture {
+                value_digest: digest,
+                ..press.clone()
+            }
+        );
     }
 }

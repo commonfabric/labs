@@ -408,13 +408,22 @@ fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence>
         }
         _ => None,
     })?;
+    let press = (
+        &capture.subject,
+        &capture.surface,
+        &capture.instance,
+        &capture.event_id,
+    );
+    let press = serde_json::to_vec(&press).ok()?;
     Some(PromptEvidence::direct_command(
         CapturedCommand {
             source: "request".into(),
             kernel_name: "cf-harness".into(),
             surface: capture.surface.clone(),
             subject: subject.into(),
-            capture: capture.event_id.clone(),
+            // A client chooses the identifier of its event, so another press
+            // can have the same one.
+            capture: Digest::of(&press).to_string(),
             slot_digest: Digest::of(b"requests.prompt").to_bytes(),
             label: label.clone(),
         },

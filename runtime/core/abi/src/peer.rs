@@ -482,7 +482,11 @@ fn cut_out(out: &mut Writer, cut: &Cut) -> Result<()> {
 
 fn field(input: &mut Reader<'_>) -> Result<Field> {
     let (wrapped, reason, value) = payload::field_value(input)?;
-    let labels = payload::list(input, evidence::decode)?;
+    let mut labels = payload::list(input, evidence::decode)?;
+    // Only the server that checked a press can rely on it (LABEL-129).
+    for label in &mut labels {
+        label.integrity.retain(|atom| !atom.is_command());
+    }
     if reason.is_some() && labels.len() != 1 {
         return Err(Error::Encoding);
     }

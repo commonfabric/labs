@@ -366,6 +366,7 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
             kernel_name: "commonfabric-server".into(),
             subject: "did:key:ada".into(),
             surface: "bakery".into(),
+            instance: [2; 32],
             event_id: "e1".into(),
             value_digest: [3; 32],
         })),

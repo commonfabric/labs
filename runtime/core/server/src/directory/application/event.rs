@@ -3410,7 +3410,7 @@ impl Execution<'_> {
                                 crate::connectors::agent_bytes(
                                     payload,
                                     &labels,
-                                    self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    (self.core.ok_or(ReasonClass::Invalid)?.space_id(), instance),
                                     matches!(
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }

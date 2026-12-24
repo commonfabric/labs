@@ -246,8 +246,8 @@ and this section is built on its proposal.
      evidence of a press (LABEL-129) with the requester as its subject and
      the digest of this part's bytes. The worker then presents its own
      evidence with the part (AGENT-50): its own name as the kernel, the
-     subject and the surface of the press, and the press's event as the
-     capture. This request's session accepts evidence for these surfaces and
+     subject and the surface of the press, and as the capture a digest of its
+     subject, surface, instance and event. This request's session accepts evidence for these surfaces and
      for no others. The capture authorizes one turn, so a second request
      with the text of the same press holds no command. A harness knows only the
      captures in its own store, so two harnesses that serve one person can
@@ -587,9 +587,11 @@ Each test runs through
 - **T-RUN-18. A press gives a command.** A control with fixed words, one that
   discloses a text and one with a text field each start a run. The run makes
   a changing call, also where the text goes through a list and a condition or
-  where another handler copies it. The same pattern with an edited text, with
+  where the handler of a rule copies it. A second press of the same control
+  starts a second such run. The same pattern with an edited text, with
   a control that does not declare `DirectCommand`, with a second request for
   the same press, and with a run for another person makes no changing call. A
+  request of another instance than the one with the control holds no command. A
   deployment that requires endorsement refuses the press of a plan it does not
   list.
 

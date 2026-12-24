@@ -107,7 +107,9 @@ impl SignedPage {
         if let Some(text) = typed {
             user_inputs["detail"] = json!(text);
         }
-        let nonce = sha256(&[self.signer, self.space, sequence as u8]);
+        let mut nonce = self.session.session_anchor.to_vec();
+        nonce.extend([self.signer, self.space, sequence as u8]);
+        let nonce = sha256(&nonce);
         let payload = json!({
             "plan_hash": hex::encode(hash), "template_hash": hex::encode(template_hash),
             "action_node": node.to_string(), "instance": hex::encode(instance),

@@ -99,9 +99,11 @@ impl RemoteRow {
 fn resolve(labels: &LabelDictionary, handle: &TimedLabel) -> Outcome<Evidence> {
     use commonfabric_core_kernel::{IntegrityAtom, Label};
     let label = labels.resolve(handle).map_err(|_| Failure::Refusal)?;
-    // Only the originating deployment can attest a direct control copy.
+    // Only the originating deployment can attest a direct control copy or a
+    // press on a control.
     let local = |atom: &IntegrityAtom| {
-        matches!(atom,
+        atom.is_command()
+            || matches!(atom,
         IntegrityAtom::ExternalIngest(commonfabric_core_kernel::ExternalIngest::Channel { channel, .. })
             if channel == crate::runtime::DIRECT_EVENT)
     };

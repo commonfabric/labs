@@ -23,7 +23,7 @@ use commonfabric_core_kernel::{
 };
 use serde::Deserialize;
 
-/// The name of this server as the origin of a command that a press gave.
+/// The kind of program that checks a press, as the origin of its command.
 const COMMAND_KERNEL: &str = "commonfabric-server";
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -698,7 +698,9 @@ pub(super) fn verify_gesture(
             .clone(),
     };
     let reviewer = hex(&peer.id);
-    let instance = hex(&m.instance);
+    let pressed = m.instance.as_slice().try_into();
+    let pressed: [u8; 32] = pressed.map_err(|_| Refusal::Target)?;
+    let instance = hex(&pressed);
     let position = reader
         .read(|s| Ok(s.image_positions()?.space_position))
         .map_err(|_| Refusal::Commit)?;
@@ -733,11 +735,7 @@ pub(super) fn verify_gesture(
                 plan,
                 handler,
                 ingress,
-                instance: m
-                    .instance
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Refusal::Target)?,
+                instance: pressed,
                 template: binding.template_hash,
                 node: binding.action_node,
                 owner: binding.owning_row,
@@ -769,6 +767,7 @@ pub(super) fn verify_gesture(
                 hex(&action.template_hash),
                 action.action_node
             ),
+            instance: pressed,
             event_id: hex(&id),
             value_digest: [0; 32],
         };

@@ -896,16 +896,6 @@
         "kernel_name": {
           "type": "string"
         },
-        "snapshot_digest": {
-          "items": {
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxItems": 32,
-          "minItems": 32,
-          "type": "array"
-        },
         "subject": {
           "type": "string"
         },
@@ -928,8 +918,7 @@
         "subject",
         "surface",
         "event_id",
-        "value_digest",
-        "snapshot_digest"
+        "value_digest"
       ],
       "type": "object"
     },

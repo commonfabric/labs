@@ -1287,7 +1287,42 @@ export default pattern((s: PatternState<State>)=>{{
         .replace("  const run", "  const row=s.orders.at(0);\n  const run")
         .replace("ROW", "row.text");
     assert_eq!(notices(rows).len(), 1);
+    // The same for a constant that is another name for the field.
+    let named = source(quiet, "Bakery", "command")
+        .replace("  const run", "  const command=s.order;\n  const run");
+    assert_eq!(notices(named).len(), 1);
     // A text that the pattern puts together is no command in either case.
     let composed = source(quiet, "Bakery", "`Please: ${s.order}`");
     assert_eq!(notices(composed), [""; 0]);
+}
+
+/// The words of a control can be a command only where its template fixes all of
+/// them. Otherwise the name of its action stands for them.
+#[test]
+fn a_control_has_the_words_that_its_template_fixes() {
+    for (control, words) in [
+        ("Order bread", "Order bread"),
+        ("Order <b>rye</b> bread", "Order rye bread"),
+        ("{s.kind}", "Order"),
+        ("Order {s.kind}", "Order"),
+        ("<cf-icon name=\"bread\" />", "Order"),
+        ("", "Order"),
+    ] {
+        let source = r#"import {UI,handler,pattern,type Default,type PatternState,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+interface State {
+  order: TrustedActionWriteWithIntegrity<Default<string,"">,typeof place,"Order","Bakery",["Bakery","DirectCommand"]>;
+  kind: Default<string,"rye">;
+}
+const place=handler<void,State>((_,s)=>{s.order="Order bread";});
+export default pattern((s: PatternState<State>)=>({
+  [UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery DirectCommand">
+    <button data-ui-action="Order" onClick={place(s)}>CONTROL</button></main>
+}));"#;
+        let compiled = accepted(&source.replace("CONTROL", control));
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        let template = plan.templates.values().next().unwrap();
+        let (&node, _) = template.reviewed_sites().iter().next().unwrap();
+        let shown = template.reviewed_words(node, &plan.constants);
+        assert_eq!(shown.as_deref(), Some(words), "{control}");
+    }
 }

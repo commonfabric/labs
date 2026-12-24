@@ -64,6 +64,8 @@ struct Case {
     typed: Option<&'static str>,
     /// Whether the same stored text starts a second run.
     again: bool,
+    /// Whether the person presses the control a second time.
+    twice: bool,
 }
 
 impl Case {
@@ -74,6 +76,7 @@ impl Case {
             shown: &[],
             typed: None,
             again: false,
+            twice: false,
         }
     }
 }
@@ -195,6 +198,19 @@ async fn a_press_is_a_command_for_one_run_only() {
         ran.asked[4].contains("this turn holds no direct command"),
         "{ran:?}"
     );
+}
+
+#[tokio::test]
+async fn a_second_press_with_the_same_words_is_a_new_command() {
+    let ran = run(Case {
+        twice: true,
+        ..Case::new(&[(
+            r#"s.order = "Order bread";"#,
+            r#"s.order = "Order bread"; s.runs = s.runs + 1;"#,
+        )])
+    })
+    .await;
+    assert_eq!(ran.baked, "ryerye", "{ran:?}");
 }
 
 #[tokio::test]
@@ -332,7 +348,7 @@ async fn run(case: Case) -> Ran {
         calls("submit_result", json!({"result": {"answer": "done"}})),
         says("finished"),
     ];
-    let runs = 1 + usize::from(case.again);
+    let runs = 1 + usize::from(case.again) + usize::from(case.twice);
     let mut world = World::new(
         std::iter::repeat_n(steps, runs).flatten().collect(),
         json!({"ceiling": Label::default()}),
@@ -349,6 +365,11 @@ async fn run(case: Case) -> Ran {
         let again = bench.view("again");
         let reply = call(&mut bench.owner, again, json!({}), 60).await;
         assert_eq!(reply["status"], "committed", "{reply}");
+        bench.settled().await;
+    }
+    if case.twice {
+        let outcome = bench.press(case.signer, case.shown, case.typed).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         bench.settled().await;
     }
     let view = bench.view("baked");
