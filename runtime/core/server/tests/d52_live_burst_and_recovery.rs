@@ -1234,6 +1234,7 @@ async fn mixed_live_frame_keeps_the_binding_only_for_the_confirmed_export() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
         .encode()
         .unwrap()
