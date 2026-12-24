@@ -216,7 +216,7 @@ async fn t_call_15() {
     server.stop().await;
 }
 
-fn created(frame: &FrameMessage) -> [u8; 32] {
+pub(super) fn created(frame: &FrameMessage) -> [u8; 32] {
     let Value::Bytes(bytes) = result(frame) else {
         panic!()
     };
@@ -1182,9 +1182,10 @@ export const Threads=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted: bool) -> u32 {
+/// Lets the second person read `space` for the first.
+pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
-    let grant = ReadDelegation::issue(
+    ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
         Some(key(99).did().clone()),
@@ -1201,7 +1202,11 @@ async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted
     )
     .unwrap()
     .encode()
-    .unwrap();
+    .unwrap()
+}
+
+async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted: bool) -> u32 {
+    let grant = read_grant(space, restricted);
     let (session, welcome) =
         multiplex::further_at(owner, server.addr, vec![multiplex::control()], Some(&grant)).await;
     assert!(matches!(welcome, Control::Welcome { .. }), "{welcome:?}");

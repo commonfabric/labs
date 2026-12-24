@@ -1,5 +1,6 @@
 //! Typed value slots are local to a block. Branches receive explicit
 //! arguments and calls receive captured values before authored arguments.
+use super::arrays::is_logical;
 use super::iteration::Repeat;
 use super::removal::{RowPlace, RowUses};
 use super::*;
@@ -146,6 +147,7 @@ pub(super) fn allocates_collection(op: &Operation) -> bool {
         Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
+            | Operation::ArraySplice { .. }
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
@@ -335,6 +337,27 @@ impl Frame {
         Ok(self.last_unknown_write <= before
             && !changed(key)
             && !graph.captures(key, source)?.iter().any(changed))
+    }
+
+    /// Notes that the write just made took elements out of `array`.
+    pub(super) fn array_removal(&mut self, array: &Value) {
+        self.heap.mark_removal(&array.allocations, self.write_count);
+    }
+
+    /// Whether `array` lost elements since the write number `before`.
+    pub(super) fn removed_since(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.removed(id, before))
+    }
+
+    /// Whether `array` changed since the write number `before`.
+    pub(super) fn array_changed(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.changed(id, before))
+    }
+
+    pub(super) fn writes_so_far(&self) -> usize {
+        self.write_count
     }
 
     /// Marks the boundary between captured allocations and callback locals.
@@ -602,6 +625,9 @@ impl Frame {
     }
 }
 
+const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
+                               `{ ...record, field: value }`, to a `let`.";
+
 impl<'a> Lower<'a, '_> {
     fn instance_input(&self, slot: &Slot) -> bool {
         self.plan.inputs.get(&slot.input).is_some_and(|input| {
@@ -649,6 +675,12 @@ impl<'a> Lower<'a, '_> {
         result: TypeId,
         handler: bool,
     ) -> Result<FunctionId> {
+        let count = frame.block.parameters.len();
+        if count > MAX_PARAMETERS {
+            return Err(frame.fail(&format!(
+                "this code receives {count} separate values, and it can receive at most {MAX_PARAMETERS}. Put some of them in one object, or use fewer"
+            )));
+        }
         let signature = self.ty(TypeDef::Signature {
             parameters: frame.block.parameters.clone(),
             result,
@@ -659,6 +691,7 @@ impl<'a> Lower<'a, '_> {
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()
+            || !effects.creates_instances.is_empty()
             || !effects.sends.is_empty()
             || !effects.context.is_empty();
         if frame.pure && writes {
@@ -1339,6 +1372,29 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// The event as a record, for a use that is not a read of one field.
+    fn whole_event(&mut self, f: &mut Frame, span: Span) -> Result<Value> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let ty = self.scalar(&checked)?;
+        let (TypeDef::Record { fields: declared }, Some(given)) =
+            (self.plan.types[ty.0 as usize].clone(), checked.fields())
+        else {
+            return Err(f.fail("read a field of the event"));
+        };
+        let names = self.names[&ty].clone();
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        let mut fields = vec![];
+        for (index, name) in (0..).zip(names.iter()) {
+            let value = self.event_field(f, name, span)?;
+            let want = self.read_type(&declared[&index]);
+            let value = self
+                .convert_checked_value(f, value, want, given.get(name).map(|field| &field.ty))
+                .map_err(|error| self.locate(&f.file, span, error))?;
+            fields.push((index, value));
+        }
+        self.record_of(f, ty, fields)
+    }
+
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.graph.budget.charge(&f.file, 32)?;
         let e = e.get_inner_expression();
@@ -1467,6 +1523,7 @@ impl<'a> Lower<'a, '_> {
                         days.trace,
                     ))
                 }
+                Binding::Event => self.whole_event(f, s),
                 Binding::EventField(name) => self.event_field(f, &name, s),
                 Binding::ProtectedComparatorCapture => Err(f.fail(
                     "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
@@ -1722,44 +1779,30 @@ impl<'a> Lower<'a, '_> {
                 let character = TypeDef::Optional { value: string };
                 Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
             }
+            // The first segment of a text and the first row of a group are
+            // always there.
             Expression::ComputedMemberExpression(m)
-                if matches!(
-                    m.expression.get_inner_expression(),
-                    Expression::NumericLiteral(_)
-                ) =>
+                if !matches!(self.graph.checked(&f.file, s)?, Ty::Optional(_)) =>
             {
-                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
-                    unreachable!()
-                };
-                let v = self.expr(f, &m.object)?;
-                let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize] else {
+                let list = self.read_list(f, &m.object, false, s)?;
+                let TypeDef::Array { element } = self.plan.types[list.ty.0 as usize] else {
                     return Err(f.fail("expected an indexed array"));
                 };
-                // A nonempty separator always produces a first segment when
-                // the limit is one, even for an empty source string.
-                if index.value != 0.
-                    || !matches!(m.object.get_inner_expression(),Expression::CallExpression(call)
-                    if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,method) if method=="split")
-                    && matches!(call.arguments.as_slice(),[Argument::StringLiteral(sep),Argument::NumericLiteral(limit)] if !sep.value.is_empty() && limit.value==1.))
-                {
-                    return Err(f.fail("use at() for a possibly absent array element"));
-                }
-                let i = self.literal(
-                    f,
-                    TypeDef::Int,
-                    Literal::Int {
-                        value: index.value as i64,
-                    },
-                );
-                Ok(f.push(
-                    element,
-                    Operation::ArrayGet {
-                        array: v.id,
-                        index: i.id,
-                        out_of_range: OutOfRange::Fault,
-                    },
-                    v.trace,
-                ))
+                let allocations = f.project(&list.allocations, Projection::Element);
+                let first = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+                let get = Operation::ArrayGet {
+                    array: list.id,
+                    index: first.id,
+                    out_of_range: OutOfRange::Fault,
+                };
+                Ok(f.push(element, get, list.trace)
+                    .with_allocations(allocations))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let mut array = self.read_list(f, &m.object, false, s)?;
+                let index = self.method_operand(f, &m.expression)?;
+                f.refresh(&mut array);
+                self.element_at(f, array, index)
             }
             Expression::StaticMemberExpression(m)
                 if m.property.name == "version"
@@ -2328,13 +2371,23 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Marks an array that an operation of the library returned. Nothing else
-    /// refers to it, so the function can change it.
-    pub(super) fn fresh_array(&self, f: &Frame, value: Value) -> Value {
-        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Array { .. }) {
-            value.with_allocations(f.fresh_allocation())
-        } else {
-            value
+    /// refers to it, so the function can change it. An array inside it stays as
+    /// the library made it.
+    pub(super) fn fresh_array(&self, f: &mut Frame, value: Value) -> Value {
+        let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
+            return value;
+        };
+        let array = f.fresh_allocation();
+        if matches!(
+            self.plan.types[element.0 as usize],
+            TypeDef::Array { .. }
+                | TypeDef::Record { .. }
+                | TypeDef::Union { .. }
+                | TypeDef::Optional { .. }
+        ) {
+            f.store(&array, Projection::Element, &Allocations::default());
         }
+        value.with_allocations(array)
     }
 
     pub(super) fn library_regex(
@@ -2958,7 +3011,10 @@ impl<'a> Lower<'a, '_> {
             .as_ref()
             .map(|v| v.ty)
             .unwrap_or_else(|| self.ty(TypeDef::Unit));
-        let function = self.finish(inner, ty, false)?;
+        let file = inner.file.clone();
+        let function = self
+            .finish(inner, ty, false)
+            .map_err(|error| self.locate(&file, body.params.span, error))?;
         if let Some([name]) = self.graph.sources[key.0.as_str()]
             .value_exports
             .get(&key.1)
@@ -3168,39 +3224,13 @@ impl<'a> Lower<'a, '_> {
             Statement::IfStatement(i) => {
                 let cond = self.expr(f, &i.test)?;
                 let cond = self.truthy(f, cond)?;
-                f.branch.extend(cond.trace);
-                let mut arms = vec![];
-                let mut after = f.branch.clone();
-                let rows = f.rows.clone();
-                for (index, st) in [Some(&i.consequent), i.alternate.as_ref()]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut inner = self.branch_frame(f, index as u32)?;
-                    inner.rows = rows.clone();
-                    self.narrow_wish(&mut inner, &i.test, index == 0)?;
-                    if let Some(st) = st {
-                        self.statement(&mut inner, st)?
+                self.arms(f, cond, |this, inner, arm| {
+                    this.narrow_wish(inner, &i.test, arm == 0)?;
+                    match [Some(&i.consequent), i.alternate.as_ref()][arm] {
+                        Some(st) => this.statement(inner, st),
+                        None => Ok(()),
                     }
-                    if inner.branch != f.branch {
-                        for mut read in inner.branch.difference(&f.branch).cloned() {
-                            Rc::make_mut(&mut read).dynamic = true;
-                            after.insert(read);
-                        }
-                    }
-                    f.merge_bindings(&inner, self.graph.budget)?;
-                    arms.push(Box::new(Arm {
-                        arguments: (0..f.types.len() as u32).map(ValueId).collect(),
-                        body: inner.block,
-                    }));
-                }
-                f.branch = after;
-                f.effect(Operation::If {
-                    condition: cond.id,
-                    no: arms.pop().unwrap(),
-                    yes: arms.pop().unwrap(),
-                });
-                Ok(())
+                })
             }
             _ => Err(self.graph.error(
                 &f.file,
@@ -3209,6 +3239,72 @@ impl<'a> Lower<'a, '_> {
                 "unsupported statement, use const, if, a call or a state assignment",
             )),
         }
+    }
+
+    /// Lowers both sides of a decision. `lower` writes arm 0, which runs if
+    /// `condition` is true, and arm 1.
+    pub(super) fn arms(
+        &mut self,
+        f: &mut Frame,
+        condition: Value,
+        mut lower: impl FnMut(&mut Self, &mut Frame, usize) -> Result<()>,
+    ) -> Result<()> {
+        f.branch.extend(condition.trace);
+        let mut arms = vec![];
+        let mut after = f.branch.clone();
+        let rows = f.rows.clone();
+        for index in 0..2 {
+            let mut inner = self.branch_frame(f, index as u32)?;
+            inner.rows = rows.clone();
+            lower(self, &mut inner, index)?;
+            if inner.branch != f.branch {
+                for mut read in inner.branch.difference(&f.branch).cloned() {
+                    Rc::make_mut(&mut read).dynamic = true;
+                    after.insert(read);
+                }
+            }
+            f.merge_bindings(&inner, self.graph.budget)?;
+            arms.push(Box::new(Arm {
+                arguments: (0..f.types.len() as u32).map(ValueId).collect(),
+                body: inner.block,
+            }));
+        }
+        f.branch = after;
+        f.effect(Operation::If {
+            condition: condition.id,
+            no: arms.pop().unwrap(),
+            yes: arms.pop().unwrap(),
+        });
+        Ok(())
+    }
+
+    /// Lowers `??=`, `||=` and `&&=`. They evaluate and assign the right side
+    /// only if the present value `old` calls for it.
+    pub(super) fn assign_if(
+        &mut self,
+        f: &mut Frame,
+        old: Value,
+        op: &str,
+        assign: impl FnOnce(&mut Self, &mut Frame) -> Result<()>,
+    ) -> Result<()> {
+        let condition = match (op, &self.plan.types[old.ty.0 as usize]) {
+            ("??=", TypeDef::Optional { .. }) => f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: old.id },
+                old.trace,
+            ),
+            // The present value is always there.
+            ("??=", _) => return Ok(()),
+            _ => self.truthy(f, old)?,
+        };
+        let assigns = usize::from(op != "&&=");
+        let mut assign = Some(assign);
+        self.arms(f, condition, |this, inner, arm| {
+            match assign.take_if(|_| arm == assigns) {
+                Some(assign) => assign(this, inner),
+                None => Ok(()),
+            }
+        })
     }
 
     /// Refuses the event with the message of the error.
@@ -3406,13 +3502,7 @@ impl<'a> Lower<'a, '_> {
                 self.binding(f, owner),
                 Some(Binding::Local(_) | Binding::Mutable(..))
             ) {
-                return Err(self.graph.error(
-                    &f.file,
-                    span,
-                    "PLAN-34",
-                    "A record cannot be changed. Assign a new one, such as \
-                     `{ ...record, field: value }`, to a `let`.",
-                ));
+                return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
             }
             return Err(self
                 .graph
@@ -3421,31 +3511,34 @@ impl<'a> Lower<'a, '_> {
         self.use_row(f, owner, span)?;
         let row = self.expr(f, owner)?;
         let row = self.present(f, row)?;
+        if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Record { .. }) {
+            return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
+        }
         let (relation, row) = self.resolve_row(f, row)?;
-        let field = FieldId(
-            *self.lock.fields[&relation.0]
-                .active
-                .get(name)
-                .ok_or_else(|| f.fail("unknown row field"))?,
-        );
-        let def = self.plan.relations[&relation].fields[&field].clone();
+        let (field, ty, _) = self.row_field(f, Columns::Stored(relation), name, span)?;
         let value = if operator == "=" {
-            let ty = self.read_type(&def.ty);
             self.expected(f, rhs, ty)?
         } else {
             let old = self.member(f, row.clone(), name, span)?;
             let rhs = self.expr(f, rhs)?;
             self.binary(f, old, operator.trim_end_matches('='), rhs)?
         };
-        self.sink(
-            f,
-            span,
-            name,
-            value.trace,
-            &self.plan.relations[&relation].policies.clone(),
-            Some(&def),
-        )?
-        .destination = row.trace;
+        self.set_column(f, (relation, &row), FieldId(field), (name, span), value)
+    }
+
+    /// Writes a value that has the type of the field.
+    pub(super) fn set_column(
+        &mut self,
+        f: &mut Frame,
+        (relation, row): (RelationId, &Value),
+        field: FieldId,
+        (name, span): (&str, Span),
+        value: Value,
+    ) -> Result<()> {
+        let relation = &self.plan.relations[&relation];
+        let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
+        self.sink(f, span, name, value.trace, &policies, Some(&def))?
+            .destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,
@@ -3479,6 +3572,11 @@ impl<'a> Lower<'a, '_> {
             self.expected(f, e, old.ty)?
         } else {
             let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace.clone());
+            if is_logical(op) {
+                return self.assign_if(f, lhs, op, |this, inner| {
+                    this.local_assignment(inner, id, "=", rhs)
+                });
+            }
             let rhs = match rhs {
                 Some(e) => self.expr(f, e)?,
                 None => self.one(f, lhs.ty),
@@ -3516,9 +3614,27 @@ impl<'a> Lower<'a, '_> {
                     .left
                     .as_member_expression()
                     .ok_or_else(|| f.fail("write a named state field"))?;
+                let op = a.operator.as_str();
+                if let MemberExpression::ComputedMemberExpression(m) = m
+                    && let Ty::Array(..) = self
+                        .graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?
+                {
+                    return self.element_assignment(f, m, op, &a.right);
+                }
                 let (_, name) = m
                     .static_property_info()
                     .ok_or_else(|| f.fail("dynamic assignment"))?;
+                if is_logical(op) {
+                    return Err(self.plan_error(
+                        &f.file,
+                        a.span,
+                        format!(
+                            "`{op}` assigns a `let` or an element of a local array. Write an `if` \
+                             statement for a field"
+                        ),
+                    ));
+                }
                 if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
                     return self.write_column(
                         f,
@@ -3620,12 +3736,24 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
-                    if matches!((t.as_ref(), n.as_str()),
-                        (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") | (Ty::Array(..), "forEach")
-                        | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
+                if match (t.as_ref(), n.as_str()) {
+                    (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") => true,
+                    (Ty::Array(..), "forEach") => true,
+                    (Ty::Array(_, crate::types::Mode::Mutable), n) => arrays::changes_array(n),
+                    _ => false,
+                }) =>
             {
                 self.intrinsic(f, c)?;
                 Ok(())
+            }
+            Expression::CallExpression(c)
+                if matches!(
+                    self.graph.operation(&f.file, c)?,
+                    Ty::Method(of, name)
+                        if name == "assign" && matches!(&**of, Ty::Builtin(owner) if owner == "Object")
+                ) =>
+            {
+                self.assign_fields(f, c)
             }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
@@ -3782,7 +3910,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Resolves a source name to the stable column and its initializer type.
-    fn row_field(
+    pub(super) fn row_field(
         &mut self,
         f: &Frame,
         columns: Columns,

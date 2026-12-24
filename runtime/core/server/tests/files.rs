@@ -1267,6 +1267,7 @@ async fn denied(page: &Page, signer: u8, at: &Json) {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     socket
         .send(Message::Binary(subscribe.encode().unwrap().into()))

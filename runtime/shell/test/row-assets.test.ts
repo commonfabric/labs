@@ -1943,6 +1943,8 @@ describe("row-assets", () => {
       const recovered = Promise.withResolvers<void>();
       let connections = 0;
       const sessions: number[] = [];
+      /** Types of the messages on the last connection, sent (>) or received (<). */
+      const messages: string[] = [];
       let restart: (() => void) | undefined;
       await page.routeWebSocket("**/*", (socket) => {
         if (++connections === 2) {
@@ -1966,7 +1968,17 @@ describe("row-assets", () => {
               })));
             }
           };
-        } else recovered.resolve();
+        } else {
+          socket.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push(">" + bytes[5]);
+            peer.send(bytes);
+          });
+          peer.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push("<" + bytes[5]);
+            socket.send(bytes);
+          });
+          recovered.resolve();
+        }
       });
       await page.reload();
       await increment.waitFor();
@@ -1982,7 +1994,12 @@ describe("row-assets", () => {
       restart();
       await withStuckNet(recovered.promise, "Directory reconnect");
       await increment.click();
-      await page.getByText("Counter is the 1st number").waitFor();
+      await page.getByText("Counter is the 1st number").waitFor().catch(
+        (error) => {
+          console.error("Messages:", messages.join(" "));
+          throw error;
+        },
+      );
       await settled(page);
       expect([discoveries, connections]).toEqual([5, 3]);
     }, true));

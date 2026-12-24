@@ -135,20 +135,27 @@ The vocabulary:
 
 4. **Land code behind the ruling, or behind a marker.** The labs change lands
    when the specs pull request has merged, and re-derives the kernel from the
-   new pin in the same change. Where waiting would block unrelated work, code
-   may land first with the deciding site marked:
+   new pin in the same change. Code may land first with the deciding site
+   marked:
 
    ```text
    // SPEC-PENDING https://github.com/commonfabric/specs/pull/NN
    ```
 
-   The tree holds at most forty such markers at once. Marked code may run at
-   the `enforce-strict` default only when it is fail-closed, meaning it refuses
-   more than the ruled behavior would and persists nothing new, since the
-   ruling can then only loosen it. Anything that admits more, or changes what
-   is stored, waits behind a dial that defaults to the current behavior until
-   ruled. The change that re-derives the kernel at the merged pin removes the
-   marker.
+   - _The owner has ruled:_ a message of the owner names the outcome, and the
+     specs pull request states it. Marked code may then run at the default, also
+     if it admits what was refused before or stores something new.
+   - _There is no ruling:_ what people can do stays as the labels already decide
+     it. Marked code may run at the `enforce-strict` default only when it
+     refuses nothing that worked before, admits nothing that was refused before,
+     and stores nothing new. Anything else waits for the ruling.
+
+   The tree holds at most sixty such markers at once. The change that re-derives
+   the kernel at the merged pin removes the marker. Refusing more is not the
+   safe choice
+   ([Runtime layers](runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
+   Repairing a leak that the specification already forbids is a conforming
+   implementation. It needs no ruling and no marker.
 
 5. **Keep the pin current.** When specs `main` changes a critical function's
    pseudocode, the next CFC pull request here re-derives every kernel function
@@ -189,7 +196,8 @@ order, for each question the request settles:
    follows;
 6. the cases the ruling determines, where a worked case exists;
 7. a decision record, a table of ruling, ruled by, date and notes, left for
-   the CFC owner, who rules by merging.
+   the CFC owner. The owner rules by merging, or earlier in a message. The body
+   then states that ruling with its date.
 
 Specs pull requests 36 and 39 show the loop closing, from a labs review to a
 ruling to a runner change, and are not examples of the form.
@@ -277,7 +285,7 @@ it. The procedure still applies; what changes is who completes which step.
   The check resolves numbers, not meaning: a citation that lands on another
   existing section after a renumbering passes, and the second number of a
   range written without its own `§` is not read.
-- More than forty `SPEC-PENDING` markers across the files the CFC rule
+- More than sixty `SPEC-PENDING` markers across the files the CFC rule
   governs, which `GOVERNED_SOURCE` in the task lists, or one on a line
   naming no `https://github.com/commonfabric/specs/pull/<n>`. A marker
   outside those files is not counted, and the rule does not reach there.

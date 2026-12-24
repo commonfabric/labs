@@ -545,20 +545,23 @@ impl Save {
         crate::source::stored_request(&source).ok()
     }
 
-    /// Compiles the source. Requests and children that the lock only numbers
-    /// first get their names from the source that the lock was made from.
+    /// Compiles the source. Requests, children and other calls that the lock
+    /// only numbers first get their names from the source that the lock was made
+    /// from. The `fetch` calls of a handler have no names and keep their
+    /// numbers.
     async fn compile(self, pool: &CompilePool, peer: &Peer) -> Compilation {
         let Self {
             mut request,
             stored,
         } = self;
         let run = |request: CompileRequest| wait(submit(pool, peer, &request));
-        let Some((mut stored, mut lock)) = stored.zip(request.lock.clone()) else {
+        let before = stored.as_ref().and_then(|stored| stored.lock.clone());
+        let locks = before.zip(request.lock.clone());
+        let Some((mut stored, (before, mut lock))) = stored.zip(locks) else {
             return run(request).await;
         };
-        let same = stored.lock.as_ref() == Some(&lock)
-            && stored.entry == request.entry
-            && stored.modules == request.modules;
+        let same =
+            before == lock && stored.entry == request.entry && stored.modules == request.modules;
         if request.lock_mode == LockMode::Check && same {
             request.lock_mode = LockMode::Stored;
             return run(request).await;
@@ -571,7 +574,7 @@ impl Save {
                     executable: Some(plan),
                     ..
                 },
-            )) => lock.take_site_names(&plan.updated_lock, &request.edits),
+            )) => lock.take_site_names(&before, &plan.updated_lock, &request.edits),
             // An old source can fail with this compiler or exceed a new limit.
             // The author then decides which site continues which number.
             Ok(_)
@@ -916,13 +919,19 @@ impl Live {
         let mut installed = std::mem::take(&mut prepared.installed);
         let plans = prepared.plans()?;
         let lineage = plans.last().ok_or("No compiled root")?.plan.header.lineage;
-        let image = o
-            .branch
-            .map(|id| {
+        let image = match o.branch {
+            None => None,
+            Some(id) => {
                 let view = self.branch(peer, id).ok_or("Missing branch")?;
-                super::branch::Image::load(self, view).map_err(|_| "Missing branch projection")
-            })
-            .transpose()?;
+                match super::branch::Image::load(self, view) {
+                    Ok(image) => Some(image),
+                    Err(AdminError::Refused(class)) => {
+                        return Ok((reply.failure(class, SaveResult::Refused), false));
+                    }
+                    Err(_) => return Err("Missing branch projection".into()),
+                }
+            }
+        };
         if !o.check
             && let Some(f) = self.core.store().list_follows()?.iter().find(|f| {
                 f.status == core::following::Status::Active && f.target.lineage == lineage.0
@@ -1109,10 +1118,12 @@ impl Live {
             .accepted(saved, files.lock, links, notices)
             .ok_or("Invalid save receipt")?;
         if o.branch.is_none() {
-            // Retiring the engine closes the sockets awaiting this receipt.
-            // A new lineage has no mounts, and a source-only save keeps the
-            // same executable and instances under LIFE-56.
-            if self.engine.is_some() && current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
+            // A changed plan can read the stored rows differently, so the
+            // image reloads. Retiring an engine also closes the sockets
+            // awaiting this receipt. A new lineage has no mounts, and a
+            // source-only save keeps the same executable and instances under
+            // LIFE-56. The caller advances the image past those saves.
+            if current.is_some_and(|(_, hash, _)| hash != prepared.hash) {
                 self.retire_engine()?;
             }
             self.position = self

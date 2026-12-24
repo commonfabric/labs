@@ -3584,6 +3584,47 @@ fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields
 }
 
 #[test]
+fn an_element_that_can_be_absent_has_an_optional_type() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let maybe = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    for (out_of_range, result, other) in [
+        (OutOfRange::Fault, INT, maybe),
+        (OutOfRange::Absent, maybe, INT),
+    ] {
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(INT), Operation::Constant { constant }),
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(0)],
+                },
+            ),
+            instruction(
+                Some(result),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(0),
+                    out_of_range,
+                },
+            ),
+        ];
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[2].result = Some(other);
+        });
+    }
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
@@ -4733,6 +4774,51 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
         verify_plan_with_imports(&plan, &[&remote]).unwrap_err(),
         InvalidBinding,
     );
+}
+
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
+    let input = InputId(3);
+    let record = |plan: &mut ExecutablePlan, name: &str| {
+        let ty = TypeId(plan.types.len() as u32);
+        let fields = PlanTable::from([(0, field(NUMBER))]);
+        plan.types.push(TypeDef::Record { fields });
+        let names = vec![name.into()];
+        plan.interface.record_names.insert(ty, names);
+        ty
+    };
+    let reads = |ty| InputDef {
+        wish: None,
+        scope: None,
+        ty,
+        kind: InputKind::Value,
+        default: None,
+        requires_integrity: None,
+    };
+    let mut remote = fixture();
+    let ty = record(&mut remote, "count");
+    remote.inputs.insert(input, reads(ty));
+    let hash = executable_hash(&remote).unwrap();
+    let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+    for (name, runs) in [("count", true), ("total", false)] {
+        let mut plan = fixture();
+        let ty = record(&mut plan, name);
+        plan.inputs.insert(input, reads(ty));
+        plan.sub_plans.insert(
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SITE,
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: PlanTable::from([(input, Binding::Input { input })]),
+            },
+        );
+        assert_eq!(verify_plan_with_imports(&plan, &[&remote]).is_ok(), runs);
+        let expected = executable_hash(&plan).unwrap();
+        PlanSchema::stored_with_imports(&plan, expected, &[&remote]).unwrap();
+    }
 }
 
 /// A plan whose handler creates an instance of the second plan and writes one
@@ -6000,6 +6086,101 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 }
 
 #[test]
+fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let principal = TypeId(plan.types.len() as u32);
+    let argument = TypeId(principal.0 + 1);
+    plan.types.extend([
+        TypeDef::Principal,
+        TypeDef::Row {
+            fields: [(FIELD, field(principal))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    let pick = |name: &str| EventBinding {
+        target: EventBindingTarget::Handler { handler: HANDLE },
+        argument_row_type: argument,
+        arguments: [(FIELD, EventArgument::Payload { name: name.into() })].into(),
+        lookups: vec![],
+        session_reads: Default::default(),
+        prediction: Prediction::ConfirmedOnly,
+    };
+    let finder = |tag: &str, event: &str, binding: EventBinding| TemplateNode::Component {
+        component: tag.into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [(event.into(), binding)].into(),
+    };
+    let root = |plan: &mut ExecutablePlan, node| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = node;
+    };
+    // A finder's pick of a profile is the one principal the viewer chose,
+    // as a principal input's change is.
+    root(
+        &mut plan,
+        finder("cf-person-input", "cf-pick-principal", pick("value")),
+    );
+    verify_plan(&plan).unwrap();
+    let mut input = plan.clone();
+    root(
+        &mut input,
+        finder("cf-principal-input", "cf-change", pick("value")),
+    );
+    verify_plan(&input).unwrap();
+    // It is read from the pick and from nothing else the event could hold,
+    // and no other event of either control carries one.
+    for (tag, event, name) in [
+        ("cf-person-input", "cf-pick-principal", "address"),
+        ("cf-person-input", "cf-pick-address", "value"),
+        ("cf-person-input", "cf-change", "value"),
+        ("cf-principal-input", "cf-pick-principal", "value"),
+        ("cf-people", "cf-pick-principal", "value"),
+    ] {
+        mutation(&plan, InvalidEventBinding, |p| {
+            root(p, finder(tag, event, pick(name)));
+        });
+    }
+    // A finder and a group draw only what the viewer's host answers: neither
+    // holds children of the pattern's, and a principal input holds none.
+    let group = TemplateNode::Component {
+        component: "cf-people".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: Default::default(),
+    };
+    root(
+        &mut plan,
+        TemplateNode::Fragment {
+            children: vec![
+                finder("cf-person-input", "cf-pick-principal", pick("value")),
+                group,
+                finder("cf-principal-input", "cf-change", pick("value")),
+            ],
+        },
+    );
+    for index in 0..3 {
+        mutation(&plan, InvalidTemplate, |p| {
+            let TemplateNode::Fragment { children } =
+                &mut p.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            let TemplateNode::Component { children, .. } = &mut children[index] else {
+                unreachable!()
+            };
+            children.push(TemplateNode::Text {
+                value: "a name the pattern wrote".into(),
+            });
+        });
+    }
+}
+
+#[test]
 fn dynamic_style_accepts_a_string_attribute_only_for_exclusive_style_uses() {
     let mut plan = query_fixture();
     let style = FieldId(1);
@@ -6517,7 +6698,7 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
 }
 
 #[test]
-fn templates_accept_only_known_html_components_and_static_geometry() {
+fn templates_accept_only_known_html_components_and_drawings() {
     let mut plan = query_fixture();
     plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
     let element = |name: &str, children| TemplateNode::Element {
@@ -6617,6 +6798,123 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         attributes.insert(name.into(), Attribute::Constant { value: constant });
         plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
+#[test]
+fn drawings_take_checked_holes_regions_and_lists() {
+    const ARM: TemplateId = TemplateId(9001);
+    const NESTED: TemplateId = TemplateId(9002);
+    let element = |name: &str, children| TemplateNode::Element {
+        tag: name.into(),
+        attributes: PlanTable::new(),
+        events: PlanTable::new(),
+        children,
+    };
+    let mut plan = query_fixture();
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let maybe = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    for (id, ty, optional) in [(1, STRING, false), (2, INT, true)] {
+        let ty = FieldType {
+            optional,
+            ..field(ty)
+        };
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(FieldId(id), ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        column.ty = ty;
+        column.default = None;
+        relation.fields.insert(FieldId(id), column);
+    }
+    let hole = HoleId(0);
+    let holes = |field, ty, sink| {
+        let field = FieldId(field);
+        PlanTable::from([(hole, Hole { field, ty, sink })])
+    };
+    let attribute = |name: &str| {
+        let mut shape = element("path", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut shape else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Hole { hole });
+        shape
+    };
+    for (name, sink, valid) in [
+        ("d", SinkClass::Attribute, true),
+        ("fill", SinkClass::Attribute, true),
+        ("aria-label", SinkClass::Attribute, true),
+        ("role", SinkClass::Attribute, false),
+        ("style", SinkClass::Attribute, false),
+        ("href", SinkClass::Attribute, false),
+        ("transform", SinkClass::Attribute, false),
+        ("class", SinkClass::Attribute, false),
+        ("fill", SinkClass::Style, false),
+        ("fill", SinkClass::Text, false),
+        ("fill", SinkClass::Url, false),
+    ] {
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes = holes(1, STRING, sink.clone());
+        template.root = element("svg", vec![attribute(name)]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {sink:?}");
+    }
+
+    // One hole cannot fill both a style and a drawing.
+    let mut styled = element("p", vec![]);
+    let TemplateNode::Element { attributes, .. } = &mut styled else {
+        unreachable!()
+    };
+    attributes.insert("style".into(), Attribute::Hole { hole });
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes(1, STRING, SinkClass::Attribute);
+    for shared in [false, true] {
+        let mut children = vec![styled.clone()];
+        if shared {
+            children.push(element("svg", vec![attribute("fill")]));
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("div", children);
+        assert_eq!(verify_plan(&plan).is_ok(), !shared, "{shared}");
+    }
+
+    // The template of a region is checked as a part of the drawing around it,
+    // also through a region of its own.
+    let holes = holes(2, maybe, SinkClass::Text);
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes.clone();
+    let region = |arm| TemplateNode::Region {
+        selector: hole,
+        arms: Default::default(),
+        default: Some(arm),
+    };
+    let view = plan.templates[&TEMPLATE].view;
+    for (outer, middle, inner, valid) in [
+        ("svg", "g", "path", true),
+        ("div", "p", "b", true),
+        ("svg", "g", "b", false),
+        ("svg", "p", "path", false),
+        ("div", "p", "path", false),
+        ("div", "g", "path", false),
+        ("div", "svg", "path", true),
+    ] {
+        let mut plan = plan.clone();
+        for (id, root) in [
+            (NESTED, element(inner, vec![])),
+            (ARM, element(middle, vec![region(NESTED)])),
+        ] {
+            let holes = holes.clone();
+            plan.templates.insert(id, TemplateDef { view, root, holes });
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element(outer, vec![region(ARM)]);
+        assert_eq!(
+            verify_plan(&plan).is_ok(),
+            valid,
+            "{outer} {middle} {inner}"
+        );
+        // A template that is empty in both places still has one namespace.
+        plan.templates.get_mut(&TEMPLATE).unwrap().root =
+            element("div", vec![element("svg", vec![region(ARM)]), region(ARM)]);
+        assert!(verify_plan(&plan).is_err(), "{outer} {middle} {inner}");
     }
 }
 
@@ -6967,6 +7265,40 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
             properties: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+#[test]
+fn concat_takes_an_optional_element_but_no_optional_list() {
+    for (nested, valid) in [(false, true), (true, false)] {
+        let mut plan = fixture();
+        let mut ty = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let value = if nested {
+            ty(TypeDef::Array { element: NUMBER })
+        } else {
+            NUMBER
+        };
+        let optional = ty(TypeDef::Optional { value });
+        let list = ty(TypeDef::Array { element: optional });
+        let body = &mut plan.functions[2].body;
+        let first = (body.parameters.len() + body.instructions.len()) as u32;
+        body.instructions
+            .push(instruction(Some(optional), Operation::OptionalNone));
+        let elements = vec![ValueId(first)];
+        body.instructions
+            .push(instruction(Some(list), Operation::ArrayNew { elements }));
+        body.instructions.push(instruction(
+            Some(list),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::ArrayConcat as u32),
+                arguments: vec![ValueId(first + 1), ValueId(first)],
+                regex: None,
+            },
+        ));
+        assert_eq!(verify_plan(&plan).err(), (!valid).then_some(OperandType));
     }
 }
 
