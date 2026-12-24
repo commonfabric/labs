@@ -123,16 +123,17 @@ modules declare, and a list of diagnostics.
   identity of the bundle, the specifier of the module and the name of the
   export that declare the plan's pattern, and the compiler's version. The
   version is a number. Every change after which the compiler can give
-  another plan for the same source adds a line to a list in the compiler,
-  and the version is the length of that list. No line is ever removed, and
-  a revert adds one. A bundle that is stored holds the lock the compile
-  returned. Compiling a stored bundle again with the version its record
-  names therefore changes no lock and gives the plan the record belongs
-  to, byte for byte, and anyone who holds the bundle can check that. Two
-  records name no single compiler and allow no such check: `0.0.0`, which
-  counts as 0 and as older than every other version, and the record of a
-  plan that came with a release, which has no version until the server has
-  compiled the bundle itself with the same result (LIFE-97).
+  another plan for the same source or refuse it, or the verifier can refuse
+  an installed plan, adds a line to a list in the compiler, and the version
+  is the length of that list. No line is ever removed, and a revert adds
+  one. A bundle that is stored holds the lock the compile returned.
+  Compiling a stored bundle again with the version its record names
+  therefore changes no lock and gives the plan the record belongs to, byte
+  for byte, and anyone who holds the bundle can check that. Two records name no single compiler
+  and allow no such check: `0.0.0`, which counts as 0 and as older than
+  every other version, and the record of a plan that came with a release,
+  which has no version until the server has compiled the bundle itself with
+  the same result (LIFE-97).
 
 ### The lock
 

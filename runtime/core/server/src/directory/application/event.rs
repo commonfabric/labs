@@ -288,7 +288,7 @@ impl Live {
                 .values()
                 .any(|r| (!configured && r.scope != Scope::PerSpace) || r.allow_skip)
             || self.application.effects.harness_target(instance).is_some()
-            || crate::directory::system::standalone(installed.hash)
+            || self.application.supplied.contains(installed.hash)
         {
             return Err(ReasonClass::Invalid);
         }
@@ -478,9 +478,7 @@ impl Live {
                 .field_scopes
                 .values()
                 .any(|scope| *scope != Scope::PerSpace)
-            || crate::directory::system::standalone(installed.hash)
-            || installed.hash == crate::directory::system::REQUESTS.hash()
-            || installed.hash == crate::directory::system::PROPOSALS.hash()
+            || self.application.supplied.contains(installed.hash)
             || self.application.effects.harness_target(instance).is_some()
             || self.application.needs_ingress(self.core.store())?
         {
@@ -749,14 +747,17 @@ impl Live {
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
-        use crate::directory::system::{PROPOSALS, REQUESTS};
-        let proposals = installed.hash == PROPOSALS.hash();
+        use crate::directory::system::REQUESTS;
+        let proposals = settings.supplied.proposals(installed.hash);
+        let proposes = proposals.is_some_and(|r| r.propose == Some(message.handler));
         let queue = registry.harness_target(instance);
-        if proposals
-            && (branch.is_some()
-                || actor.0 != self.core.space_id()
-                || message.handler != PROPOSALS.verb("propose")
-                    && (!peer.access(&self).is_some_and(Role::is_owner) || peer.session.acts_for))
+        if proposals.is_some_and(|r| r.propose.is_none())
+            || proposals.is_some()
+                && (branch.is_some()
+                    || actor.0 != self.core.space_id()
+                    || !proposes
+                        && (!peer.access(&self).is_some_and(Role::is_owner)
+                            || peer.session.acts_for))
             || installed.hash == REQUESTS.hash() && queue.is_none()
             || queue.is_some_and(|q| {
                 branch.is_some()
@@ -1100,10 +1101,9 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 };
-                if proposals
-                    && message.handler == PROPOSALS.verb("propose")
+                if proposes
                     && commonfabric_core_abi::space::read_arguments(&message.arguments)
-                        .and_then(|mut fields| fields.remove(&1))
+                        .and_then(|mut fields| fields.remove(&proposals?.delegate?))
                         != Some(call::Value::text(
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
@@ -3127,8 +3127,7 @@ impl Execution<'_> {
                 ))),
                 target.label.clone(),
             );
-            if forwarded.hash == crate::directory::system::PROPOSALS.hash()
-                || forwarded.hash == crate::directory::system::REQUESTS.hash()
+            if self.application.supplied.contains(forwarded.hash)
                 || registry.harness_target(id).is_some()
             {
                 return Err(ReasonClass::Policy);

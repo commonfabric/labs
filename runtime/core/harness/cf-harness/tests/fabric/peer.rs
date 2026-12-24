@@ -43,6 +43,8 @@ type Id = [u8; 32];
 const SECOND: Id = [8; 32];
 const SHOP: Id = [6; 32];
 const INBOX: Id = [7; 32];
+/// An instance with the inbox's lineage and a plan of its owner's.
+const COPY: Id = [4; 32];
 const ADMIN: Id = [5; 32];
 const ACTION: Id = [9; 32];
 const PLAN: PlanHash = PlanHash([1; 32]);
@@ -281,7 +283,7 @@ impl Peer {
                     request_id: d.request_id,
                     lineage: lineage(d.instance),
                     plan_hash: plan,
-                    system: false,
+                    system: d.instance == INBOX,
                     exports: exports(d.instance, plan),
                     existence: Some(ObservationLabel {
                         id: 1,
@@ -519,10 +521,16 @@ impl Peer {
                                 (2, Data::Bytes(SHOP.to_vec())),
                                 (7, Data::Bytes(self.agent.did().digest().to_vec())),
                             ],
-                            4 => vec![
-                                (1, Data::Bytes(INBOX.to_vec())),
-                                (2, Data::Bytes(INBOX.to_vec())),
-                            ],
+                            4 => {
+                                let rows = [COPY, INBOX].map(|id| {
+                                    vec![
+                                        (1, Data::Bytes(id.to_vec())),
+                                        (2, Data::Bytes(INBOX.to_vec())),
+                                    ]
+                                });
+                                send(&mut ws, baseline(seq, sub, rows.into()));
+                                continue;
+                            }
                             6 => {
                                 assert_eq!(calls.len(), 1);
                                 assert!(orders.is_empty());
@@ -534,6 +542,7 @@ impl Peer {
                                 };
                                 let fields = [
                                     "{}",
+                                    "food",
                                     self.agent.did().as_str(),
                                     &hex::encode(calls[0]),
                                     &hex::encode(ACTION),
@@ -559,7 +568,7 @@ impl Peer {
                             }
                             _ => panic!("Unexpected query"),
                         };
-                        baseline(seq, sub, fields)
+                        baseline(seq, sub, vec![fields])
                     }
                     ClientMessage::Unsubscribe(_) => {
                         seq -= 1;
@@ -642,10 +651,10 @@ fn changed(id: Id) -> Outcome {
 }
 
 fn lineage(id: Id) -> LineageId {
-    LineageId(if id == ADMIN {
-        *b"commonfabric-space-instance-v001"
-    } else {
-        id
+    LineageId(match id {
+        ADMIN => *b"commonfabric-space-instance-v001",
+        COPY => INBOX,
+        _ => id,
     })
 }
 
@@ -668,6 +677,21 @@ fn committed(id: Id, result: Data) -> outcome::Outcome {
 }
 
 fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
+    let field = |id, name: &str, ty| Field {
+        id,
+        name: name.into(),
+        optional: false,
+        label: String::new(),
+        ty,
+    };
+    let texts = |names: &[&str]| {
+        let fields = (0..).zip(names);
+        Type::Record(
+            fields
+                .map(|(id, name)| field(id, name, Type::Scalar("text".into())))
+                .collect(),
+        )
+    };
     let verb = |id, name: &str, fields: &[&str]| Export {
         id,
         name: name.into(),
@@ -675,19 +699,7 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
         description: None,
         parameters: vec![],
         rows: None,
-        event: Some(Type::Record(
-            fields
-                .iter()
-                .enumerate()
-                .map(|(i, name)| Field {
-                    id: i as u32,
-                    name: (*name).into(),
-                    optional: false,
-                    label: String::new(),
-                    ty: Type::Scalar("text".into()),
-                })
-                .collect(),
-        )),
+        event: Some(texts(fields)),
         result: Some(Type::Scalar("unit".into())),
         effects: vec!["write".into()],
         requirements: vec![],
@@ -737,7 +749,7 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
             verb(11, "remove", &["instance"]),
             verb(17, "name", &["entity", "name"]),
         ],
-        INBOX => vec![
+        INBOX | COPY => vec![
             verb(
                 5,
                 "propose",
@@ -750,29 +762,51 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
                     "verb",
                 ],
             ),
-            query(6, "proposals"),
+            Export {
+                rows: Some(Type::Record(vec![field(
+                    1,
+                    "proposals",
+                    Type::Array(Box::new(texts(&[
+                        "args",
+                        "category",
+                        "delegate",
+                        "proposalId",
+                        "settlement",
+                        "status",
+                        "summary",
+                        "target",
+                        "verb",
+                    ]))),
+                )])),
+                ..query(6, "proposals")
+            },
         ],
         _ => panic!("Unexpected instance"),
     }
 }
 
-fn baseline(seq: u64, sub: SubscribeMessage, fields: Vec<(u32, Data)>) -> Vec<u8> {
+fn baseline(seq: u64, sub: SubscribeMessage, rows: Vec<Vec<(u32, Data)>>) -> Vec<u8> {
     let mut w = Writer::payload();
-    for n in [0, 1, sub.view, 0, 1] {
+    for n in [0, 1, sub.view, 0, rows.len() as u32] {
         w.u32(n).unwrap();
     }
-    w.byte(2).unwrap();
-    w.bytes(&[8; 32]).unwrap();
-    w.byte(1).unwrap();
-    w.u32(0).unwrap();
-    evidence::encode(&mut w, &commonfabric_core_kernel::Label::default()).unwrap();
-    w.u32(fields.len() as u32).unwrap();
-    for (id, value) in fields {
-        w.u32(id).unwrap();
-        w.bytes(&[1, 0, 1]).unwrap();
-        server::values(&mut w, &value, 0).unwrap();
+    for (row, fields) in (8..).zip(rows) {
+        w.byte(2).unwrap();
+        w.bytes(&[row; 32]).unwrap();
+        w.byte(1).unwrap();
+        // The first use of a label sends it, and the others give its number.
         w.u32(0).unwrap();
-        w.u32(0).unwrap();
+        if row == 8 {
+            evidence::encode(&mut w, &commonfabric_core_kernel::Label::default()).unwrap();
+        }
+        w.u32(fields.len() as u32).unwrap();
+        for (id, value) in fields {
+            w.u32(id).unwrap();
+            w.bytes(&[1, 0, 1]).unwrap();
+            server::values(&mut w, &value, 0).unwrap();
+            w.u32(0).unwrap();
+            w.u32(0).unwrap();
+        }
     }
     ServerMessage::First(FirstMessage {
         seq,
