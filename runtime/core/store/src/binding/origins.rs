@@ -1,7 +1,7 @@
 //! Durable rule provenance and the handoff to the directory's rule queue.
 
 use super::{Result, Store};
-use crate::events::EventTarget;
+use crate::events::{EventTarget, PrincipalId};
 
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
@@ -18,7 +18,7 @@ impl Store {
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes'))=16
+                'request_causes','request_sessions','forget_request_sessions'))=18
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -104,14 +104,21 @@ impl Store {
             .pop())
     }
 
-    /// Who waits for the answer to a request, as the caller has encoded them, in
-    /// the order in which they came to it. `request` is the identifier of the
-    /// stored response, or the random seed of the event that made the request.
-    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<Vec<u8>>> {
+    /// Who waits for the answer to a request, in the order in which they came to
+    /// it, each with their session as the caller has stored it. `request` is the
+    /// identifier of the stored response, or the random seed of the event that
+    /// made the request. A release without `request_sessions` stores the person
+    /// alone. Such a person has no session here and comes first.
+    pub fn request_causes(
+        &self,
+        request: &[u8; 32],
+    ) -> Result<Vec<(PrincipalId, Option<Vec<u8>>)>> {
         self.db.query(
-            "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
+            "SELECT person, session FROM request_causes c
+             LEFT JOIN request_sessions s USING(request, person)
+             WHERE request=? ORDER BY s.rowid, c.rowid",
             [request],
-            |r| r.get(0),
+            |r| Ok((PrincipalId(r.get(0)?), r.get(1)?)),
         )
     }
 
@@ -276,6 +283,10 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
+      CREATE TABLE IF NOT EXISTS request_sessions(
+        request BLOB, person BLOB, session BLOB, PRIMARY KEY(request, person, session));
+      CREATE TRIGGER IF NOT EXISTS forget_request_sessions AFTER DELETE ON request_causes
+      BEGIN DELETE FROM request_sessions WHERE request=OLD.request AND person=OLD.person; END;
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN
@@ -306,17 +317,30 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path().join("space")).unwrap();
         store.install_origins().unwrap();
-        let people = [3, 1, 2].map(|n| vec![n; 32]);
+        let request = [7u8; 32];
+        // The first two wait in a release that does not store a session.
+        let came = [
+            (3, None),
+            (1, None),
+            (4, Some(5)),
+            (2, Some(6)),
+            (4, Some(1)),
+        ]
+        .map(|(person, session)| (PrincipalId([person; 32]), session.map(|n| vec![n; 32])));
         store
             .transact(|db, _| {
-                for person in &people {
-                    let row = params![[7u8; 32], person];
-                    db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
+                for (person, session) in &came {
+                    let row = params![request, person.0];
+                    db.execute("INSERT OR IGNORE INTO request_causes VALUES(?,?)", row)?;
+                    if let Some(session) = session {
+                        let row = params![request, person.0, session];
+                        db.execute("INSERT INTO request_sessions VALUES(?,?,?)", row)?;
+                    }
                 }
                 Ok(())
             })
             .unwrap();
-        assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
+        assert_eq!(store.request_causes(&request).unwrap(), came);
         assert!(store.request_causes(&[8; 32]).unwrap().is_empty());
     }
 

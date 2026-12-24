@@ -1195,7 +1195,7 @@ impl RuleWriter {
 /// Who waits for the answer to a request. What the answer makes due for this
 /// person has the limits of their `session` if it has any, and starts only while
 /// that session is open.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Waiter {
     pub person: PrincipalId,
     pub session: Option<SpaceId>,
@@ -1210,13 +1210,20 @@ impl Waiter {
         })
     }
 
+    /// The stored form of `session`, which is empty for a session without limits.
+    pub(super) fn encode_session(&self) -> &[u8] {
+        self.session.as_ref().map_or(&[][..], |id| &id[..])
+    }
+
     /// Reads a stored waiter. A record of the person alone does not tell whether
     /// their session had limits, so it lends no authority.
-    pub(super) fn decode(bytes: &[u8]) -> HostResult<Self> {
-        if let Ok(person) = bytes.try_into() {
-            return Ok(RuleWriter::ended(PrincipalId(person)).waiter(None));
-        }
-        Ok(rmp_serde::from_slice(bytes)?)
+    pub(super) fn decode(person: PrincipalId, session: Option<Vec<u8>>) -> HostResult<Self> {
+        let session = match session.as_deref() {
+            None => return Ok(RuleWriter::ended(person).waiter(None)),
+            Some([]) => None,
+            Some(id) => Some(id.try_into()?),
+        };
+        Ok(Self { person, session })
     }
 }
 
@@ -18141,9 +18148,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
                 }
                 BeforeAnswer::PersonAlone => {
                     let store = turn.slot.live.as_ref().unwrap().core.store();
-                    let person = peer.session.principal.0;
                     let changed = rusqlite::Connection::open(store.path())?
-                        .execute("UPDATE request_causes SET person=?", [person])?;
+                        .execute("DELETE FROM request_sessions", [])?;
                     assert_eq!(changed, 1);
                 }
                 BeforeAnswer::Restart => {

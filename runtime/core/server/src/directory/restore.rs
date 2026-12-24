@@ -1381,10 +1381,9 @@ pub(super) fn record_causes(
     requests: &BTreeSet<[u8; 32]>,
     waiter: Waiter,
 ) -> HostResult<()> {
-    let waiter = rmp_serde::to_vec(&waiter)?;
     let mut new = Vec::new();
     for request in requests {
-        if !store.request_causes(request)?.contains(&waiter) {
+        if !waiters(store, request)?.contains(&waiter) {
             new.push(request);
         }
     }
@@ -1401,12 +1400,9 @@ pub(super) fn replace_causes(
     requests: &BTreeSet<[u8; 32]>,
     waiter: Option<Waiter>,
 ) -> HostResult<()> {
-    let waiter = waiter
-        .map(|waiter| rmp_serde::to_vec(&waiter))
-        .transpose()?;
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != waiter.as_slice() {
+        if waiters(store, request)? != waiter.as_slice() {
             stale.push(request);
         }
     }
@@ -1415,14 +1411,16 @@ pub(super) fn replace_causes(
 
 /// Who waits for the answer to `request`, in the order in which they came to it.
 pub(super) fn waiters(store: &binding::Store, request: &[u8; 32]) -> HostResult<Vec<Waiter>> {
-    let causes = store.request_causes(request)?;
-    causes.iter().map(|bytes| Waiter::decode(bytes)).collect()
+    let causes = store.request_causes(request)?.into_iter();
+    causes
+        .map(|(person, session)| Waiter::decode(person, session))
+        .collect()
 }
 
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    waiter: Option<Vec<u8>>,
+    waiter: Option<Waiter>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1435,9 +1433,15 @@ fn write_causes(
             tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
         }
         if let Some(waiter) = &waiter {
+            let person = waiter.person.0;
+            // An earlier release reads this table, and knows only the person.
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
-                params![request, waiter],
+                params![request, person],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO request_sessions VALUES(?,?,?)",
+                params![request, person, waiter.encode_session()],
             )?;
         }
     }
@@ -2139,8 +2143,18 @@ mod tests {
         record_causes(&store, &requests, third)?;
         record_causes(&store, &requests, second)?;
         assert_eq!(waiters(&store, &request)?, [second, third]);
-        // A record of the person alone names no session that can be open.
-        write_causes(&store, &[&request], Some(vec![1; 32]), true)?;
+        // A server of an earlier release reads the same table as a list of people.
+        let db = space_writer(store.path())?;
+        let people = db
+            .prepare("SELECT person FROM request_causes WHERE request=?")?
+            .query_map([request], |r| r.get(0))?
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        assert_eq!(people, [second.person.0]);
+        // If it records the same person anew, the sessions of before are gone. A
+        // record of the person alone names no session that can be open.
+        db.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        let row = params![request, third.person.0];
+        db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
         let ended = super::super::routing::RuleWriter::ended(third.person).waiter(None);
         assert_eq!(waiters(&store, &request)?, [ended]);
         assert_ne!(ended.session, None);
