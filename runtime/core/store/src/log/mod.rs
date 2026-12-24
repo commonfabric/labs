@@ -5,6 +5,7 @@
 pub(crate) mod arguments;
 mod codec;
 mod history;
+pub(crate) mod recent;
 
 use std::collections::BTreeMap;
 

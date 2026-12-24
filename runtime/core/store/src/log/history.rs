@@ -607,7 +607,7 @@ fn check_generation(db: &Database, expected: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
+pub(super) fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
     let (record, external) = super::codec::decode_stored(bytes)?;
     if record.header.batch != batch {
         return Err(Error::Format(

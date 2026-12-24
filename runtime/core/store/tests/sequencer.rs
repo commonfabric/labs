@@ -25,7 +25,7 @@ use commonfabric_core_store::{
         BatchLimits, BatchOptions, BatchReport, BatchView, ChangeWindow, DeriveHook, DerivedBatch,
         DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, OwnedWrite,
         QueuedEvent, RowWrites, RuleFiring, Sequencer, SequencerState, SpacePositions,
-        read_changes,
+        read_change_range, read_changes,
     },
     space::Genesis,
 };
@@ -2585,6 +2585,120 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
             present: false
         }]
     );
+}
+
+/// A reader that missed a few batches takes the changes from the log. They are
+/// the ones that the change index holds.
+#[test]
+fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
+    const ROWS: u64 = 4_000;
+    const KEYS: u64 = 1_000;
+    // The space and one person, with the same number of rows each.
+    const PARTITIONS: [(u32, u64); 2] = [(0, 0), (7, 10_000)];
+    let mut seed = 7_u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    let written = |number, partition, key: u64, class| {
+        let mut row = row(number, partition, key as i64);
+        row.visibility.insert(ORDERED, class);
+        (RELATION, row)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("space.sqlite"));
+    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let mut submit = |overlay: EventOverlay| {
+        let mut overlay = Some(overlay);
+        let mut handler =
+            |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().expect("one event"));
+        sequencer
+            .submit(vec![event(1)], &mut handler, BatchOptions::default())
+            .unwrap();
+        sequencer.store().reader().unwrap()
+    };
+    let mut present = std::collections::BTreeSet::new();
+    for start in (0..ROWS).step_by(500) {
+        let mut overlay = accepted();
+        for (partition, first) in PARTITIONS {
+            for number in first + start..first + start + 500 {
+                present.insert(number);
+                let row = written(number, partition, number % KEYS, 8);
+                overlay.upserts.push(row);
+            }
+        }
+        submit(overlay);
+    }
+
+    let positions = |reader: &mut commonfabric_core_store::binding::Reader| {
+        let positions = reader.read(|s| s.image_positions()).unwrap();
+        let person = positions.partitions.get(&7).copied().unwrap();
+        [positions.space_position, person]
+    };
+    let mut reader = submit(accepted());
+    for round in 0..60 {
+        let before = positions(&mut reader);
+        for _ in 0..=random(12) {
+            let mut overlay = accepted();
+            let mut named = std::collections::BTreeSet::new();
+            for _ in 0..random(5) {
+                // Few rows, so that one often changes several times in a gap.
+                let (partition, first) = PARTITIONS[random(2) as usize];
+                let number = first + random(8);
+                if !named.insert(number) {
+                    continue;
+                }
+                if random(4) == 0 && present.remove(&number) {
+                    overlay.deletes.push((RELATION, id(number)));
+                } else {
+                    present.insert(number);
+                    let class = 8 + random(2) as u32;
+                    overlay
+                        .upserts
+                        .push(written(number, partition, random(KEYS), class));
+                }
+            }
+            reader = submit(overlay);
+        }
+        let missed = positions(&mut reader);
+        for (at, (partition, _)) in PARTITIONS.into_iter().enumerate() {
+            for (visibility, keys) in [(8, 0..KEYS), (9, 0..KEYS), (8, 200..600)] {
+                let [lower, upper] =
+                    [keys.start, keys.end - 1].map(|key| [Some(Value::Int(key as i64))]);
+                let window = ChangeWindow {
+                    index: ORDERED,
+                    partition,
+                    visibility,
+                    lower: &lower,
+                    upper: &upper,
+                    after: before[at],
+                };
+                let mut read = |from_index: bool| {
+                    reader.take_work();
+                    let changes = reader
+                        .read(|snapshot| match from_index {
+                            true => read_changes(snapshot, RELATION, window),
+                            false => read_change_range(snapshot, RELATION, window),
+                        })
+                        .unwrap();
+                    // A row that moves inside the window leaves one key and
+                    // arrives at another one.
+                    let mut last = BTreeMap::new();
+                    for change in changes {
+                        *last.entry((change.id, change.position)).or_insert(false) |=
+                            change.present;
+                    }
+                    (last, reader.take_work().read_steps)
+                };
+                let ((expected, index), (found, short)) = (read(true), read(false));
+                assert_eq!(found, expected, "round {round}, {window:?}");
+                if keys == (0..KEYS) && visibility == 8 && missed[at] == before[at] + 1 {
+                    assert!(short * 4 < index, "{short} of {index} steps");
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -12,13 +12,21 @@ use crate::{
         BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
         column_key, external_hash, load_column, retain_blob, retire_blob,
     },
-    log::{encode_index, sql_position},
+    log::{
+        encode_index,
+        recent::{self, recent_changes},
+        sql_position,
+    },
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
 };
 
 use super::{RowId, SpacePositions, commit::load_schema};
 
+/// Visiting this many entries costs about as much as decoding one batch.
+const ENTRIES_PER_BATCH: u64 = 256;
+
 /// An inclusive window of full keys in the index's declared order.
+#[derive(Clone, Copy, Debug)]
 pub struct ChangeWindow<'a> {
     pub index: Index,
     pub partition: u32,
@@ -127,6 +135,19 @@ fn read_range(
     upper_exclusive[last] += 1;
     upper_exclusive.truncate(last + 1);
 
+    if let Some(prefix) = prefix
+        && resume.is_none()
+        && many_entries(
+            snapshot,
+            relation,
+            &window,
+            (lower.seek(), &upper_exclusive),
+        )?
+        && let Some(changes) = recent_changes(snapshot, relation, window, prefix)?
+    {
+        return Ok(changes);
+    }
+
     let mut changes = Vec::new();
     let mut boundary = Vec::new();
     let mut remaining = if cursor.is_some() { 16 } else { usize::MAX };
@@ -181,6 +202,41 @@ fn read_range(
         }
     }
     Ok(changes)
+}
+
+/// Returns whether a range has so many entries that decoding the batches after
+/// the window's position is less work.
+fn many_entries(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: &ChangeWindow<'_>,
+    (start, end): (&[u8], &[u8]),
+) -> Result<bool> {
+    let positions = snapshot.image_positions()?;
+    let head = match window.partition {
+        0 => positions.space_position,
+        part => positions.partitions.get(&part).copied().unwrap_or(0),
+    };
+    let missed = head.saturating_sub(window.after);
+    if missed == 0 || missed > recent::BATCHES {
+        return Ok(false);
+    }
+    let rows = snapshot.db().query(
+        "SELECT 1 FROM change_index
+         WHERE relation = ? AND idx = ? AND part = ? AND vis = ? AND key >= ? AND key < ?
+         LIMIT 1 OFFSET ?",
+        params![
+            relation.relation.0,
+            encode_index(window.index) as i64,
+            window.partition,
+            window.visibility,
+            start,
+            end,
+            missed * ENTRIES_PER_BATCH,
+        ],
+        |_| Ok(()),
+    )?;
+    Ok(!rows.is_empty())
 }
 
 impl Snapshot<'_> {
