@@ -1250,19 +1250,6 @@ impl Live {
                     )),
                     ok => ok,
                 };
-                if let Ok((overlay, _, effects)) = &mut prepared
-                    && let Some(call) = effects.call.take()
-                {
-                    release(&mut self.application)?;
-                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
-                    let admitted = (queued, admitted_at_ms);
-                    let edits = ui.map(|ui| {
-                        calls::Edits::new(ui, controls, (instance, installed.hash), message)
-                    });
-                    let (live, outcome) =
-                        self.make_call(peer, message, admitted, signed, call, made, edits)?;
-                    return Ok((live, outcome, None));
-                }
                 if prepared.is_ok()
                     && let Some((_, anchor)) = peer.verified.interaction
                     && let Some(bytes) = message.evidence.as_deref()
@@ -1295,6 +1282,33 @@ impl Live {
                         release(&mut self.application)?;
                         return Ok((self, Some(outcome), None));
                     }
+                }
+                if let Ok((overlay, _, effects)) = &mut prepared
+                    && let Some(call) = effects.call.take()
+                {
+                    release(&mut self.application)?;
+                    let review = overlay
+                        .plane_records
+                        .iter()
+                        .find_map(|record| match record {
+                            PlaneRecord::ConsumedClaim { claim } => Some(*claim),
+                            _ => None,
+                        });
+                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
+                    let admitted = (queued, admitted_at_ms);
+                    let edits = ui.map(|ui| {
+                        calls::Edits::new(ui, controls, (instance, installed.hash), message)
+                    });
+                    let (live, outcome) = self.make_call(
+                        peer,
+                        message,
+                        admitted,
+                        signed,
+                        (call, review),
+                        made,
+                        edits,
+                    )?;
+                    return Ok((live, outcome, None));
                 }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
@@ -2711,7 +2725,13 @@ impl Execution<'_> {
                     class: self.application.public,
                     id,
                 };
-                if classes.is_consumed(&consumed) {
+                // A call into another space holds its review until it settles.
+                let held = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| commonfabric_core_store::calls::reviewed(s, &id))
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                if held || classes.is_consumed(&consumed) {
                     return Err(ReasonClass::Evidence);
                 }
                 claim = Some(id);
@@ -3415,7 +3435,7 @@ impl Execution<'_> {
             &world,
             &home_inputs,
             &effects.external,
-            claim.is_none() && prefix.is_none(),
+            prefix.is_some(),
             &mut labels,
         )?;
         // The other space receives the call after this event is durable.
@@ -3428,7 +3448,8 @@ impl Execution<'_> {
         let origin = (instance, installed);
         let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
         let mut forwarded = None;
-        let (instance, installed, required, policy, configured) = if let [entry] =
+        // The review covers only the verb that the person confirmed.
+        let (instance, installed, required, policy, configured, covered) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3445,10 +3466,7 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
-            if installed.branch.is_some()
-                || peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || claim.is_some()
+            if installed.branch.is_some() || peer.session.acts_for || !peer.verified.unrestricted()
             {
                 return Err(ReasonClass::Policy);
             }
@@ -3629,9 +3647,11 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
+                false,
             )
         } else {
-            (instance, installed, required, policy, configured)
+            let covered = claim.is_some();
+            (instance, installed, required, policy, configured, covered)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3718,7 +3738,7 @@ impl Execution<'_> {
             // it. Stage the executor's exact label with the row and the consumed
             // gesture. A certificate needs the review also where the label has
             // an author.
-            let reviewed = claim.is_some()
+            let reviewed = covered
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
@@ -5369,7 +5389,11 @@ fn commit_batch(
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
-                    commonfabric_core_store::calls::remove(writer, settled.sequence)?;
+                    commonfabric_core_store::calls::remove(
+                        writer,
+                        settled.sequence,
+                        settled.unknown,
+                    )?;
                 }
                 Ok(())
             })),

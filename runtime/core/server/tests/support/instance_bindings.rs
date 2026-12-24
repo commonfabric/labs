@@ -4205,6 +4205,70 @@ async fn sign(owner: &mut Socket, board: Space, n: u8) -> Outcome {
     invoke(owner, call).await.outcomes[0].kind.clone()
 }
 
+/// Lists verbs of plans that need a reviewed press, in the configuration of a
+/// stopped server.
+pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
+    let actions = verbs.iter().map(|(plan, verb)| {
+        serde_json::json!({
+            "plan": hex::encode(plan),
+            "verb": verb,
+            "template": hex::encode([9; 32]),
+            "action": "confirm",
+            "purpose": "test",
+            "inputs": {}
+        })
+    });
+    let settings = dir.join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = actions.collect();
+    fs::write(&settings, policy.to_string()).unwrap();
+}
+
+/// The evidence that a person pressed a listed verb without an argument. It is
+/// valid in the session of `socket`.
+pub(super) async fn pressed(
+    dir: &Path,
+    socket: &mut Socket,
+    signer: u8,
+    (space, instance): Space,
+    (plan, verb): ([u8; 32], u32),
+) -> Vec<u8> {
+    use commonfabric_core_kernel::trusted::SignedGesture;
+    let request = Review {
+        request_id: 5,
+        space_id: space,
+        verb_id: verb,
+    };
+    let request = request.encode_pattern(instance).unwrap();
+    let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
+    // The evidence names the position at which the server issued the nonce.
+    let data = sharded_path(&dir.join("spaces/data"), space);
+    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+    let position = stored.unwrap().head().space_position;
+    let instance = hex::encode(instance);
+    let payload = serde_json::json!({
+        "plan_hash": hex::encode(plan),
+        "template_hash": hex::encode([9; 32]),
+        "action_node": "confirm",
+        "instance": instance,
+        "owning_row": instance,
+        "positions": {"space": position},
+        "disclosed_digest": hex::encode(content_hash(b"[]")),
+        "user_inputs": {},
+        "nonce": hex::encode(challenge.nonce),
+        "gesture_time": now()
+    })
+    .to_string();
+    let signature = key(signer).try_sign(&SignedGesture::to_be_signed(&payload));
+    SignedGesture {
+        payload,
+        key: key(signer).public_key().to_vec(),
+        signature: signature.unwrap().to_vec(),
+    }
+    .encode_evidence()
+}
+
 // CLIENT-70. A deployment can list a verb that needs a reviewed press. A call
 // from a page in the same space gets the answer of a direct call.
 #[tokio::test]
@@ -4217,20 +4281,10 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let other = pattern(&mut owner, space, &other, 3).await;
     let unlisted = instance(&mut owner, space, &other, 4, &[]).await;
     let signer = Signer::new(&mut owner, space, listed).await;
-    let action = serde_json::json!({
-        "plan": hex::encode(describe_app(&mut owner, listed).await.plan_hash.0),
-        "verb": lock.exports.active["verb:entry#Page.sign"],
-        "template": hex::encode([9; 32]),
-        "action": "confirm",
-        "purpose": "sign",
-        "inputs": {}
-    });
+    let plan = describe_app(&mut owner, listed).await.plan_hash.0;
     server.stop().await;
-    let settings = dir.path().join("creation.json");
-    let mut policy: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
-    policy["reviewed_actions"] = serde_json::json!([action]);
-    std::fs::write(&settings, policy.to_string()).unwrap();
+    let verb = lock.exports.active["verb:entry#Page.sign"];
+    list_reviewed(dir.path(), &[(plan, verb)]);
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
 
@@ -4252,6 +4306,86 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let signed = signer.press(&mut page, unlisted, 33).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
     server.stop().await;
+}
+
+/// A view with a verb that calls a board.
+const SENDER: &str = r#"
+import {handler,type Default,type InstanceRef,pattern,type PatternState,type Verb}
+    from "@commonfabric/pattern-language";
+type Board=InstanceRef<{sign:Verb<{from:string}>}>;
+type State={board:Board;name:Default<string,"view">};
+const send=handler<void,State>((_,s)=>{s.board.sign({from:"view"});});
+export const Page=pattern((s:PatternState<State>)=>({name:s.name,send:send(s)}));
+"#;
+
+// CLIENT-69 and CLIENT-70. A verb that used a review calls another instance.
+// The review covers only the verb that the person confirmed, so the board still
+// refuses a verb that needs one of its own. That does not use up the review.
+#[tokio::test]
+async fn a_reviewed_press_calls_a_verb_of_another_instance() {
+    let evidence = |outcome: &Outcome| matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence);
+    let reviewed = SENDER
+        .replace("Verb<{from:string}>", "Verb<void>")
+        .replace(r#"{from:"view"}"#, "");
+    // The deployment lists the verb of the first board, the second board has a
+    // field that only a reviewed press may write, and the third has neither.
+    let cases = [
+        (SENDER, SIGNED, true, Some(ReasonClass::Evidence)),
+        (&reviewed, CONFIRMED, false, Some(ReasonClass::Policy)),
+        (SENDER, SIGNED, false, None),
+    ];
+    for (sender, board, listed, expected) in cases {
+        let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+        let lock = pattern(&mut owner, space, board, 1).await;
+        let last = lock.views.active["entry#Page.last"];
+        let board = instance(&mut owner, space, &lock, 2, &[]).await;
+        let sign = (
+            describe_app(&mut owner, board).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.sign"],
+        );
+        let lock = pattern(&mut owner, space, sender, 3).await;
+        let given = [("board", Value::Ref(board.1))];
+        let app = instance(&mut owner, space, &lock, 4, &given).await;
+        let send = (
+            describe_app(&mut owner, app).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.send"],
+        );
+        server.stop().await;
+        let verbs = if listed { vec![send, sign] } else { vec![send] };
+        list_reviewed(dir.path(), &verbs);
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let call = |n: u8, evidence: Option<Vec<u8>>| {
+            let mut call = event(app, n, SpaceVerbId::Leave, vec![0; 4], evidence);
+            call.plan = Some(send.0);
+            call.handler = send.1;
+            call
+        };
+
+        let without = invoke(&mut owner, call(30, None)).await;
+        assert!(evidence(&without.outcomes[0].kind), "{without:?}");
+        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
+        let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
+        let first = &first.outcomes[0].kind;
+        let again = invoke(&mut owner, call(32, Some(press))).await;
+        let again = &again.outcomes[0].kind;
+        let signed = if let Some(class) = expected {
+            for refused in [first, again] {
+                assert!(
+                    matches!(refused, Outcome::Refused { reason } if reason.class() == class),
+                    "{refused:?}"
+                );
+            }
+            "none"
+        } else {
+            assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
+            assert!(evidence(again), "{again:?}");
+            "view"
+        };
+        let stored = rows(&mut owner, board, last, None).await;
+        assert_value(&stored, text(signed));
+        server.stop().await;
+    }
 }
 
 // CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
