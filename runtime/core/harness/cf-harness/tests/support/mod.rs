@@ -228,7 +228,7 @@ impl World {
                 let path = Path::new(server).with_file_name(BINARY);
                 assert!(
                     path.is_file(),
-                    "Missing `{}`. Run `cargo build --locked -p harness-binary --bin cf-harness` before the server worker tests.",
+                    "Missing `{}`. Run `cargo build --locked --workspace --bin cf-harness` before the server worker tests.",
                     path.display()
                 );
                 path
