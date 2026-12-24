@@ -9923,13 +9923,19 @@ export const Work = pattern((s: PatternState<State>) => {
         gate.open(&name, 1);
         let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate))?;
         let (id, _) = create_space(&directory, &peer)?;
-        // An interrupted creation: a reservation and data, but no record.
-        let unpublished = [9; 32];
-        let catalog = &directory.shared.catalog;
-        assert!(catalog.reserve(unpublished, peer.session.principal.0, 2)?);
-        let data = super::super::layout::prepare(&directory.shared.root.join("data"), unpublished)?;
-        std::fs::create_dir(&data)?;
-        std::fs::write(data.join("space.sqlite"), b"partial")?;
+        // An interrupted creation has a reservation and data, but no record. A
+        // database that cannot be read may belong to a space in use.
+        let [unpublished, unreadable] = [[9; 32], [10; 32]];
+        let mut data = vec![];
+        for (space, database) in [(unpublished, &b""[..]), (unreadable, b"unreadable")] {
+            let shared = &directory.shared;
+            let owner = peer.session.principal.0;
+            assert!(shared.catalog.reserve(space, owner, 3)?);
+            let path = super::super::layout::prepare(&shared.root.join("data"), space)?;
+            std::fs::create_dir(&path)?;
+            std::fs::write(path.join("space.sqlite"), database)?;
+            data.push(path);
+        }
         // Exit with the space open.
         directory.shutdown().await;
         drop(directory);
@@ -9938,15 +9944,19 @@ export const Work = pattern((s: PatternState<State>) => {
         let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate.clone()))?;
         let shared = &directory.shared;
         assert!(shared.catalog.active(id)?.is_some());
-        assert!(data.exists());
+        assert!(data.iter().all(|path| path.exists()));
         gate.open(&name, 1);
-        gate.open(&crate::auth::did(&unpublished), 1);
+        for space in [unpublished, unreadable] {
+            gate.open(&crate::auth::did(&space), 1);
+        }
         shared.tasks.close();
         tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
         // Recovery parked the space and removed the unpublished one.
         assert!(shared.catalog.active(id)?.is_none());
         assert!(shared.catalog.active(unpublished)?.is_none());
-        assert!(!data.exists());
+        assert!(!data[0].exists());
+        assert!(shared.catalog.active(unreadable)?.is_some());
+        assert_eq!(std::fs::read(data[1].join("space.sqlite"))?, b"unreadable");
         assert_eq!(directory.open_spaces(), 0);
         Ok(())
     }

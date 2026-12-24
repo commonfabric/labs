@@ -25,7 +25,7 @@ pub use probe::{ThreadIo, configure_sqlite, thread_io};
 pub fn initialize_sqlite() -> Result<()> {
     Ok(probe::register()?)
 }
-pub use parked::ParkedRead;
+pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
