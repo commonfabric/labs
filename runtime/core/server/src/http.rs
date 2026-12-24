@@ -58,6 +58,7 @@ use crate::{
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
     directory::files::Location,
+    exec_core::lookups,
     page_policy,
     plans::verified::{PlanAsset, SpacePlans, configured, intact},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
@@ -184,6 +185,14 @@ impl Links {
 }
 
 impl PlanAssets {
+    /// Describes the parts of `plan`, whose imports are here.
+    pub(crate) fn parts(&self, plan: &ExecutablePlan) -> lookups::Parts {
+        lookups::in_parts(plan, |hash| {
+            let part = self.entries.get(&hash)?;
+            Some((&***part, &part.parts))
+        })
+    }
+
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
         Self::with_libraries(paths, &[])
@@ -333,7 +342,8 @@ impl PlanAssets {
                     _ => return Err(reason.into()),
                 },
             };
-            let asset = PlanAsset::new(bytes.into(), installed);
+            let parts = assets.parts(installed.verified().executable());
+            let asset = PlanAsset::new(bytes.into(), installed, parts);
             let asset = match space {
                 Some(plans) => plans.keep(ready, asset),
                 None => Arc::new(asset),
@@ -625,6 +635,21 @@ impl PlanAssets {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a page of the plan `hash` can mount an instance that it names.
+    /// A part that names an instance contract counts, because it can mount or
+    /// read what the page passes to it.
+    pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
+        let page = self.entries.get(&hash)?.installed.verified();
+        let parts = self.delivery_hashes([hash]).ok()?;
+        Some(
+            crate::exec_core::window::mounts_instances(&page)
+                || parts.iter().filter(|part| **part != hash).any(|part| {
+                    let part = self.entries[part].installed.verified();
+                    !part.interface.requires.is_empty()
+                }),
+        )
     }
 
     pub(crate) fn delivery(

@@ -319,8 +319,11 @@ export function encodeMessage(message: RowMessage): Bytes {
     (message.kind === "event" || message.kind === "subscribe") &&
     message.branch !== undefined
   ) extensions.push(branchField(message.branch));
-  if (message.kind === "subscribe" && message.rows) {
-    extensions.push([9, Uint8Array.of(1)]);
+  if (message.kind === "subscribe") {
+    if (message.rows) extensions.push([9, Uint8Array.of(1)]);
+    if (message.sessionValues?.length) {
+      extensions.push([10, message.sessionValues]);
+    }
   }
   if (
     message.kind === "save" || message.kind === "saved" ||
@@ -394,6 +397,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let once: boolean | undefined;
     let rows: boolean | undefined;
     let projection: number[] | undefined;
+    let sessionValues: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
@@ -403,6 +407,13 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           throw new TypeError("Invalid row projection flag");
         }
         rows = true;
+        return;
+      }
+      if (message.kind === "subscribe" && tag === 10) {
+        if (sessionValues || !value.length) {
+          throw new TypeError("Invalid session values");
+        }
+        sessionValues = value;
         return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
@@ -454,6 +465,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(once ? { once } : {}),
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
+        ...(sessionValues ? { sessionValues } : {}),
       };
     }
     if (

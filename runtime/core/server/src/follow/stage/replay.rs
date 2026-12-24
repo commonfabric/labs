@@ -273,6 +273,8 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
             .core
             .cutover_release(cutover, None, |_, _| Ok(digest))?;
         if !matches!(out.disposition, Disposition::Committed { .. }) {
+            // The recorded refusal takes a batch, which the image must hold.
+            live.retire_engine()?;
             return Err("Restored release refused".into());
         }
         live.position = live

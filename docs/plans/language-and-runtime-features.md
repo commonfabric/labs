@@ -325,7 +325,7 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
-## Loops
+## Statements
 
 23. [x] **Loops in handlers and functions.** A handler, and a function at module
     scope, can repeat with `while`, `do ... while`, a counted
@@ -337,6 +337,15 @@ result on every target
     with `Limit`, a write that everyone may read is refused after a jump that a
     private value decided, and an output of a pattern depends on such a value
     only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables. A
+    function needs a `return` only where its end can be reached and its result
+    cannot be `undefined`.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
 
 ## Creating an instance with its first rows
 
@@ -355,8 +364,8 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23 and 24 can start at once. Step 3
-follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23, 24 and 26 can start at once. Step
+3 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
 and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 #10804 carry out the plan for [live

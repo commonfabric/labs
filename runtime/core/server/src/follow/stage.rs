@@ -884,6 +884,11 @@ fn look(
             _ => {}
         }
     }
+    // A cutover can record its refusal, which takes a batch.
+    if !installed {
+        dest.advance_image(dir)?;
+    }
+    let Ok(live) = dest.live() else { return Ok(()) };
     let prior = live.stages.remove(&f.follow_id);
     let changed = prior != view;
     if let Some(v) = view {

@@ -223,6 +223,7 @@ pub(super) struct Administration {
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashMap<Id, std::ops::Range<u64>>,
     root_made: bool,
+    root: Option<Id>,
     branches: BTreeMap<u64, PrincipalId>,
 }
 
@@ -393,6 +394,9 @@ impl Administration {
                     return Err(INVALID);
                 }
                 self.root_made |= is_root;
+                if is_root {
+                    self.root = Some(instance_id);
+                }
                 self.instances.insert(
                     instance_id,
                     InstanceView {
@@ -728,6 +732,7 @@ impl SpaceInstance {
             if let Some(existing) = self.admin.instances.get_mut(&root.id) {
                 existing.is_root = true;
                 self.admin.root_made = true;
+                self.admin.root = Some(root.id);
             }
             instances.push(root);
         }
@@ -759,6 +764,17 @@ impl SpaceInstance {
     /// top-level instance through a retained physical record.
     pub fn live_instance(&self, id: Id) -> bool {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
+    }
+
+    /// Whether the space has ever made its root. It makes one at most.
+    pub fn root_made(&self) -> bool {
+        self.admin.root_made
+    }
+
+    /// The root that the space made, also after its removal. A removed root
+    /// that was designated after its creation is unknown after a restart.
+    pub fn made_root(&self) -> Option<Id> {
+        self.admin.root
     }
 
     /// Whether an event removed this top-level instance. An instance that is
@@ -2375,6 +2391,7 @@ impl SpaceInstance {
         if accepted {
             self.admin.instances.get_mut(&id).unwrap().is_root = true;
             self.admin.root_made = true;
+            self.admin.root = Some(id);
         }
         Ok(accepted)
     }

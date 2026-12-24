@@ -1,0 +1,136 @@
+use super::*;
+use crate::http::PlanAssets;
+
+/// Compiles a page and returns how its first view is delivered.
+fn delivery(source: &str) -> DeliveryKind {
+    let compiled = super::super::tests::compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let page = write("page.plan", &compiled.plan_bytes);
+    let parts: Vec<_> = compiled
+        .links
+        .iter()
+        .enumerate()
+        .map(|(n, part)| write(&format!("part-{n}.plan"), &part.plan_bytes))
+        .collect();
+    let assets = PlanAssets::with_libraries(&[page], &parts).unwrap();
+    let hash = PlanHash(compiled.plan_hash);
+    let mut request =
+        super::super::tests::scan_request(commonfabric_core_ir::identity::Id::from_bytes([1; 32]));
+    request.view = compiled.updated_lock.views.active["entry#Page.[UI]"];
+    let page = &assets.entries[&hash];
+    DeliveryKind::select(
+        &page.installed.verified(),
+        &request,
+        &BTreeMap::new(),
+        assets.mounts_instances(hash).unwrap(),
+        page.parts.composed(),
+    )
+}
+
+#[test]
+fn only_a_page_that_mounts_or_reads_an_instance_leaves_its_session() {
+    let page = |lookup: &str, parts: &str, content: &str| {
+        format!(
+            r#"
+import {{pattern,handler,UI,type PatternState,type Default,type Wish,type InstanceRef,type PatternRef}} from "@commonfabric/pattern-language";
+type ProfileView = {{displayName:string}};
+type Friends = Default<{{profile:InstanceRef<ProfileView>}}[],[]>;
+type State = {{count:Default<number,0>; rows:Default<{{text:string}}[],[]>; {lookup}}};
+const Row = pattern((s:PatternState<{{text:string}}>)=>({{[UI]:<li>{{s.text}}</li>}}));
+{parts}
+export const Page = pattern((s:PatternState<State>)=>({{
+    [UI]:<div><p>{{s.count}}</p><ul>{{s.rows.map(row=><Row text={{row.text}}/>)}}</ul>{content}</div>
+}}));
+"#
+        )
+    };
+    let profile = r#"profile?:Wish<InstanceRef<ProfileView>,"space","profile">"#;
+    let kept = &format!("{profile};friends:Friends");
+    let keep = r#"
+const keep = handler<void,Pick<State,"profile"|"friends">>((_,s)=>{
+    if (s.profile!==undefined) s.friends.push({profile:s.profile});
+});
+"#;
+    let card = r#"
+const Card = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
+    [UI]:<p>{s.profile?.displayName}</p>
+}));
+"#;
+    let own = r#"
+const Own = pattern((s:PatternState<{profile?:Wish<InstanceRef<ProfileView>,"space","profile">}>)=>({
+    [UI]:<p>{s.profile?.displayName}</p>
+}));
+"#;
+    let outer = &format!(
+        "{card}{}",
+        r#"
+const Outer = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
+    [UI]:<section><Card profile={s.profile}/></section>
+}));
+"#
+    );
+    let kinds = "kinds:Default<{kind:PatternRef<{text:string},ProfileView>}[],[]>";
+    for (name, source, expected) in [
+        ("no lookup", page("", "", ""), DeliveryKind::Session),
+        ("not read", page(profile, "", ""), DeliveryKind::Session),
+        (
+            "read by a handler only",
+            page(kept, keep, "<button onClick={keep(s)}>Keep</button>"),
+            DeliveryKind::Session,
+        ),
+        (
+            "read",
+            page(profile, "", "<p>{s.profile?.displayName}</p>"),
+            DeliveryKind::Directory,
+        ),
+        (
+            "mounted",
+            page(
+                profile,
+                "",
+                "{s.profile===undefined ? <p>None</p> : <div>{s.profile}</div>}",
+            ),
+            DeliveryKind::Directory,
+        ),
+        (
+            "passed to a part",
+            page(profile, card, "<Card profile={s.profile}/>"),
+            DeliveryKind::Directory,
+        ),
+        (
+            "passed on to a part of a part",
+            page(profile, outer, "<Outer profile={s.profile}/>"),
+            DeliveryKind::Directory,
+        ),
+        (
+            "looked up by a part",
+            page("", own, "<Own/>"),
+            DeliveryKind::Directory,
+        ),
+        (
+            "mounted in each row",
+            page(
+                "friends:Friends",
+                "",
+                "<ul>{s.friends.map(f=><li>{f.profile}</li>)}</ul>",
+            ),
+            DeliveryKind::Directory,
+        ),
+        (
+            "a pattern that a row chooses",
+            page(
+                kinds,
+                "",
+                "<ul>{s.kinds.map(k=><li><k.kind text=\"A\"/></li>)}</ul>",
+            ),
+            DeliveryKind::Directory,
+        ),
+    ] {
+        assert_eq!(delivery(&source), expected, "{name}");
+    }
+}

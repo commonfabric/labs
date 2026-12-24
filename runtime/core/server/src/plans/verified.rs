@@ -5,11 +5,15 @@
 //! own copies. One limit for the whole server applies to the copies that
 //! nothing uses at the moment.
 
-use crate::{HostResult, exec_core::cursor, http::PlanAssets};
+use crate::{
+    HostResult,
+    exec_core::{cursor, lookups::Parts},
+    http::PlanAssets,
+};
 use axum::body::Bytes;
 use commonfabric_core_exec::eval::indexed::SortedWindow;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -37,14 +41,17 @@ const fn estimate(stored: usize) -> usize {
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: Arc<InstalledPlan>,
+    /// What the parts of the plan need from the host that composes them.
+    pub(crate) parts: Parts,
     windows: BTreeMap<QueryId, SortedWindow>,
     used: AtomicU64,
 }
 
 impl PlanAsset {
-    pub(crate) fn new(bytes: Bytes, installed: InstalledPlan) -> Self {
+    pub(crate) fn new(bytes: Bytes, installed: InstalledPlan, parts: Parts) -> Self {
         Self {
             bytes,
+            parts,
             windows: cursor::projected_windows(installed.verified().executable()),
             installed: Arc::new(installed),
             used: Default::default(),
@@ -53,6 +60,17 @@ impl PlanAsset {
 
     pub(crate) fn verified(&self) -> VerifiedPlan<'_> {
         self.installed.verified()
+    }
+
+    /// The wishes of the plan and of its parts.
+    pub(crate) fn wishes(&self) -> impl Iterator<Item = &WishSpec> {
+        let own = self.inputs.values().filter_map(|input| input.wish.as_ref());
+        own.chain(self.parts.lookups.iter().map(|lookup| &lookup.wish))
+    }
+
+    /// Whether the plan or a part of it looks up something in the viewer's home.
+    pub(crate) fn reads_home(&self) -> bool {
+        self.wishes().any(|wish| wish.source == WishSource::Home)
     }
 
     /// The windows that the engine can read through an index.
@@ -296,7 +314,7 @@ impl SpacePlans {
         }
         match InstalledPlan::from_executable(plan, hash) {
             Ok(installed) => {
-                let plan = PlanAsset::new(bytes.to_vec().into(), installed);
+                let plan = PlanAsset::new(bytes.to_vec().into(), installed, Parts::default());
                 Some(Declared::Verified(self.keep(hash, plan)))
             }
             Err(PlanRejection::HashMismatch) => None,
