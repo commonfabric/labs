@@ -2226,10 +2226,21 @@ async fn bootstrap(
 }
 
 /// An operator can occasion checks only on the deployment it signed for.
+/// The reply is `committed` only if every follower runs the newest release
+/// that its follow installs, and it counts the followers in each state.
 async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
     match state.directory.shared.wake_publication(&body).await {
-        Ok(count) => Json(serde_json::json!({"status":"committed","woken":count})).into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(woken)) => Json(serde_json::json!({
+            "status": if woken.complete() { "committed" } else { "incomplete" },
+            "woken": woken.spaces,
+            "states": woken.states,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(error) => {
+            crate::auth::log_error("Follower wake failed", error);
+            unavailable()
+        }
     }
 }
 
