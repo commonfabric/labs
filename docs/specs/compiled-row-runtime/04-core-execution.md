@@ -190,9 +190,10 @@ that `abi` defines.
   a handle afterward. No call carries the bytes of a function.
 - **CORE-21.** A host enters the core once per message, gesture, commit, or
   frame, and once more for a gesture that needs a paint before it
-  (CLIENT-11). No entry point takes or returns one row. A counter outside the core
-  counts entries, and [Targets and measurement](01-targets-and-measurement.md)
-  reports it per request.
+  (CLIENT-11). No entry point takes or returns one row. A counter outside
+  the core counts entries, and
+  [Targets and measurement](01-targets-and-measurement.md) reports it per
+  request.
 - **CORE-22.** A call into the core runs to completion. The core never
   suspends a call to ask the host for a row, and never calls back into the
   host while a function runs.
