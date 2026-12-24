@@ -297,10 +297,15 @@ transport carries unchanged.
   exactly one label, which is the label of the reason.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
-  update preserves an existing row's support status. A zero-length blob leaves
-  rows unchanged. To confirm a window change, the correlated delta appends an
-  optional 32-byte cursor and a u32 count after the edit list, including an
-  explicit zero edit count when the rows are unchanged.
+  update preserves an existing row's support status. Tag 3 carries the edits of
+  the views. Tag 4 carries a blob with the values that one event of this session
+  left in its session fields: the identifier of the event, a plan hash, and a
+  list of values. A value is a u32 relation, a u32 field, the state and value of
+  a view field, a list of label blobs, and a list of row references, each with
+  its u32 relation. A zero-length blob leaves rows unchanged. To confirm a
+  window change, the correlated delta appends an optional 32-byte cursor and a
+  u32 count after the edit list, including an explicit zero edit count when the
+  rows are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob

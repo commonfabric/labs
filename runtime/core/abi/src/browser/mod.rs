@@ -324,6 +324,7 @@ impl Core {
                     let (space_position, user_position) = positions(read)?;
                     let bytes = blob(read)?;
                     let mut window = None;
+                    let mut session = Vec::new();
                     // The host reads exported projections separately. Only
                     // browser subscriptions have a snapshot in this core.
                     let edits = if bytes.is_empty() || bindings.contains_key(&subscription) {
@@ -336,6 +337,10 @@ impl Core {
                             edits.push(match read.byte()? {
                                 3 => {
                                     projected.push((subscription, views::read(read)?));
+                                    continue;
+                                }
+                                4 => {
+                                    session.push(views::read_session(read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -367,6 +372,7 @@ impl Core {
                         edits
                     };
                     Ok(ConfirmedDelta {
+                        session,
                         window,
                         policy: policies.get_mut(&subscription).and_then(Option::take),
                         request_id: (request != 0).then_some(request),
