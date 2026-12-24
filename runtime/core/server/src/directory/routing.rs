@@ -15511,11 +15511,29 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            let message = self.event(n, name, argument);
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (live, outcome, publication) =
+                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{name}: {outcome:?}");
+                Ok(live)
+            })
+        }
+
+        /// The call of the verb `name` as event `n`, with a value for its first
+        /// field.
+        fn event(
+            &self,
+            n: u8,
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> crate::protocol::EventMessage {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let message = crate::protocol::EventMessage {
+            crate::protocol::EventMessage {
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
@@ -15530,14 +15548,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
-            };
-            turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                let (live, outcome, publication) =
-                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
-                Ok(live)
-            })
+            }
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -16381,6 +16392,16 @@ export const Relay=pattern((s:PatternState<State>)=>{
     }
 
     impl RuleSpace {
+        /// A reference to the instance that `peer` can pass on.
+        fn reference(&self, peer: &Peer) -> commonfabric_core_protocol::argument::Argument {
+            // A session can pass on only what the server has shown to it.
+            peer.ids.lock().unwrap().sent(self.id, self.instance);
+            commonfabric_core_protocol::argument::Argument::ExternalInstance {
+                space: self.id,
+                instance: self.instance,
+            }
+        }
+
         /// Calls the verb `name` as event `n` and tells the other spaces, as a
         /// request of `peer` does. The argument is a reference to `to`.
         fn act(
@@ -16392,14 +16413,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
             to: Option<&RuleSpace>,
         ) -> HostResult<()> {
             turn.slot.wake(shared, self.id)?;
-            let argument = to.map(|to| {
-                // A session can pass on only what the server has shown to it.
-                peer.ids.lock().unwrap().sent(to.id, to.instance);
-                commonfabric_core_protocol::argument::Argument::ExternalInstance {
-                    space: to.id,
-                    instance: to.instance,
-                }
-            });
+            let argument = to.map(|to| to.reference(peer));
             self.submit_with(shared, turn, (n, peer), name, argument)?;
             shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
             shared.invalidate_from(self.id, Some(RuleCause::session(peer)))
@@ -16829,9 +16843,21 @@ export const Page=pattern((s:PatternState<State>)=>{
  return {title,connect:connect(s),[UI]:<p>{title}</p>};
 });"#;
 
-    /// A page opens while a space cannot be read that is two spaces away from the
-    /// next one. Only that space opens again, and nothing changes in it.
-    async fn page_before_its_title(sealed: bool) -> HostResult<()> {
+    /// What a page meets before it can show the title.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Closed {
+        /// The gate refuses the space of the note while the page opens.
+        Sealed,
+        /// The gate refuses it while the open page gets its reference.
+        Connected,
+        /// The space is closed after a failure. It opens after the page has read
+        /// it and before the page follows it.
+        Fenced,
+    }
+
+    /// The page reads a note through two other spaces, and the space of the note is
+    /// closed at first. Only that space opens again, and nothing changes in it.
+    async fn page_before_its_title(closed: Closed) -> HostResult<()> {
         const NOTE: &str = r#"
 import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
 export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
@@ -16852,13 +16878,14 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             path.push(RuleSpace::install_seeded(&directory, &peer, seed, code, |_| {}).await?);
         }
         let shared = &directory.shared;
-        for (n, pair) in (1..).zip(path.windows(2)) {
+        let connected = (closed == Closed::Connected) as usize;
+        for (n, pair) in (1..).zip(path.windows(2)).skip(connected) {
             let mut turn = shared.turn(pair[0].id).await.unwrap();
             pair[0].act(shared, &mut turn, (n, &peer), "connect", Some(&pair[1]))?;
         }
         let (page, note) = (&path[0], &path[3]);
         let did = crate::auth::did(&note.id);
-        if sealed {
+        if closed != Closed::Fenced {
             gate.table.seal(&did);
         } else {
             // It would open again on its own after a moment.
@@ -16884,13 +16911,26 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             1,
         )?;
         assert!(!bytes_have_text(&first, "Hello"));
-        if !sealed {
-            // The page does not yet follow the space.
+        if closed == Closed::Fenced {
             shared.reopen_fenced(shared.turn(note.id).await.unwrap());
         }
         shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
-        drop(turn);
-        if sealed {
+        if closed == Closed::Connected {
+            let event = page.event(1, "connect", Some(path[1].reference(&peer)));
+            shared.dispatch(
+                Some(turn),
+                Admission::default(),
+                &peer,
+                Request::View(ClientMessage::Event(event), Default::default()),
+                Options::default(),
+                super::super::source::Compilations::default(),
+            )?;
+            let watchers = shared.watchers.lock().unwrap();
+            assert!(watchers.contains_key(&path[1].id));
+        } else {
+            drop(turn);
+        }
+        if closed != Closed::Fenced {
             gate.table.open(&did, 2);
         }
         let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
@@ -16900,12 +16940,17 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
 
     #[tokio::test]
     async fn a_page_follows_a_space_that_was_sealed_when_the_page_opened() -> HostResult<()> {
-        page_before_its_title(true).await
+        page_before_its_title(Closed::Sealed).await
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_sealed_space_behind_a_new_reference() -> HostResult<()> {
+        page_before_its_title(Closed::Connected).await
     }
 
     #[tokio::test]
     async fn a_page_sees_a_space_that_opened_before_the_page_followed_it() -> HostResult<()> {
-        page_before_its_title(false).await
+        page_before_its_title(Closed::Fenced).await
     }
 
     /// The server stops after the commit that makes an event due and before it
