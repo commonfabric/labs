@@ -12,18 +12,14 @@ use crate::{
         BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
         column_key, external_hash, load_column, retain_blob, retire_blob,
     },
-    log::{
-        encode_index,
-        recent::{self, recent_changes},
-        sql_position,
-    },
+    log::{encode_index, meta, recent, sql_position},
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
 };
 
 use super::{RowId, SpacePositions, commit::load_schema};
 
-/// Visiting this many entries costs about as much as decoding one batch.
-const ENTRIES_PER_BATCH: u64 = 256;
+/// Visiting this many entries costs about as much as one step in the log.
+const ENTRIES_PER_STEP: u64 = 256;
 
 /// An inclusive window of full keys in the index's declared order.
 #[derive(Clone, Copy, Debug)]
@@ -135,15 +131,11 @@ fn read_range(
     upper_exclusive[last] += 1;
     upper_exclusive.truncate(last + 1);
 
-    if let Some(prefix) = prefix
+    if prefix.is_some_and(<[_]>::is_empty)
+        && window.lower.is_empty()
+        && window.upper.is_empty()
         && resume.is_none()
-        && many_entries(
-            snapshot,
-            relation,
-            &window,
-            (lower.seek(), &upper_exclusive),
-        )?
-        && let Some(changes) = recent_changes(snapshot, relation, window, prefix)?
+        && let Some(changes) = read_log(snapshot, relation, &window)?
     {
         return Ok(changes);
     }
@@ -204,39 +196,56 @@ fn read_range(
     Ok(changes)
 }
 
-/// Returns whether a range has so many entries that decoding the batches after
-/// the window's position is less work.
-fn many_entries(
+/// Reads the changes of a window without key bounds from the batch log, if its
+/// range holds so many entries that this is less work. The range grows with
+/// every change that the store retains, and the missed batches do not.
+fn read_log(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     window: &ChangeWindow<'_>,
-    (start, end): (&[u8], &[u8]),
-) -> Result<bool> {
-    let positions = snapshot.image_positions()?;
+) -> Result<Option<Vec<IndexedChange>>> {
+    let db = snapshot.db();
     let head = match window.partition {
-        0 => positions.space_position,
-        part => positions.partitions.get(&part).copied().unwrap_or(0),
+        0 => meta(db, "space_position")?,
+        part => db
+            .query(
+                "SELECT position FROM partitions WHERE part = ?",
+                [part],
+                |row| row.get(0),
+            )?
+            .pop()
+            .unwrap_or(0),
     };
-    let missed = head.saturating_sub(window.after);
-    if missed == 0 || missed > recent::BATCHES {
-        return Ok(false);
+    let positions = head.saturating_sub(window.after);
+    if positions == 0 {
+        return Ok(Some(Vec::new()));
     }
-    let rows = snapshot.db().query(
-        "SELECT 1 FROM change_index
-         WHERE relation = ? AND idx = ? AND part = ? AND vis = ? AND key >= ? AND key < ?
-         LIMIT 1 OFFSET ?",
-        params![
-            relation.relation.0,
-            encode_index(window.index) as i64,
-            window.partition,
-            window.visibility,
-            start,
-            end,
-            missed * ENTRIES_PER_BATCH,
-        ],
-        |_| Ok(()),
-    )?;
-    Ok(!rows.is_empty())
+    let more_work = |steps: u64| {
+        db.query(
+            "SELECT 1 FROM change_index
+             WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
+             LIMIT 1 OFFSET ?",
+            params![
+                relation.relation.0,
+                encode_index(window.index) as i64,
+                window.partition,
+                window.visibility,
+                sql_position(steps.saturating_mul(ENTRIES_PER_STEP))?,
+            ],
+            |_| Ok(()),
+        )
+        .map(|found| !found.is_empty())
+    };
+    // Every position is a batch of its own, so a short range ends here.
+    if positions > recent::BATCHES || !more_work(positions)? {
+        return Ok(None);
+    }
+    match recent::missed_batches(snapshot, window)? {
+        Some(missed) if more_work(missed.steps)? => {
+            recent::recent_changes(snapshot, relation, window, missed).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 impl Snapshot<'_> {
