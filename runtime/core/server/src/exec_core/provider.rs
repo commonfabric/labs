@@ -821,7 +821,7 @@ impl BrowserBindings {
                 continue;
             }
             let reader = self.assets.entries[&hash].installed.verified();
-            let mut slots = reader.interface.requires.keys();
+            let slots = reader.interface.requires.keys();
             if slots.len() == 0 {
                 continue;
             }
