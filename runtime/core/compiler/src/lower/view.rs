@@ -3872,6 +3872,9 @@ fn block_operands(
 fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
     let value = match (e.get_inner_expression(), scalar(e)) {
         (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (Expression::TemplateLiteral(t), _) if t.expressions.is_empty() => {
+            crate::frontend::template(t.quasis.first()?)?
+        }
         (_, Some((_, Literal::Number { value }))) => {
             to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
         }

@@ -30,9 +30,9 @@ transitions on these properties. When the viewer prefers reduced motion,
 the [renderer](../../../runtime/client/README.md#renderer) moves the star
 immediately and preserves opacity and color feedback. Check that switching
 the preference mid-glide keeps the same target and keyboard focus.
-Keep events and changing values outside the SVG. The
-[template compiler](../../../runtime/client/src/render/template.ts) requires
-constant attributes and [checks geometry and paint](../../../runtime/client/src/render/svg.ts).
+Keep events outside the SVG. The colors and shapes in it can change with the
+view's data, and the renderer
+[checks each value](../../../runtime/client/src/render/svg.ts).
 
 For a pulse, nest two spans inside the button. Paint the light only on the
 inner span. Give the outer span no background, border or text. Start with
