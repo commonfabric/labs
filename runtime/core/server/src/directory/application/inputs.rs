@@ -6,7 +6,7 @@ use crate::{exec_core, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
+use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -1079,6 +1079,7 @@ fn validate_target(
             }
             let (_, owner, _) = live
                 .member_owner(peer, instance, &field.name)?
+                .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
@@ -1096,6 +1097,7 @@ fn validate_target(
             }
             let (_, owner, _) = live
                 .member_owner(peer, instance, &query.name)?
+                .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
@@ -1105,6 +1107,7 @@ fn validate_target(
         for verb in expected.verbs.values() {
             let (_, owner, _) = live
                 .member_owner(peer, instance, &verb.name)?
+                .owner
                 .ok_or_else(invalid)?;
             if !owner
                 .plan

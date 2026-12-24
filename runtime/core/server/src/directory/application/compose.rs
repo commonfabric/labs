@@ -503,7 +503,6 @@ impl Program {
         let reader = self.declaration();
         let id = site.handle;
         let interface = site.interface;
-        let audience = site.audience.clone();
         frame.project_reference(
             &reader.plan,
             site,
@@ -511,7 +510,7 @@ impl Program {
             || provider.query_plan(None),
             identity,
             labels,
-            source.map(|d| (d, audience)),
+            source,
             world,
             session,
         )?;
@@ -2073,6 +2072,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
+                                    path: Label::default(),
                                     role: current.policy.viewer_role?,
                                 },
                                 &provider,
