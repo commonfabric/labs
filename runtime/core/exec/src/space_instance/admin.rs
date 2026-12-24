@@ -672,12 +672,10 @@ impl SpaceInstance {
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
         let mut held = BTreeMap::new();
-        for plan in self.store.retained_plans()? {
-            let lineage = plan.header.lineage;
+        for (hash, lineage) in self.store.retained_lineages()? {
             if self.admin.versions.contains_key(&lineage) {
                 continue;
             }
-            let hash = executable_hash(&plan)?;
             let active = self.store.active_plan(lineage)?;
             if active.is_some_and(|head| head != hash) {
                 continue;
