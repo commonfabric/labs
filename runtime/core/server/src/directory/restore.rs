@@ -1135,6 +1135,11 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// Whether a rule could not tell which of its events are due, because its
+    /// trigger query reads a Home that could not be read. The scan then runs
+    /// again as a whole, and `targets` and `failed` decide nothing.
+    #[serde(default)]
+    pub again: bool,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.

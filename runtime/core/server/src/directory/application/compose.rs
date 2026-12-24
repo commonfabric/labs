@@ -165,6 +165,28 @@ impl Worker {
         crate::protocol::ReasonClass::Unavailable
     }
 
+    /// Answers an event that has no recorded outcome. If it needs a space that is
+    /// in use or cannot be opened now, both retry keys stay available, and the
+    /// client sends it again. Only an admitted event can record that something
+    /// was unavailable.
+    pub(in crate::directory) fn not_admitted(
+        &self,
+        peer: &Peer,
+        class: crate::protocol::ReasonClass,
+    ) -> crate::protocol::Outcome {
+        if class != crate::protocol::ReasonClass::Unavailable {
+            return crate::queue::rejected(class);
+        }
+        let directory = self.directory.upgrade();
+        let spaces = self.busy_sources.borrow();
+        let closed = spaces
+            .iter()
+            .filter_map(|&space| directory.as_ref()?.fenced_for_ms(space));
+        crate::protocol::Outcome::Busy {
+            retry_after_ms: closed.max().unwrap_or(peer.limits.retry_after_ms),
+        }
+    }
+
     /// Classifies a failure to reproduce what the viewer saw. What they saw
     /// can include remote values that this evaluation withholds.
     pub(super) fn unshown(
@@ -1357,6 +1379,10 @@ impl Live {
         // Prepared values cannot answer a later query with different
         // arguments. Keep the upstream observations for invalidation.
         cacheable &= exports.remote.is_empty();
+        cacheable &= !exports
+            .homes
+            .keys()
+            .any(|&id| self.application.homes.waits(id));
         exports.dependencies_only = prepared && queried;
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
@@ -1803,12 +1829,51 @@ impl Live {
                 if let Some(expiry) = self.available(external, projected) {
                     expires.include(expiry);
                 } else {
-                    let reason = self.absence(external);
-                    unavailable_instance(&mut host.world, reader, id, interface, mark, reason);
+                    self.without_projection(
+                        &mut host.world,
+                        reader,
+                        (id, interface, mark),
+                        external,
+                    );
                 }
             }
         }
         Some(expires)
+    }
+
+    /// Gives the instance `id` of `external` no values, and says why. An event
+    /// that reads one while its space is closed runs once the space reopens.
+    fn without_projection(
+        &self,
+        world: &mut World,
+        plan: &ExecutablePlan,
+        (id, interface, mark): (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) {
+        let reason = self.absence(external);
+        if let Some(address) = external
+            && matches!(reason, UnavailableReason::Syncing)
+            && !self.application.remote.borrow().display
+        {
+            world.withheld.instance(id, address.space);
+        }
+        unavailable_instance(world, plan, id, interface, mark, reason);
+    }
+
+    /// Why an event cannot use the instance `target` that its argument names.
+    /// One in a space that is closed is there once the space reopens.
+    pub(super) fn unprojected(
+        &self,
+        target: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> crate::protocol::ReasonClass {
+        if let Some(address) = target
+            && matches!(self.absence(target), UnavailableReason::Syncing)
+        {
+            let mut busy = self.application.busy_sources.borrow_mut();
+            busy.insert(address.space);
+            return crate::protocol::ReasonClass::Unavailable;
+        }
+        crate::protocol::ReasonClass::NotFound
     }
 
     /// Why an instance that a view could not project has no values.
@@ -1948,8 +2013,12 @@ impl Live {
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
                     } else {
-                        let reason = self.absence(external);
-                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                        self.without_projection(
+                            &mut host.world,
+                            &d.plan,
+                            (id, interface, mark),
+                            external,
+                        );
                     }
                     current.home_inputs.extend(
                         program

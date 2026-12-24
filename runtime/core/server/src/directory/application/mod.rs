@@ -17,6 +17,7 @@ pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod root;
+pub(super) use root::event_reads_home;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;

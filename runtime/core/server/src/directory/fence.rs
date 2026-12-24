@@ -24,6 +24,9 @@ pub(super) struct Faults {
     last: Option<Instant>,
     cause: String,
     logged: bool,
+    /// All failures, also those that a fenced space reports.
+    #[cfg(test)]
+    reported: u32,
 }
 
 impl Faults {
@@ -35,6 +38,10 @@ impl Faults {
     /// Notes why the space is fenced. A turn can report one failure more than
     /// once, and its first cause counts.
     pub fn record(&mut self, error: &(dyn Error + 'static), now: Instant) {
+        #[cfg(test)]
+        {
+            self.reported += 1;
+        }
         if self.corrupt || self.reopen_at.is_some() {
             return;
         }
@@ -114,7 +121,10 @@ fn sqlite_failure(code: std::ffi::c_int) -> rusqlite::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::Arc};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, atomic::Ordering},
+    };
 
     use commonfabric_core_exec::space_instance::{
         Review, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
@@ -126,7 +136,7 @@ mod tests {
 
     use super::super::{
         CreationPolicy, DeliveryQueue, Directory, Peer, layout,
-        routing::tests::{connect, create_space},
+        routing::tests::{connect, create_seeded, create_space},
     };
     use crate::{
         HostResult,
@@ -189,6 +199,21 @@ mod tests {
             let journal = self.file("restore")?;
             std::fs::rename(&journal, journal.with_extension("aside"))?;
             Ok(std::fs::create_dir(journal)?)
+        }
+
+        /// Parks the space, and puts a directory where its database was.
+        async fn obstruct_database(&self) -> HostResult<()> {
+            let parked = async {
+                while self.directory.shared.heads.get(self.id).is_some() {
+                    self.directory.park_idle(Duration::ZERO)?;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                HostResult::Ok(())
+            };
+            tokio::time::timeout(LIMIT, parked).await??;
+            let database = self.file("data")?.join("space.sqlite");
+            std::fs::rename(&database, database.with_extension("aside"))?;
+            Ok(std::fs::create_dir(database)?)
         }
 
         fn restore_journal(&self) -> HostResult<()> {
@@ -320,6 +345,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_is_logged_again_only_for_another_cause() {
+        let mut faults = Faults::default();
+        let mut lines = 0;
+        for cause in ["full", "full", "full", "gone", "gone"] {
+            faults.record(&std::io::Error::other(cause), Instant::now());
+            lines += u32::from(!faults.logged);
+            faults.log(&[1; 32]);
+            faults.reopen_at = None;
+        }
+        assert_eq!(lines, 2);
+    }
+
+    #[test]
     fn only_damage_that_sqlite_reports_rules_out_reopening() {
         let failed = |error: &(dyn Error + 'static)| {
             let mut faults = Faults::default();
@@ -447,6 +485,80 @@ mod tests {
             ResolvedMessage::decode(&reply).unwrap().result,
             Resolved::Unavailable { .. }
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn many_sessions_cause_one_attempt_to_open_a_space_for_each_delay() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        // The test makes the attempt that the end of a delay makes.
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        space.obstruct_database().await?;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let mut tabs: Vec<_> = (0..20).map(|_| connect(&host)).collect();
+        for attempts in 1..=3 {
+            for (_, peer, output) in &mut tabs {
+                let describe = Request::Describe(Describe {
+                    space: space.id,
+                    instance: space.instance,
+                    request_id: attempts,
+                });
+                shared.dispatch(
+                    Some(shared.turn(space.id).await?),
+                    Default::default(),
+                    peer,
+                    describe,
+                    Default::default(),
+                    Default::default(),
+                )?;
+                let reply = ServerMessage::decode(&output.try_recv()?.0)?;
+                assert!(
+                    matches!(&reply, ServerMessage::Refusal(r)
+                        if matches!(r.reason, Refusal::Busy { .. })),
+                    "{reply:?}"
+                );
+            }
+            let turn = shared.turn(space.id).await?;
+            assert_eq!(turn.slot.faults.reported, attempts);
+            shared.reopen_fenced(turn);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timers_and_file_collection_go_on_past_a_space_that_cannot_open() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        let (other, _) = create_seeded(&space.directory, &space.peer, 5)?;
+        let jobs = shared.root.join("file-jobs");
+        std::fs::create_dir_all(&jobs)?;
+        let job = |id: &SpaceId| jobs.join(crate::auth::hex(id));
+        // No space has the last identifier, so its job goes.
+        let unknown = [0xff; 32];
+        for id in [space.id, unknown] {
+            std::fs::write(job(&id), [])?;
+        }
+        space.obstruct_database().await?;
+        let now = std::time::SystemTime::now();
+        for (id, wait) in [(space.id, 2), (other, 1)] {
+            let due = now - Duration::from_secs(wait);
+            shared.catalog.schedule(id, Some(due))?;
+        }
+
+        // The server's own maintenance can hold either space for a moment.
+        let fired = async {
+            while !shared.fenced(space.id) || shared.catalog.due(now)? != [space.id] {
+                space.directory.wake_due(now)?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(LIMIT, fired).await??;
+        assert!(!shared.fenced(other));
+        space.directory.collect_files()?;
+        assert!(job(&space.id).exists() && !job(&unknown).exists());
         Ok(())
     }
 

@@ -291,6 +291,13 @@ impl SourceRead<'_> {
             .map(|(&id, observed)| (id, observed.cut.clone()))
             .collect();
         heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
+        let homes = self.homes(&installed);
+        let mut dependencies = read.dependencies;
+        dependencies.extend(
+            homes
+                .keys()
+                .filter(|&&id| self.live.application.homes.waits(id)),
+        );
         Some(Exports {
             plan: installed.hash,
             audience,
@@ -305,7 +312,7 @@ impl SourceRead<'_> {
             height: read.height,
             basis: Basis {
                 heads,
-                homes: self.homes(&installed),
+                homes,
                 // The expiry names the last whole second that is current.
                 expires: expiry.0.map(|second| {
                     u64::try_from(second.saturating_add(1))
@@ -313,7 +320,7 @@ impl SourceRead<'_> {
                         .saturating_mul(1000)
                 }),
                 read_at,
-                dependencies: read.dependencies,
+                dependencies,
                 busy: read.busy,
             },
         })

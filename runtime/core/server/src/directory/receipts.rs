@@ -760,8 +760,7 @@ impl Live {
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    let retry_after_ms = peer.limits.retry_after_ms;
-                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                    return Ok((self.application.not_admitted(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {

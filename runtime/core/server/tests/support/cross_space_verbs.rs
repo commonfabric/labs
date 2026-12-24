@@ -996,8 +996,8 @@ fn board_that_reads_homes() -> String {
         .replace("by===13", "s.alias===undefined")
 }
 
-/// Installs the Home of person 1.
-async fn install_home(spaces: &Spaces, source: &str) {
+/// Installs the Home of person 1, and returns the identifier of its space.
+async fn install_home(spaces: &Spaces, source: &str) -> [u8; 32] {
     let server = spaces.server.as_ref().unwrap();
     let modules = [("main.tsx", source)];
     install_instance(
@@ -1008,7 +1008,9 @@ async fn install_home(spaces: &Spaces, source: &str) {
         |_| Default::default(),
         true,
     )
-    .await;
+    .await
+    .2
+    .0
 }
 
 #[tokio::test]
@@ -1022,6 +1024,34 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
     spaces.restart(|_| ()).await;
     let event = spaces.exported("addOne", []);
     let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// The call is delivered as soon as the Home opens again. The person need not
+/// call twice.
+#[tokio::test]
+async fn a_called_verb_waits_for_a_home_that_cannot_open() {
+    let mut spaces = Spaces::with(&board_that_reads_homes(), VIEW).await;
+    let home = install_home(&spaces, HOME).await;
+    let file = spaces.file((home, Default::default()));
+    let aside = file.with_extension("aside");
+    let obstruct = |_: &Spaces| {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(obstruct).await;
+    let event = spaces.exported("addOne", []);
+    let called = {
+        let mut called = std::pin::pin!(reply(&mut spaces.owner, event));
+        let wait = std::time::Duration::from_millis(500);
+        let early = tokio::time::timeout(wait, &mut called).await;
+        assert!(early.is_err(), "{early:?}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        called.await
+    };
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(1.0).await;
     spaces.stop().await;

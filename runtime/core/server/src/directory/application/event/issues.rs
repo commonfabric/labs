@@ -58,6 +58,8 @@ struct LocalScan {
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+    /// See [`DeferredScan::again`].
+    again: bool,
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -240,13 +242,13 @@ impl Live {
             {
                 continue;
             }
-            let mut retained = self
+            let kept = self
                 .core
                 .store()
                 .deferred_scan(ingress)?
                 .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
                 .transpose()?;
-            if let Some(scan) = &retained
+            if let Some(scan) = &kept
                 && retry.is_none()
             {
                 self.application
@@ -254,6 +256,10 @@ impl Live {
                     .insert(ingress, scan.deadline);
                 continue;
             }
+            // A retry keeps the limits of the session that caused the scan, also
+            // after that session has ended.
+            let cause = kept.as_ref().map(|scan| scan.writer.clone());
+            let mut retained = kept.filter(|scan| !scan.again);
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
             if let Some(scan) = &mut retained {
@@ -275,21 +281,19 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
+                again: false,
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
-            // A retry keeps the limits of the session that caused the scan, also
-            // after that session has ended.
-            let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
             let installed = self.installed_plan(key, hash)?;
             let readable = self.reads_instance(key, actor)?;
             let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
-                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && cause.as_ref().is_none_or(|cause| *cause == writer)
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_write)
@@ -324,10 +328,11 @@ impl Live {
                         self.core.store().path(),
                         ingress,
                         &DeferredScan {
-                            writer,
+                            writer: cause.clone().unwrap_or(writer),
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
+                            again: scan.again,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -757,6 +762,28 @@ impl Live {
                     *count += 1;
                     count
                 });
+                if super::super::root::query_reads_home(plan, rule.query)
+                    && let Some(at) = self.home_opens_at(actor, peer)
+                {
+                    retry = retry.into_iter().chain([at]).min();
+                    if let Some(scan) = local.as_mut() {
+                        match &scan.retained {
+                            Some(retained) => {
+                                let handler = EventTarget {
+                                    instance,
+                                    handler: rule.handler.0,
+                                    owning_row: None,
+                                };
+                                let handler = handler.encode();
+                                let own = |key: &&Vec<u8>| key.starts_with(&handler);
+                                scan.deferred
+                                    .extend(retained.targets.iter().filter(own).cloned());
+                            }
+                            None => scan.again = true,
+                        }
+                    }
+                    continue;
+                }
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
@@ -921,6 +948,11 @@ impl Live {
                     }
                     continue;
                 }
+                let reads_home =
+                    super::super::root::handler_reads_home(plan, &plan.handlers[&rule.handler]);
+                let home = reads_home
+                    .then(|| self.home_opens_at(actor, peer))
+                    .flatten();
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
@@ -946,12 +978,13 @@ impl Live {
                         continue;
                     }
                     let used = usage.entry(shape.clone()).or_default();
-                    if !allowance.permits(*used) {
-                        // The cause owns this key until a later interval or refusal.
+                    let renews = (!allowance.permits(*used)).then(|| allowance.renews_at());
+                    if let Some(at) = renews.max(home) {
+                        // The cause owns this key until it is tried again or refused.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
                         }
-                        retry = retry.into_iter().chain([allowance.renews_at()]).min();
+                        retry = retry.into_iter().chain([at]).min();
                         continue;
                     }
                     // A refused commit leaves no marker. A second pass records

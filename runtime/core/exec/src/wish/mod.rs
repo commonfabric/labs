@@ -35,6 +35,8 @@ pub enum Unavailable {
     Shape,
     Refused,
     Integrity,
+    /// This space, which has the root, cannot be opened now.
+    Closed([u8; 32]),
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +55,9 @@ pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Option<Arc<dyn Root>>>,
     absent: BTreeSet<(PlanHash, InputId)>,
+    /// For each space that cannot be opened now, the space to wait for. A home
+    /// has an address of its own.
+    closed: BTreeMap<[u8; 32], [u8; 32]>,
     matches: Rc<RefCell<Matches>>,
 }
 
@@ -61,6 +66,7 @@ impl Sources {
         self.local = Some(local);
         self.roots.clear();
         self.absent.clear();
+        self.closed.clear();
     }
 
     /// Records that the root which answers this wish of a plan has no such
@@ -71,6 +77,19 @@ impl Sources {
 
     pub fn no_root(&mut self, space: [u8; 32]) {
         self.roots.insert(space, None);
+    }
+
+    /// Records that nobody knows what the root of `space` offers, because
+    /// `holder`, which has the root, cannot be opened now. A wish from it is not
+    /// absent. It waits.
+    pub fn close(&mut self, space: [u8; 32], holder: [u8; 32]) {
+        self.roots.remove(&space);
+        self.closed.insert(space, holder);
+    }
+
+    /// Whether a wish can have to wait for a space that cannot be opened now.
+    pub fn wait(&self) -> bool {
+        !self.closed.is_empty()
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
@@ -136,7 +155,9 @@ impl Evaluator<'_> {
         };
         let Some(root) = sources.roots.get(&space) else {
             let absent = sources.absent.contains(&(self.plan.hash(), id));
-            return Err(if absent {
+            return Err(if let Some(&holder) = sources.closed.get(&space) {
+                Unavailable::Closed(holder)
+            } else if absent {
                 Unavailable::Export
             } else {
                 Unavailable::Space
@@ -158,9 +179,14 @@ impl Evaluator<'_> {
     /// Whether `id` is a wish that has no value because nothing matches it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn unmatched(&self, id: InputId) -> bool {
-        use Unavailable::{Export, Root, Space};
+        use Unavailable::{Closed, Export, Root, Space};
         !self.world.inputs.contains_key(&id)
-            && matches!(self.matched(id), Err(Space | Root | Export))
+            && matches!(self.matched(id), Err(Space | Root | Export | Closed(_)))
+    }
+
+    /// Whether the wish `id` waits for a space that cannot be opened now.
+    pub(crate) fn wish_waits(&self, id: InputId) -> bool {
+        self.matched(id).is_err_and(|error| self.waits_for(error))
     }
 
     fn offer(
@@ -302,8 +328,24 @@ impl Evaluator<'_> {
             Err(Unavailable::Integrity) if optional => {
                 Datum::new(Value::Undefined, labels.public())
             }
-            Err(_) => Datum::new(Value::Reason(UnavailableReason::Refused), labels.public()),
+            Err(error) => {
+                let reason = match self.waits_for(error) {
+                    true => UnavailableReason::Syncing,
+                    false => UnavailableReason::Refused,
+                };
+                Datum::new(Value::Reason(reason), labels.public())
+            }
         }
+    }
+
+    /// Whether a read failed only because a space cannot be opened now. The host
+    /// then runs an event that made the read later.
+    pub(crate) fn waits_for(&self, error: Unavailable) -> bool {
+        let Unavailable::Closed(holder) = error else {
+            return false;
+        };
+        self.world.withheld.record(Some(holder));
+        true
     }
 
     fn wish_integrity<'a>(

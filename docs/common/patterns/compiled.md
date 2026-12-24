@@ -953,7 +953,10 @@ send `null` yet.
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
-the home of a person without a home reads as `undefined`.
+the home of a person without a home reads as `undefined`. While the server
+cannot open the home, `isSyncing` is true for the wish. An expression that reads
+the wish shows nothing until then, and the rest of the page stays. An event
+whose handler reads it waits.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

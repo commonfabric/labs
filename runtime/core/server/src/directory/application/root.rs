@@ -8,16 +8,17 @@ use commonfabric_core_exec::{Refusal, World, eval::member::SourcePlan, wish::Roo
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::{
-        ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, ViewId, ViewInput,
-        WishSource,
+        ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, QueryId, VerbId, ViewId,
+        ViewInput, WishSource,
     },
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::events::PrincipalId;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{rc::Rc, sync::Arc};
 
-use super::{Execution, InstancePlan, Peer, compose::Program, cursor};
-use crate::{exec_core::demand, protocol::ReasonClass};
+use super::{Execution, InstancePlan, Live, Peer, compose::Program, cursor};
+use crate::{exec_core::demand, lifecycle::now, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
 /// it.
@@ -151,6 +152,51 @@ impl Execution<'_> {
     }
 }
 
+impl Live {
+    /// When work that runs as `actor` in the session of `peer` can continue, if
+    /// it reads a Home that cannot be read now. Nobody may have loaded the Home
+    /// before, because the work needs no open page. A space that is still being
+    /// opened can read no Home.
+    pub(super) fn home_opens_at(&self, actor: PrincipalId, peer: Option<&Peer>) -> Option<u64> {
+        let person = peer.and_then(|peer| peer.verified.read_home());
+        let homes = [Some(actor), person].into_iter().flatten();
+        let mut homes = homes.filter(|home| home.0 != self.core.space_id());
+        let wait = match self.application.directory.upgrade() {
+            Some(directory) => homes.filter_map(|home| directory.home_wait(home.0)).max(),
+            None => homes.next().map(|_| 0),
+        };
+        Some(now() + u64::from(wait?))
+    }
+}
+
+/// Whether an event for the verb or the handler `number` reads the person's
+/// Home. A page names a handler, and other clients name a verb.
+pub(in crate::directory) fn event_reads_home(plan: &ExecutablePlan, number: u32) -> bool {
+    let verb = plan.interface.verbs.get(&VerbId(number));
+    [Some(HandlerId(number)), verb.map(|verb| verb.handler)]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| plan.handlers.get(&id))
+        .any(|handler| handler_reads_home(plan, handler))
+}
+
+/// Whether `handler` reads the Home of the principal that it runs as.
+pub(super) fn handler_reads_home(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    from_home(plan, wished(plan, handler))
+}
+
+/// Whether `query` reads the Home of the principal that it runs as.
+pub(super) fn query_reads_home(plan: &ExecutablePlan, query: QueryId) -> bool {
+    from_home(plan, queried(plan, query))
+}
+
+fn from_home(plan: &ExecutablePlan, mut inputs: impl Iterator<Item = InputId>) -> bool {
+    inputs.any(|input| {
+        let wish = plan.inputs[&input].wish.as_ref();
+        wish.is_some_and(|wish| wish.source == WishSource::Home)
+    })
+}
+
 /// The inputs that a handler gets, and those that its queries read, directly or
 /// through a view, or take as parameters.
 fn wished<'a>(
@@ -158,18 +204,22 @@ fn wished<'a>(
     handler: &'a HandlerDef,
 ) -> impl Iterator<Item = InputId> + 'a {
     let queries = handler.effects.reads.queries.iter();
-    let queried = queries.flat_map(move |id| {
-        let query = &plan.queries[id];
-        let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
-        let read = inputs.into_iter().filter_map(|input| match input {
-            ViewInput::Binding { input } => Some(input),
-            _ => None,
-        });
-        let taken = query.parameters.iter().filter_map(|p| match p.source {
-            ParameterSource::Input { input } => Some(input),
-            _ => None,
-        });
-        read.chain(taken)
-    });
+    let queried = queries.flat_map(move |&id| queried(plan, id));
     handler.state.values().copied().chain(queried)
+}
+
+/// The inputs that `query` reads, directly or through a view, or takes as
+/// parameters.
+fn queried(plan: &ExecutablePlan, query: QueryId) -> impl Iterator<Item = InputId> + '_ {
+    let query = &plan.queries[&query];
+    let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
+    let read = inputs.into_iter().filter_map(|input| match input {
+        ViewInput::Binding { input } => Some(input),
+        _ => None,
+    });
+    let taken = query.parameters.iter().filter_map(|p| match p.source {
+        ParameterSource::Input { input } => Some(input),
+        _ => None,
+    });
+    read.chain(taken)
 }

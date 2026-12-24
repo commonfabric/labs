@@ -511,9 +511,19 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
-            // Each expression that uses a failed value fails by itself. A
-            // value that is refused or not there yet stops the query, and so
-            // does a wish that nothing answers.
+            // Each expression that uses a failed value fails by itself, and so
+            // does one that uses a wish from a space that cannot be opened now.
+            // Another value that is refused or not there yet stops the query,
+            // and so does a wish that nothing answers.
+            #[cfg(not(target_arch = "wasm32"))]
+            let value = match self.waiting_wish(query, parameter, &value) {
+                Some(input) => {
+                    // If the view cannot be computed after all, this is why.
+                    self.counts.refused_wish = Some(input);
+                    Datum::new(Value::Reason(UnavailableReason::Error), value.label)
+                }
+                None => value,
+            };
             let failed = self.evaluator.isolated && value.failed();
             if matches!(*value.value, Value::Reason(_))
                 && !failed
@@ -610,6 +620,25 @@ impl Read<'_, '_> {
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
+    }
+
+    /// The wish in `parameter` if the view goes on without it, because its
+    /// space cannot be opened now. A query that guards the wish gets the reason.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn waiting_wish(
+        &self,
+        query: &QueryDef,
+        parameter: &Parameter,
+        value: &Datum,
+    ) -> Option<InputId> {
+        let ParameterSource::Input { input } = parameter.source else {
+            return None;
+        };
+        let waits = self.evaluator.isolated
+            && matches!(*value.value, Value::Reason(_))
+            && !query.guards.iter().any(|g| g.parameter == parameter.id)
+            && self.evaluator.wish_waits(input);
+        waits.then_some(input)
     }
 
     /// The complete world bounds every per-space scan. Each merge has
@@ -1525,6 +1554,13 @@ impl Read<'_, '_> {
                             .wish_rows(*input, self.labels)
                             .inspect_err(|_| {
                                 self.counts.refused_wish = Some(*input);
+                                if self.evaluator.wish_waits(*input) {
+                                    self.counts.unavailable =
+                                        Some(crate::availability::Unavailable {
+                                            label: self.labels.public(),
+                                            reason: crate::availability::Reason::Syncing,
+                                        });
+                                }
                             })?;
                     return self.bound_output(output);
                 }

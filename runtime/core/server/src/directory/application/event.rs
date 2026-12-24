@@ -957,14 +957,6 @@ impl Live {
         let mut burst_entry = None;
         let mut resolved_pair = None;
         let signature = peer.verified.signature_len(message);
-        // Before admission a failed read leaves both retry keys available.
-        // Only an admitted invocation can record an unavailable refusal.
-        let before_admission = |reason| match reason {
-            ReasonClass::Unavailable => Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
-            },
-            _ => rejected(reason),
-        };
         if let Some(edit) = edit {
             if branch.is_some()
                 || edit.plan != Some(installed.hash.0)
@@ -978,13 +970,17 @@ impl Live {
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
                     Err(reason @ ReasonClass::Unavailable) => {
-                        return Ok((self, Some(before_admission(reason)), None));
+                        let outcome = self.application.not_admitted(peer, reason);
+                        return Ok((self, Some(outcome), None));
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
             let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
                 Ok(m) => m,
-                Err(class) => return Ok((self, Some(before_admission(class)), None)),
+                Err(class) => {
+                    let outcome = self.application.not_admitted(peer, class);
+                    return Ok((self, Some(outcome), None));
+                }
             };
             let mut arguments = vec![LoggedArgument {
                 value: resolved.arguments.clone(),
@@ -1115,7 +1111,7 @@ impl Live {
                         let outcome = if self.application.awaits_image() {
                             rejected(*class)
                         } else {
-                            before_admission(*class)
+                            self.application.not_admitted(peer, *class)
                         };
                         return Ok((self, Some(outcome), None));
                     }
@@ -1143,7 +1139,8 @@ impl Live {
                         Ok(request) => execution.request = Some(request),
                         Err(class) => {
                             release(&mut self.application)?;
-                            return Ok((self, Some(before_admission(class)), None));
+                            let outcome = self.application.not_admitted(peer, class);
+                            return Ok((self, Some(outcome), None));
                         }
                     }
                 }
@@ -1319,7 +1316,7 @@ impl Live {
                         // A space on this server can be read again once its
                         // turn ends. The sender cannot wait for one elsewhere.
                         let outcome = if self.missed_local_sources() {
-                            before_admission(class)
+                            self.application.not_admitted(peer, class)
                         } else {
                             rejected(class)
                         };
@@ -2793,7 +2790,7 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
-                        .ok_or(ReasonClass::NotFound)
+                        .ok_or_else(|| live.unprojected(target))
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
                         self.application.remote.borrow_mut().missing.clear();

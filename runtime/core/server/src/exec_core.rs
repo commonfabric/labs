@@ -3282,6 +3282,14 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
+                let wish = error.downcast_ref::<roots::WishRefused>();
+                // The client asks again for a page that shows nothing before a
+                // space has opened again.
+                if wish.is_some_and(|wish| wish.waits) {
+                    return Ok(ViewReply::Refusal(Refusal::Busy {
+                        retry_after_ms: 1000,
+                    }));
+                }
                 diagnostics::subscription(&request, "subscribe", &*error);
                 ViewReply::Refusal(Refusal::Refused)
             }

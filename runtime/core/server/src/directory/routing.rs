@@ -1136,7 +1136,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance.
+/// What caused the events that wait for their rule's allowance, or for a Home
+/// that cannot be read.
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -2425,15 +2426,16 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
             {
                 if source.0 != id {
                     if let Err(error) = self.load_home(source.0) {
-                        if error
-                            .downcast_ref::<crate::interconnect::GateRefusal>()
-                            .is_some()
+                        if error.is::<crate::interconnect::GateRefusal>()
+                            || error.is::<super::create::Unavailable>()
+                            || retryable_wake(&*error)
                         {
                             // `source.0` is the principal's Home space, not the
                             // space this routed stream serves: answer this
@@ -2447,10 +2449,22 @@ impl Shared {
                     if let Some(live) = slot.live.as_mut() {
                         live.application.watching.insert(source.0);
                     }
-                    let mut watchers = self.watchers.lock().unwrap();
                     let entry = ((id, peer.id), Arc::downgrade(peer));
-                    self.watch(&mut watchers, source.0, [entry].into());
+                    self.watch(&mut self.watchers.lock().unwrap(), source.0, [entry].into());
+                    closed_for = closed_for.max(self.home_closed_for_ms(source.0));
                 }
+            }
+            // A page shows what does not need the closed Home. An event that
+            // reads it runs once the Home has reopened.
+            if let Some(wait) = closed_for
+                && let Request::View(ClientMessage::Event(m), _) = &request
+                && let Some(live) = slot.live.as_ref()
+                && live.inspect_plan(peer, instance, |_, plan| {
+                    super::application::event_reads_home(plan, m.handler)
+                }) == Some(true)
+            {
+                peer.defer_for(&request, wait);
+                return Ok(());
             }
         }
         let recorded = super::work::kind(&request);
@@ -3698,7 +3712,8 @@ impl Shared {
         for notice in notices {
             let home = notice.requester;
             // A notice that cannot be written stays in its outbox, and the
-            // space's next delivery finds it there.
+            // space's next delivery finds it there. A Home that cannot be opened
+            // logs why itself.
             let Ok(mut destination) = self.turn(home).await else {
                 continue;
             };
@@ -3787,7 +3802,8 @@ impl Shared {
         }
     }
 
-    /// Sends the events over their allowance at `at`, when it renews.
+    /// Tries at `at` to send the events that wait for their allowance or for a
+    /// Home.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -6262,12 +6278,22 @@ pub(super) mod tests {
         peer: &Peer,
         seed: u8,
     ) -> HostResult<(SpaceId, SpaceId)> {
+        create_rooted(directory, peer, seed, None)
+    }
+
+    /// Creates a space whose root can only be of the lineage `root`.
+    pub(in crate::directory) fn create_rooted(
+        directory: &super::super::Directory,
+        peer: &Peer,
+        seed: u8,
+        root: Option<commonfabric_core_ir::plan::LineageId>,
+    ) -> HostResult<(SpaceId, SpaceId)> {
         let key = SigningKey::from_seed(&[seed; 32]);
         let id = key.did().digest();
         let mut genesis = commonfabric_core_abi::space::Genesis {
             space_id: id,
             first_owner: peer.session.principal.0,
-            root: None,
+            root,
             created_at_ms: 0,
             space_key: vec![],
             signature: vec![],

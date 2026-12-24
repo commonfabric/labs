@@ -548,13 +548,10 @@ impl Shared {
                 continue;
             }
             if let Some(live) = &turn.slot.live {
-                match collect(live.core.store(), self.policy.file_retention_ms, time) {
-                    Ok(next) => self.file_deadlines.lock().unwrap().insert(id, next),
-                    Err(error) => {
-                        turn.slot.fence(&*error);
-                        continue;
-                    }
-                };
+                let next = collect(live.core.store(), self.policy.file_retention_ms, time);
+                if let Ok(next) = turn.slot.fence_failed(next) {
+                    self.file_deadlines.lock().unwrap().insert(id, next);
+                }
             } else {
                 std::fs::remove_file(job.path())?;
             }

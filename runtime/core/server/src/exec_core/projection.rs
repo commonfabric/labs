@@ -911,7 +911,8 @@ impl Read<'_> {
                     .refused_wish
                     .is_some_and(|id| demand.wishes.contains(&id))
             {
-                return Err(Box::new(roots::WishRefused));
+                let waits = world.wishes.wait();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
