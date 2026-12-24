@@ -1042,11 +1042,11 @@ A reader can press a button in the browser in three cases:
   For example, a reader can sign a guest book or vote in a poll. Bind the same
   application to the button and to the export: `const vote = add(s)`, then
   `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
-- The handler only calls verbs of other instances, and writes at most
-  `PerSession` state. The called instance checks whether the person may send its
-  verb, in its own space. For example, a reader of your page can add to a
-  [board in another space](#call-an-instance-in-another-space) where they are a
-  writer.
+- The handler only calls verbs of other instances, writes at most `PerSession`
+  state, and does not require the owner. The called instance checks whether the
+  person may send its verb, in its own space. For example, a reader of your page
+  can add to a [board in another space](#call-an-instance-in-another-space)
+  where they are a writer.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server

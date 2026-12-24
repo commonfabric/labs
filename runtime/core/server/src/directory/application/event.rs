@@ -2206,6 +2206,24 @@ fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
         let relation = plan.relations.get(id);
         relation.is_some_and(|relation| relation.scope == Scope::PerSession)
     };
+    // A reference names a row of one of the relations with its row type.
+    let refers_to_session = |parameter: &ParameterId| {
+        let function = plan.functions.get(definition.function.0 as usize);
+        let ty = function.and_then(|function| function.body.parameters.get(parameter.0 as usize));
+        let Some(TypeDef::Reference {
+            kind:
+                RefKind::Writable { row_type, .. }
+                | RefKind::FieldRef { row_type, .. }
+                | RefKind::RowRef { row_type },
+        }) = ty.and_then(|ty| plan.types.get(ty.0 as usize))
+        else {
+            return false;
+        };
+        let relations = plan.relations.values();
+        let relations = relations.filter(|relation| relation.row_type == *row_type);
+        let scopes: Vec<_> = relations.map(|relation| relation.scope).collect();
+        !scopes.is_empty() && scopes.iter().all(|&scope| scope == Scope::PerSession)
+    };
     let member = |target: &_| {
         matches!(
             target,
@@ -2217,7 +2235,10 @@ fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
         && effects.writes.iter().all(|used| in_session(&used.relation))
         && effects.creates.iter().all(in_session)
         && effects.removes.iter().all(in_session)
-        && effects.writes_through_parameters.is_empty()
+        && effects
+            .writes_through_parameters
+            .keys()
+            .all(refers_to_session)
         && effects.creates_instances.is_empty()
         && effects.effects.is_empty()
 }
