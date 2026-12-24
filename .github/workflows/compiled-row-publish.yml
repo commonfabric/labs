@@ -37,6 +37,8 @@ env:
   INSTALL_TIMEOUT_MINUTES: &install-timeout 10
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
+  # The time the runner's package mirrors have to deliver WebKit's packages.
+  MIRROR_TIMEOUT_MINUTES: 4
 
 jobs:
   build:
@@ -154,9 +156,31 @@ jobs:
             deno run -A --frozen playwright-core install --with-deps chrome
           fi
           test -x /opt/google/chrome/chrome
-          # The native client's web views run WebKit. Deno's Node layer
-          # stops while Playwright unpacks WebKit, so Node installs the
-          # version the package pins.
+
+      # WebKit needs about 140 MB of Ubuntu packages, and `apt` stays with a
+      # mirror that is slow but answers. When this download fails or takes too
+      # long, the next step gets the packages from Ubuntu's own server, which
+      # has the security updates too. `timeout` runs as root because only root
+      # can stop `apt`, and `apt` only downloads here, so stopping it leaves no
+      # package half installed.
+      - name: 🔧 Download the packages WebKit needs
+        timeout-minutes: *install-timeout
+        working-directory: runtime/client
+        run: |
+          echo 'APT::Get::Download-Only "true";' > "$RUNNER_TEMP/download-only.conf"
+          sudo env APT_CONFIG="$RUNNER_TEMP/download-only.conf" \
+            timeout --verbose "${MIRROR_TIMEOUT_MINUTES}m" \
+            npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install-deps webkit ||
+            echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
+
+      # The native client's web views run WebKit, and the tests of them are
+      # ignored where it is missing, so a failure here fails the job. Deno's
+      # Node layer stops while Playwright unpacks WebKit, so Node installs the
+      # version the package pins.
+      - name: 🔧 Install WebKit
+        timeout-minutes: *install-timeout
+        working-directory: runtime/client
+        run: |
           npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install --with-deps webkit
 
       - &download

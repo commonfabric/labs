@@ -18,7 +18,9 @@
 //! little-endian length and then that many bytes. Towards the host a frame
 //! is one CRAB v1 message. Towards the router it is a [`HostMsg`]: a CRAB
 //! message, or a refusal of the whole stream, which is the stream's last
-//! frame. The layout is the one `cf-crab-wire`'s `link` module defines on
+//! frame. A CRAB `closing` with the reason `authority` is also a last frame:
+//! a delegation of the session is revoked, so the client's whole session is
+//! over. The layout is the one `cf-crab-wire`'s `link` module defines on
 //! the router.
 
 use std::{
@@ -29,6 +31,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
+use commonfabric_core_abi::peer;
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_protocol::session::{ClientKind, CoreSupport};
 use commonfabric_core_store::events::PrincipalId;
@@ -740,6 +743,25 @@ impl StreamOpenHeader {
             }
             Ok(None) => binding.verify_proof(self.principal, proof),
         }
+    }
+
+    /// This session's evidence as this server forwards it to another
+    /// (XSPACE-17), if it has any. The caller has checked the binding proof
+    /// against `authority`.
+    pub(crate) fn forwarded(&self, authority: &str) -> Option<peer::ForwardedSession> {
+        let binding = self.binding.as_ref()?;
+        Some(peer::ForwardedSession {
+            principal: self.principal.0,
+            binding: peer::Binding {
+                slot: binding.slot,
+                anchor: binding.anchor,
+                render_validity_ms: binding.render_validity_ms,
+                public_key: binding.public_key.to_vec(),
+            },
+            binding_proof: self.extensions.get(&EXTENSION_BINDING_PROOF)?.clone(),
+            delegation: self.extensions.get(&EXTENSION_DELEGATION).cloned(),
+            authority: authority.to_owned(),
+        })
     }
 
     /// The server that the client signed its `open` to, where the binding
@@ -1753,7 +1775,9 @@ impl SpaceControl {
     /// Only for a space that is not open: one never opened, or
     /// [evicted](Self::evict_space). The next request the gate admits
     /// opens it from `root`, recovering it first if it had effects still to
-    /// deliver. Mounting a space at the root it has already is a no-op.
+    /// deliver. A mount reads the revocations in the space's files and ends
+    /// each session whose delegation they revoke. At the root the space has
+    /// already, a mount does nothing else.
     pub async fn mount_space(&self, space: &str, root: PathBuf) -> crate::HostResult<()> {
         let (directory, id) = self.resolve(space)?;
         directory.mount(id, &root).await

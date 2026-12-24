@@ -60,7 +60,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
-| A field's type or meaning changes; a relation is split or merged | A migration function | The affected rows, in logged batches |
+| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
@@ -109,6 +109,15 @@ source with the plan.
   tightened label or a field's new type. Such a change needs a migration
   (LIFE-8). A tightened confidentiality label needs one too, although its author
   writes no function.
+  A new index can still change how a relation is stored. The save then copies
+  each row unchanged. Where the changed relations hold more rows than one commit
+  should rewrite, the save copies them into private tables in earlier commits,
+  each with its replay step, and the event publishes the tables. Its size then
+  does not grow with the number of rows (STORE-83). The save holds the space's
+  queue until the copy is complete. An attempt that stops before the event
+  changes nothing a reader sees, and the lineage's next save deletes its tables.
+  An installation that is still too large for one commit is refused with the
+  bound `commit-pages`, and the space keeps running the plan it had.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.
@@ -210,6 +219,23 @@ source with the plan.
     install that result under this requirement and LIFE-91. A change that
     only the compiler made is then no reason to refuse the new source.
 
+- **LIFE-97.** A release brings its plan and its bundle separately, so its
+  statement does not show that one came from the other. Where a space keeps
+  the bundle of a release it installed (FOLLOW-26), the server compiles
+  that bundle with its stored lock and compares the result with the
+  release's plan. Where the two hashes are equal, the server writes the
+  version of its compiler into the plan's source record (PLAN-96), and the
+  plan is then known to come from the bundle (LIFE-90). Until then, the
+  record names no version.
+
+  The install does not wait for this. It happens afterwards, outside the
+  space's turn. It also happens when a space wakes that runs a release
+  installed earlier, whether the space still follows the lineage or not. A
+  difference refuses nothing and is no evidence against the publisher,
+  whose compiler may be older or newer. A later build of the server
+  compares again. Spaces that run one release share the result of one
+  compile. The server runs these compiles one at a time, under its own
+  principal's bounds (SERVER-53).
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
   that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
@@ -241,11 +267,12 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  them is built. LIFE-90 also needs a change in how an upgrade tightens a
-  label. It joins the new clauses into the labels that each row stores, and
-  a later correction cannot tell them there from labels of other data. The
-  upgrade has to keep the two apart, or a correction does not reach the rows
-  that a mistaken compiler tightened.
+  the four is built. LIFE-97 is, and nothing uses its result yet. LIFE-90
+  also needs a change in how an upgrade tightens a label. It joins the new
+  clauses into the labels that each row stores, and a later correction
+  cannot tell them there from labels of other data. The upgrade has to keep
+  the two apart, or a correction does not reach the rows that a mistaken
+  compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
@@ -946,6 +973,15 @@ an outcome, a retry key, and a place in the batch log
   names and literals give the same report. With the setting off no report
   is made. One report covers all spaces of the deployment, and a second
   run of the same build makes none.
+- **T-LIFE-28. The source of a release.** A space follows a lineage, keeps
+  its source, and installs a release. A server whose compiler gives another
+  plan for the release's bundle installs the release all the same, and the
+  plan's source record names no version. After a restart with a compiler
+  that gives the release's plan, the record names that compiler, also where
+  the space has stopped following the lineage in the meantime. A later
+  release with the same plan and another bundle names none until that
+  bundle is compiled. A release whose bundle the space does not keep is not
+  compared.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

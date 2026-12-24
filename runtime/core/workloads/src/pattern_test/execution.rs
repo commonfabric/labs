@@ -5,6 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
     client::views,
+    demand::Consumer,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
@@ -393,6 +394,9 @@ fn integrity_floor(
                 atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
                     sender: Some(subject()?),
                     message_id: None,
+                },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: subject()?,
                 },
                 atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                     subject: subject()?,
@@ -841,8 +845,24 @@ impl Runner<'_> {
         self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
-        let delivered = self.delivered(index, view, params, &snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.delivered(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.delivered(index, view, params.clone(), &snap)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.delivered(index, view, params, &snap)?;
+        }
         Ok((delivered, snap))
     }
 
@@ -853,11 +873,15 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Evaluates `view` for `actor` as its state stands, without the rules and
-    /// requests that a read of the view causes.
+    /// Evaluates `view` for `actor` as its state stands, without the rules
+    /// that a read of the view causes. It sends no request.
     pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
         self.check_readable(actor)?;
-        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        if let Some(host) = self.requests(index, Default::default())? {
+            snap.world.requests = Some(host);
+        }
         self.delivered(index, view, None, &snap).map(|_| ())
     }
 
@@ -922,15 +946,12 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
@@ -2284,6 +2305,7 @@ export const add = test("create a row", t => {
         handler,
         vec![input],
         &reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle,
             clearance: snap.session.clearance(),
@@ -2353,7 +2375,6 @@ fn both_engines_stage_the_first_rows_of_a_new_instance() {
                             format!("[{}]", inner(&v.value))
                         })
                         .collect(),
-                    V::Some(v) => format!("some {}", inner(&v.value)),
                     V::Text(v) => text(v),
                     V::Bool(v) => v.to_string(),
                     other => panic!("{other:?}"),
@@ -2478,6 +2499,7 @@ export const add = test("create a card", t => {
         inputs,
         &reference::Environment {
             origin: Default::default(),
+            delegate: None,
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
@@ -2514,7 +2536,7 @@ export const add = test("create a card", t => {
     let (input, value) = bindings.first_key_value().unwrap();
     let first = actual_shape(&value.value, &public);
     assert_eq!(first, expected_shape(&others[input].value, &public));
-    for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
+    for part in ["[", "=one", "=false", "=two", "=true", "=Bo"] {
         assert!(first.contains(part), "{first}");
     }
     assert_eq!(target.label, other.label);

@@ -306,6 +306,18 @@ function cargoChecks(built: Built): Check[] {
       ".",
     ),
     inCore(
+      "compare-row-plans",
+      "gate",
+      [Deno.execPath(), "task", "compare-row-plans"],
+      [
+        ...compilerInputs(built),
+        "tasks/check-row-patterns.ts",
+        "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the compiler's sources.
+      ],
+      ".",
+    ),
+    inCore(
       "native-compiler-agreement",
       "gate",
       denoRun("base/pattern-language/test/harness/agreement.ts"),
@@ -356,6 +368,26 @@ export function builtFrom(crates: readonly CargoCrate[]): Built {
     }
     return [...reached].sort().map((directory) => `${directory}/`);
   };
+}
+
+/**
+ * What decides the plan that the compiler makes of a source: the crates the
+ * compiler is built from, the versions it is built with, and the pattern
+ * language's data and types that are compiled into it.
+ */
+function compilerInputs(built: Built): string[] {
+  return [
+    ...built("commonfabric-core-compiler"),
+    `${CORE}/Cargo.toml`,
+    `${CORE}/Cargo.lock`,
+    `${CORE}/rust-toolchain.toml`,
+    "base/pattern-language/src/",
+  ];
+}
+
+/** {@link compilerInputs} of the repository at `root`. */
+export async function compilerSources(root: string): Promise<string[]> {
+  return compilerInputs(builtFrom(await cargoCrates(root, CORE)));
 }
 
 /**
