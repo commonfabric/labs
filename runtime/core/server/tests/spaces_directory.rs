@@ -872,7 +872,7 @@ async fn t_space_6_revocation_ends_only_affected_demand_and_regrant_reuses_the_s
     )
     .await;
     subscribe(&mut owner, target, 3).await;
-    subscribe(&mut third, target, 2).await;
+    subscribe(&mut third, target, 3).await;
     for (i, subject) in [person(2), Subject::Everyone].into_iter().enumerate() {
         let n = 2 + i as u8 * 3;
         commit(
