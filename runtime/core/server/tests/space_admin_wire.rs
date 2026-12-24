@@ -1928,21 +1928,22 @@ async fn a_withheld_price_leaves_the_same_page_for_every_price() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
-import {handler, isRefused, pattern, UI, type Confidential, type Default, type PatternState}
+import {handler, isRefused, pattern, UI, type Confidential, type Default, type PatternState,
+    type Verb}
     from '@commonfabric/pattern-language';
 type Mine = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
 type State = {items: Default<{name: string; price: Confidential<string, Mine>}[], []>};
-const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "9"}); });
-const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "1200"; });
-const Card = pattern((s: PatternState<{name: string; price: string}>) => ({
-    [UI]: <p>Card of {s.name}: {s.price} {s.price === "9" ? "low" : "high"}</p>
+const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "ninety"}); });
+const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "twelve"; });
+const Card = pattern((s: PatternState<{name: string; price: string; press: Verb<void>}>) => ({
+    [UI]: <p>Card of {s.name}: {s.price} {s.price === "ninety" ? "low" : "high"}</p>
 }));
 export const Prices = pattern((s: PatternState<State>) => ({
     add: add(s), raise: raise(s),
     [UI]: <ul>{s.items.map((item) => <li title={item.price}>
-        {item.name}: {item.price} {item.price === "9" ? "cheap" : "dear"}
+        {item.name}: {item.price} {item.price === "ninety" ? "cheap" : "dear"}
         {isRefused(item.price) && <b>Ask Alice</b>}
-        <Card name={`Dear ${item.name}`} price={item.price}/>
+        <Card name={`Dear ${item.name}`} price={item.price} press={add(s)}/>
     </li>)}</ul>
 }));
 export default Prices;
@@ -1968,28 +1969,36 @@ export default Prices;
     };
     let view = lock.views.active["entry#Prices.[UI]"];
     let mut pages = vec![];
-    for (nonce, (verb, price)) in [("add", "9"), ("raise", "1200")].into_iter().enumerate() {
+    for (nonce, (verb, price)) in [("add", "ninety"), ("raise", "twelve")]
+        .into_iter()
+        .enumerate()
+    {
         invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
         let mut shown = vec![];
         for person in [1, 3] {
-            let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), person).await;
-            let (space, instance) = (app.0.to_vec(), app.1.to_vec());
-            let (_tab, first) = socket::subscription(tab, space, instance, false, view).await;
-            // The cards are in the table that the rows refer to.
-            shown.push((first.rows, first.dictionaries.identifiers));
+            let url = format!("ws://{}/ws", server.addr);
+            let mut tab = socket::authenticate_url(url, person).await;
+            let response = read(&mut tab, app, view, vec![], None).await;
+            let ServerMessage::First(first) = response else {
+                panic!("{verb}: {response:?}")
+            };
+            let page = first.dictionaries.identifiers;
+            let cards = commonfabric_core_abi::resolve::mount_delivery(&page, false).unwrap();
+            let cards = cards.windows.into_iter().map(|at| page[at].to_vec());
+            let cards: Vec<_> = cards.collect();
+            assert_eq!(cards.len(), 1, "{verb}");
+            assert!(holds(&cards[0], "Dear Pear"), "{verb}");
+            let priced = holds(&first.rows, price) && holds(&page, price);
+            assert_eq!(priced, person == 1, "{verb}");
+            assert!(person == 1 || !holds(&first.rows, price) && !holds(&page, price));
+            shown.push((first.rows, cards));
         }
-        let (own, _) = &shown[0];
-        assert!(holds(own, price), "{verb}");
-        let (rows, cards) = shown.remove(1);
-        assert!(holds(&rows, "Pear"), "{verb}");
-        assert!(holds(&cards, "Dear Pear"), "{verb}");
-        assert!(!holds(&rows, "1200") && !holds(&cards, "1200"), "{verb}");
         // The same page for a reader without a browser.
         let response = read(&mut reader, app, view, vec![], None).await;
         let ServerMessage::First(first) = response else {
             panic!("{verb}: {response:?}")
         };
-        pages.push((rows, first.rows));
+        pages.push((shown.remove(1), first.rows));
     }
     assert_eq!(pages[0], pages[1]);
     server.stop().await;

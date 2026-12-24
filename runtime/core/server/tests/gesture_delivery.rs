@@ -465,6 +465,76 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// Only the owner of a price may read it. The row, its heading and its child stay
+/// for everyone else. The browser draws the first child, and the server the
+/// second one, because it takes a handler.
+#[tokio::test]
+async fn a_withheld_field_leaves_the_rest_of_its_row_and_of_its_child() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type Confidential, type Default, handler, isRefused, pattern, type PatternState,
+  type PerSpace, UI, type Verb,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Item { name: string; price: Confidential<string, Owner> }
+interface State { items: PerSpace<Default<Item[], []>> }
+const add = handler<void, State>((_, s) => {
+  s.items.push({ name: "Pear", price: "ninety" });
+});
+const raise = handler<void, State>((_, s) => {
+  for (const item of s.items) item.price = "twelve";
+});
+const Card = pattern((s: PatternState<{ name: string; price: string; TAKES }>) => ({
+  [UI]: <section>
+    <em>{s.name}</em><i title={s.price}>{s.price}</i><b>{s.price === "ninety" ? "low" : "high"}</b>
+  </section>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={raise(s)}>Raise</button>
+    <h2>{s.items.length} fruits</h2>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><u title={item.price}>{item.price}</u>
+      {isRefused(item.price) && <q>Ask the owner</q>}
+      <Card name={`Dear ${item.name}`} price={item.price} GIVES />
+    </li>)}</ul>
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    for (takes, gives) in [("", ""), ("press: Verb<void>;", "press={add(s)}")] {
+        let source = source.replace("TAKES", takes).replace("GIVES", gives);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let mut seen = vec![];
+        for (button, price, size) in [("Add", "ninety", "low"), ("Raise", "twelve", "high")] {
+            let result = app.fire(0, click(button)).await;
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            app.reload(1).await;
+            let withheld = "Not shown to you";
+            for (viewer, shown, size) in [(0, price, size), (1, withheld, withheld)] {
+                let view = app.view(viewer);
+                assert_eq!(view.one("h2").text, "1 fruits", "{takes}");
+                assert_eq!(view.one("span").text, "Pear", "{takes}");
+                assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
+                assert_eq!(texts(view, "b"), [size], "{takes}");
+                for tag in ["u", "i"] {
+                    let place = view.one(tag);
+                    assert_eq!(place.text, shown, "{takes}");
+                    let title = place.attributes.get("title").map(String::as_str);
+                    assert_eq!(title, (viewer == 0).then_some(price), "{takes}");
+                }
+                assert_eq!(view.all("q").count(), viewer, "{takes}");
+            }
+            assert!(app.receives(1, price).await);
+            assert!(!app.receives(2, price).await);
+            seen.push(format!("{:?}", app.view(1)));
+        }
+        assert_eq!(seen[0], seen[1], "{takes}");
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn unions_reach_text_attributes_and_reviews_as_the_characters_they_name() {
     let source = r#"
