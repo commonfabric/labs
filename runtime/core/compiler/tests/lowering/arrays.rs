@@ -53,6 +53,8 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "for (const e of os.slice()) s.size += Object.keys(e).length;",
         "const [a, b = a] = [ns.length, 2]; s.size = a + b;",
         "const [a, [b, c]] = [t, [1, true]]; s.text = c ? a : `${b}`;",
+        r#"s["size"] += 1; s["size"]++;"#,
+        "const a = ns.slice(); a.forEach((x) => { if (x === i) a.splice(0, 0, 9); }); s.nums = a;",
         "const g: number[][] = JSON.parse(t); g.push(ns); const f = (g[0] ?? []).slice(); f.push(1); s.nums = f;",
     ] {
         accepted(&source(body));
@@ -95,6 +97,11 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
             "[...new Set(others.map((row) => row.topic))]",
             first("row.topic === topic"),
         ),
+        // A row whose number is `NaN` passes no test for its own group.
+        (
+            "[...new Set(rows.map((row) => row.at))]",
+            first("row.at === topic"),
+        ),
         (topics, first("row.topic !== topic")),
         (topics, first("row.topic === topic").replace("[0]", "[1]")),
     ] {
@@ -136,6 +143,10 @@ fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
         ),
         (
             "const a = ns.slice(); a.forEach((x) => { if (x === 2) a.shift(); });",
+            TAKEN,
+        ),
+        (
+            "const a = ns.slice(); a.forEach((x) => { a.splice(0, x, 9); });",
             TAKEN,
         ),
         (

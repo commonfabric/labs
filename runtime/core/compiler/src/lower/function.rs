@@ -668,6 +668,12 @@ impl<'a> Lower<'a, '_> {
         result: TypeId,
         handler: bool,
     ) -> Result<FunctionId> {
+        let count = frame.block.parameters.len();
+        if count > MAX_PARAMETERS {
+            return Err(frame.fail(&format!(
+                "this code receives {count} separate values, and it can receive at most {MAX_PARAMETERS}. Put some of them in one object, or use fewer"
+            )));
+        }
         let signature = self.ty(TypeDef::Signature {
             parameters: frame.block.parameters.clone(),
             result,
@@ -678,6 +684,7 @@ impl<'a> Lower<'a, '_> {
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()
+            || !effects.creates_instances.is_empty()
             || !effects.sends.is_empty()
             || !effects.context.is_empty();
         if frame.pure && writes {
@@ -3123,7 +3130,10 @@ impl<'a> Lower<'a, '_> {
             .as_ref()
             .map(|v| v.ty)
             .unwrap_or_else(|| self.ty(TypeDef::Unit));
-        let function = self.finish(inner, ty, false)?;
+        let file = inner.file.clone();
+        let function = self
+            .finish(inner, ty, false)
+            .map_err(|error| self.locate(&file, body.params.span, error))?;
         if let Some([name]) = self.graph.sources[key.0.as_str()]
             .value_exports
             .get(&key.1)

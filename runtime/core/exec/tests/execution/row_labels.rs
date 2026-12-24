@@ -641,6 +641,29 @@ fn a_fault_has_the_label_of_every_row_read() {
     }
 }
 
+/// What an array still holds does not tell which value was taken out of it.
+#[test]
+fn an_array_loses_the_label_of_an_element_that_is_taken_out() {
+    let functions = r#"
+function left(text: string): number { const own = ["a", text, "b"]; own.shift(); own.pop(); own.pop(); return own.length; }
+function taken(text: string): string { const own = ["a", text]; return own.pop() ?? ""; }"#;
+    let list = "{ list: s.tasks.map((t) => ({ left: left(t.text), taken: taken(t.text) })) }";
+    let mut tasks = Tasks::with_functions(functions, list);
+    tasks.insert(1, private(), "secret", None);
+    let output = tasks.list().unwrap();
+    let Value::Record(fields) = &*output.rows[0].record.value else {
+        panic!("{:?}", output.rows[0].record);
+    };
+    let own = tasks.labels.intern(private()).unwrap();
+    for (_, field) in fields.iter() {
+        let expected = match &*field.value {
+            Value::Number(_) => tasks.labels.public(),
+            _ => own.clone(),
+        };
+        assert_eq!(field.label, expected, "{field:?}");
+    }
+}
+
 /// A row that a `skip` shows has its own label. The label of the whole result
 /// is the join of the rows it shows (LABEL-41).
 #[test]

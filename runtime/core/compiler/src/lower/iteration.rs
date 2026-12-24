@@ -499,7 +499,7 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
-            // The creation of an instance takes its application.
+            // The use of a library pattern takes its application.
             self.applications = applications.clone();
             let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
             self.operations.retain(|&id, _| kept(id));
@@ -648,6 +648,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Array { element } => Some(element),
             _ => None,
         };
+        let list = rows.trace.clone();
         self.walk(
             f,
             rows,
@@ -658,7 +659,7 @@ impl<'a> Lower<'a, '_> {
             },
             |this, inner, mut v, index, _| {
                 if read != "values" {
-                    let position = this.index_number(inner, index, v.trace.clone());
+                    let position = this.index_number(inner, index, list.clone());
                     v = match element.filter(|_| read == "entries") {
                         Some(element) => {
                             let entry = this.layout(&[position.ty, element]);

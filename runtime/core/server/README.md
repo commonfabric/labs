@@ -492,8 +492,11 @@ A server without an interconnect has no gate.
 Each admission is a `WritePermit`, which the server holds until the request has
 committed, failed or been abandoned. To move a space, seal its gate, await
 `drained`, and then take the final cut: the cut holds every write the gate
-admitted, and nothing commits after it. `GateTable` is a gate the operator sets
-directly. Its epochs only grow, including after it forgets a space.
+admitted, and nothing commits after it. Before the gate forgets the space, its
+`space_location` must return where the space is now. Otherwise readers on other
+servers hide the space's values for at least a lease. `GateTable` is a gate the
+operator sets directly. Its epochs only grow, including after it forgets a
+space.
 
 `Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
 interconnect. Its `evict_space` closes every file the server holds open for a

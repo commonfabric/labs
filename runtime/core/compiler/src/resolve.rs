@@ -218,7 +218,12 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn target(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
-        let key = self.symbol(file, id)?;
+        self.target_at(file, id.span.start)
+    }
+
+    /// The declaration of the name that starts here.
+    pub fn target_at(&self, file: &str, start: u32) -> Option<Key> {
+        let key = (file.into(), *self.sources[file].refs.get(&start)?);
         match self.sources[file].origins.get(&key.1) {
             Some(Origin::Local(module, s)) => Some((module.clone(), *s)),
             _ => Some(key),

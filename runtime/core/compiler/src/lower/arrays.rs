@@ -221,7 +221,9 @@ impl<'a> Lower<'a, '_> {
             array.trace.extend(value.trace.iter().cloned());
         }
         f.collection_write(&mut array, self.graph.budget)?;
-        if matches!(name, "pop" | "shift" | "splice") {
+        let inserts =
+            matches!(c.arguments.get(1), Some(Argument::NumericLiteral(n)) if n.value == 0.0);
+        if matches!(name, "pop" | "shift") || name == "splice" && !inserts {
             f.array_removal(&array);
         }
         let id = array.id;

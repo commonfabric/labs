@@ -35,6 +35,12 @@ impl<'a> Checker<'a, '_> {
         };
         let (rows, read) = called(values.as_expression()?, "map")?;
         let (row, field) = one_expression(read)?;
+        // `NaN` is a group, and no row passes the filter for it.
+        let place = field.get_inner_expression().span();
+        let place = (self.file.clone(), place.start, place.end);
+        if self.facts.expressions.get(&place)?.has_number() {
+            return None;
+        }
         let field = self.field_of(field, row)?;
 
         let (group, first) = one_expression(callback)?;

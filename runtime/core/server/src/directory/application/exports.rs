@@ -379,10 +379,10 @@ impl SourceRead<'_> {
             instance,
             installed,
             true,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )?;
-        let mut nested = live.compose_projection(self.peer, installed, true, current, 0)?;
+        let mut nested = live.compose_projection(self.peer, installed, true, current)?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -443,12 +443,8 @@ impl SourceRead<'_> {
 
     /// The homes a wish in the instance or its children can read.
     fn homes(&self, installed: &InstancePlan) -> BTreeMap<SpaceId, Option<Weak<Snapshot>>> {
-        let reads_home = !installed.plan.interface.requires.is_empty()
-            || installed.plan.inputs.values().any(|slot| {
-                slot.wish
-                    .as_ref()
-                    .is_some_and(|wish| wish.source == WishSource::Home)
-            });
+        let reads_home =
+            !installed.plan.interface.requires.is_empty() || installed.plan.reads_home();
         [
             Some(self.peer.session.principal),
             self.peer.verified.read_home(),
