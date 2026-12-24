@@ -26,6 +26,7 @@ import {
   registrationStatus,
 } from "../src/panels.ts";
 import type { Mount } from "../src/pattern-history.ts";
+import { installGlobals } from "./browser-globals.ts";
 
 type Resolved = Awaited<ReturnType<RowDriver["resolve"]>>;
 
@@ -42,17 +43,16 @@ function rootOf(did: string) {
   return `cf://${location.host}/${did}/~root`;
 }
 
-/** An interface that draws its instance through a `[UI]` view. */
-const withInterface: Described = {
-  kind: "described",
-  seq: 1n,
-  requestId: 1,
-  lineage: "aa".repeat(32),
-  planHash: "bb".repeat(32),
-  exports: [{
-    kind: "view",
-    id: 7,
-    name: "[UI]",
+/** An export of `kind` that delivers records with no fields. */
+function readable(
+  kind: "view" | "output",
+  id: number,
+  name: string,
+): Described["exports"][number] {
+  return {
+    kind,
+    id,
+    name,
     parameters: [],
     effects: [],
     requirements: [],
@@ -65,7 +65,25 @@ const withInterface: Described = {
       firstResultRoundTrips: 1,
     },
     rows: { kind: "record", fields: [] },
-  }],
+  };
+}
+
+/** An interface that draws its instance through a `[UI]` view. */
+const withInterface: Described = {
+  kind: "described",
+  seq: 1n,
+  requestId: 1,
+  lineage: "aa".repeat(32),
+  planHash: "bb".repeat(32),
+  exports: [readable("view", 7, "[UI]")],
+};
+
+/** A personal directory with the lists the sidebar reads. */
+const personalDirectory: Described = {
+  ...withInterface,
+  exports: ["spaces", "pendingRuns", "activeOffers"].map((name, i) =>
+    readable("output", i + 1, name)
+  ),
 };
 
 /** The root of `did`, an instance whose identifier is the space's own digest. */
@@ -86,7 +104,8 @@ function found(did: string): Resolved {
 /**
  * A deployment the page reaches over one connection after another. Each
  * connection is numbered, and every request records the number of the one
- * that carried it. The roots of the spaces other than the principal's are
+ * that carried it, with the address it resolved or `spaceInstance`. Every list
+ * is empty. The roots of the spaces other than the principal's are
  * found and draw an interface; the principal's personal directory is not
  * installed. A test answers otherwise for an address in `answers`, for an
  * instance in `interfaces`, and for a space it cannot connect to in
@@ -94,7 +113,7 @@ function found(did: string): Resolved {
  */
 function deployment() {
   let current = 1;
-  const requests: { connection: number; address: string }[] = [];
+  const requests: { connection: number; request: string }[] = [];
   const answers = new Map<
     string,
     (connection: number) => Resolved | Promise<Resolved>
@@ -107,11 +126,17 @@ function deployment() {
     const failure = unreachable.get(did);
     if (failure) return Promise.reject(failure);
     const connection = current;
-    const driver: Pick<RowDriver, "resolve" | "describe"> = {
+    const record = (request: string) => {
+      requests.push({ connection, request });
+      arrived.resolve();
+      arrived = Promise.withResolvers();
+    };
+    const driver: Pick<
+      RowDriver,
+      "resolve" | "describe" | "list" | "spaceInstance"
+    > = {
       async resolve(address) {
-        requests.push({ connection, address });
-        arrived.resolve();
-        arrived = Promise.withResolvers();
+        record(address);
         const answer = answers.get(address);
         if (answer) return await answer(connection);
         return address === rootOf(principal) || address.endsWith("~space")
@@ -120,6 +145,11 @@ function deployment() {
       },
       describe: (instance) =>
         Promise.resolve(interfaces.get(instance!) ?? withInterface),
+      list: () => Promise.resolve([]),
+      spaceInstance() {
+        record("spaceInstance");
+        return Promise.resolve(spaceDigest(did));
+      },
     };
     return Promise.resolve({ driver } as DeviceConnection);
   };
@@ -131,13 +161,19 @@ function deployment() {
     unreachable,
     interfaces,
 
-    /** Resolves once the connection numbered `connection` has asked for `address`. */
-    async asked(address: string, connection: number) {
+    /** Resolves once the connection numbered `connection` has made `request`. */
+    async asked(request: string, connection: number) {
       while (
         !requests.some((r) =>
-          r.address === address && r.connection === connection
+          r.request === request && r.connection === connection
         )
       ) await arrived.promise;
+    },
+
+    /** The numbers of the connections that made `request`, in order. */
+    carried(request: string) {
+      return requests.filter((r) => r.request === request)
+        .map((r) => r.connection);
     },
 
     /** Drops the connection, and returns the next one to the page's space. */
@@ -283,9 +319,10 @@ describe("displayPanels()", () => {
       await panels.close();
     });
 
-    it("keeps the pattern and its typed draft when the connection is interrupted, and says so", async () => {
+    it("keeps the pattern and its typed draft while the connection is interrupted, and removes its notice once the views have moved", async () => {
+      const server = deployment();
       const drawn = pattern();
-      const { panels, frame } = await show(deployment(), drawn);
+      const { panels, frame } = await show(server, drawn);
       const field = document.querySelector<HTMLInputElement>("main input")!;
       field.value = "typed before the connection dropped";
       expect(document.querySelector("[role=status]")).toBeNull();
@@ -296,19 +333,8 @@ describe("displayPanels()", () => {
         interrupted,
       );
       expect(document.querySelector("main input")).toBe(field);
-      expect(field.isConnected).toBe(true);
       expect(field.value).toBe("typed before the connection dropped");
       expect(drawn.closed).toBe(0);
-      await panels.close();
-    });
-
-    it("removes the notice and keeps the same view mounted once its views have moved to a new connection", async () => {
-      const server = deployment();
-      const drawn = pattern();
-      const { panels, frame } = await show(server, drawn);
-      const field = document.querySelector<HTMLInputElement>("main input")!;
-      field.value = "typed before the connection dropped";
-      frame.interrupted();
 
       await frame.reconnected(
         await server.reconnect(),
@@ -316,11 +342,35 @@ describe("displayPanels()", () => {
       );
 
       expect(document.querySelector("[role=status]")).toBeNull();
+      expect(document.querySelector("main input")).toBe(field);
+      expect(field.value).toBe("typed before the connection dropped");
       expect(drawn.mounted.length).toBe(1);
       expect(drawn.closed).toBe(0);
-      expect(field.isConnected).toBe(true);
-      expect(field.value).toBe("typed before the connection dropped");
       await panels.close();
+    });
+
+    it("records the visit through the new connection after a reconnection", async () => {
+      // The visit is recorded only on a top-level page, with a personal
+      // directory that does not list the space yet.
+      const restore = installGlobals({ top: self });
+      try {
+        const server = deployment();
+        server.answers.set(rootOf(principal), () => found(principal));
+        server.interfaces.set(spaceDigest(principal), personalDirectory);
+        const { panels, frame } = await show(server, pattern());
+        await server.asked("spaceInstance", 1);
+        frame.interrupted();
+
+        await frame.reconnected(
+          await server.reconnect(),
+          registrationStatus(Promise.resolve(false)),
+        );
+
+        expect(server.carried("spaceInstance")).toEqual([1, 2]);
+        await panels.close();
+      } finally {
+        restore();
+      }
     });
 
     it("reads the sidebar again on the new connection, and a read begun on the lost connection does not reach the new lists", async () => {
@@ -355,9 +405,33 @@ describe("displayPanels()", () => {
       expect(texts(lost)).toEqual([noDirectory]);
       expect(texts(fresh)).toEqual([noDirectory]);
       expect(
-        server.requests.filter((r) => r.address === rootOf(principal))
-          .map((r) => r.connection),
+        server.carried(rootOf(principal)),
       ).toEqual([1, 2]);
+      await panels.close();
+    });
+
+    it("does not read the sidebar for a registration that resolves after a later reconnection", async () => {
+      const server = deployment();
+      const { panels, frame } = await show(server, pattern());
+      await server.asked(rootOf(principal), 1);
+      const late = Promise.withResolvers<boolean>();
+      frame.interrupted();
+      const first = frame.reconnected(
+        await server.reconnect(),
+        registrationStatus(late.promise),
+      );
+      frame.interrupted();
+      await frame.reconnected(
+        await server.reconnect(),
+        registrationStatus(Promise.resolve(false)),
+      );
+      expect(texts(notices())).toEqual([noDirectory]);
+
+      late.resolve(false);
+      await first;
+
+      expect(server.carried(rootOf(principal))).toEqual([1, 3]);
+      expect(texts(notices())).toEqual([noDirectory]);
       await panels.close();
     });
 
@@ -376,11 +450,7 @@ describe("displayPanels()", () => {
       expect(texts(notices())).toEqual([
         "Device registration failed. Reload to try again.",
       ]);
-      expect(
-        server.requests.filter((r) =>
-          r.address === rootOf(principal) && r.connection === 2
-        ),
-      ).toEqual([]);
+      expect(server.carried(rootOf(principal))).toEqual([1]);
       await panels.close();
     });
   });
@@ -501,12 +571,24 @@ describe("displayPanels()", () => {
       const [view] = inline.views;
       view.withdraw();
 
+      const notice = [...view.root.children];
       view.root.querySelector("button")!.click();
       await inline.mounted(2);
+      const [, replacement] = inline.views;
 
       expect(view.root.isConnected).toBe(false);
-      expect(inline.views[1].address).toBe(rootOf(elsewhere));
-      expect(inline.views[1].root.isConnected).toBe(true);
+      expect(replacement.address).toBe(rootOf(elsewhere));
+      expect(replacement.root.isConnected).toBe(true);
+
+      // The first view withdraws again after its replacement has mounted.
+      view.withdraw();
+
+      expect(texts(replacement.root)).toEqual([""]);
+      expect(replacement.root.querySelector("output")).not.toBeNull();
+      // Its own notice, now off the page, keeps the nodes it had.
+      const kept = [...view.root.children];
+      expect(kept.length).toBe(notice.length);
+      kept.forEach((node, i) => expect(node).toBe(notice[i]));
       await panels.close();
     });
 
@@ -534,10 +616,7 @@ describe("displayPanels()", () => {
       expect(withdrawn.root.isConnected).toBe(false);
       expect(working.closed).toBe(false);
       expect(working.root.isConnected).toBe(true);
-      expect(
-        server.requests.filter((r) => r.address === rootOf(elsewhere))
-          .map((r) => r.connection),
-      ).toEqual([1, 2]);
+      expect(server.carried(rootOf(elsewhere))).toEqual([1, 2]);
       await panels.close();
     });
 
