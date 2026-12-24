@@ -1805,6 +1805,7 @@ impl Live {
                 } else {
                     let reason = self.absence(external);
                     unavailable_instance(&mut host.world, reader, id, interface, mark, reason);
+                    self.withhold_busy(&mut host.world, id, external);
                 }
             }
         }
@@ -1823,6 +1824,22 @@ impl Live {
         let busy = self.application.busy_sources.borrow();
         let remote = self.application.remote.borrow();
         remote.absence(&directory, &target, &busy)
+    }
+
+    /// Withholds an instance from a request to a service if its space is in use.
+    fn withhold_busy(
+        &self,
+        world: &mut World,
+        id: Id,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) {
+        let worker = &self.application;
+        if let Some(address) = external
+            && worker.remote.borrow().request
+            && worker.busy_sources.borrow().contains(&address.space)
+        {
+            world.withheld.instance(id, address.space);
+        }
     }
 
     pub(super) fn compose_projection(
@@ -1950,6 +1967,7 @@ impl Live {
                     } else {
                         let reason = self.absence(external);
                         unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                     current.home_inputs.extend(
                         program
@@ -3390,11 +3408,13 @@ enum Check {
     Diamond,
     Triangle,
     Between,
-    /// A request with the title of a note in another space, which can be private
-    /// to the reader. The service is `admitted` if it may have such a title.
+    /// A page with a request and the title of a note in another space, which can be
+    /// private to the reader. The request `reads` the title or has a text of its
+    /// own. The service is `admitted` if it may have a private title.
     Prompt {
         private: bool,
         admitted: bool,
+        reads: bool,
     },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
@@ -3454,11 +3474,17 @@ type State={name:Default<string,"Note">};
 const rename=handler<void,State>((_,s)=>{s.name="Note again";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#;
-    let check = Check::Prompt {
-        private: false,
-        admitted: true,
-    };
-    foreign_windows(leaf, check).await
+    // The page also shows the title if its request does not read it. Such a
+    // request does not wait for the other space.
+    for reads in [true, false] {
+        let check = Check::Prompt {
+            private: false,
+            admitted: true,
+            reads,
+        };
+        foreign_windows(leaf, check).await?;
+    }
+    Ok(())
 }
 
 /// The title keeps its label on the way into the page of another space. A
@@ -3476,6 +3502,7 @@ export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
         let check = Check::Prompt {
             private: true,
             admitted,
+            reads: true,
         };
         foreign_windows(leaf, check).await?;
     }
@@ -3919,21 +3946,27 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             Ok((instance, lock))
         }
 
-        if let Check::Prompt { private, admitted } = check {
+        if let Check::Prompt {
+            private,
+            admitted,
+            reads,
+        } = check
+        {
             use commonfabric_core_store::{members::Subject, schema::Role};
-            let (page, lock) = install_bound(
-                &mut client,
-                20,
-                r#"
+            let mut code = r#"
 import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
     const answer=generateText({prompt:s.card.title});
     return {title:answer.result??answer.error??"Waiting"};
 });
-"#,
-                &note,
-            )
-            .await?;
+"#
+            .to_string();
+            if !reads {
+                code = code
+                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
+                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -3949,7 +3982,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
                 live.core =
                     commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
-                configure_demand(&mut live, hash, *instance, ceiling)?;
+                if reads {
+                    configure_demand(&mut live, hash, *instance, ceiling)?;
+                }
                 Ok(live)
             })?;
             let requests = |live: &mut Live| -> HostResult<usize> {
@@ -4028,7 +4063,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             .await;
             // The answer can arrive before the page has its first rows.
             let expected = if admitted { "done" } else { "Denied" };
-            if !has_text(&first.rows, false, expected) {
+            if reads && !has_text(&first.rows, false, expected) {
                 answered(&mut reader, expected).await;
             }
             if private {
@@ -4047,12 +4082,16 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
-            // The page reads the new title before another user takes the space.
+            // The page reads the new title and asks again, or asks for the first
+            // time. Then another user takes the space of the title.
             let leaf = space(&note)?;
             let source = shared.turn(leaf).await.unwrap();
             let mut held = None;
             consumer.slot.update(|mut live| {
                 live.application.sources.get_mut().insert(leaf, source);
+                if !reads {
+                    configure_demand(&mut live, hash, *instance, vec![])?;
+                }
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
                 held = live.application.sources.get_mut().remove(&leaf);
                 shared.finish_sources(&mut live)?;
@@ -4060,16 +4099,17 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             })?;
             consumer.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
-                assert!(live.held_demand().is_some());
+                assert_eq!(live.held_demand().is_some(), reads);
                 assert_eq!(requests(&mut live)?, 1);
                 shared.finish_sources(&mut live)?;
                 Ok(live)
             })?;
             assert!(held.is_some());
             drop((held, consumer));
-            answered(&mut reader, "renamed").await;
+            let (answer, count) = if reads { ("renamed", 2) } else { ("done", 1) };
+            answered(&mut reader, answer).await;
             let mut turn = shared.turn(space(&page)?).await.unwrap();
-            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, 2);
+            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, count);
             drop(turn);
             stop.cancel();
             server.await??;

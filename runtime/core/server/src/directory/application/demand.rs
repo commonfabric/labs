@@ -288,25 +288,23 @@ impl Activation {
             .unwrap_or(Err(ReasonClass::Invalid))
     }
 
-    /// The rows that the request reads. For a viewer they include the members of
-    /// other instances. While another space that it reads is in use, the
-    /// request waits like one over the rate.
-    fn rows(&self, execution: &Execution, reader: &Reader) -> Result<Projection, ReasonClass> {
+    /// The rows that the request reads, and whether another space was in use when
+    /// they were loaded. For a session they include the members of other
+    /// instances. A member in a space that is in use is withheld.
+    fn rows(&self, execution: &Execution, reader: &Reader) -> (Option<Projection>, bool) {
         let (instance, installed) = (self.site.instance, &self.installed);
         let (Some(peer), Some(live)) = (reader.peer, execution.live) else {
             let rows = execution.project_for(reader.actor, reader.peer, instance, installed, false);
-            return rows.ok_or(ReasonClass::Policy);
+            return (rows, false);
         };
         let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
         let windows = Default::default();
-        let busy_sources = &execution.application.busy_sources;
-        let before = busy_sources.take();
+        let worker = &live.application;
+        let before = worker.busy_sources.take();
+        worker.remote.borrow_mut().request = true;
         let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
-        if !busy_sources.replace(before).is_empty() {
-            self.waits.set(true);
-            return Err(ReasonClass::Budget);
-        }
-        rows.ok_or(ReasonClass::Policy)
+        worker.remote.borrow_mut().request = false;
+        (rows, !worker.busy_sources.replace(before).is_empty())
     }
 
     fn checked_arguments(
@@ -317,7 +315,11 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
-        let mut viewer = self.rows(execution, reader)?;
+        // A request waits like one over the rate if it reads a space that is in
+        // use, or if that can be why it fails.
+        let (viewer, busy) = self.rows(execution, reader);
+        let refusal = |class| if busy { ReasonClass::Budget } else { class };
+        let mut viewer = viewer.ok_or(refusal(ReasonClass::Policy))?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
@@ -336,11 +338,14 @@ impl Activation {
         let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
             let mut work = Default::default();
-            let result = match eval.query(rule.query, params, labels, *fuel, &mut work) {
+            let result = eval.query(rule.query, params, labels, *fuel, &mut work);
+            let withheld = viewer.world.withheld.take_read().is_some();
+            let result = match result {
+                _ if busy && withheld => return Err(ReasonClass::Budget),
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
-                Err(refusal) => return Err(refusal.into()),
+                Err(error) => return Err(refusal(error.into())),
             };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
