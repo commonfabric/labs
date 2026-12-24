@@ -6535,6 +6535,64 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
     server.stop().await;
 }
 
+// VIEW-83. Other people cannot tell whether a private field or a private input of a
+// page is set, whether or not the page asks if the value is available.
+#[tokio::test]
+async fn a_private_input_looks_the_same_whether_it_is_set() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        let title = [("title", text("first"))];
+        notes.push(instance(&mut owner, space, &lock, next(), &title).await);
+    }
+    let state = "secret?:Confidential<string,Owner>;card?:Confidential<InstanceRef<Titled>,Owner>";
+    let secret = text("first");
+    let bindings = [
+        vec![],
+        vec![("secret", secret.clone()), ("card", Value::Ref(notes[0].1))],
+        vec![("secret", secret), ("card", address(&server, notes[1]))],
+    ];
+    let mut wrong = vec![];
+    for content in [
+        "<p>{s.secret}</p>",
+        "{isUnavailable(s.secret)?<p>gone</p>:<p>{s.secret}</p>}",
+        "<p>{s.card?.title}</p>",
+        "{isUnavailable(s.card?.title)?<p>gone</p>:<p>{s.card?.title}</p>}",
+        "{s.card===undefined?<p>no</p>:isUnavailable(s.card.title)?<p>gone</p>:<p>{s.card.title}</p>}",
+    ] {
+        for editing in [false, true] {
+            let source = owned_page(state, &format!("<p>{{s.log}}</p>{content}"), editing);
+            let page = pattern(&mut owner, near, &source, next()).await;
+            let mut answers = std::collections::BTreeSet::new();
+            for bound in &bindings {
+                let app = instance(&mut owner, near, &page, next(), bound).await;
+                let expected = if bound.is_empty() { "empty" } else { "first" };
+                shows(open(&server, 1, app, &page).await, expected);
+                answers.insert(match open(&server, 2, app, &page).await {
+                    ServerMessage::First(first) => {
+                        let texts = ["empty", "first", "gone", "no"];
+                        let shown = |t: &&str| contains_value(&first.rows, text(t));
+                        format!("{:?}", texts.iter().filter(shown).collect::<Vec<_>>())
+                    }
+                    ServerMessage::Refusal(refusal) => format!("{:?}", refusal.reason),
+                    reply => panic!("{reply:?}"),
+                });
+            }
+            if answers.len() != 1 {
+                wrong.push((content, editing, answers));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 // DATA-12. A page that is open while its owner lets a private input name another
 // instance tells other people nothing of either instance.
 #[tokio::test]
