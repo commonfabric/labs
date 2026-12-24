@@ -1228,6 +1228,8 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
+The pattern has to return the verb that `once` calls, as `send` above.
+
 The call runs as the creator of the instance, whoever changed the row. Where the
 person who changed it may only send events to the space, the call waits, at the
 latest until the next change of somebody who may write. It reads what the
