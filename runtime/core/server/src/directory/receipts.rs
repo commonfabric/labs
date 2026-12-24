@@ -457,6 +457,11 @@ impl Live {
                     .iter()
                     .map(|v| v.1 as u32),
             )
+            .chain(
+                commonfabric_core_exec::space_instance::requests::VERBS
+                    .iter()
+                    .map(|v| v.1 as u32),
+            )
             .find(|&handler| content_hash(&self.target(handler).encode()) == digest)
     }
 

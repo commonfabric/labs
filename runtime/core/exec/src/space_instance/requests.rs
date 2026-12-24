@@ -2,10 +2,12 @@
 //! shows them to that person and to a session that acts for them. The host
 //! checks the session's delegation, the limits and the labels before a step.
 
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     LabelClassId,
     binding::{self, Error},
     events::EventTarget,
+    labels::LabelStore,
     outbox::{Outbox, Request, RequestId},
     schema::{
         Value,
@@ -58,7 +60,7 @@ pub const VIEW: (u32, &str, Columns) = (
     "requests",
     &[
         ("requestId", "bytes"),
-        ("state", "text"),
+        ("state?", "text"),
         ("instance", "bytes"),
         ("askedAtMs", "int"),
         ("expiresAtMs", "int"),
@@ -69,7 +71,7 @@ pub const VIEW: (u32, &str, Columns) = (
         ("resultSchema", "text"),
         ("readCeiling?", "text"),
         ("progress", "bool"),
-        ("claims", "int"),
+        ("claims?", "int"),
         ("claimant?", "bytes"),
         ("claimedAtMs?", "int"),
         ("leaseUntilMs?", "int"),
@@ -182,6 +184,11 @@ impl SpaceInstance {
                 Ok(PersonRequest { request, lease })
             })
             .collect()
+    }
+
+    /// Finds or stores the class of a label.
+    pub fn intern_label(&mut self, label: Label) -> binding::Result<LabelClassId> {
+        LabelStore::open(&self.store)?.write(&mut self.store, |tx| tx.intern_class(label))
     }
 
     /// Settles one verb. A request of somebody else, one that does not exist,
