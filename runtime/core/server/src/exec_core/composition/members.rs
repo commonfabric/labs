@@ -182,6 +182,7 @@ impl Declaration<'_> {
             };
             let input = InputId(argument);
             world.member_arrays.remove(&input);
+            world.member_inputs.insert(input, (id, interface, export));
             if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
                 missing.insert(input, None);
                 world.withheld.input(input, source);

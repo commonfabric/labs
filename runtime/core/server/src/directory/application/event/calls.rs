@@ -426,7 +426,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         (instance, handler): (SpaceId, HandlerId),
         run: &Run,
-        given: &Given,
+        mut given: Given,
         world: &World,
         home_inputs: &BTreeMap<InputId, Datum>,
         known: &BTreeMap<Id, ExternalInstance>,
@@ -475,11 +475,6 @@ impl Execution<'_> {
             return Err(ReasonClass::Invalid);
         };
 
-        let reads = Reads {
-            given,
-            observed: &run.observations,
-            called: handle,
-        };
         let space = |id| self.foreign_instance(known, id).map(|at| at.space);
         let unavailable = |_| ReasonClass::Unavailable;
         let bound = self
@@ -505,6 +500,12 @@ impl Execution<'_> {
                 .into_keys()
                 .chain(home_inputs.keys().copied())
                 .collect(),
+        };
+        given.attribute(world, &inputs.owners);
+        let reads = Reads {
+            given: &given,
+            observed: &run.observations,
+            called: handle,
         };
         let page = page(plan, &inputs, handler);
         // The page can also show the exports of other instances and send them.
@@ -616,7 +617,12 @@ pub(super) struct Given {
     /// The fields of the inputs that hold what the session sent.
     session: BTreeSet<FieldUse>,
     instances: BTreeSet<(Place, Id)>,
-    /// The event's argument and the inputs.
+    /// The inputs that no field holds.
+    unplaced: Vec<(InputId, Datum)>,
+    /// The instances whose exports the inputs hold, as in
+    /// [`Observations::members`].
+    members: BTreeMap<Id, bool>,
+    /// The event's argument and the inputs, without these exports.
     values: Vec<Datum>,
 }
 
@@ -639,7 +645,6 @@ impl Given {
         place: Option<&(RowKey, FieldId)>,
         supplied: bool,
     ) {
-        self.values.push(value.clone());
         let ty = plan.inputs.get(&input).map(|input| input.ty);
         match ty.and_then(|ty| plan.types.get(ty.0 as usize)) {
             // The handler reads what these name by itself.
@@ -653,14 +658,33 @@ impl Given {
                     let place = place.cloned().ok_or(input);
                     self.instances.insert((place, id));
                 }
-                None => match place.filter(|_| supplied) {
-                    Some((row, field)) => drop(self.session.insert(FieldUse {
+                None => match place {
+                    Some((row, field)) if supplied => drop(self.session.insert(FieldUse {
                         relation: row.relation,
                         field: *field,
                     })),
-                    None => self.stored = true,
+                    Some(_) => self.stored = true,
+                    None => return self.unplaced.push((input, value.clone())),
                 },
             },
+        }
+        self.values.push(value.clone());
+    }
+
+    /// Finds the instance of each export that an input holds. `owners` has the
+    /// input that names it. A value of unknown origin counts as stored data.
+    fn attribute(&mut self, world: &World, owners: &BTreeMap<InputId, InputId>) {
+        for (input, value) in std::mem::take(&mut self.unplaced) {
+            let member = world.member_inputs.get(&input);
+            let Some((&owner, &(id, interface, export))) = owners.get(&input).zip(member) else {
+                self.stored = true;
+                self.values.push(value);
+                continue;
+            };
+            let place = world.inputs.get(&owner).cloned().ok_or(owner);
+            self.instances.insert((place, id));
+            let plain = world.plain_members.contains(&(id, interface, Some(export)));
+            *self.members.entry(id).or_insert(true) &= plain;
         }
     }
 }
@@ -690,7 +714,16 @@ impl Reads<'_> {
         self.given.stored
             || self.observed.stored
             || self.others()
-            || self.observed.members.keys().any(|&id| space(id).is_none())
+            || self.members().any(|(id, _)| space(id).is_none())
+    }
+
+    /// The instances whose exports the handler read, as in
+    /// [`Observations::members`].
+    fn members(&self) -> impl Iterator<Item = (Id, bool)> {
+        let observed = self.observed.members.iter();
+        let given = self.given.members.iter();
+        let observed = observed.map(|(&id, &plain)| (id, plain));
+        observed.chain(given.map(|(&id, &plain)| (id, plain)))
     }
 
     /// The fields of its session that the handler read.
@@ -710,11 +743,8 @@ impl Reads<'_> {
     /// Whether the handler read exports, all of them from `to`, and none with
     /// a label besides that of the space.
     fn returns_to(&self, to: SpaceId, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
-        let members = &self.observed.members;
-        !members.is_empty()
-            && members
-                .iter()
-                .all(|(&id, &plain)| plain && space(id) == Some(to))
+        let mut members = self.members().peekable();
+        members.peek().is_some() && members.all(|(id, plain)| plain && space(id) == Some(to))
     }
 }
 

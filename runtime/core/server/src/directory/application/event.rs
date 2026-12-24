@@ -3233,7 +3233,7 @@ impl Execution<'_> {
             installed,
             (instance, handler),
             &run,
-            &given,
+            given,
             &world,
             &home_inputs,
             &effects.external,
