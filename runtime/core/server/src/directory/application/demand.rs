@@ -457,7 +457,7 @@ impl Activation {
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
         if fields.len() != 3
             || payload.label != labels.public()
-            || fields.values().any(|v| v.label != labels.public())
+            || fields.values().any(|v| !labels.is_public(&v.label))
             || !matches!(field(1)?, Value::Bytes(v) if v.0 == digest)
             || !matches!(field(2)?, Value::Int(v) if *v >= 0 && *v as u64 == interval)
         {

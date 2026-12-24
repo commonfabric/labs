@@ -45,6 +45,9 @@ function planKind(c: ts.TypeChecker, t: ts.Type): string {
   if (alias === "Vector") return "Vector";
   if (alias === "JSXElement" || alias === "Element") return "Template";
   if (alias === "Map" || alias === "Set" || alias === "RegExp") return alias;
+  if (alias === "RegExpMatchArray" || alias === "RegExpExecArray") {
+    return "RegExp match";
+  }
   if (alias === "Uint8Array") return "Bytes";
   if (t.flags & f.StringLike) return "String";
   if (t.flags & f.NumberLike) return "Number";
@@ -238,8 +241,8 @@ const result = await output;
 if (!result.success) throw new Error("native checker failed");
 const responses = new TextDecoder().decode(result.stdout).trim().split("\n");
 const unresolved: string[] = [];
-// These probes deliberately use operators, arities or mutations that strict
-// TypeScript allows. A new rejection anywhere else requires review.
+// These probes deliberately use operators, arities, mutations or regular
+// expressions that strict TypeScript allows. A new rejection anywhere else requires review.
 const typeErrors = new Set([
   "syntax-18",
   "syntax-43",
@@ -249,6 +252,9 @@ const typeErrors = new Set([
   "stdlib-number bitwise operator",
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
+  "stdlib-a computed group number",
+  "stdlib-regexp backreference",
+  "stdlib-regexp lookbehind",
 ]);
 // TypeScript consumes the @ts-expect-error directives of the controls and
 // patterns fixtures. The native checker stops at the first error in each: the

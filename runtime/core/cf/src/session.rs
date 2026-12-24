@@ -224,11 +224,17 @@ impl Session {
             .transpose()?;
         match name {
             "connect" => {
-                if !self.options.recover {
-                    return Err(usage("connect needs a session with --recover").into());
-                }
-                let client = self.open(&mut *self.lease.lock().await).await?.client;
-                self.reached();
+                let client = if self.options.recover {
+                    let lease = self.open(&mut *self.lease.lock().await).await?;
+                    self.reached();
+                    lease.client
+                } else {
+                    let client = self.lease().await?.client;
+                    if !client.is_connected() {
+                        return Err(ClientError::Unreachable("Session ended".into()).into());
+                    }
+                    client
+                };
                 return Ok(json!({
                     "status":"connected","principal":client.principal().as_str(),
                     "deployment":client.deployment().as_str()
