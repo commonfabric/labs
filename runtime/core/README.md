@@ -18,6 +18,21 @@ specification. It reads test IDs from work packages and the execution plan's
 assignment table. For tests described only in prose,
 `floors/catalog-assignments.txt` lists the test ID and its work packages.
 
+## Build directories
+
+Each checkout builds into its own `target` directory here. Never let two
+checkouts share a target or build directory, however it is configured. Cargo
+names a workspace crate's intermediate products with a hash that covers the
+crate's path relative to the workspace root, not the checkout's location. Two
+checkouts therefore give their crates the same names. For a workspace crate,
+Cargo treats a build as current when none of the crate's sources is newer than
+it. A checkout whose sources are older than another checkout's last build
+therefore uses that build's products instead of compiling its own.
+
+A script that builds a second copy of the workspace, such as an older release,
+gives that copy its own target and build directories, because a fixed path in
+the caller's environment or Cargo configuration would otherwise apply to it too.
+
 ## TLS clients
 
 Every Rust TLS client builds rustls with the aws-lc-rs provider alone, and
