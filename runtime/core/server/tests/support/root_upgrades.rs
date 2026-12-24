@@ -1120,3 +1120,147 @@ async fn a_root_projects_a_cross_space_instance_bound_before_its_first_shared_ro
 
     server.stop().await;
 }
+
+const VERB_LINKED_ROOT_WITH_PRIVATE_PREF: &str = r#"
+import {
+    handler,
+    isUnavailable,
+    pattern,
+    UI,
+    type Confidential,
+    type CurrentPrincipal,
+    type Default,
+    type InstanceRef,
+    type PatternState,
+    type PerUser,
+} from "@commonfabric/pattern-language";
+
+type Private<T> = Confidential<
+    T,
+    readonly [{
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: CurrentPrincipal;
+    }]
+>;
+
+interface CardView { title: string }
+interface State {
+    card?: InstanceRef<CardView>;
+    preference: PerUser<Private<Default<string, "">>>;
+}
+const setPref = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+    s.preference = detail.value;
+});
+function readTitle(card: InstanceRef<CardView> | undefined): string {
+    if (card === undefined) return "none";
+    return isUnavailable(card.title) ? "unavailable" : card.title;
+}
+export const Page = pattern((s: PatternState<State>) => {
+    const cardTitle = readTitle(s.card);
+    const updatePref = setPref(s);
+    return {
+        setPref: updatePref,
+        cardTitle,
+        [UI]: (
+            <main>
+                <p>{cardTitle}</p>
+                <cf-input value={s.preference} oncf-input={updatePref} />
+            </main>
+        ),
+    };
+});
+"#;
+
+/// A configured `--root` that combines a stored cross-space `InstanceRef` with
+/// a private `PerUser` `<cf-input>` editor (like Home's `profiles` +
+/// `defaultAppUrl`) must retain the `PerUser` editor binding and row on
+/// directory projection so `[UI]` renders on initial paint and after updates.
+#[tokio::test]
+async fn a_root_with_cross_space_ref_and_private_per_user_editor_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", VERB_LINKED_ROOT_WITH_PRIVATE_PREF)];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+
+    // Initial render before any cross-space ref or preference write must succeed.
+    shows(&server, 1, app, view(&lock, "[UI]"), &["none"]).await;
+    shows(&server, 2, app, view(&lock, "[UI]"), &["none"]).await;
+
+    // Bind a cross-space provider and verify both projection and PerUser editor stay valid.
+    let elsewhere = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let card_lock = pattern(&mut owner, elsewhere, CARD, 40).await;
+    let card = instance(
+        &mut owner,
+        elsewhere,
+        &card_lock,
+        41,
+        &[("title", text("home card"))],
+    )
+    .await;
+    let slot = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, slot, 42, cfrow(&server, card)).await;
+    shows(&server, 1, app, view(&lock, "[UI]"), &["home card"]).await;
+    shows(&server, 2, app, view(&lock, "[UI]"), &["unavailable"]).await;
+
+    // Write a private PerUser preference via the verb and confirm owner renders it
+    // while reader stays isolated on their own empty preference.
+    let mut pref_ev = unit_event(&mut owner, app, "setPref", 43).await;
+    let desc = Described::decode(
+        &exchange(
+            &mut owner,
+            Describe {
+                space: app.0,
+                instance: app.1,
+                request_id: 3,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    let verb = desc.exports.iter().find(|e| e.name == "setPref").unwrap();
+    let fields = match &verb.event {
+        Some(commonfabric_core_protocol::describe::Type::Record(fields)) => fields,
+        other => panic!("unexpected setPref event type: {other:?}"),
+    };
+    let detail_field = fields.iter().find(|f| f.name == "detail").unwrap();
+    let value_field = match &detail_field.ty {
+        commonfabric_core_protocol::describe::Type::Record(inner) => {
+            inner.iter().find(|f| f.name == "value").unwrap()
+        }
+        other => panic!("unexpected detail field type: {other:?}"),
+    };
+    let mut inner_args = std::collections::BTreeMap::new();
+    inner_args.insert(
+        value_field.id,
+        commonfabric_core_protocol::argument::Argument::Text("https://example.invalid/app".into()),
+    );
+    let mut outer_args = std::collections::BTreeMap::new();
+    outer_args.insert(
+        detail_field.id,
+        commonfabric_core_protocol::argument::Argument::Record(inner_args),
+    );
+    pref_ev.arguments =
+        commonfabric_core_protocol::argument::encode_arguments(&outer_args).unwrap();
+    let frame = invoke(&mut owner, pref_ev).await;
+    assert_eq!(result(&frame), &Value::Unit);
+
+    shows(
+        &server,
+        1,
+        app,
+        view(&lock, "[UI]"),
+        &["home card", "https://example.invalid/app"],
+    )
+    .await;
+    shows(&server, 2, app, view(&lock, "[UI]"), &["unavailable"]).await;
+
+    server.stop().await;
+}
