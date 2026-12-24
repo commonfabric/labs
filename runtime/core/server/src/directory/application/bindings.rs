@@ -2656,6 +2656,22 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 
     #[test]
+    fn t_label_42_a_view_can_choose_between_typed_links() {
+        for (write, destination) in [
+            (
+                "s.bookmark=e.value;",
+                r#"<a href={s.flag ? "" : s.bookmark}>Bookmark</a>"#,
+            ),
+            (
+                r#"s.bookmarks.push({url:e.value,label:"Saved"});"#,
+                r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
+            ),
+        ] {
+            check_link_copy(write, destination, false, LinkOutcome::Direct);
+        }
+    }
+
+    #[test]
     fn t_label_42_exported_control_and_early_return_are_withheld() {
         let link = "<a href={s.bookmark}>Bookmark</a>";
         check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Withheld);
