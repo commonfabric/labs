@@ -1888,6 +1888,7 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
+                live.application.plans = SpacePlans::new(directory.plans.clone());
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 // The rules can read other spaces, so the space needs the
                 // directory first.
@@ -2442,7 +2443,6 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
-        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -2586,6 +2586,7 @@ impl Shared {
             }
         };
         let mut live = live;
+        live.application.plans = SpacePlans::new(self.plans.clone());
         let mut publish = || {
             directory.sync_all()?;
             self.catalog.mark_open(id, actor.0)?;
