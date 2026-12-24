@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::runtime::{Change as RowChange, Staged};
+use crate::runtime::{Change as RowChange, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
 
@@ -30,10 +30,12 @@ pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
+mod session;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
     update_rows, valid_input,
 };
+pub use session::{SessionResult, session_values};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -136,6 +138,8 @@ pub struct ConfirmedDelta {
     pub space_position: u64,
     pub user_position: Option<u64>,
     pub edits: Vec<RowEdit>,
+    /// What events of this session left in its own fields.
+    pub session: Vec<SessionResult>,
 }
 
 /// A server outcome settles the matching pending event, except when retrying.
@@ -365,9 +369,33 @@ pub struct BrowserCore {
     // A submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
+    /// The bound that refused the last delivery or paint, where the viewer
+    /// may learn it.
+    limit: Option<(&'static str, u64)>,
 }
 
 impl BrowserCore {
+    /// Takes the name and value of the bound that refused the last call.
+    ///
+    /// Every page can hold the same number of plans. Any other bound depends
+    /// on every row the paint was given, so it has a name only for a viewer
+    /// who may see all of them (READ-20).
+    pub fn take_limit(&mut self) -> Option<(&'static str, u64)> {
+        self.limit.take()
+    }
+
+    fn install_plans(
+        &mut self,
+        plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+        incoming: Vec<PlanBytes>,
+    ) -> Result<(), Refusal> {
+        let result = install_plans(plans, incoming);
+        if result == Err(Refusal::Limit) {
+            self.limit = Some(("plans", MAX_PLANS as u64));
+        }
+        result
+    }
+
     /// Interns one authenticated session-local label class supplied by the host.
     pub fn install_label(
         &mut self,
@@ -564,7 +592,7 @@ impl BrowserCore {
             return Err(Refusal::InvalidInput);
         }
         let mut plans = self.plans.clone();
-        install_plans(&mut plans, first.plans)?;
+        self.install_plans(&mut plans, first.plans)?;
         let request = first.subscription;
         if let Ok(id) = request.instance.as_slice().try_into() {
             first.policy.instance = id;
@@ -670,9 +698,13 @@ impl BrowserCore {
     fn advance_frame(&mut self, frame: Frame, mut changes: views::Frames) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
         let mut plans = self.plans.clone();
-        install_plans(&mut plans, frame.plans)?;
+        self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
+        let mut returned = PlanMap::new();
         for mut delta in frame.deltas {
+            for result in std::mem::take(&mut delta.session) {
+                returned.insert(result.event.clone(), result);
+            }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
@@ -803,8 +835,17 @@ impl BrowserCore {
                             rekeys.insert(id, new);
                         }
                     }
-                    if let Some(run) = replay {
-                        recovered.insert(settlement.id.clone(), run.changes);
+                    let replay = replay.map(|run| run.changes);
+                    let event = &self.pending[index];
+                    if let Some(result) = returned
+                        .get(&settlement.id)
+                        .filter(|result| result.plan == event.plan)
+                    {
+                        let mut edits = replay.unwrap_or_else(|| event.edits.clone());
+                        self.replace_session(index, result, &mut edits);
+                        recovered.insert(settlement.id.clone(), edits);
+                    } else if let Some(edits) = replay {
+                        recovered.insert(settlement.id.clone(), edits);
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1186,7 +1227,7 @@ impl BrowserCore {
         let identity = prediction_identity(&browser);
         let mut policy = self.delivery_policy(id)?;
         policy.time = policy.time.max(time as u64);
-        let (session, _) = policy.session(&browser, time, &self.labels)?;
+        let (session, display) = policy.session(&browser, time, &self.labels)?;
         let mut world = if let Some(world) = child_world {
             policy.inputs = policy.children.get(&plan).cloned().unwrap_or_default();
             world
@@ -1365,28 +1406,35 @@ impl BrowserCore {
                 confirmed_mixed = (writes_session
                     && binding.prediction == Prediction::ConfirmedOnly)
                     .then_some(*id);
-                let run = if session_local {
-                    evaluator.run_handler(
-                        *id,
-                        std::mem::take(&mut args),
-                        ordinal,
-                        &mut self.labels,
-                        BUDGET,
-                    )
+                let supplied = if session_local {
+                    std::mem::take(&mut args)
                 } else {
-                    evaluator.predict_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)
+                    args.clone()
                 };
+                let run =
+                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, BUDGET);
+                let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
                     Ok(run)
                         if run.result.is_ok()
-                            || binding.prediction != Prediction::ConfirmedOnly =>
+                            || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
                     }
-                    Err(error) if binding.prediction != Prediction::ConfirmedOnly => {
-                        return Err(error);
+                    // The handler refused the gesture, so nothing is sent.
+                    Ok(run) if decides => {
+                        let refusal =
+                            prediction::thrown(&run, &session, &display, &mut self.labels)?;
+                        return publish(Submission {
+                            render: RenderBatch {
+                                changes: vec![refusal],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
                     }
+                    Err(error) if decides => return Err(error),
                     // A failed confirmed-only run contributes no edits or
                     // observations. Capture its declared inputs independently.
                     _ => {
@@ -1881,6 +1929,27 @@ impl BrowserCore {
         evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
     }
 
+    /// Puts the session values of the server's run in the place of those that
+    /// this browser computed.
+    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
+        let event = &self.pending[index];
+        let policy = &self.snapshots[&event.subscription].policy;
+        let plan = self.plans[&event.plan].verified();
+        let Ok(instance) = event.instance.as_slice().try_into() else {
+            return;
+        };
+        let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
+            instance
+        } else {
+            slots::child_owner(policy, event.plan, Id::from_bytes(instance))
+        };
+        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
+            return;
+        };
+        edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
+        edits.extend(values);
+    }
+
     // A finalized session owns current row state, independent of pending capacity.
     fn finalize(&mut self, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
@@ -2051,6 +2120,7 @@ impl BrowserCore {
                 session.partition(),
             );
             let start = self.counters.fuel_used;
+            self.counters.limit = None;
             let mut scene = compose(
                 preview.as_ref().unwrap_or(&world),
                 &mut self.labels,
@@ -2109,6 +2179,14 @@ impl BrowserCore {
                 };
                 self.labels = labels;
                 self.counters = counters;
+                if result == Err(Refusal::Limit)
+                    && let Some((limit, value)) = self.counters.limit
+                    && evaluator.world.visible(&sub.display, &mut self.labels)
+                {
+                    // A child gets only the fuel that the page has left.
+                    let value = if limit == Limit::Fuel { BUDGET } else { value };
+                    self.limit = Some((limit.name(), value));
+                }
                 result?;
                 batch.roots.append(roots);
                 continue;
@@ -2665,6 +2743,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_throw_is_shown_only_to_a_person_who_may_read_its_cause() {
+        use crate::runtime::{FaultObservation, Run, RunFault};
+        use commonfabric_core_kernel::Label;
+
+        let browser = BrowserSession {
+            id: vec![1],
+            principal: "ada".into(),
+        };
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy::default();
+        // The session may read what is Bob's, and the page may not show it.
+        policy.access.facts.push(Atom::User("bob".into()));
+        let (session, display) = policy.session(&browser, 0, &labels).unwrap();
+        let mut private = |name: &str| {
+            let confidentiality = vec![vec![Atom::User(name.into())]];
+            let label = Label {
+                confidentiality,
+                ..Default::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let [own, unshown, unread] = ["ada", "bob", "carol"].map(&mut private);
+        let public = labels.public();
+        let mut shown = |branch: &TimedLabel, fault: &TimedLabel| {
+            let run = Run {
+                branch_label: branch.clone(),
+                result: Err(FaultObservation {
+                    fault: RunFault::FailedAssertion("Bob is away".into()),
+                    label: fault.clone(),
+                }),
+                changes: vec![],
+                observations: Default::default(),
+                fuel_used: 0,
+                fuel_label: public.clone(),
+                bound: None,
+            };
+            prediction::thrown(&run, &session, &display, &mut labels)
+        };
+        let text = "Bob is away".into();
+        assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
+        for other in [&unshown, &unread] {
+            assert_eq!(shown(other, &own), Err(Refusal::Refused));
+            assert_eq!(shown(&own, other), Err(Refusal::Refused));
+        }
+    }
+
+    #[test]
     fn decoded_rows_follow_confirmed_edits_and_isolate_working_copies() {
         use crate::browser_fixture as fixture;
         use commonfabric_core_store::schema::Value as Stored;
@@ -2707,6 +2832,7 @@ mod tests {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 policy: None,
                 request_id: None,

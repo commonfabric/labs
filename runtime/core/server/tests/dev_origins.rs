@@ -507,6 +507,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
             };
             let reply = server.request(method, path, &address, &[origin]);
             assert_eq!(reply.all("access-control-allow-origin"), [origin], "{path}");
+            assert_eq!(reply.all("access-control-expose-headers"), ["retry-after"]);
             assert!(reply.varies_by_origin(), "{path}");
             let preflight = server.request("OPTIONS", path, &address, &[origin]);
             assert_eq!(preflight.status, 204, "{path}");

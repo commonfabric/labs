@@ -161,11 +161,14 @@ async fn open_with_anchor(
     requires: Vec<String>,
     understands: Vec<String>,
 ) -> (Socket, Control, [u8; 32]) {
-    open_enrolled(addr, n, chain, scope, requires, understands, None).await
+    let kind = ClientKind::Row;
+    open_enrolled(addr, n, kind, chain, scope, requires, understands, None).await
 }
+#[allow(clippy::too_many_arguments)]
 async fn open_enrolled(
     addr: SocketAddr,
     n: u8,
+    kind: ClientKind,
     chain: Vec<Vec<u8>>,
     scope: Option<Vec<u8>>,
     requires: Vec<String>,
@@ -193,7 +196,7 @@ async fn open_enrolled(
     assert!(requires.iter().all(|name| offers.contains(name)));
     let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     let open = Control::Open(Open {
-        kind: ClientKind::Row,
+        kind,
         understands,
         requires,
         client_nonce: [8; 16],
@@ -300,8 +303,9 @@ type Space = ([u8; 32], [u8; 32]);
 
 async fn subscribe(s: &mut Socket, (space, instance): Space, view: u32) -> FirstMessage {
     let result = exchange(s, subscription(space, instance, view)).await;
-    let ServerMessage::First(m) = ServerMessage::decode(&result).unwrap() else {
-        panic!("Subscription refused")
+    let result = ServerMessage::decode(&result).unwrap();
+    let ServerMessage::First(m) = result else {
+        panic!("Subscription refused: {result:?}")
     };
     assert_eq!(&m.dictionaries.identifiers[4..36], &instance);
     assert_eq!(m.sub_id, view);
@@ -355,9 +359,7 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    let signature = key(signer)
-        .try_sign_cose(&payload)
-        .unwrap();
+    let signature = key(signer).try_sign_cose(&payload).unwrap();
     commonfabric_core_identity::cose::SignedRecord {
         statement: &payload,
         signature: &signature,
