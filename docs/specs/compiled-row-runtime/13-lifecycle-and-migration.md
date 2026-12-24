@@ -62,6 +62,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | --- | --- | --- |
 | A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
+| A required field becomes optional | Nothing | Nothing. Each row keeps its value. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
@@ -374,7 +375,9 @@ that space's queue.
   it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
-    function is given;
+    function is given. A required field can become optional, and each stored
+    row keeps its value. The reverse needs a migration function, because a row
+    can lack the value;
   - a label is loosened, on confidentiality or on integrity, other than by
     a runtime update (LIFE-90);
   - a verb or an exported view that a bound consumer relies on changes in a

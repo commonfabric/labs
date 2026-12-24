@@ -2597,7 +2597,9 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
-    check_retained_fields(previous, schema, retirement)?;
+    if let Some((_, reason)) = unmapped_field(previous, schema, retirement) {
+        return Err(Error::Format(reason));
+    }
     if columns::add(db, key, plan, previous, schema)? {
         return Ok(());
     }
@@ -2630,29 +2632,28 @@ fn migrate(
     crate::labels::retire_bindings(db, key, previous, schema)
 }
 
-/// A stored field keeps its type and path until a migration function maps it.
-fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
-    }) {
-        return Err(Error::Format(
-            "Removing fields or changing their semantic type requires a lifecycle migration",
-        ));
+/// Finds a stored field that a migration function has to map, because it has
+/// another type or path. A required field can become optional without one.
+fn unmapped_field(
+    previous: &Schema,
+    schema: &Schema,
+    retirement: bool,
+) -> Option<(u32, &'static str)> {
+    let next = |id: &u32| schema.fields.get(id);
+    let changed = |(id, field): &(&u32, &crate::schema::Field)| {
+        next(id).map_or(!retirement, |next| !next.retains(field))
+    };
+    let moved = |(id, field): &(&u32, &crate::schema::Field)| {
+        next(id).is_some_and(|next| next.path != field.path)
+    };
+    if let Some((&id, _)) = previous.fields.iter().find(changed) {
+        let reason =
+            "Removing fields or changing their semantic type requires a lifecycle migration";
+        return Some((id, reason));
     }
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .is_some_and(|next| next.path != field.path)
-    }) {
-        return Err(Error::Format(
-            "Changing an existing field path requires a lifecycle migration",
-        ));
-    }
-    Ok(())
+    let (&id, _) = previous.fields.iter().find(moved)?;
+    let reason = "Changing an existing field path requires a lifecycle migration";
+    Some((id, reason))
 }
 
 /// Fits a stored row to the next layout. Each value keeps its label, and only

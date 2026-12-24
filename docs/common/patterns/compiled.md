@@ -999,9 +999,12 @@ Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
 value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
-An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An iframe guest cannot receive or
-send `null` yet.
+An update of an installed pattern can make a stored field optional. The stored
+rows keep their values, but a default that the update removes goes away where
+nobody has written the field yet. The update cannot make an optional field
+required, add `null` to the type of a stored field or remove it, or add a field
+to a record that a field holds. Add a new optional field instead. An iframe
+guest cannot receive or send `null` yet.
 
 ## Choose the lifetime and the readers
 

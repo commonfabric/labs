@@ -6323,6 +6323,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/plan_loads.rs"]

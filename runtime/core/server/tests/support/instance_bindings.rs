@@ -5403,7 +5403,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 }));
 "#;
 
-async fn upgrade(
+pub(super) async fn upgrade(
     owner: &mut Socket,
     target: Space,
     source: &str,

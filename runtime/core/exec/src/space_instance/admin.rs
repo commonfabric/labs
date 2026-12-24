@@ -11,9 +11,9 @@ use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
     plan::{
-        ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
-        SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
-        executable_hash,
+        ExecutablePlan, FieldId, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash,
+        RefKind, RelationId, SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource,
+        decode_executable, encode_executable, executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
@@ -136,7 +136,9 @@ pub enum SaveRefusal {
         present_revision: Option<u64>,
     },
     Upgrade(UpgradeRejection),
-    MigrationRequired,
+    /// The stored rows need a migration, with the field that needs it if the
+    /// store found it.
+    MigrationRequired(Option<(RelationId, FieldId)>),
     /// The installation did not fit in one commit (STORE-83).
     TooLarge,
 }
@@ -1557,14 +1559,16 @@ impl SpaceInstance {
         if changes
             .iter()
             .any(|c| c.row_work() != RowWork::NoRowRewrite)
-            || (refusal.is_none()
-                && branch.is_none()
-                && changes
-                    .iter()
-                    .any(|c| matches!(c.change, SchemaEdit::AddedField { .. }))
-                && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
-            refusal = Some(SaveRefusal::MigrationRequired);
+            refusal = Some(SaveRefusal::MigrationRequired(None));
+        } else if refusal.is_none()
+            && branch.is_none()
+            && let Some(field) = self.store.read(|s| s.needs_column_migration(root.plan))?
+        {
+            refusal = Some(SaveRefusal::MigrationRequired(Some((
+                field.relation,
+                field.field,
+            ))));
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {

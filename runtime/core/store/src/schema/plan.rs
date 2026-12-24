@@ -189,6 +189,23 @@ impl Field {
         self.shape == other.shape && self.collaborative == other.collaborative
     }
 
+    /// Whether each stored value of `previous`, or its absence, is also valid
+    /// here. A required field can become optional.
+    pub(crate) fn retains(&self, previous: &Self) -> bool {
+        self.shape.ty == previous.shape.ty
+            && self.collaborative == previous.collaborative
+            && (self.shape.optional || !previous.shape.optional)
+    }
+
+    /// Whether the column of `previous` can stay as it is for this field.
+    pub(crate) fn keeps_column(&self, previous: &Self) -> bool {
+        self.retains(previous)
+            && self.kind == previous.kind
+            && self.column == previous.column
+            && self.reference == previous.reference
+            && self.path == previous.path
+    }
+
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         self.shape.ty.accepts(value)
     }

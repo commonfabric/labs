@@ -269,6 +269,33 @@ impl Reply<'_> {
         }
     }
 
+    /// Names the field whose stored rows keep a plan from being installed.
+    fn plan_refusal(&mut self, reason: SaveRefusal, lock: &PlanLock) -> Option<Vec<u8>> {
+        let SaveRefusal::MigrationRequired(Some((relation, column))) = reason else {
+            return self.refusal(reason);
+        };
+        let name = |names: &std::collections::BTreeMap<String, u32>, id| {
+            let (path, _) = names.iter().find(|(_, n)| **n == id)?;
+            Some(path.rsplit(['.', '#']).next().unwrap_or(path).to_owned())
+        };
+        let field = lock.fields.get(&relation.0);
+        let names = (
+            field.and_then(|fields| name(&fields.active, column.0)),
+            name(&lock.relations.active, relation.0),
+        );
+        let (Some(field), Some(rows)) = names else {
+            return self.refusal(reason);
+        };
+        self.diagnostic(
+            "migration-required",
+            format!(
+                "The stored rows of `{rows}` do not fit the declaration of `{field}`, and a \
+                 save does not convert them. Give a stored field its earlier type again, or \
+                 add an optional field with a new name"
+            ),
+        )
+    }
+
     fn accepted(
         &mut self,
         saved: Saved,
@@ -1044,7 +1071,7 @@ impl Live {
             Ok(core::SaveResult::Checked(check)) => {
                 reply.options.report = Some(report(check.changes));
                 let bytes = if let Some(r) = check.refusal {
-                    reply.refusal(r)
+                    reply.plan_refusal(r, &prepared.lock)
                 } else {
                     reply.options.guests = guest_inventory(&plans);
                     reply.options.check_notices = notices;
@@ -1073,7 +1100,9 @@ impl Live {
                     false,
                 ));
             }
-            Err(AdminError::Save(r)) => return Ok((reply.refusal(r), false)),
+            Err(AdminError::Save(r)) => {
+                return Ok((reply.plan_refusal(r, &prepared.lock), false));
+            }
             Err(AdminError::Refused(ReasonClass::Invalid)) => {
                 return Ok((
                     reply.diagnostic("PLAN-7", "The writer rejected the compiled declarations"),
@@ -1518,7 +1547,7 @@ fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
     let (rule, message) = match reason {
         SaveRefusal::Condition { .. } => return None,
         SaveRefusal::Upgrade(error) => return Some(("upgrade", format!("{error:?}"))),
-        SaveRefusal::MigrationRequired => (
+        SaveRefusal::MigrationRequired(_) => (
             "migration-required",
             "The schema change requires a migration",
         ),
@@ -1556,7 +1585,7 @@ fn a_refused_save_reports_its_class_and_rule() {
             rejected("upgrade", "InvalidLock"),
         ),
         (
-            SaveRefusal::MigrationRequired,
+            SaveRefusal::MigrationRequired(None),
             "invalid",
             None,
             rejected(

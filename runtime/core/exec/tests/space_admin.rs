@@ -1021,13 +1021,13 @@ fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
     assert!(matches!(
         save(&mut s, session(OWNER), check, &p, "blob"),
         Ok(SaveResult::Checked(SaveCheck {
-            refusal: Some(SaveRefusal::MigrationRequired),
+            refusal: Some(SaveRefusal::MigrationRequired(Some(_))),
             ..
         }))
     ));
     assert!(matches!(
         save(&mut s, session(OWNER), req, &p, "blob"),
-        Err(AdminError::Save(SaveRefusal::MigrationRequired))
+        Err(AdminError::Save(SaveRefusal::MigrationRequired(Some(_))))
     ));
     assert_eq!(f.bytes(), before);
 
