@@ -165,7 +165,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan = (&*installed.plan, installed.hash);
+        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
@@ -283,13 +283,8 @@ impl Live {
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, key, hash)?,
-                    reads_instance(reader, key, actor)?,
-                )
-            };
+            let installed = self.installed_plan(key, hash)?;
+            let readable = self.reads_instance(key, actor)?;
             let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -381,16 +376,32 @@ impl Live {
     }
 }
 
+/// A change of another space, for which rules run here.
+struct Remote<'a> {
+    cause: i64,
+    /// The space that has changed.
+    source: SpaceId,
+    /// The spaces whose turns this evaluation has.
+    held: &'a BTreeSet<SpaceId>,
+    /// The other spaces that the rules have to read and that had no turn to
+    /// give. The rules that need them have not run.
+    busy: &'a mut BTreeSet<SpaceId>,
+}
+
 impl Live {
     /// Sends the events in the space scope that a change in another space
-    /// causes. They run as the creators of their instances (VIEW-90).
+    /// causes. They run as the creators of their instances (VIEW-90). The caller
+    /// has the turns of `held`. If a rule or its handler has to read another
+    /// space that has no turn to give, the rule waits, and the result names the
+    /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &crate::directory::catalog::PendingRule,
         peer: Option<&Peer>,
         current: bool,
+        held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>)> {
+    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         // The rows can hold a later change, which is not this person's.
@@ -402,18 +413,14 @@ impl Live {
             });
         let mut retry = None;
         let mut unrun = !current;
+        let mut busy = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, id, row.plan)?,
-                    reads_instance(reader, id, actor)?,
-                )
-            };
+            let installed = self.installed_plan(id, row.plan)?;
+            let readable = self.reads_instance(id, actor)?;
             let Some(installed) = installed else {
                 continue;
             };
@@ -431,7 +438,15 @@ impl Live {
                 (actor, person),
                 (target, &installed),
                 None,
-                (None, Some(cause.id)),
+                (
+                    None,
+                    Some(Remote {
+                        cause: cause.id,
+                        source: cause.cut.source,
+                        held,
+                        busy: &mut busy,
+                    }),
+                ),
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
@@ -439,7 +454,7 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() {
+        if retry.is_none() && busy.is_empty() {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
                 restore::release_creator_issues(self.core.store().path(), holder)?;
@@ -455,7 +470,24 @@ impl Live {
             }
             self = self.refuse_issues(writer, remaining, settings)?;
         }
-        Ok((self, retry))
+        Ok((self, retry, busy))
+    }
+
+    /// Whether an evaluation has to wait for one of the `busy` spaces. If the
+    /// gate refuses the space that has changed, the evaluation waits until the
+    /// gate admits it. Any other space that the gate refuses is unavailable.
+    fn waits(&self, remote: &mut Remote<'_>, busy: &BTreeSet<SpaceId>) -> bool {
+        let Some(directory) = self.application.directory.upgrade() else {
+            return false;
+        };
+        let mut waits = busy.clone();
+        waits.retain(|space| {
+            !remote.held.contains(space)
+                && (*space == remote.source || directory.admit_local(*space).is_ok())
+        });
+        let waiting = !waits.is_empty();
+        remote.busy.append(&mut waits);
+        waiting
     }
 
     fn refuse_issues(
@@ -484,7 +516,7 @@ impl Live {
                 ReasonClass::Policy,
             )));
             let mut effects = Effects::default();
-            effects.refused_writer = writer.proof.clone();
+            effects.writer = writer.proof.clone();
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -630,7 +662,7 @@ impl Live {
             self.application.creators.remove(&creator);
             return Ok(None);
         }
-        if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
+        if !self.reads_instance(id, creator)? {
             return Ok(None);
         }
         let peer = match self.application.creators.entry(creator) {
@@ -648,29 +680,13 @@ impl Live {
         (began, person): (PrincipalId, Option<Person<'_>>),
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
-        (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
+        (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
-        // A plan that links others is checked together with them.
-        let assets;
-        let checked;
-        let verified = if plan.sub_plans.is_empty() {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or("Invalid issue plan")?;
-            checked.verified()
-        } else {
-            assets = self.application.assets(self.core.store(), installed.hash)?;
-            assets
-                .root(installed.hash)
-                .ok_or("Invalid issue plan")?
-                .installed
-                .verified()
-        };
+        let verified = plan.verified();
 
         // A read evaluates only calls in the user scope.
         let creator = match view.is_none() && runs(plan, false, |_| true) {
@@ -742,6 +758,7 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
+                let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -756,6 +773,13 @@ impl Live {
                     }
                     rows
                 })?;
+                let busy = self.application.busy_sources.replace(before);
+                if let Some(remote) = &mut remote
+                    && self.waits(remote, &busy)
+                {
+                    continue;
+                }
+                self.application.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the principal it runs as"
@@ -900,7 +924,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    cause,
+                    remote.as_ref().map(|remote| remote.cause),
                     (&writer, passes.depth(), !firing::personal(&rule.principal)),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
@@ -965,6 +989,7 @@ impl Live {
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
+                        let before = self.application.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -989,6 +1014,17 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
+                        let busy = self.application.busy_sources.replace(before);
+                        if let Some(remote) = &mut remote
+                            && self.waits(remote, &busy)
+                        {
+                            self.application.reserved()?.release(&entry);
+                            let store = self.core.store();
+                            restore::unpin_issue(store.path(), remote.cause, target)?;
+                            *used -= 1;
+                            break;
+                        }
+                        self.application.busy_sources.get_mut().extend(busy);
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
@@ -1074,7 +1110,7 @@ impl Live {
                         // person's session may have ended.
                         let caller = peer.filter(|p| first && !p.detached);
                         if !first {
-                            prepared.2.refused_writer = peer.and_then(Peer::provenance);
+                            prepared.2.writer = peer.and_then(Peer::provenance);
                         }
                         if !prepared.1.is_empty() {
                             let event = BTreeSet::from([queued.random_seed]);
@@ -1306,9 +1342,7 @@ impl Live {
         if root.plan != HOME_ROOT.hash() {
             return Ok(self);
         }
-        let Some(installed) =
-            installation(&mut self.reader.borrow_mut(), root.id, actor, root.plan)?
-        else {
+        let Some(installed) = self.installation(root.id, actor, root.plan)? else {
             return Ok(self);
         };
         self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
@@ -1420,7 +1454,39 @@ fn marker_row(
 }
 
 impl Live {
-    pub(super) fn progress_marker(
+    /// Records what a verb of a request queue did for its request: progress
+    /// in the row that made the request, and a notice to the worker.
+    pub(super) fn stage_notice(
+        &mut self,
+        source: &QueuedEvent,
+        target: EventTarget,
+        id: [u8; 32],
+        overlay: &mut EventOverlay,
+        effects: &mut Effects,
+    ) -> HostResult<Option<[u8; 32]>> {
+        use crate::directory::system::REQUESTS;
+        if !overlay.commit_decision.applied() {
+            return Ok(None);
+        }
+        let is = |name| target.handler == REQUESTS.verb(name);
+        let marked = if is("claim") || is("reportProgress") || is("recordProgress") {
+            self.progress_marker(id, overlay, effects)?
+        } else {
+            None
+        };
+        if is("claim") || is("recordResult") || crate::connectors::ends_request(target.handler) {
+            self.stage_internal(
+                (source, PrincipalId(source.principal)),
+                target.instance,
+                id,
+                crate::connectors::NOTICE,
+                overlay,
+            )?;
+        }
+        Ok(marked)
+    }
+
+    fn progress_marker(
         &self,
         id: [u8; 32],
         overlay: &EventOverlay,
@@ -1439,13 +1505,7 @@ impl Live {
         let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
             return Ok(None);
         };
-        let Some(installed) = installation(
-            &mut self.reader.borrow_mut(),
-            key,
-            request.principal,
-            source.plan,
-        )?
-        else {
+        let Some(installed) = self.installation(key, request.principal, source.plan)? else {
             return Ok(None);
         };
         let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {

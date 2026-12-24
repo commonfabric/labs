@@ -191,6 +191,10 @@ of a session of its own (AGENT-39).
   tool provider that fails in its setup, its containment, its mediation, or
   its persistence fails the run, and the detail reaches the operator and
   not the model (AH-TOOL-6).
+  The check of a value against a schema compares values as JSON Schema
+  does, so that `1` equals `1.0`. It is bounded in the steps it takes and
+  in the text it searches for patterns. A value whose check reaches a bound
+  is refused, and the failure says which.
 - **AGENT-51.** The record of every tool call holds the tool's name, a
   summary of its input within a stated bound, its outcome, when it started
   and ended, and the decisions of the gate and of the check of AGENT-27.
@@ -227,8 +231,8 @@ of a session of its own (AGENT-39).
   takes any value as the result, and the loop checks it against the schema of
   each result that the profile or a called tool declared (AGENT-15). A result
   that does not match is a failure the model can correct (AGENT-14). The failure
-  begins with `invalid_result`, names each place that does not match and what
-  the schema wants there, and holds nothing of the submitted value. When a
+  begins with `invalid_result`, names the first 16 places that do not match and
+  what the schema wants there, and holds nothing of the submitted value. When a
   profile offers `submit_result` without `finish`, an accepted submission
   completes the run once the step ends, the run owes nothing else, and no caller
   message is waiting (AGENT-11). The description of `submit_result` then says so

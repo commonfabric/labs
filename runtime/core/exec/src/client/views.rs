@@ -597,7 +597,7 @@ fn pack_output(
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
-            if matches!(&hole.sink,SinkClass::ComponentProperty{property} if matches!(property.index_key(), b"highlights" | b"profiles"))
+            if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
                 restricted.insert(hole.field, (template_id, *key));

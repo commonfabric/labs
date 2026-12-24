@@ -63,11 +63,9 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    /// Gives each issue that `frame` reads a query of its own. The rule of the
-    /// issue runs that query without arguments, so the query of an export with a
-    /// parameter cannot serve. The query of a page could, but its other holes
-    /// add session inputs and presence reads. `span` is where a scan of one of
-    /// the `collections` is reported.
+    /// Slice each issue out of the UI frame before unrelated holes add
+    /// session inputs and presence reads to the rendering query. `span` is the
+    /// pattern's body, where a scan of one of the `collections` is reported.
     pub(super) fn ui_issues(
         &mut self,
         frame: &Frame,
