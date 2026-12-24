@@ -170,6 +170,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         installed.ui = Some(Ui::load(
             live.core.store(),
             &installed.plan,
+            hash,
             *id.as_bytes(),
         )?);
         let mut execution = live.execution();
@@ -438,7 +439,7 @@ impl Live {
             return Some(None);
         }
         let actor = peer.session.principal;
-        let ui = Ui::load(self.core.store(), plan, instance)?;
+        let ui = Ui::load(self.core.store(), plan, installed.hash, instance)?;
         let mut policy = BrowserPolicy {
             instance,
             ..Default::default()
@@ -559,7 +560,7 @@ impl Live {
         if *writer != handler {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), plan, instance)?);
+        installed.ui = Some(Ui::load(self.core.store(), plan, installed.hash, instance)?);
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
