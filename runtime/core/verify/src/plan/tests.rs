@@ -3584,6 +3584,48 @@ fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields
 }
 
 #[test]
+fn an_element_that_can_be_absent_has_an_optional_type() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let maybe = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    for (out_of_range, result, other) in [
+        (OutOfRange::Fault, INT, maybe),
+        (OutOfRange::Absent, maybe, INT),
+        (OutOfRange::AbsentFromEnd, maybe, INT),
+    ] {
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(INT), Operation::Constant { constant }),
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(0)],
+                },
+            ),
+            instruction(
+                Some(result),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(0),
+                    out_of_range,
+                },
+            ),
+        ];
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[2].result = Some(other);
+        });
+    }
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
