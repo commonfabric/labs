@@ -519,6 +519,12 @@ images on one stream take the cut of its latest confirmation. A lapsed or
 refused image is removed, and the views that used it are computed again. Only
 display uses an image. No commit depends on one, so these reads need no fence.
 
+A view follows a space that moves. When a server gives up a space or opens one,
+it computes the views that read the space again, through an image or in place.
+While the space is closed for a move, those views keep what they show. A view
+that wishes for its viewer's home keeps its value while the home is on another
+server, because a wish reads the home only in place.
+
 ### Mirrors and leases
 
 A _mirror_ is a copy, on the reading server, of a projection that a remote
