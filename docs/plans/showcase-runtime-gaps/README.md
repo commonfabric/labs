@@ -42,6 +42,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
 | SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6), and works |
 | SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Merged (1e34dac803) |
+| SHOW-8 | A view cannot read the hour or a time zone | runtime review | #11014, #11031 | Merged (03a3f5f912, f74f29308b); to be run again by the confirmer |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
