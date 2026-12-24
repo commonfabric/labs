@@ -82,6 +82,7 @@ fn subscribe(
         held_plan_hashes: held,
         positions: None,
         include_changes: false,
+        session_values: vec![],
     };
     let mut labels = LabelStore::open(store).unwrap();
     core.prepare_view(store, &labels, actor(), &request)

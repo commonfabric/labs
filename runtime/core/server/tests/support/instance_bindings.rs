@@ -1173,32 +1173,39 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
-    track_home(false).await;
+    track_home(false, false).await;
 }
 
 #[tokio::test]
 async fn required_home_wish_recovers_on_the_same_socket() {
-    track_home(true).await;
+    track_home(true, false).await;
 }
 
-async fn track_home(required: bool) {
+#[tokio::test]
+async fn direct_provider_tracks_a_set_up_home_on_the_same_socket() {
+    track_home(false, true).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_in_a_set_up_home_on_the_same_socket() {
+    track_home(true, true).await;
+}
+
+/// Saves a revision of a home that hides its title from the reader, and then
+/// one that shows it again. `set_up` makes the home as `cf home setup` does.
+async fn track_home(required: bool, set_up: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (home, lock, home_space) = install_instance(
-        &server,
-        1,
-        "main.tsx",
-        &[("main.tsx", CARD)],
-        |lock| {
-            [(
-                lock.exports.active["input:entry#Page.title"],
-                text("initial"),
-            )]
-            .into()
-        },
-        true,
-    )
-    .await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let input = lock.exports.active["input:entry#Page.title"];
+        [(input, text("initial"))].into()
+    };
+    let (home, lock, home_space) = if set_up {
+        set_up_home(&server, &modules, title).await
+    } else {
+        install_instance(&server, 1, "main.tsx", &modules, title, true).await
+    };
     let Value::Bytes(instance_id) = result(&home) else {
         panic!("{home:?}")
     };

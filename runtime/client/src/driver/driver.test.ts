@@ -13,6 +13,7 @@ import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
 import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
+import { decodeOutcomeQuery } from "../protocol/codec.ts";
 import { encodePresence } from "../protocol/presence.ts";
 import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
@@ -967,6 +968,91 @@ describe("RowDriver", () => {
   // The package's read-only test task has no loopback or fixture permissions.
   const ignore =
     Deno.permissions.querySync({ name: "net" }).state !== "granted";
+  it("asks for an outcome again when the server is busy", {
+    ignore,
+  }, async () => {
+    const lookups: number[] = [];
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const { requestId } = decodeOutcomeQuery(new Uint8Array(data));
+          lookups.push(requestId);
+          const refusal = {
+            kind: "refusal",
+            seq: BigInt(lookups.length),
+            subId: 0,
+            requestId,
+          } as const;
+          socket.send(encodeMessage(
+            lookups.length === 1
+              ? { ...refusal, reason: "busy", retryAfterMs: 1 }
+              : { ...refusal, reason: "refused", code: "not-found" },
+          ));
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const { driver } = signedDirectory(socket, new SigningKey());
+    try {
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance: "02".repeat(32),
+      });
+      expect(await driver.queryOutcome(event)).toEqual({
+        kind: "rejected",
+        reason: { class: "not-found" },
+      });
+      expect(lookups.length).toBe(2);
+      expect(lookups[1]).toBeGreaterThan(lookups[0]);
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
+  it("stops waiting to look up an outcome when the session ends", {
+    ignore,
+  }, async () => {
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const { requestId } = decodeOutcomeQuery(new Uint8Array(data));
+          socket.send(encodeMessage({
+            kind: "refusal",
+            seq: 1n,
+            subId: 0,
+            requestId,
+            reason: "busy",
+            retryAfterMs: 2 ** 31 - 1,
+          }));
+          socket.close();
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const { driver } = signedDirectory(socket, new SigningKey());
+    try {
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance: "02".repeat(32),
+      });
+      await expect(driver.queryOutcome(event)).rejects.toThrow();
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
   it("routes every branch request without narrowing its unsigned ID", {
     ignore,
   }, async () => {

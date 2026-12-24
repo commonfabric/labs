@@ -897,17 +897,22 @@ an outcome, a retry key, and a place in the batch log
   source again, with a lock that extends the second version's, is accepted
   as the third revision and keeps every row (LIFE-17).
   An owner adds a list and a field to the pattern of a space's root, then
-  removes them, and the server restarts after each save. Every read and
-  event of the root is answered, and its earlier rows are kept. The same
-  holds where a release added the list, and where the server stopped
-  between the save's commit and its first read (LIFE-11). Another space's
-  wish for a value of the root is answered before anything writes the new
-  field. A branch made before that write shows the field's default
-  (LIFE-21). A save adds an optional input for an instance to a root, and
-  an owner binds an instance to it before the root's page opens. Reads, the
-  page, and the next revision's page all have that instance. If each person
-  has the input, everyone without a row of their own has the instance too,
-  also a person who comes later and one whose page was open.
+  removes them, and the server restarts after each save. Every read and event
+  of the root is answered, and its earlier rows are kept. The same holds where
+  a release added the list, and where the server stopped between the save's
+  commit and its first read (LIFE-11). Another space's wish for a value of the
+  root is answered before anything writes the new field. A branch made before
+  that write shows the field's default (LIFE-21). A revision adds a
+  confidentiality policy to an export of a home whose page nobody opens
+  afterwards. A person whom the policy admits reads the export in the home and
+  through a wish, also after a restart, and for everyone else the wish finds
+  nothing. If an owner binds another value to an input of a home that nobody
+  has open, an open page that reads the input through a wish shows the new
+  value. A save adds an optional input for an instance to a root, and an owner
+  binds an instance to it before the root's page opens. Reads, the page, and
+  the next revision's page all have that instance. If each person has the
+  input, everyone without a row of their own has the instance too, also a
+  person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
