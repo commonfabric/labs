@@ -120,6 +120,9 @@ struct Lower<'a, 'b> {
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
+    /// The function of each `return` lowered before the end of a pure function.
+    /// Its value depends on what the earlier passes of a loop around it read.
+    early_returns: Vec<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -493,6 +496,7 @@ pub(crate) fn build(
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
+            early_returns: vec![],
             copies: Set::new(),
             sites,
             regions,
