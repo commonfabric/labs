@@ -3,6 +3,7 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 use super::*;
 
 mod golden;
+mod operands;
 #[cfg(not(target_arch = "wasm32"))]
 mod search;
 mod wire;
