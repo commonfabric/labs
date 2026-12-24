@@ -883,8 +883,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         // another space. Return their exact observations to the reader.
         let worker = &remote.application;
         let previous = worker.observed.take();
-        let busy = worker.busy_sources.take();
-        let dependencies = worker.remote_dependencies.take();
+        let mut attempt = super::application::Attempt::default();
+        attempt.swap(worker);
         let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
         let path = worker.held.replace(vec![self.space]);
         let cuts = worker.cuts.take();
@@ -906,8 +906,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
-        let nested_busy = worker.busy_sources.replace(busy);
-        let dependencies = worker.remote_dependencies.replace(dependencies);
+        attempt.swap(worker);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -916,14 +915,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .entry((peer.id, *handle.as_bytes()))
             .or_default();
         sources.extend(observed.keys().copied());
-        sources.extend(dependencies);
-        sources.extend(nested_busy.iter().copied());
+        sources.extend(attempt.all());
+        sources.extend(&attempt.busy);
         sources.extend(images);
         sources.remove(&self.space);
-        let mut ready = nested_busy.is_empty();
+        let mut ready = attempt.busy.is_empty();
         reads
             .busy
-            .extend(nested_busy.into_iter().filter(|&s| s != self.space));
+            .extend(attempt.obstacles().filter(|&s| s != self.space));
         for (space, cut) in observed {
             if cut.cut.image().is_some() {
                 continue;
@@ -1823,7 +1822,7 @@ impl Live {
                 }
             }
             if let Some(directory) = self.application.directory.upgrade() {
-                for source in needed {
+                for &source in &needed {
                     if self.application.sources.get_mut().contains_key(&source) {
                         continue;
                     }
@@ -1839,10 +1838,13 @@ impl Live {
                 }
             }
             self.application.busy_sources.get_mut().extend(&waiting);
-            self.application
-                .remote_dependencies
-                .get_mut()
-                .extend(&waiting);
+            // A retry reserves the inputs that were free as well.
+            if !waiting.is_empty() {
+                self.application
+                    .remote_dependencies
+                    .get_mut()
+                    .extend(&needed);
+            }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
                     engine.queue.source_changed(session);
