@@ -127,7 +127,7 @@ impl SpaceInstance {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
             } else if !role.is_owner() {
-                Err(Reason::new(ReasonClass::Policy))
+                Err(Reason::new(ReasonClass::Role(Role::Owner)))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
             } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {

@@ -143,8 +143,8 @@ export const roles=test("roles",t=>{
   const s=Tasting({title:"poll"});
   return [
     t.stranger("outside").sends(s.suggest,{flavor:"pear"}).refused("not-found"),
-    reader.sends(s.vote,{flavor:"pear"}).refused("policy"),
-    sender.sends(s.vote,{flavor:"fig"}).refused("policy"),
+    reader.sends(s.vote,{flavor:"pear"}).refused("role"),
+    sender.sends(s.vote,{flavor:"fig"}).refused("not-found"),
     sender.sends(s.suggest,{flavor:"fig"}),
     reader.sees(s.tally,including([{name:"fig"}])),
     ada.sees(s.flavors,["fig"])

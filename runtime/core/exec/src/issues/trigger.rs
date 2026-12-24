@@ -71,7 +71,14 @@ impl std::fmt::Display for Failure {
                 UnavailableReason::Obsolete => "it read an input whose source was retired",
                 _ => "it read an input that was refused",
             }),
-            Self::Refused(refusal) => write!(f, "it was refused with {refusal:?}"),
+            Self::Refused(refusal) => f.write_str(match refusal {
+                Refusal::Refused => {
+                    "a label check refused a value that it read, or a value that it needs is missing"
+                }
+                Refusal::InvalidInput => "its input does not have the declared type",
+                Refusal::Limit => "it reached a limit",
+                Refusal::Missing => "it read something that does not exist",
+            }),
         }
     }
 }

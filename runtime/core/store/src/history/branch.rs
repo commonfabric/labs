@@ -17,7 +17,10 @@ use crate::{
     labels::{self, ConsumedClaim, LabelStore, PolicyKey, PolicySet},
     log::{self, EventOutcome, LoggedEvent, PriorRowChange, RebuiltState, RefusalReason},
     members::Role,
-    schema::{RelationKey, outcome::ReasonClass},
+    schema::{
+        RelationKey,
+        outcome::{ReasonClass, Unsupported},
+    },
     sequencer::{EventOverlay, QueuedEvent, RowId},
     space::Provenance,
 };
@@ -619,10 +622,15 @@ impl Branch {
             let rows = writes
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
-            if !policy.failures.is_empty() || store.read(|s| s.holds_foreign_file(rows, []))? {
-                overlay
-                    .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Policy));
+            let refusal = if !policy.failures.is_empty() {
+                Some(ReasonClass::Policy)
+            } else if store.read(|s| s.holds_foreign_file(rows, []))? {
+                Some(ReasonClass::Unsupported(Unsupported::File))
+            } else {
+                None
+            };
+            if let Some(class) = refusal {
+                overlay.commit_decision.refuse(RefusalReason::class(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -729,7 +737,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }

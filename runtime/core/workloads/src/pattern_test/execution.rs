@@ -24,7 +24,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, LoggedArgument},
     schema::{
         RelationKey, Value as Stored,
-        outcome::{Outcome as Receipt, Reason},
+        outcome::{Outcome as Receipt, Reason, Unsupported},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
@@ -1486,7 +1486,10 @@ impl Runner<'_> {
                 .then_some(space::Role::Sender)
         };
         if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(ReasonClass::Policy));
+            return Ok(refused(match role {
+                space::Role::Sender => ReasonClass::NotFound,
+                _ => ReasonClass::Role(declared.unwrap_or(space::Role::Writer)),
+            }));
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if arg.reason().is_some() {
@@ -1807,10 +1810,12 @@ impl Runner<'_> {
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
-            if firing.is_none()
-                && creations.next().is_none()
-                && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
+            if firing.is_some() || creations.next().is_some() {
+                changes.clear();
+                disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
+                None
+            } else if let Ok((pending, state)) =
+                instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
@@ -2445,7 +2450,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.car
         );
     // The host admits one creation in an event.
     let (refused, totals) = if created > 1 {
-        (r#".refused("policy")"#, "[]")
+        (r#".refused("unsupported")"#, "[]")
     } else {
         ("", "[2]")
     };

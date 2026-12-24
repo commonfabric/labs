@@ -343,13 +343,31 @@ describe("Compiled-row shell", () => {
       "The action changed. Review it and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
-      "The action could not be completed (guard).",
+      "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("says who may act, and tells a missing sign-in from a missing right", () => {
+    expect(refusalMessage({ class: "role", case: "owner" })).toBe(
+      "Only an owner of this space can do this.",
+    );
+    expect(refusalMessage({ class: "role", case: "writer" })).toBe(
+      "Only people who can edit this space can do this.",
+    );
+    expect(refusalMessage({ class: "session", case: "ended" })).toBe(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(refusalMessage({ class: "session", case: "scope" })).toBe(
+      "The access that this session was given does not cover this action.",
+    );
+    expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
+      "This action is not supported yet.",
     );
   });
 

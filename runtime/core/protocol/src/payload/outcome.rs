@@ -2,6 +2,8 @@
 
 pub use commonfabric_core_store::schema::{Value, outcome::*};
 
+use commonfabric_core_store::schema::Role;
+
 use super::{
     blob, blob_out, boolean, count, entries, identifier, optional, positions, server, stored,
 };
@@ -178,8 +180,14 @@ impl Response {
 }
 
 fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
-    w.byte(reason.class() as u8)?;
+    w.byte(reason.class().code())?;
     let mut d = Writer::payload();
+    match reason.class() {
+        ReasonClass::Role(role) => d.byte(role as u8)?,
+        ReasonClass::Session(case) => d.byte(case as u8)?,
+        ReasonClass::Unsupported(act) => d.byte(act as u8)?,
+        _ => {}
+    }
     if let Some(detail) = reason.detail() {
         match detail {
             Detail::Position(id) | Detail::Field(id) => d.u32(*id)?,
@@ -206,6 +214,9 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     use ReasonClass::*;
     let code = r.byte()?;
     let bytes = blob(r)?;
+    if let Some(class) = stated(code, bytes) {
+        return Ok((Reason::new(class), false));
+    }
     let Some(class) = [
         Invalid,
         NotFound,
@@ -254,10 +265,33 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
                 true,
             ));
         }
-        NotFound | Unavailable | StaleRender => return Err(Error::Encoding),
+        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_) => {
+            return Err(Error::Encoding);
+        }
     };
     d.finish()?;
     Ok((Reason::detailed(detail), true))
+}
+
+/// Reads a class that states a case beside its name. A case that this client
+/// does not know leaves the class unknown to it.
+fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
+    let &[case] = bytes else {
+        return None;
+    };
+    let case = usize::from(case);
+    match code {
+        11 => Role::ALL.get(case).copied().map(ReasonClass::Role),
+        12 => SessionReason::ALL
+            .get(case)
+            .copied()
+            .map(ReasonClass::Session),
+        13 => Unsupported::ALL
+            .get(case)
+            .copied()
+            .map(ReasonClass::Unsupported),
+        _ => None,
+    }
 }
 
 fn observation_tag(receipt: &Outcome) -> Option<u8> {

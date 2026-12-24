@@ -1,6 +1,6 @@
 //! Portable receipts shared by the event log, the sequencer and CRAB.
 
-use super::Value;
+use super::{Role, Value};
 #[cfg(any(feature = "server", feature = "client"))]
 use serde::{Deserialize, Serialize};
 
@@ -29,25 +29,161 @@ pub enum Shown<T> {
     Withheld,
 }
 
-/// Stable CALL-14 class codes.
+/// Why a session may not do an act, whatever the role of its person is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
+pub enum SessionReason {
+    /// The session or a delegation that it uses ended.
+    Ended = 0,
+    /// The access that the session was given does not cover the act.
+    Scope = 1,
+}
+
+impl SessionReason {
+    pub const ALL: [Self; 2] = [Self::Ended, Self::Scope];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::Scope => "scope",
+        }
+    }
+}
+
+/// An act that no label forbids and that the infrastructure cannot do yet. Each
+/// entry names the change in `docs/plans/runtime-layers/` that builds the act or
+/// removes the restriction. The codes and the names are stable, because receipts
+/// in the log hold them: an entry stays here after its change is built.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum Unsupported {
+    /// A change that a rehearsal branch cannot hold (changes 4a and 9 of plan
+    /// 5).
+    Branch = 0,
+    /// A call to another instance from a rule, a response, an agent or a called
+    /// handler, or together with other changes (change 4a of plan 5, and
+    /// changes 2 and 3 of plan 9 across spaces).
+    Call = 1,
+    /// An argument of a call that is a reference, a file or a vector, or that has
+    /// declared readers (change 4a of plan 5, and changes 4 and 5 of plan 9).
+    Argument = 2,
+    /// A value of a tab in an event that no page of this instance sent (change
+    /// 4b of plan 5).
+    TabValue = 3,
+    /// A file that belongs to another space (change 5 of plan 9).
+    File = 4,
+    /// A change to a field that shows a value of another instance (change 4a of
+    /// plan 5).
+    Linked = 5,
+    /// A new instance from a rule or a response, or more than one in an event
+    /// (change 4a of plan 5).
+    Instance = 6,
+    /// A new instance of a pattern whose tables the space holds in an earlier
+    /// layout. No plan changes the tables.
+    Tables = 7,
+    /// A request to a service that this server does not offer (change 2a of plan
+    /// 6).
+    Service = 8,
+    /// An event that only the queue of agent requests takes from its worker
+    /// (change 7 of plan 6).
+    AgentQueue = 9,
+    /// An event that only the pattern for proposals takes (plan 7).
+    Proposal = 10,
+}
+
+impl Unsupported {
+    pub const ALL: [Self; 11] = [
+        Self::Branch,
+        Self::Call,
+        Self::Argument,
+        Self::TabValue,
+        Self::File,
+        Self::Linked,
+        Self::Instance,
+        Self::Tables,
+        Self::Service,
+        Self::AgentQueue,
+        Self::Proposal,
+    ];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Call => "call",
+            Self::Argument => "argument",
+            Self::TabValue => "tab-value",
+            Self::File => "file",
+            Self::Linked => "linked",
+            Self::Instance => "instance",
+            Self::Tables => "tables",
+            Self::Service => "service",
+            Self::AgentQueue => "agent-queue",
+            Self::Proposal => "proposal",
+        }
+    }
+}
+
+/// The CALL-14 classes. What `Role`, `Session` and `Unsupported` state follows
+/// from the plan, the session or the build. It says nothing about data, so unlike
+/// a [`Detail`] it needs no label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub enum ReasonClass {
-    Invalid = 0,
-    NotFound = 1,
-    Expired = 2,
-    Dependency = 3,
-    Handler = 4,
-    Policy = 5,
-    Guard = 6,
-    Evidence = 7,
-    Budget = 8,
-    Unavailable = 9,
-    StaleRender = 10,
+    Invalid,
+    NotFound,
+    Expired,
+    Dependency,
+    Handler,
+    Policy,
+    Guard,
+    Evidence,
+    Budget,
+    Unavailable,
+    StaleRender,
+    /// The person lacks this role, which the act needs.
+    Role(Role),
+    Session(SessionReason),
+    Unsupported(Unsupported),
 }
 
 impl ReasonClass {
+    pub const ENDED: Self = Self::Session(SessionReason::Ended);
+    pub const SCOPE: Self = Self::Session(SessionReason::Scope);
+
+    /// The stable code of the class on the wire.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Invalid => 0,
+            Self::NotFound => 1,
+            Self::Expired => 2,
+            Self::Dependency => 3,
+            Self::Handler => 4,
+            Self::Policy => 5,
+            Self::Guard => 6,
+            Self::Evidence => 7,
+            Self::Budget => 8,
+            Self::Unavailable => 9,
+            Self::StaleRender => 10,
+            Self::Role(_) => 11,
+            Self::Session(_) => 12,
+            Self::Unsupported(_) => 13,
+        }
+    }
+
+    /// What the class states beside its name, as a static identifier.
+    pub fn case(self) -> Option<&'static str> {
+        match self {
+            Self::Role(role) => Some(role.name()),
+            Self::Session(reason) => Some(reason.name()),
+            Self::Unsupported(act) => Some(act.name()),
+            _ => None,
+        }
+    }
+
     /// The static CALL-14 identifier used by text presentation surfaces.
     pub fn name(self) -> &'static str {
         match self {
@@ -62,6 +198,9 @@ impl ReasonClass {
             Self::Budget => "budget",
             Self::Unavailable => "unavailable",
             Self::StaleRender => "stale-render",
+            Self::Role(_) => "role",
+            Self::Session(_) => "session",
+            Self::Unsupported(_) => "unsupported",
         }
     }
 }
@@ -104,10 +243,12 @@ pub enum Limit {
     Hops = 6,
     CallDepth = 7,
     ValueDepth = 8,
+    /// Milliseconds from the start of a delegation to its end (IDENT-8).
+    DelegationLifetime = 9,
 }
 
 impl Limit {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -117,6 +258,7 @@ impl Limit {
         Self::Hops,
         Self::CallDepth,
         Self::ValueDepth,
+        Self::DelegationLifetime,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -131,6 +273,7 @@ impl Limit {
             Self::Hops => "hops",
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
+            Self::DelegationLifetime => "delegation-lifetime",
         }
     }
 }

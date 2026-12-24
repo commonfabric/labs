@@ -15,7 +15,7 @@ use std::{
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
-use crate::schema::outcome::ReasonClass;
+use crate::schema::outcome::{ReasonClass, Unsupported};
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
@@ -1322,7 +1322,9 @@ fn decide(
             .map(|(relation, row)| (*relation, row)),
         overlay.owned.iter().map(|write| &write.value.value),
     )? {
-        return Ok(Some(RefusalReason::class(ReasonClass::Policy)));
+        return Ok(Some(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File,
+        ))));
     }
     Ok(checker
         .as_deref_mut()

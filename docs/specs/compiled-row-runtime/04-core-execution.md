@@ -475,7 +475,7 @@ branch label, and what the callee adds stays after it returns.
   for the value and the destination the evidence names and for nothing
   else (LABEL-76), so a gesture on one instance's surface can release a
   write that another instance's handler makes for it (LABEL-94). The
-  runtime does not support this yet. It refuses as `policy` an event that
+  runtime does not support this yet. It refuses as `unsupported` an event that
   a press with evidence sends to another instance, and as `evidence` an
   event for a verb that the deployment lists as reviewed (CLIENT-70). A
   sent event whose target is in another space is a separate event there,

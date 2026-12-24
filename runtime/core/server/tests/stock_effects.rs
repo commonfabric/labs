@@ -36,7 +36,7 @@ use commonfabric_core_server::{
         http::{HttpRequest, HttpResponse},
     },
     protocol::{
-        ClientMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage,
+        ClientMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, Unsupported,
         ViewWindow,
     },
 };
@@ -674,7 +674,7 @@ async fn directory_event(
     match &frame.outcomes[0].kind {
         Outcome::Committed { .. } if granted => assert_eq!(frame.deltas.len(), 1),
         Outcome::Refused { reason } if !granted => {
-            assert_eq!(reason.class(), ReasonClass::Policy);
+            assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::Service));
             assert!(frame.deltas.is_empty());
         }
         other => panic!("Unexpected directory event outcome {other:?}"),
@@ -1231,7 +1231,7 @@ async fn branch_effect(granted: bool) {
     };
     if !granted {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
-        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
+        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Unsupported(Unsupported::Service).code().into()));
         drop((owner, child));
         verify_refused(&data, true);
         assert!(sink.listener.accept().now_or_never().is_none());
@@ -1324,7 +1324,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         };
         assert!(matches!(
             &frame.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() == ReasonClass::Policy
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Unsupported(Unsupported::Service)
         ));
         drop((owner, other, child));
 
@@ -1597,7 +1597,7 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
     send_event(&mut neighbor, 10, hash, &[9; 32]).await;
     let ungranted = outcome(&mut neighbor, &[9; 32]).await;
     assert!(
-        matches!(&ungranted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        matches!(&ungranted, Outcome::Refused { reason } if reason.class() == ReasonClass::Unsupported(Unsupported::Service)),
         "{ungranted:?}"
     );
     drop(neighbor);

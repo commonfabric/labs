@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage, Unsupported,
         SubscribeMessage, ViewWindow,
     },
 };
@@ -2381,7 +2381,7 @@ const close = "#,
     let post = click(&author, hash, &lock, "post", 1);
     let posted = settle(&mut author, &post).await;
     assert!(
-        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Unsupported(Unsupported::Service)),
         "{posted:?}"
     );
     let close = click(&other, hash, &lock, "close", 2);
@@ -2834,7 +2834,7 @@ async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
             Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
             _ => panic!("{outcome:?}"),
         };
-        assert_eq!(reason.class(), ReasonClass::Policy, "{outcome:?}");
+        assert_eq!(reason.class(), ReasonClass::Role(Role::Owner), "{outcome:?}");
     }
     assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
     assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
@@ -2934,7 +2934,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "vote", None),
             (2, "hidden", None),
             (2, "add", None),
-            (2, "close", Some(ReasonClass::Policy)),
+            (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
             (3, "hidden", Some(ReasonClass::NotFound)),
             (3, "add", Some(ReasonClass::NotFound)),

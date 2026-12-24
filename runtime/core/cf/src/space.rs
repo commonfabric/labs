@@ -81,7 +81,6 @@ pub(crate) async fn delegate(
     if root.did() != client.principal() {
         return Err(usage("Expected issuer's root key").into());
     }
-    let mut lifetime = None;
     let (name, arguments) = match action {
         Action::Issue {
             delegate,
@@ -129,7 +128,6 @@ pub(crate) async fn delegate(
                 valid_from(issued),
                 expires,
             )?;
-            lifetime = expires.map(|end| end - link.not_before);
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
@@ -163,19 +161,21 @@ pub(crate) async fn delegate(
         && matches!(reply["status"].as_str(), Some("refused" | "rejected"))
     {
         std::fs::remove_file(out)?;
-        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "policy") {
+        let bound = &reply["detail"]["Limit"];
+        if bound["limit"] == "delegation-lifetime"
+            && let Some(longest) = bound["value"].as_u64()
+        {
             let setting = if *acts_for {
                 "acts_for_ms"
             } else {
                 "represents_ms"
             };
             reply["message"] = json!(format!(
-                "The server refused to record the delegation and gave no reason. {} is removed. \
-                 One possible reason is the lifetime of {:.1} days: the server's setting \
-                 `{setting}` limits it, to 30 days by default. For a shorter delegation, set \
-                 --expires to an earlier Unix time in milliseconds.",
+                "The server accepts such a delegation for {:.1} days at most (its setting \
+                 `{setting}`). {} is removed. Set --expires to an earlier Unix time in \
+                 milliseconds.",
+                longest as f64 / 86_400_000.0,
                 out.display(),
-                lifetime as f64 / 86_400_000.0,
             ));
         }
     }

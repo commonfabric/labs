@@ -98,7 +98,7 @@ impl SpaceInstance {
     ) -> Result<(), ReasonClass> {
         let role = self.require_role(actor)?;
         if !admit_sender_verb(role, declared, self.sender_role_enabled) {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Role(declared.unwrap_or(Role::Writer)));
         }
         for label in writes {
             check_sender_write_owner_readable(role, label, self.owners(), &mut evaluator)?;

@@ -123,13 +123,15 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    fn accepts(&self, link: &Delegation) -> bool {
+    /// The longest lifetime for the kind of `link`, if its own is longer.
+    fn exceeded(&self, link: &Delegation) -> Option<u64> {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
         link.expires
-            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+            .is_some_and(|end| end.saturating_sub(link.not_before) > cap)
+            .then_some(cap)
     }
 }
 
@@ -408,7 +410,7 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| p.exceeded(&link).is_none() && server.is_some_and(|s| link.holds_on(s)))
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -714,8 +716,11 @@ impl Verified {
         })
     }
 
-    pub(crate) fn accepts(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_some_and(|p| p.accepts(link))
+    /// The longest lifetime in milliseconds that this server accepts for a
+    /// delegation like `link`, if its own is longer. A server that accepts no
+    /// delegation has a limit of 0.
+    pub(crate) fn exceeded(&self, link: &Delegation) -> Option<u64> {
+        self.policy.as_ref().map_or(Some(0), |p| p.exceeded(link))
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -854,7 +859,7 @@ impl Verified {
         members: &SpaceRoles,
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
-        self.live(time).map_err(|_| ReasonClass::Policy)?;
+        self.live(time).map_err(|_| ReasonClass::ENDED)?;
         // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
@@ -869,21 +874,21 @@ impl Verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {
-            return Err(if self.authority.acts_for {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::Evidence
-            });
+            return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        if access < event.requires.max(Role::Writer)
+        let required = event.requires.max(Role::Writer);
+        if role(self.access_principal(), members).is_none_or(|role| role < required) {
+            return Err(ReasonClass::Role(required));
+        }
+        if access < required
             || !self
                 .authority
                 .scope
                 .verbs
                 .contains(&(event.lineage, event.export.to_owned()))
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::SCOPE);
         }
         Ok(self.provenance())
     }

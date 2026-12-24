@@ -95,7 +95,7 @@ use crate::{
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
     },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
@@ -1131,7 +1131,7 @@ impl BrowserBindings {
             // linked during this tick was absent at the tick's start.
             && auth.live(crate::lifecycle::now().max(request.admitted_at_ms() as u64)).is_err()
         {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::ENDED);
         }
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
@@ -1205,7 +1205,7 @@ impl BrowserBindings {
         if plan.interface.owner_handlers.contains(&handler)
             && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
         {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::Role(Role::Owner));
         }
         let message = &request.message;
         let mut resolved = BTreeMap::new();
@@ -1291,12 +1291,17 @@ impl BrowserBindings {
             ) else {
                 return decline(ReasonClass::NotFound);
             };
-            if !self.roots.can_read(actor)
-                || policy.inputs.get(&input).is_some_and(|f| {
-                    self.installations[&policy.instance].external(f.relation, f.field)
-                })
-                || !world.may_receive_presence(dictionary, &viewer, input)
+            if !self.roots.can_read(actor) {
+                return decline(ReasonClass::Role(Role::Reader));
+            }
+            if policy
+                .inputs
+                .get(&input)
+                .is_some_and(|f| self.installations[&policy.instance].external(f.relation, f.field))
             {
+                return decline(ReasonClass::Unsupported(Unsupported::Linked));
+            }
+            if !world.may_receive_presence(dictionary, &viewer, input) {
                 return decline(ReasonClass::Policy);
             }
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -1518,7 +1523,7 @@ impl BrowserBindings {
         if run.changes.iter().any(|entry| matches!(&entry.change,
             Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
         )) {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::Unsupported(Unsupported::Linked));
         }
         if run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
@@ -3239,7 +3244,7 @@ impl Bindings for BrowserBindings {
                     .contains(&HandlerId(message.handler))
                     && role(actor.principal, &roles) != Some(Role::Owner)
                 {
-                    return Err(ReasonClass::Policy);
+                    return Err(ReasonClass::Role(Role::Owner));
                 }
             }
             // Editor operations carry a separate submission, without an

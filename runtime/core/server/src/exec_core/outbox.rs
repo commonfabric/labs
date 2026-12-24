@@ -335,7 +335,8 @@ impl Invocation<'_> {
         let required =
             crate::describe::verb_role(plan, HandlerId(self.target.handler)).max(Role::Writer);
         if role(self.actor.principal, &host.roots.roles).is_none_or(|r| r < required) {
-            return Ok((decision(refused(ReasonClass::Policy), false), vec![]));
+            let class = ReasonClass::Role(required);
+            return Ok((decision(refused(class), false), vec![]));
         }
         if let (Input::Response(response, effect), Some(id)) = (&self.input, self.target.owning_row)
         {
@@ -499,7 +500,8 @@ impl Invocation<'_> {
             .iter()
             .any(|entry| matches!(entry.change, Change::SendMember(..)))
         {
-            return Ok((decision(refused(ReasonClass::Policy), false), vec![]));
+            let class = ReasonClass::Unsupported(Unsupported::Call);
+            return Ok((decision(refused(class), false), vec![]));
         }
         let mut edits = Edits::default();
         edits.apply(world, policy.partition, &run, None)?;

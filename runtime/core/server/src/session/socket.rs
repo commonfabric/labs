@@ -1492,7 +1492,7 @@ async fn run(
                     if let Err(reason) = lease.live() {
                         if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
                             waiting = frame.outcomes.into_iter().find_map(|reply| {
-                                matches!(reply.kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy)
+                                matches!(reply.kind, Outcome::Refused { reason } if reason.class() == ReasonClass::ENDED)
                                     .then_some(reply.client_event_id)
                             });
                         }
@@ -1741,7 +1741,7 @@ async fn run(
         while let Ok((bytes, _)) = routing.output.try_recv() {
             if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
                 for reply in frame.outcomes {
-                    if matches!(reply.kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy)
+                    if matches!(reply.kind,Outcome::Refused{reason} if reason.class()==ReasonClass::ENDED)
                     {
                         ids.push(reply.client_event_id);
                     }
@@ -1749,7 +1749,7 @@ async fn run(
             }
         }
         for id in ids {
-            let mut bytes = event_reply(&id, crate::queue::rejected(ReasonClass::Policy))
+            let mut bytes = event_reply(&id, crate::queue::rejected(ReasonClass::ENDED))
                 .encode()
                 .ok()?;
             seq = seq.checked_add(1)?;

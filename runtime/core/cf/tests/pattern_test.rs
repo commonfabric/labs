@@ -1561,7 +1561,7 @@ export const membership = test("room roles", t => {
   return [
     owner.sees(room.role, "owner"),
     writer.sees(room.role, "writer"),
-    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("role"),
     owner.sees(room.title, "Old"),
     owner.sends(room.rename, { title: "New" }),
     writer.sees(room.title, "New"),

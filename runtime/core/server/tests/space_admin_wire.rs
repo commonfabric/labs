@@ -1110,7 +1110,7 @@ export const List = pattern((s:PatternState<State>)=>({
     );
     assert!(
         matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
-        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Role(Role::Owner))
     );
     assert!(matches!(
         invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
@@ -3721,7 +3721,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(
         receipt.disposition,
         Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Policy)
+            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
         }
     );
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);

@@ -451,10 +451,10 @@ impl Execution<'_> {
         // A branch, a rule, a review and an edit in the same event do not
         // have a way to wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
         if !plain || installed.branch.is_some() || self.request.is_some() {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         live.application
             .directory
@@ -548,7 +548,7 @@ impl Execution<'_> {
             let ty = types.get(&FieldId(slot)).ok_or(ReasonClass::Invalid)?;
             // References and files do not cross yet.
             if !portable(value) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Argument));
             }
             let packed = Field::pack(plan, ty, value, labels)?;
             fields.insert(
@@ -988,7 +988,8 @@ impl Live {
         mut edits: Option<Edits>,
     ) -> HostResult<(Self, Option<Outcome>)> {
         if !peer.active() || peer.verified.live(now()).is_err() {
-            return Ok((self, Some(rejected(ReasonClass::Policy))));
+            let ended = ReasonClass::ENDED;
+            return Ok((self, Some(rejected(ended))));
         }
         if effects
             .membership
@@ -1202,14 +1203,9 @@ impl Live {
             Some(peer) => peer.access(&self),
             None => self.core.role(actor),
         };
-        if let Some(peer) = session {
-            let plan = provider.plan.executable();
-            if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
-                return Ok((self, Delivered::refused(ReasonClass::NotFound)));
-            }
-            if peer.verified.live(now()).is_err() {
-                return Ok((self, Delivered::refused(ReasonClass::Policy)));
-            }
+        if session.is_some_and(|peer| peer.verified.live(now()).is_err()) {
+            let ended = ReasonClass::ENDED;
+            return Ok((self, Delivered::refused(ended)));
         }
         let installed = self.installation(id, actor, row.plan)?;
         let Some(installed) = installed else {
@@ -1221,7 +1217,18 @@ impl Live {
         }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
-            return Ok((self, Delivered::refused(missing_role(required, role))));
+            let class = match session {
+                Some(peer) => peer.missing_role(&self, required),
+                None if role.is_some_and(Role::can_read) => ReasonClass::Role(required),
+                None => ReasonClass::NotFound,
+            };
+            return Ok((self, Delivered::refused(class)));
+        }
+        if let Some(peer) = session
+            && let Err(class) =
+                verb_access(peer, verb.0, provider.plan.executable(), Some(&self.core))
+        {
+            return Ok((self, Delivered::refused(class)));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
@@ -1243,8 +1250,8 @@ impl Live {
             delegated: session.is_some_and(|peer| peer.session.acts_for),
             signer: &call.session_key,
         };
-        if !self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
-            return Ok((self, Delivered::refused(ReasonClass::Policy)));
+        if let Err(class) = self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
+            return Ok((self, Delivered::refused(class)));
         }
         let mut labels = LabelDictionary::new();
         let Some(argument) = call.argument(
@@ -1267,7 +1274,8 @@ impl Live {
                     matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
                 })
         {
-            return Ok((self, Delivered::refused(ReasonClass::Policy)));
+            let refused = ReasonClass::Unsupported(Unsupported::Proposal);
+            return Ok((self, Delivered::refused(refused)));
         }
         let mut request = None;
         if registry.harness_target(call.instance).is_some() {
