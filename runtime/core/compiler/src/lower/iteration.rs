@@ -463,7 +463,7 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
-            // The creation of an instance takes its application.
+            // The use of a library pattern takes its application.
             self.applications = applications.clone();
             let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
             self.operations.retain(|&id, _| kept(id));
@@ -2508,7 +2508,7 @@ impl<'a> Lower<'a, '_> {
                     inner.inline_callback = true;
                     if let Some(key) = key {
                         let signature = this.graph.checked(&inner.file, arg.span())?.clone();
-                        let helper = this.helper_frame(inner, &key, arg.span())?;
+                        let helper = this.helper_frame(inner, &key, arg.span(), &signature)?;
                         let bindings = params
                             .into_iter()
                             .take(body.params.items.len())

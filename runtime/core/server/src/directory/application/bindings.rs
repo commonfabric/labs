@@ -32,14 +32,19 @@ pub(in crate::directory) struct Ui {
 }
 
 impl Ui {
-    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn load(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> Option<Self> {
         let lineage = plan.header.lineage;
         let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
             } else {
-                install::local_bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, plan, hash).ok()?.inputs
             })
         } else {
             None
@@ -296,6 +301,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    if !assets
+        .entries
+        .get(&installed.hash)?
+        .parts
+        .composed()
+        .is_empty()
+    {
+        return Some(true);
+    }
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
@@ -449,7 +463,8 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let seed =
+            install::local_bindings(live.core.store(), &installed.plan, installed.hash).ok()?;
         let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
@@ -540,7 +555,7 @@ pub(super) fn collection<'a>(
                                 return Err(unavailable());
                             }
                             child.ui = Some(
-                                Ui::load(store, &child.plan, row.instance)
+                                Ui::load(store, &child.plan, child.hash, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
@@ -601,7 +616,12 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.entries.get(&member.plan)?;
-                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let ui = Ui::load(
+                    store,
+                    asset.installed.verified().executable(),
+                    member.plan,
+                    id,
+                )?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
                 } else {
@@ -651,6 +671,60 @@ pub(super) fn collection<'a>(
         )
         .ok()?,
     )))
+}
+
+/// Checks the values that a browser sends for session fields of its mount. A
+/// new session has not been sent a row yet, so its values may not name one.
+pub(crate) fn checked_controls(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    fields: &PlanKeys<FieldUse>,
+    bytes: &[u8],
+    labels: &LabelDictionary,
+    new_session: bool,
+) -> Option<Controls> {
+    let inputs =
+        commonfabric_core_abi::Core::session_inputs(bytes, &labels.public(), &Default::default())?;
+    let checked = inputs.into_iter().map(|((row, field), value)| {
+        let slot = FieldUse {
+            relation: row.relation,
+            field,
+        };
+        let key = client::session_key(policy.instance, row.relation, policy.partition);
+        if !fields.contains(&slot) || row != key {
+            return None;
+        }
+        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+        if !crate::resolve::valid_principals(&value)
+            || !client::valid_input(plan, ty, &value)
+            || new_session && client::refers_to_row(&value)
+        {
+            return None;
+        }
+        Some((slot, views::Field::pack(plan, ty, &value, labels).ok()?))
+    });
+    checked.collect()
+}
+
+/// Returns the values that a tab brings to a new session (CLIENT-7), or none
+/// if one of them is invalid. The views then show the declared defaults. A tab
+/// that does not hold the plan gave its values to the fields of another one.
+pub(crate) fn resumed_controls(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    policy: &BrowserPolicy,
+    held: &[[u8; 32]],
+    bytes: &[u8],
+    labels: &LabelDictionary,
+) -> Controls {
+    if bytes.is_empty()
+        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
+        || !held.contains(&hash.0)
+    {
+        return Controls::default();
+    }
+    let fields = views::session_fields(plan, policy, plan.views.keys().copied());
+    checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -1067,12 +1141,16 @@ fn released_value(value: &Value, shown: Option<&Value>, link: Option<&[u8; 32]>)
 pub(super) struct Browser {
     pub(super) unchanged: bool,
     policy: Option<BrowserPolicy>,
-    session_inputs: BTreeSet<[u8; 32]>,
+    /// The session rows that the tab may name, until the frame that brings
+    /// their policy is sent.
+    session_inputs: Option<BTreeSet<[u8; 32]>>,
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
     providers: BTreeMap<[u8; 32], State>,
     controls: State,
+    // The values of the subscription's message, until the first projection.
+    resumed: Mutex<Vec<u8>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1097,7 +1175,7 @@ impl Subscription {
     }
 
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
-        Some(std::mem::take(&mut self.browser.as_mut()?.session_inputs))
+        self.browser.as_mut()?.session_inputs.take()
     }
 }
 
@@ -1107,11 +1185,12 @@ impl Browser {
             unchanged: false,
             policy: None,
             paint: None,
-            session_inputs: Default::default(),
+            session_inputs: None,
             providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
+            resumed: Mutex::new(request.session_values.clone()),
             detached,
             rows: Default::default(),
             window: None,
@@ -1161,6 +1240,20 @@ impl Subscription {
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
+            let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
+            let resumed = resumed_controls(
+                plan,
+                installed.hash,
+                &projection.policy,
+                &mount.held,
+                &resumed,
+                &projection.labels,
+            );
+            for (field, value) in resumed {
+                // A sibling subscription can hold a newer value.
+                let mut mounted = mount.controls.lock().ok()?;
+                mounted.controls.entry(field).or_insert(value);
+            }
             apply_controls(
                 &mount.controls,
                 plan,
@@ -1302,6 +1395,7 @@ impl Subscription {
                 })
                 .ok()?;
             windows.origins = projection.origins;
+            windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
@@ -1327,8 +1421,6 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );
@@ -1415,7 +1507,7 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            policy.mounts = Some(windows.mounts);
+            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session
@@ -1495,6 +1587,73 @@ impl Subscription {
     }
 }
 impl Browser {
+    fn mounts(&self) -> impl Iterator<Item = &State> {
+        std::iter::once(&self.controls).chain(self.providers.values())
+    }
+
+    /// Whether an event left values that no frame has brought to the tab.
+    pub(super) fn has_results(&self) -> bool {
+        self.mounts()
+            .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
+    }
+
+    /// Takes the results that the session may hold. Each settles one event of
+    /// this connection. A browser without a result replays the handler.
+    fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
+        let mut results = vec![];
+        for mount in self.mounts() {
+            results.append(&mut mount.lock().ok()?.returned);
+        }
+        results.retain(|result| matches!(release.may_hold(result), Ok(true)));
+        Some(results)
+    }
+
+    /// Releases the results alone, for a page whose rows wait for another
+    /// space. A browser uses a result only in the frame that settles its event.
+    /// It keeps the rows, the policy and the positions of its last delivery.
+    pub(super) fn release_results(
+        &self,
+        sub: u32,
+        peer: &Peer,
+        tables: &mut Dictionaries,
+        recipient: &mut Recipient,
+        release: Release<'_>,
+        positions: crate::protocol::Positions,
+    ) -> Option<Vec<u8>> {
+        let policy = self.policy.as_ref()?;
+        let mut session = self.take_results(&release)?;
+        // The browser checks them by the policy that it has.
+        let release = Release { policy, ..release };
+        session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+        if session.is_empty() {
+            return None;
+        }
+        let frame = client::Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![client::ConfirmedDelta {
+                session,
+                subscription: sub,
+                request_id: None,
+                window: None,
+                policy: None,
+                space_position: positions.space,
+                user_position: positions.user,
+                edits: vec![],
+            }],
+        };
+        encode_delta(
+            &frame,
+            &[],
+            peer,
+            tables,
+            recipient,
+            (sub, release),
+            Default::default(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
@@ -1549,13 +1708,7 @@ impl Browser {
                 }
             }
             let changed = self.window.as_ref() != Some(&window);
-            // Each result settles one event of this connection. A browser
-            // without a result replays the handler.
-            let mut session = vec![];
-            for mount in std::iter::once(&self.controls).chain(self.providers.values()) {
-                session.append(&mut mount.lock().ok()?.returned);
-            }
-            session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+            let session = self.take_results(&release)?;
             let frame = client::Frame {
                 sequence: 1,
                 plans: extra,
@@ -1581,26 +1734,15 @@ impl Browser {
                     old.time = policy.time;
                     old == policy
                 });
-            let checked = CheckedFrame::check_views(
+            encode_delta(
                 &frame,
                 classes,
+                peer,
+                tables,
                 recipient,
-                &[(sub, release)].into(),
+                (sub, release),
                 [(sub, changes)].into(),
-            )
-            .ok()?;
-            let ServerMessage::Frame(mut frame) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
-                return None;
-            };
-            *tables = frame.dictionaries;
-            *recipient = checked.into_recipient();
-            frame.deltas.pop()?.delta
+            )?
         } else {
             let mut plans = vec![];
             let mut seen = BTreeSet::new();
@@ -1677,7 +1819,7 @@ impl Browser {
         };
         // Session rows are derived locally from the released binding table.
         // The socket must recognize their keys when the browser echoes a draft.
-        self.session_inputs = policy
+        let session_inputs = policy
             .inputs
             .values()
             .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
@@ -1687,6 +1829,7 @@ impl Browser {
                     .as_bytes()
             })
             .collect();
+        self.session_inputs = Some(session_inputs);
         self.policy = Some(policy.clone());
         self.held.extend(delivered);
         self.providers
@@ -1706,6 +1849,30 @@ impl Browser {
         self.window = Some(window);
         Some(bytes)
     }
+}
+
+/// Checks and encodes the one delta of `frame`, and records what the recipient
+/// then holds.
+fn encode_delta(
+    frame: &client::Frame,
+    classes: &[(u32, Label)],
+    peer: &Peer,
+    tables: &mut Dictionaries,
+    recipient: &mut Recipient,
+    (sub, release): (u32, Release<'_>),
+    changes: views::Frames,
+) -> Option<Vec<u8>> {
+    let releases = [(sub, release)].into();
+    let checked = CheckedFrame::check_views(frame, classes, recipient, &releases, changes).ok()?;
+    let bytes = commonfabric_core_abi::encode_frame_for(&checked, &|label| {
+        peer.verified.redact(label.clone())
+    })?;
+    let ServerMessage::Frame(mut frame) = ServerMessage::decode(&bytes).ok()? else {
+        return None;
+    };
+    *tables = frame.dictionaries;
+    *recipient = checked.into_recipient();
+    Some(frame.deltas.pop()?.delta)
 }
 
 impl MountedSearch {
@@ -1764,6 +1931,10 @@ pub(in crate::directory) fn append_delta(
         *tables = next;
         return Some(());
     }
+    // A delta without rows leaves the policy of its subscription as it is.
+    if next.identifiers.is_empty() {
+        return merge_classes(tables, &next);
+    }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
     merge_classes(tables, &next)?;
     tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
@@ -1794,14 +1965,19 @@ pub(in crate::directory) fn combine_deliveries(
         batch.dictionaries.identifiers = bindings;
     } else if engine_policies.is_some() || !bindings.is_empty() {
         let directory = batch.dictionaries.identifiers.as_slice();
-        let tables = match engine_policies.as_deref() {
-            Some(engine) => &[directory, engine][..],
-            None => &[directory][..],
-        };
+        let tables = [Some(directory), engine_policies.as_deref()];
+        let tables = tables.into_iter().flatten().filter(|t| !t.is_empty());
         let (identifiers, ranges) =
-            commonfabric_core_abi::join_frame_identifiers(tables, &bindings)?;
+            commonfabric_core_abi::join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
         batch.dictionaries.identifiers = identifiers;
-        *policies = ranges;
+        let table = &batch.dictionaries.identifiers;
+        let range = |delta: &crate::protocol::SubscriptionDelta| {
+            let id = delta.sub_id.to_le_bytes();
+            let mut ranges = ranges.iter().cloned();
+            let range = ranges.find(|range| table[range.clone()].starts_with(&id));
+            range.unwrap_or_default()
+        };
+        *policies = batch.deltas.iter().map(range).collect();
     }
     if !rows.deltas.is_empty() {
         batch.deltas.append(&mut rows.deltas);
@@ -3440,5 +3616,69 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>()
         );
+        // A delta that brings only values of the session has no policy.
+        let none = Dictionaries {
+            identifiers: vec![],
+            ..tables(9, &[])
+        };
+        let both = frame.clone();
+        append_delta(&mut frame, none.clone()).unwrap();
+        assert_eq!(frame, both);
+        let mut frame = none;
+        append_delta(&mut frame, tables(8, &[1, 2])).unwrap();
+        assert_eq!(frame, tables(8, &[1, 2]));
+    }
+
+    #[test]
+    fn a_delta_without_a_policy_leaves_the_others_their_own() {
+        use crate::{
+            protocol::{FrameMessage, SubscriptionDelta},
+            queue::FrameDelivery,
+        };
+        let delta = |sub_id| SubscriptionDelta {
+            sub_id,
+            request_id: None,
+            positions: Default::default(),
+            delta: vec![],
+        };
+        let empty = || Dictionaries {
+            plans: vec![0; 4],
+            identifiers: vec![],
+            labels: vec![0; 4],
+        };
+        // One policy with empty access, bindings, floors and inputs.
+        let mut policy: Vec<_> = [1u32, 5].into_iter().flat_map(u32::to_le_bytes).collect();
+        policy.extend([0; 28]);
+        policy.extend(12u32.to_le_bytes());
+        policy.extend([0; 24]);
+        let row = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: vec![0; 73],
+                ..empty()
+            },
+            deltas: vec![delta(0)],
+        };
+        let engine = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: policy,
+                ..empty()
+            },
+            deltas: vec![delta(5)],
+        };
+        let mut batch = FrameMessage {
+            seq: 1,
+            dictionaries: empty(),
+            deltas: vec![delta(7)],
+            outcomes: vec![],
+            replies: vec![],
+        };
+        let mut policies = Vec::from_iter([Default::default()]);
+        combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
+        let [none, own, rows] = &policies[..] else {
+            panic!("{policies:?}")
+        };
+        assert!(none.is_empty() && rows.is_empty());
+        let table = &batch.dictionaries.identifiers;
+        assert!(table[own.clone()].starts_with(&5u32.to_le_bytes()));
     }
 }

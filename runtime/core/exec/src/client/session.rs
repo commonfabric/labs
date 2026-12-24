@@ -21,8 +21,8 @@ pub struct SessionResult {
 
 /// Collects what `run` wrote to the session fields of `instance`. Returns
 /// nothing if the handler cannot write a session field, or if a value cannot
-/// leave the server and come back. A plan that lets the browser predict the
-/// handler does not say whether the browser held the rows for it.
+/// leave the server and come back. The browser may have predicted the handler,
+/// but the server does not know with which rows.
 pub fn session_values(
     plan: &ExecutablePlan,
     handler: HandlerId,

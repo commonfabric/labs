@@ -45,7 +45,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::Effects;
+use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -768,12 +768,7 @@ impl Live {
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
         {
-            let class =
-                if required == Role::Owner && peer.access(&self).is_some_and(Role::can_write) {
-                    ReasonClass::Policy
-                } else {
-                    ReasonClass::NotFound
-                };
+            let class = missing_role(required, peer.access(&self));
             return Ok((self, Some(rejected(class)), None));
         }
         let mut staged_issues = false;
@@ -796,7 +791,7 @@ impl Live {
         if ui.is_none()
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
-            || message.session_values.len() > 65536
+            || message.session_values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
             || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
@@ -884,11 +879,7 @@ impl Live {
                 }
             }
         }
-        let home = installed.plan.inputs.values().any(|i| {
-            i.wish
-                .as_ref()
-                .is_some_and(|w| w.source == WishSource::Home)
-        });
+        let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
         let direct_prompt = !peer.session.acts_for
             && bound.is_none()
@@ -908,12 +899,9 @@ impl Live {
         {
             let (mut store, resume) = self.core.pause_rows()?;
             if home {
-                self.application.homes.prepare_labels(
-                    actor,
-                    Some(&peer.verified),
-                    &installed.plan,
-                    &mut store,
-                )?;
+                self.application
+                    .homes
+                    .prepare_labels(actor, Some(&peer.verified), &mut store)?;
             }
             let mut labels = LabelStore::open(&store)?;
             if let Some(floor) = &bound {
@@ -1064,6 +1052,7 @@ impl Live {
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut returned = None;
+        let mut left = None;
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1605,7 +1594,8 @@ impl Live {
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
-                    mount.returned.extend(returned);
+                    drop(mount);
+                    left = returned.map(|result| (controls, result));
                 }
                 outcome
             }
@@ -1617,6 +1607,12 @@ impl Live {
             if issued {
                 origin = DeliveryOrigin::Other;
             }
+        }
+        // The events of rules publish before this outcome, and the browser uses
+        // the values only in the frame with the outcome.
+        if let Some((controls, result)) = left {
+            let mut mount = controls.lock().expect("live controls");
+            mount.returned.push(result);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1890,8 +1886,10 @@ impl Live {
     /// The least role that may send an event from a page. A handler that the
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
-    /// row that the event names does not matter here. Any other handler needs a
-    /// writer, whatever its type declares, because no verb offers it.
+    /// row that the event names does not matter here. A handler that can only
+    /// call other instances needs no writer here, unless it requires the owner,
+    /// because each of them checks the person who presses. Any other handler
+    /// needs a writer, whatever its type declares, because no verb offers it.
     pub(in crate::directory) fn page_role(
         &self,
         peer: &Peer,
@@ -1904,10 +1902,14 @@ impl Live {
             .get(&handler)
             .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
             .filter(|&(target, _)| target == handler);
-        match exported {
-            Some((_, role)) => role.max(Role::Reader),
+        let declared = match exported {
+            Some((_, role)) => role,
             None => verb_role(plan, handler).max(Role::Writer),
+        };
+        if declared == Role::Writer && only_calls(plan, handler) {
+            return Role::Reader;
         }
+        declared.max(Role::Reader)
     }
 
     /// Checks a bound action without interpreting a colliding verb number.
@@ -1927,7 +1929,12 @@ impl Live {
         {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+        installed.ui = Some(Ui::load(
+            self.core.store(),
+            &installed.plan,
+            installed.hash,
+            instance,
+        )?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
@@ -2182,6 +2189,64 @@ struct Acting<'a> {
     signer: &'a str,
 }
 
+/// Why a verb that needs the role `required` refuses a person who has `role`.
+/// Only a person who may write learns that the verb is there for owners.
+fn missing_role(required: Role, role: Option<Role>) -> ReasonClass {
+    if required == Role::Owner && role.is_some_and(Role::can_write) {
+        ReasonClass::Policy
+    } else {
+        ReasonClass::NotFound
+    }
+}
+
+/// Whether a handler calls other instances and can change nothing in its own
+/// space except the person's session state.
+fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
+    let Some(definition) = plan.handlers.get(&handler) else {
+        return false;
+    };
+    let effects = &definition.effects;
+    let in_session = |id: &RelationId| {
+        let relation = plan.relations.get(id);
+        relation.is_some_and(|relation| relation.scope == Scope::PerSession)
+    };
+    // A reference names a row of one of the relations with its row type.
+    let refers_to_session = |parameter: &ParameterId| {
+        let input = definition.state.get(parameter);
+        let input = input.and_then(|input| plan.inputs.get(input));
+        let Some(TypeDef::Reference {
+            kind:
+                RefKind::Writable { row_type, .. }
+                | RefKind::FieldRef { row_type, .. }
+                | RefKind::RowRef { row_type },
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
+        else {
+            return false;
+        };
+        let relations = plan.relations.values();
+        let relations = relations.filter(|relation| relation.row_type == *row_type);
+        let scopes: Vec<_> = relations.map(|relation| relation.scope).collect();
+        !scopes.is_empty() && scopes.iter().all(|&scope| scope == Scope::PerSession)
+    };
+    let member = |target: &_| {
+        matches!(
+            target,
+            commonfabric_core_ir::plan::EventTarget::Member { .. }
+        )
+    };
+    !effects.sends.is_empty()
+        && effects.sends.iter().all(member)
+        && effects.writes.iter().all(|used| in_session(&used.relation))
+        && effects.creates.iter().all(in_session)
+        && effects.removes.iter().all(in_session)
+        && effects
+            .writes_through_parameters
+            .keys()
+            .all(refers_to_session)
+        && effects.creates_instances.is_empty()
+        && effects.effects.is_empty()
+}
+
 fn verb_access(
     peer: &Peer,
     handler: u32,
@@ -2385,7 +2450,7 @@ impl Execution<'_> {
                 live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
             None => {
-                let labels = commonfabric_core_kernel::LabelDictionary::new();
+                let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
@@ -2466,6 +2531,17 @@ impl Execution<'_> {
             request
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
+        }
+        if let Some(peer) = peer {
+            let changed = prefix.is_some_and(|rows| !rows.is_empty());
+            self.attach_root(
+                peer,
+                (instance, installed),
+                handler,
+                changed,
+                &mut world,
+                &mut labels,
+            )?;
         }
         let binding = |id: EffectId| {
             registry
@@ -2714,6 +2790,8 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             target,
                             (&mut labels, &mut Default::default()),
+                            // An event can name the instance that it is sent to.
+                            &Trail::outside(),
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -3304,7 +3382,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, 0)
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
@@ -3327,14 +3405,21 @@ impl Execution<'_> {
                 verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
-                || forwarded
-                    .plan
-                    .interface
-                    .trusted_actions
-                    .contains_key(&handler)
+            {
+                return Err(missing_role(role, peer.access(live)));
+            }
+            if forwarded
+                .plan
+                .interface
+                .trusted_actions
+                .contains_key(&handler)
                 || !forwarded.plan.effects.is_empty()
             {
                 return Err(ReasonClass::Policy);
+            }
+            // The call does not carry the evidence of the press that caused it.
+            if self.application.reviewed.contains(&(forwarded.hash, verb)) {
+                return Err(ReasonClass::Evidence);
             }
             run = frame
                 .run(
@@ -3502,9 +3587,12 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    // The instance can keep a label that the space has not
+                    // stored yet, as a row can.
+                    let class = |label: &_| class_for(label, None).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, installed, instance, entry, &world, &labels, class,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3524,8 +3612,7 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            &labels,
-                            &classes,
+                            class,
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -3753,6 +3840,8 @@ impl Execution<'_> {
             && run.changes.iter().all(|entry| matches!(&entry.change,
                 Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
+        let singletons: std::collections::BTreeSet<_> =
+            policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3772,7 +3861,11 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            let owner = if configured {
+            // A row of a configured collection or of a person's state carries
+            // the author. Shared state belongs to the instance, as the row
+            // that setup seeds does.
+            let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
+            let owner = if configured && !shared {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)
@@ -4080,11 +4173,14 @@ struct Response {
 }
 
 impl Response {
-    // Only the durable internal event can reach a private receiver. Resolve
-    // the plan through its causing batch, independent of any live socket.
-    // One transaction writes an answer with its event, and one writes a
-    // request with its batch, so every error here means a damaged store.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
+    /// The first responses that are not stored yet, and whether there are more.
+    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<(Vec<Self>, bool)> {
+        // Only the durable internal event can reach a private receiver. Resolve
+        // the plan through its causing batch, independent of any live socket.
+        // One transaction writes an answer with its event, and one writes a
+        // request with its batch, so every error here means a damaged store.
+        // The next turn reads the rest again, so one turn reads only a few.
+        const LIMIT: usize = 16;
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
         let mut replies = Vec::new();
@@ -4093,6 +4189,9 @@ impl Response {
             let Some(result) = outbox.response_for_ingress(event.ingress())? else {
                 continue;
             };
+            if replies.len() == LIMIT {
+                return Ok((replies, true));
+            }
             let request = outbox
                 .request(result.request_id)?
                 .ok_or("Missing effect request")?;
@@ -4158,7 +4257,7 @@ impl Response {
                 request,
             });
         }
-        Ok(replies)
+        Ok((replies, false))
     }
 
     /// Finds the plan that settles the row of an answer whose own plan is
@@ -4334,10 +4433,13 @@ impl Live {
                     || !matches!(rule.mode, RuleMode::EveryOccurrence)
                     || !matches!(rule.principal, RulePrincipal::InstanceOwner)
                     || !matches!(plan.queries[&rule.query].nodes.as_slice(),[node] if plan.member_scan(&node.operator)==Some(&[]))
-                    || plan.interface.reviewed_writers.contains(&rule.handler)
-                    || plan.interface.trusted_actions.contains_key(&rule.handler)
-                    || !plan.handlers[&rule.handler].effects.effects.is_empty()
                 {
+                    continue;
+                }
+                let handler = &plan.handlers[&rule.handler];
+                let reviewed = settings.requires_review(installed.hash, plan, rule.handler)
+                    || plan.interface.trusted_actions.contains_key(&rule.handler);
+                if !reviewed && !handler.effects.effects.is_empty() {
                     continue;
                 }
                 let target = EventTarget {
@@ -4360,9 +4462,10 @@ impl Live {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-                let prepared = self
-                    .execution()
-                    .run(
+                let prepared = if reviewed {
+                    Err(ReasonClass::Evidence)
+                } else {
+                    self.execution().run(
                         Input::Member(rule_id, key),
                         &installed,
                         target.instance,
@@ -4370,13 +4473,31 @@ impl Live {
                         &queued,
                         &self.application.effects,
                     )
-                    .unwrap_or_else(|reason| {
-                        (
-                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
-                            vec![],
-                            Effects::default(),
-                        )
-                    });
+                };
+                let prepared = prepared.unwrap_or_else(|reason| {
+                    // Nobody is shown this refusal, so the log has it. The
+                    // configuration names an exported verb by its own number.
+                    let name = match handler.exported_verb {
+                        Some(verb) => format!("Verb {}", verb.0),
+                        None => format!("Handler {}", rule.handler.0),
+                    };
+                    crate::auth::log_error(
+                        &format!(
+                            "Rule did not run for a new member in {}",
+                            crate::auth::redacted_space(&self.core.space_id())
+                        ),
+                        format!(
+                            "{name} of plan {} was refused as {}",
+                            crate::auth::hex(&installed.hash.0),
+                            reason.name()
+                        ),
+                    );
+                    (
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                        vec![],
+                        Effects::default(),
+                    )
+                });
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
@@ -4415,7 +4536,8 @@ impl Live {
     }
 
     /// Apply admitted responses in this turn, including when another
-    /// connector still has an open channel.
+    /// connector still has an open channel. Responses that are left for a
+    /// later turn keep the application pending.
     pub(in crate::directory) fn drive_connectors(
         mut self,
         settings: &CreationPolicy,
@@ -4436,22 +4558,28 @@ impl Live {
         } else {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
-        *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        let unsent;
+        (*deadline, unsent) =
+            dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher)?;
+        let (mut replies, mut more) = match self.application.response_turns.only_sends(unsent) {
+            true => (vec![], true),
+            false => Response::pending(&dispatcher)?,
+        };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        let more = replies.len() > 1
+        if replies.len() > 1
             && self
                 .application
                 .directory
                 .upgrade()
                 .map(|d| d.catalog.rule_wakes(space, true))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
-        if more {
+                .is_some_and(|ids| !ids.is_empty())
+        {
             replies.truncate(1);
+            more = true;
         }
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
@@ -4513,6 +4641,23 @@ impl Live {
         Ok(self)
     }
 
+    /// Advances the image past administrative commits, which take a batch
+    /// outside the row queue. A cached plan set, link destination or append
+    /// position holds across a row batch alone, so an installed batch clears
+    /// all three.
+    pub(in crate::directory) fn advance_image(
+        mut self,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let before = self.application.changed.as_ref().map(|c| c.0);
+        self = self.sync_external(settings)?;
+        if self.application.changed.as_ref().map(|c| c.0) != before {
+            self.application.clear_page();
+            self.application.sequencing.positions.clear();
+        }
+        Ok(self)
+    }
+
     fn apply_responses(
         mut self,
         settings: &CreationPolicy,
@@ -4525,7 +4670,12 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for mut reply in replies {
+        let start = std::time::Instant::now();
+        for (index, mut reply) in replies.into_iter().enumerate() {
+            if index > 0 && start.elapsed() >= settings.response_share() {
+                self.application.pending = true;
+                break;
+            }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
@@ -4881,18 +5031,29 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
+    let fits = match &effects.child {
+        Some(child) => child.fits(store, &mut sequencing.misfits)?,
+        None => true,
+    };
     // The sequencer checks the rows of the overlay. These values reach the
     // store beside it.
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
             .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if !fits {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Unavailable));
     } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        overlay.upserts.extend(child.prepare(store, actor)?);
+        match child.prepare(store, actor)? {
+            Ok(rows) => overlay.upserts.extend(rows),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+        }
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
@@ -5202,8 +5363,10 @@ impl super::Worker {
             {
                 return Err(ReasonClass::Policy.into());
             }
-            installed.ui =
-                Some(Ui::load(store, &installed.plan, instance).ok_or(ReasonClass::NotFound)?);
+            installed.ui = Some(
+                Ui::load(store, &installed.plan, installed.hash, instance)
+                    .ok_or(ReasonClass::NotFound)?,
+            );
             (handler, Role::Owner)
         } else {
             verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
@@ -5374,35 +5537,15 @@ impl Live {
             &projection.policy,
             web.into_iter().chain(controllers),
         );
-        let values = commonfabric_core_abi::Core::session_inputs(
+        let edits = super::bindings::checked_controls(
+            plan,
+            &projection.policy,
+            &fields,
             &message.session_values,
-            &projection.labels.public(),
-            &Default::default(),
+            &projection.labels,
+            false,
         )?;
-        if values.is_empty() {
-            return None;
-        }
-        let mut edits = BTreeMap::new();
-        for ((row, field), value) in values {
-            let slot = FieldUse {
-                relation: row.relation,
-                field,
-            };
-            if !fields.contains(&slot)
-                || row != client::session_key(instance, row.relation, projection.policy.partition)
-            {
-                return None;
-            }
-            let ty = &plan.relations[&row.relation].fields[&field].ty;
-            if !crate::resolve::valid_principals(&value) || !client::valid_input(plan, ty, &value) {
-                return None;
-            }
-            edits.insert(
-                slot,
-                client::views::Field::pack(plan, ty, &value, &projection.labels).ok()?,
-            );
-        }
-        Some((edits, projection.positions.space))
+        (!edits.is_empty()).then_some((edits, projection.positions.space))
     }
 }
 
