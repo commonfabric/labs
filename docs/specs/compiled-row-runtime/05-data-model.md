@@ -901,15 +901,18 @@ they typed.
   reads the input as unavailable, with a reason a guard tells apart from
   an empty offer, and the third's becomes available when their home gets
   a root. The same plan applied with the input bound reads the binding
-  and reads no home. A wish from `space` reads the root of the instance's
-  own space, and is unavailable until an owner makes that root. One
-  home offers a reference to an instance in a third space, and a
-  handler stores that reference in a shared row. A second person whom
-  the third space lets read one field sees that field and a refusal for
-  the others, and a person it lets read nothing sees a refusal, which a
-  guard tells apart from an empty value. After the run, neither space
-  holds a binding row for a wish. The suite runs with every space on one
-  server and with the homes on a second server.
+  and reads no home. A view that applies the plan with the input unbound,
+  as an element, for each row, or inside another applied pattern, shows in
+  that part what the plan shows on its own, and the part changes with the
+  home. A wish from `space` reads the root of the instance's own space,
+  and is unavailable until an owner makes that root. One home offers a
+  reference to an instance in a third space, and a handler stores that
+  reference in a shared row. A second person whom the third space lets
+  read one field sees that field and a refusal for the others, and a
+  person it lets read nothing sees a refusal, which a guard tells apart
+  from an empty value. After the run, neither space holds a binding row
+  for a wish. The suite runs with every space on one server and with the
+  homes on a second server.
 
 ## Interfaces to other modules
 
@@ -957,9 +960,12 @@ they typed.
   member's plan reads and writes there, is looked at if the copy's cost shows
   in M5.10's figures.
 - **Many plans in one process.** A board with a plan per topic can touch
-  thousands of plans over a day. The process keeps verified plans by hash
-  in a cache bounded in bytes, and what a first use of a plan costs after
-  it was evicted is not measured.
+  thousands of plans over a day. Each space verifies a plan before its first
+  use of it and keeps the verified plan by hash. In the whole process, the
+  plans that no session or request uses are bounded by an estimate of their
+  memory, about 16 times the stored bytes and 24 KiB for each plan. How many
+  plans such a board uses at once, and so whether the bound of 256 MiB is
+  enough for it, is not measured.
 - **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
   of minting cost in the burst workload decides whether another function is
   needed.

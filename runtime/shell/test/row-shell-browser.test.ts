@@ -432,6 +432,29 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps every letter that a person types before the server answers", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        // Each answer arrives several letters after the one it belongs to.
+        await page.routeWebSocket(/./, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        const text = "Milk and honey";
+        await draft.pressSequentially(text, { delay: 60 });
+        expect(await draft.inputValue()).toBe(text);
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator(`p:text-is("${text}")`).waitFor();
+        expect(await draft.inputValue()).toBe("");
+      },
+    );
+  });
   it("keeps a separate session count for repeated static tabs", async () => {
     await exerciseInstance(
       new URL("./static-tabs.fixture.tsx", import.meta.url),

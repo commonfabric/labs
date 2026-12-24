@@ -45,8 +45,9 @@ dedicated worker.
 - **CLIENT-3.** The host enters the core once per server message, once per
   gesture, and once per frame, through the entry points of
   [Core execution](04-core-execution.md#the-entry-points): `deliver` for a
-  `first` or a `frame`, `submit` for a gesture, and `tick` for a frame. Each
-  entry passes one buffer and returns one buffer. No entry is made per row,
+  `first` or a `frame`, `submit` for a gesture, and `tick` for a frame. A
+  gesture takes one more `tick` when CLIENT-11 requires a paint before it.
+  Each entry passes one buffer and returns one buffer. No entry is made per row,
   per hole, or per element. A counter outside the core counts entries, as
   TGT-5 requires.
 - **CLIENT-4.** The core reads no clock. The host passes the current time
@@ -95,11 +96,25 @@ dedicated worker.
   from a component's name to a plain HTML element.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
-  that come from the server are collected and applied once per frame.
+  that come from the server are collected and applied once per frame, or
+  before a gesture where CLIENT-11 requires it.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is
-  composing. The binding of a text field is required to do three things,
+  composing. It does not replace newer text with older text either. The
+  server's answer to an edit shows the field as that edit left it, and the
+  person may have typed more. While an edit is unanswered, or a later
+  gesture whose immediate result wrote to the field, a value that comes from
+  the server waits. When the last of these answers is applied, the field
+  shows the latest value. The core's immediate result for the last edit, or
+  for a gesture after it, does not wait (CLIENT-10). While an edit is
+  unanswered, what the core received before a gesture is painted before that
+  gesture is submitted, because the reply contains both. When a view waits
+  for a new baseline, that paint is not possible, and the text field values in
+  the reply wait too. A composition counts as an edit when it starts and when
+  it ends. A value that waited for it is applied after the field has reported
+  the composed text, so the value cannot replace that text first.
+  The binding of a text field is required to do three things,
   and where a kept component does not, the component is changed. It
   neither submits nor replaces text while an input-method composition is in
   progress. It shows a value that arrives from the core, a reset to the
@@ -386,7 +401,10 @@ states what a committed outcome and a refusal carry:
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
-  marks the view as loading, and asks again after the stated time.
+  marks the view as loading, and asks again after the stated time. A `busy`
+  that names the `subscribe` of an open view ends that view, for example
+  because its space moves to another server. The client then subscribes again
+  in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

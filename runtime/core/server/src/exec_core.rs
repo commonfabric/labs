@@ -33,6 +33,7 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
@@ -74,7 +75,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::Provider;
+pub(crate) use provider::{Handles, Provider, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -89,6 +90,7 @@ use crate::{
     auth::did,
     directory::application::ProviderExpiry,
     http::PlanAssets,
+    plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
         ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
@@ -257,6 +259,9 @@ pub struct BrowserBindings {
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
+    /// Exported verbs that need a reviewed press. A call from another instance
+    /// does not carry the evidence of one.
+    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -567,6 +572,7 @@ impl BrowserBindings {
             session_edits: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
+            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -827,7 +833,8 @@ impl BrowserBindings {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
-        self.roots.read_facts(actor, plan, &mut policy);
+        let parts = || self.assets.parts(plan).lookups;
+        self.roots.read_facts(actor, plan, parts, &mut policy);
         Ok(Some(policy))
     }
 }
@@ -1354,6 +1361,7 @@ impl BrowserBindings {
         home_inputs.extend(direct);
         let externals = provider::resolve_external_handles(
             &verified,
+            &home_inputs,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
@@ -4087,9 +4095,13 @@ impl ExecSpaceCore {
     }
 
     /// Returns an installed plan for the exact bytes read under this writer turn.
-    pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
+    pub(crate) fn matching_plan(
+        &self,
+        hash: PlanHash,
+        bytes: &[u8],
+    ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
-        (asset.bytes.as_ref() == bytes).then(|| asset.installed.verified().executable())
+        (asset.bytes.as_ref() == bytes).then_some(asset)
     }
 
     /// Binds additional delivery requirements to an invocation site. The host
@@ -4097,6 +4109,11 @@ impl ExecSpaceCore {
     pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
         self.bindings.guarded_outcomes.insert(target);
         self.receipts.policies.insert(target, policy);
+    }
+
+    /// Names the exported verbs that the deployment reviews (CLIENT-70).
+    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
+        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.
@@ -5003,7 +5020,7 @@ impl Receipts {
         instance: [u8; 32],
         target: [u8; 32],
         receipt: &mut call::Outcome,
-        assets: Option<&crate::http::RetainedPlans>,
+        plans: Option<&SpacePlans>,
     ) -> HostResult<()> {
         store
             .read(|s| {
@@ -5015,7 +5032,7 @@ impl Receipts {
                     target,
                     &self.policies,
                     receipt,
-                    assets,
+                    plans,
                 ))
             })?
             .map(|_| ())
@@ -5067,39 +5084,30 @@ pub(crate) fn plan_for_row(
     key: RelationKey,
     row: &Row,
 ) -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
-    Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, Arc::unwrap_or_clone(plan))))
+    Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, plan.into_owned())))
 }
 
 fn row_plan(
     snapshot: &binding::Snapshot<'_>,
     key: RelationKey,
     row: &Row,
-    assets: Option<&crate::http::RetainedPlans>,
-) -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
-    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
+    plans: Option<&SpacePlans>,
+) -> binding::Result<Option<(PlanHash, Declared)>> {
+    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Declared)>> {
         let Some(bytes) = snapshot.plan_bytes(hash)? else {
             return Ok(None);
         };
         // Match the snapshot bytes as well as the store key before sharing
         // the verified executable with receipt visibility checks.
-        if let Some(plan) = assets
-            .and_then(|a| a.for_root(hash))
-            .and_then(|a| a.entries.get(&hash)?.executable(&bytes))
-        {
-            return Ok((plan.header.lineage == key.lineage
-                && plan.relations.contains_key(&key.relation))
-            .then_some((hash, plan)));
-        }
-        let Ok(plan) = decode_executable(&bytes) else {
-            return Ok(None);
+        let plan = match plans {
+            Some(plans) => plans.declared_in_snapshot(hash, &bytes),
+            None => declared(hash, &bytes),
         };
-        if executable_hash(&plan).ok() == Some(hash)
-            && plan.header.lineage == key.lineage
-            && plan.relations.contains_key(&key.relation)
-        {
-            return Ok(Some((hash, Arc::new(plan))));
-        }
-        Ok(None)
+        Ok(plan
+            .filter(|plan| {
+                plan.header.lineage == key.lineage && plan.relations.contains_key(&key.relation)
+            })
+            .map(|plan| (hash, plan)))
     };
     if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
         && installed.lineage == key.lineage
@@ -5241,7 +5249,7 @@ fn check_delivery(
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
-    assets: Option<&crate::http::RetainedPlans>,
+    plans: Option<&SpacePlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
     let mut labels = LabelStore::load(snapshot)?;
@@ -5371,7 +5379,7 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let Some((_, plan)) = row_plan(snapshot, key, &row, assets)? else {
+            let Some((_, plan)) = row_plan(snapshot, key, &row, plans)? else {
                 return Ok(false);
             };
             let Some(viewer_role) = role(actor, roles) else {

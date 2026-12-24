@@ -3,7 +3,7 @@
 use super::{fixture, fixture::*, *};
 use crate::protocol::ViewWindow as WireWindow;
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::Window;
+use commonfabric_core_ir::plan::{Window, WishSpec};
 
 fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
     let hash = executable_hash(plan).unwrap();
@@ -155,84 +155,136 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
     unloaded(&core);
 }
 
-#[test]
-fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    let interface = InterfaceId(13);
-    let contract = MinimumInterface {
-        inputs: Default::default(),
-        outputs: Default::default(),
-        queries: Default::default(),
-        verbs: Default::default(),
-        allow_skip: false,
-    };
-    let mut provider = fixture();
-    provider
-        .interface
-        .provides
-        .insert(interface, contract.clone());
-    let grandchild = write(dir.path(), &provider);
-    let mut child = fixture();
-    child.interface.requires.insert(interface, contract);
-    let site = SubPlanUseId(4);
-    child.sub_plans.insert(
-        site,
-        SubPlanUse {
-            site: SiteId([13; 32]),
-            target: SubPlanTarget::Reference { interface },
-            mode: SubPlanMode::Once,
-            bindings: Default::default(),
-        },
-    );
-    let library = write(dir.path(), &child);
-    let mut root = fixture();
-    root.sub_plans.insert(
-        site,
-        SubPlanUse {
-            site: SiteId([17; 32]),
-            target: SubPlanTarget::Plan { hash: library },
-            mode: SubPlanMode::Once,
-            bindings: Default::default(),
-        },
-    );
-    let template = root.templates.get_mut(&TemplateId(0)).unwrap();
-    template.root = TemplateNode::Fragment {
-        children: vec![
-            template.root.clone(),
-            TemplateNode::Application {
-                sub_plan: site,
+/// A root whose part applies the provider of a contract.
+struct NestedProvider {
+    root: ExecutablePlan,
+    hash: PlanHash,
+    library: PlanHash,
+    grandchild: PlanHash,
+}
+
+impl NestedProvider {
+    fn write(dir: &std::path::Path, mut provider: ExecutablePlan) -> Self {
+        let interface = InterfaceId(13);
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        provider
+            .interface
+            .provides
+            .insert(interface, contract.clone());
+        let grandchild = write(dir, &provider);
+        let mut child = fixture();
+        child.interface.requires.insert(interface, contract);
+        let site = SubPlanUseId(4);
+        child.sub_plans.insert(
+            site,
+            SubPlanUse {
+                site: SiteId([13; 32]),
+                target: SubPlanTarget::Reference { interface },
+                mode: SubPlanMode::Once,
                 bindings: Default::default(),
             },
-        ],
-    };
-    let hash = write(dir.path(), &root);
-    let assets = PlanAssets::catalog(dir.path(), hash, &[grandchild]).unwrap();
-    assert_eq!(
-        assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
-        vec![hash]
-    );
-    let demand = Demand::new(
-        &assets,
-        &root,
-        BrowserSubscription {
+        );
+        let library = write(dir, &child);
+        let mut root = fixture();
+        root.sub_plans.insert(
+            site,
+            SubPlanUse {
+                site: SiteId([17; 32]),
+                target: SubPlanTarget::Plan { hash: library },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+        let template = root.templates.get_mut(&TemplateId(0)).unwrap();
+        template.root = TemplateNode::Fragment {
+            children: vec![
+                template.root.clone(),
+                TemplateNode::Application {
+                    sub_plan: site,
+                    bindings: Default::default(),
+                },
+            ],
+        };
+        let hash = write(dir, &root);
+        Self {
+            root,
+            hash,
+            library,
+            grandchild,
+        }
+    }
+
+    fn catalog(&self, dir: &std::path::Path) -> HostResult<PlanAssets> {
+        PlanAssets::catalog(dir, self.hash, &[self.grandchild])
+    }
+
+    fn demand(&self, assets: &PlanAssets) -> Demand {
+        let subscription = BrowserSubscription {
             id: 1,
             space: vec![1; 32],
             instance: vec![2; 32],
-            plan: hash,
+            plan: self.hash,
             view: VIEW,
             params: vec![],
             window: Default::default(),
-        },
-        &BrowserPolicy::default(),
-        false,
-    )
-    .unwrap();
-    assert_eq!(demand.children, BTreeSet::from([library, grandchild]));
+        };
+        let policy = BrowserPolicy::default();
+        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
+    }
+}
+
+#[test]
+fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = NestedProvider::write(dir.path(), fixture());
+    let assets = nested.catalog(dir.path()).unwrap();
+    assert_eq!(
+        assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
+        vec![nested.hash]
+    );
+    assert_eq!(
+        nested.demand(&assets).children,
+        BTreeSet::from([nested.library, nested.grandchild])
+    );
     let path = dir
         .path()
-        .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
-    std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
-    assert!(PlanAssets::catalog(dir.path(), hash, &[grandchild]).is_err());
+        .join(format!("{}.plan", crate::auth::hex(&nested.grandchild.0)));
+    std::fs::write(path, encode_executable(&nested.root).unwrap()).unwrap();
+    assert!(nested.catalog(dir.path()).is_err());
+}
+
+#[test]
+fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
+    for looks_up in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = fixture();
+        if looks_up {
+            let wish = WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            };
+            provider.inputs.insert(
+                InputId(40),
+                InputDef {
+                    ty: INT,
+                    kind: InputKind::Value,
+                    default: None,
+                    requires_integrity: None,
+                    wish: Some(wish),
+                    scope: None,
+                },
+            );
+        }
+        let nested = NestedProvider::write(dir.path(), provider);
+        let assets = nested.catalog(dir.path()).unwrap();
+        assert_eq!(nested.demand(&assets).project_children, looks_up);
+    }
 }
 
 #[test]
@@ -983,16 +1035,39 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let root = executable_hash(&parent).unwrap();
     store.install_plan(&child).unwrap();
     store.install_plan(&parent).unwrap();
-    let mut cache = None;
-    let initial = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    let again = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    assert!(Arc::ptr_eq(&initial, &again));
-    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
-    missing.install_plan(&parent).unwrap();
-    assert!(PlanAssets::load_retained(&missing, root, &mut cache).is_err());
-    let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
+    let plans = SpacePlans::default();
+    let initial = plans.imports(&store, root).unwrap();
+    let same = |again: &PlanAssets| {
+        assert_eq!(again.entries.len(), 2);
+        for (hash, plan) in &initial.entries {
+            assert!(Arc::ptr_eq(plan, &again.entries[hash]));
+        }
+        assert!(again.root(root).is_some() && again.root(child_hash).is_none());
+    };
+    same(&plans.imports(&store, root).unwrap());
+    let other = plans.imports(&store, child_hash).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
+    same(&plans.imports(&store, root).unwrap());
+    plans.forget_roots();
+    same(&plans.imports(&store, root).unwrap());
+
+    // A verified child does not stand in for one that the store lost.
+    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
+    missing.install_plan(&parent).unwrap();
+    plans.forget_roots();
+    assert!(plans.imports(&missing, root).is_err());
+    let bytes = encode_executable(&parent).unwrap();
+    assert!(SpacePlans::default().plan(&missing, root, &bytes).is_err());
+
+    // The next use notices a change through another connection.
+    let path = dir.path().join("with-child");
+    assert!(plans.imports(&store, root).is_ok());
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM plans WHERE hash = ?", [child_hash.0])
+        .unwrap();
+    assert!(plans.imports(&store, root).is_err());
 }
 
 #[test]
@@ -1213,7 +1288,7 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
     let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
     let check = |space: &SpaceInstance| -> HostResult<()> {
         let root = space.store().read(|s| s.root_instance())?;
-        let assets = PlanAssets::directory(space, root)?;
+        let assets = PlanAssets::directory(space, root, &Default::default())?;
         let mut core = ExecSpaceCore::new(assets, vec![owner], Default::default());
         core.bind_directory_instances(space)?;
         core.bindings.preflight(space.store())
