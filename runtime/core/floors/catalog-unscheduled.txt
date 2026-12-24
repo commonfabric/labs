@@ -10,6 +10,10 @@ T-VIEW-29
 # server/src/directory/routing.rs and by workloads/tests/pattern_test.rs.
 T-VIEW-30
 
+# Queries, views, and rules: a lookup gives the result of the full pass. Run by
+# exec/tests/execution/filters.rs.
+T-VIEW-31
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
