@@ -393,6 +393,12 @@ impl Read<'_, '_> {
                 },
             }));
         }
+        if functions.is_some_and(|f| f.selects_absent(&parts)) {
+            return match page {
+                Some(_) => Ok(None),
+                None => scan(self),
+            };
+        }
         let owners: Vec<&[u8]> = match &page {
             Some(page) => vec![page.owner],
             None if site.owners.is_empty() => vec![&[]],

@@ -687,8 +687,9 @@ impl Projected<'_> {
                     true
                 })?;
                 counts.insert(r, s.collection_len(k, &owner)?);
-                // A candidate-only page can hide a dangling reference on a
-                // rejected row. Check every required link before narrowing.
+                // A page of candidates cannot tell a row that is gone from one
+                // that the page left out. A link without a target needs both
+                // lists.
                 for (&id, field) in &self.plan.relations[&r].fields {
                     let mut targets = BTreeSet::new();
                     if demand::include_type_targets(self.plan, vec![field.ty.ty], &mut targets)

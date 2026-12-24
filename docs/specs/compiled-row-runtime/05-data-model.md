@@ -181,12 +181,18 @@ A _reference_ is a value that names something. There are seven kinds:
   Equality reads no row.
 - **DATA-15.** A reference whose target was removed reads as absent. It does
   not fault, and it does not read as a row of defaults. An optional field
-  that holds such a reference is `undefined`, in a view and in a handler. A
-  field that is not optional has no absent value, so what a view reads
-  through it is unavailable in that place (VIEW-79), and a handler that
-  reads through it is refused (LANG-44). Everything that does not read
-  through the reference keeps its value, and the reference can be replaced
-  and the row that holds it removed.
+  that holds such a reference is `undefined`, in a view and in a handler
+  that runs on the server. A field that is not optional has no absent
+  value, so what a view reads through it is unavailable in that place
+  (VIEW-79). That place is a whole list where the filter or the order of
+  the list reads through the field. A handler that reads through it is
+  refused (LANG-44). Everything that does not read through the reference
+  keeps its value, and the reference can be replaced and the row that holds
+  it removed.
+
+  A browser does not know which rows are gone. A handler whose result is
+  final there (CLIENT-52) still finds the reference in a `PerSession`
+  field.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field

@@ -404,9 +404,10 @@ impl RowIndex {
     }
 }
 
-/// A deletion can invalidate a reference anywhere, including a nested field.
-/// Validate that complete image again. Otherwise existing references keep
-/// their targets and the changed rows can refer to any new row in this batch.
+/// A deletion can leave a reference without a target anywhere, including in a
+/// nested field, so that image is decoded again. Otherwise existing references
+/// keep their targets and the changed rows can refer to any new row in this
+/// batch.
 pub(super) struct Refresh<'a> {
     pub index: RowIndex,
     previous: Option<&'a Decoded>,

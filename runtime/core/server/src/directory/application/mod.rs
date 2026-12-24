@@ -1264,6 +1264,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
+                                        complete.insert(relation);
                                         for row in relation_rows(snapshot, key)? {
                                             collect(key, row);
                                         }
@@ -1272,6 +1273,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
+                                    complete.insert(relation);
                                     for row in relation_rows(snapshot, key)? {
                                         collect(key, row);
                                     }
@@ -1325,6 +1327,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
+                                complete.insert(relation);
                                 for row in relation_rows(snapshot, key)? {
                                     collect(key, row);
                                 }

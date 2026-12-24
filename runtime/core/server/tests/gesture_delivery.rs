@@ -1837,6 +1837,109 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
+/// Photos name a stop and an earlier photo. `VIEW` is all that a page reads.
+const PHOTOS: &str = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop; after?: Photo }
+type State = {
+  stops: Default<Stop[], []>;
+  photos: Default<Photo[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop === undefined) return;
+  s.photos.push({ caption: `Boats ${s.photos.length}`, stop, also: stop, after: s.photos.at(0) });
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const drop = handler<void, State>((_, s) => {
+  const first = s.photos.at(0);
+  if (first !== undefined) s.photos.remove(first);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={photo(s)}>Photo</button>
+  <button onClick={remove(s)}>Remove</button>
+  <button onClick={drop(s)}>Drop</button>
+  <span>{s.photos.map((p) => p.caption).join(", ")}</span>
+  VIEW
+</main> }));"#;
+
+/// A removal writes no row that refers to the removed one. A page and a search
+/// index that only ask whether there is a reference follow it all the same.
+#[tokio::test]
+async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
+    let view = r#"
+  <b>{s.photos.filter((p) => p.also === undefined).length}</b>
+  <i>{searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] }).length}</i>
+  <em>{searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] }).length}</em>
+  <strong>{searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] }).length}</strong>"#;
+    let compiled = compile(&PHOTOS.replace("VIEW", view));
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em", "strong", "span"].map(|tag| view.one(tag).text.clone())
+    };
+    let signers = [1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for name in ["Add", "Photo", "Photo", "Photo"] {
+        let done = app.fire(0, click(name)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    let all = "Boats 0, Boats 1, Boats 2";
+    for (button, shown) in [
+        (None, ["0", "0", "0", "1", all]),
+        (Some("Remove"), ["3", "3", "3", "1", all]),
+        (Some("Drop"), ["2", "2", "2", "2", "Boats 1, Boats 2"]),
+    ] {
+        if let Some(name) = button {
+            let done = app.fire(0, click(name)).await;
+            assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        }
+        for viewer in 0..2 {
+            assert_eq!(texts(&app, viewer), shown, "{button:?}, {viewer}");
+        }
+    }
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..2 {
+        assert_eq!(
+            texts(&app, viewer),
+            ["2", "2", "2", "2", "Boats 1, Boats 2"]
+        );
+    }
+    app.shutdown().await;
+}
+
+/// A required reference has no absent value, so a filter that reads through it
+/// fails like any other filter that fails (VIEW-79). Only its own list ends.
+#[tokio::test]
+async fn a_filter_that_reads_through_a_removed_row_ends_only_its_own_list() {
+    let view = r#"<b>{s.photos.filter((p) => p.stop.name !== "Market").length}</b>
+  <i>{s.photos.length}</i>"#;
+    let mut app = Harness::install(compile(&PHOTOS.replace("VIEW", view)), &[1, 2]).await;
+    for (button, shown) in [
+        ("Add", ["0", "0", ""]),
+        ("Photo", ["1", "1", "Boats 0"]),
+        ("Remove", ["", "1", "Boats 0"]),
+        ("Add", ["", "1", "Boats 0"]),
+        ("Drop", ["0", "0", ""]),
+    ] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{button}, {viewer}");
+            let texts = ["b", "i", "span"].map(|tag| view.one(tag).text.clone());
+            assert_eq!(texts, shown, "{button}, {viewer}");
+        }
+    }
+    app.shutdown().await;
+}
+
 /// A tab keeps a record with a required reference. The field of the reference
 /// cannot be absent, so the page and a handler test for it.
 #[tokio::test]
