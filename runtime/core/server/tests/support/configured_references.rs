@@ -476,43 +476,82 @@ async fn an_offer_hides_the_private_name_of_its_team() {
     }
 }
 
+/// A chat whose own source has the patterns that a second instance of it offers.
+/// A source whose patterns another source keeps cannot be saved again.
+struct OwnOffer {
+    room: Room,
+    source: String,
+    lock: PlanLock,
+    sender: Space,
+}
+
+impl OwnOffer {
+    async fn new() -> Self {
+        let mut room = Room::new().await;
+        let source = changed(
+            &format!("{TYPES}{CHAT}"),
+            &[
+                (
+                    "type State = {",
+                    &format!(
+                        "{OWN_OFFERS}type State = {{team:InstanceRef<Team>;to?:InstanceRef<{{install:Verb<Offered>}}>;"
+                    ),
+                ),
+                (
+                    "export const Page = pattern((s:PatternState<State>)=>({",
+                    OWN_VERB,
+                ),
+            ],
+        );
+        let n = room.next();
+        let lock = pattern(&mut room.owner, room.space, &source, n).await;
+        let n = room.next();
+        let team = ("team", Value::Ref(room.teams[0].1));
+        let app = instance(&mut room.owner, room.space, &lock, n, &[team.clone()]).await;
+        room.chat = (app, lock.clone());
+        let n = room.next();
+        let given = [team, ("to", Value::Ref(app.1))];
+        let sender = instance(&mut room.owner, room.space, &lock, n, &given).await;
+        let n = room.next();
+        let name = vec![("name", Argument::Text("one".into()))];
+        call(&mut room.owner, sender, "send", n, name).await;
+        assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1, 0, 1]);
+        Self {
+            room,
+            source,
+            lock,
+            sender,
+        }
+    }
+
+    async fn save(&mut self, source: &str) {
+        let room = &mut self.room;
+        let n = room.next();
+        let saved = upgrade(&mut room.owner, room.space, source, &self.lock, n, 1).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    }
+}
+
 /// An offer from before an update gives the pattern of the version that the space
-/// runs (DATA-78). Here two chats of one source are linked, because a source whose
-/// patterns another source keeps cannot be saved again.
+/// runs (DATA-78).
 #[tokio::test]
 async fn an_offer_gives_the_version_that_the_space_runs() {
-    let mut room = Room::new().await;
-    let source = changed(
-        &format!("{TYPES}{CHAT}"),
-        &[
-            (
-                "type State = {",
-                &format!(
-                    "{OWN_OFFERS}type State = {{team:InstanceRef<Team>;to?:InstanceRef<{{install:Verb<Offered>}}>;"
-                ),
-            ),
-            (
-                "export const Page = pattern((s:PatternState<State>)=>({",
-                OWN_VERB,
-            ),
-        ],
-    );
+    let mut own = OwnOffer::new().await;
+    // A page of another source is open meanwhile, and the supplier is gone.
+    let room = &mut own.room;
     let n = room.next();
-    let mut lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let host = pattern(&mut room.owner, room.space, &format!("{TYPES}{HOST}"), n).await;
     let n = room.next();
-    let team = ("team", Value::Ref(room.teams[0].1));
-    let app = instance(&mut room.owner, room.space, &lock, n, &[team.clone()]).await;
-    room.chat = (app, lock.clone());
-    let n = room.next();
-    let given = [team, ("to", Value::Ref(app.1))];
-    let sender = instance(&mut room.owner, room.space, &lock, n, &given).await;
-    let n = room.next();
-    let name = vec![("name", Argument::Text("one".into()))];
-    call(&mut room.owner, sender, "send", n, name).await;
-    assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1, 0, 1]);
-
+    let chats = ["left", "right"].map(|name| (name, Value::Ref(room.chat.0.1)));
+    let page = instance(&mut room.owner, room.space, &host, n, &chats).await;
+    let (mut tab, render) = Tab::open(&room.server, "both chats", page, &host).await;
+    assert_eq!(times(&render, "Reds"), 2);
+    room.remove(own.sender).await;
     let next = changed(
-        &source,
+        &own.source,
         &[
             ("<b>{s.team}</b>", "<b>Team {s.team}</b>"),
             (
@@ -521,31 +560,21 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
             ),
         ],
     );
-    // This version has the two patterns no more.
-    let without = changed(&source, &[(OWN_OFFERS, NO_OFFERS)]);
-    let mut save = async |room: &mut Room, source: &str, revision| {
-        let n = room.next();
-        let saved = upgrade(&mut room.owner, room.space, source, &lock, n, revision).await;
-        let SaveResult::Accepted { lock: bytes, .. } = saved else {
-            panic!("{saved:?}")
-        };
-        lock = PlanLock::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
-    };
-    // A page of another source is open meanwhile, and the supplier is gone.
-    let n = room.next();
-    let host = pattern(&mut room.owner, room.space, &format!("{TYPES}{HOST}"), n).await;
-    let n = room.next();
-    let chats = ["left", "right"].map(|name| (name, Value::Ref(app.1)));
-    let page = instance(&mut room.owner, room.space, &host, n, &chats).await;
-    let (mut tab, render) = Tab::open(&room.server, "both chats", page, &host).await;
-    assert_eq!(times(&render, "Reds"), 2);
-    room.remove(sender).await;
-    save(&mut room, &next, 1).await;
+    own.save(&next).await;
     tab.follow("both chats", vec!["Team "]).await;
+    let room = &mut own.room;
     assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1; 3]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);
-    save(&mut room, &without, 2).await;
-    assert_eq!(room.page(&["one", "Reds"]).await, [1, 0]);
-    assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
+}
+
+/// A save can remove a pattern that is on offer. The entry stays, without the
+/// pattern (DATA-78).
+#[tokio::test]
+async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
+    let mut own = OwnOffer::new().await;
+    let without = changed(&own.source, &[(OWN_OFFERS, NO_OFFERS)]);
+    own.save(&without).await;
+    assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
+    assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
 }
