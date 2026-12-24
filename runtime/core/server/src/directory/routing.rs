@@ -16678,24 +16678,26 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A rule asks a model because a board changed, and the answer makes an
-    /// agent's call due. The call works for the person who changed the board, if
-    /// there is one whose authority it can use.
+    /// A rule stores the value of a board that changed, and a model is asked
+    /// about it. The answer makes an agent's call due. The call works for the
+    /// person who changed the board, if there is one whose authority it can use.
     #[tokio::test]
     async fn an_answer_starts_an_agent_only_for_a_person_who_began_the_chain() -> HostResult<()> {
         let code = r#"
 import {pattern,handler,once,agent,generateText,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
-interface State {board?:Board; kind?:string}
+interface State {board?:Board; seen?:string; kind?:string}
 const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const see=handler<{seen:string},State>(({seen},s)=>{s.seen=seen;});
 const save=handler<{kind:string},State>(({kind},s)=>{s.kind=kind;});
 export const Reader=pattern((s:PatternState<State>)=>{
  const {board}=s;
- const send=save(s);
+ const store=see(s),send=save(s);
  const n=board===undefined?0:board.n;
- const kind=generateText({prompt:n>0?`${n}`:undefined}).result;
- return {connect:connect(s),send,
- saved:once(send,kind?{kind}:undefined,`${n}`).pending,
+ const kind=generateText({prompt:s.seen}).result;
+ return {connect:connect(s),store,send,
+ stored:once(store,n>0?{seen:`${n}`}:undefined,`${n}`).pending,
+ saved:once(send,kind?{kind}:undefined,s.seen??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
         for ended in [false, true] {
@@ -16739,7 +16741,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
                     sent[usize::from(personal)] += events.len();
                 }
             }
-            assert_eq!(sent, [1, usize::from(!ended)], "ended: {ended}");
+            assert_eq!(sent, [2, usize::from(!ended)], "ended: {ended}");
         }
         Ok(())
     }
