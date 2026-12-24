@@ -928,6 +928,8 @@ impl Read<'_> {
                     .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
+                // A page with an instance input that this reader may not read
+                // fails in the same way whether or not the input is set.
                 // Withdraw the view even if the failure has another cause. A
                 // failed update keeps the rows it sent before, and they can
                 // hold the member's old value. A withheld member refuses the
@@ -1296,9 +1298,11 @@ impl ExecSpaceCore {
                 .directory
                 .is_some(),
         )?;
-        // These inputs have no historical representation in the row log.
+        // These inputs have no historical representation in the row log. Whether
+        // an instance input is set does not decide this, because a reconnecting
+        // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
-            || host.has_instances(policy.instance)
+            || provider::declares_instances(plan)
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses

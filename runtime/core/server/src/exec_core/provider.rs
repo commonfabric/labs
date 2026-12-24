@@ -865,9 +865,13 @@ impl BrowserBindings {
                 .instance_inputs(edge.instance)
                 .find(|e| e.input == input.0 && e.consumer == edge.provider);
             let class = next.map_or(0, |next| next.label);
-            if !path.enter(&policies, roles, class, reach.labels) {
+            let label = reach
+                .reader
+                .input_label(&policies, roles, class, reach.labels);
+            let Some(label) = label else {
                 break None;
-            }
+            };
+            path.enter(label);
             match next {
                 Some(next) if !(reach.protected)(Id::from_bytes(next.instance))? => edge = next,
                 _ => break None,
@@ -893,9 +897,12 @@ impl BrowserBindings {
             known.borrow_mut().insert(id, class != 0);
             Ok(class != 0)
         };
+        // A session with a read grant also reads what its other person may.
+        let granted = self.roots.has_read_grant(actor);
         let admits = move |label: &Label, labels: &LabelStore| {
             FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                crate::describe::clearance_at(actor.principal, labels, time).allows(&shape)
+                (granted
+                    || crate::describe::clearance_at(actor.principal, labels, time).allows(&shape))
                     && self
                         .roots
                         .check_shapes(actor, labels, std::iter::once(Some(&shape)))
@@ -905,10 +912,7 @@ impl BrowserBindings {
         Reach {
             visible,
             protected: Box::new(protected),
-            reader: crate::resolve::PathReader {
-                name: subject(actor.principal),
-                admits: Box::new(admits),
-            },
+            reader: crate::resolve::PathReader::new(subject(actor.principal), Box::new(admits)),
             labels,
             time,
         }
@@ -932,9 +936,6 @@ impl BrowserBindings {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
-        }
-        if depth >= 12 {
-            return Err("Instance reference depth exceeded".into());
         }
         let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
@@ -980,6 +981,9 @@ impl BrowserBindings {
             // may not read. The page is as if the reference were empty.
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
+            }
+            if depth >= 12 {
+                return Err("Instance reference depth exceeded".into());
             }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
@@ -1303,7 +1307,8 @@ fn instance_existence(
     Ok(labels.intern(portable_class(classes, class)?)?)
 }
 
-/// Whether a reader may read a stored field. A page follows no other references.
+/// Whether a reader may read a stored field. A page does not follow a reference
+/// in any other field.
 pub(crate) fn readable_field(
     world: &World,
     key: &RowKey,
@@ -1316,6 +1321,14 @@ pub(crate) fn readable_field(
         Some(label) => labels.can_access_id(clearance, &label)?,
         None => false,
     })
+}
+
+/// Whether a plan declares an input that names an instance. The answer does not
+/// tell whether such an input is set.
+pub(super) fn declares_instances(plan: &ExecutablePlan) -> bool {
+    let instance = commonfabric_core_exec::space_instance::instance_interface;
+    let mut slots = plan.inputs.values();
+    slots.any(|slot| instance(plan, slot).is_some())
 }
 
 /// Whether a plan declares an instance input that this reader may not read. The

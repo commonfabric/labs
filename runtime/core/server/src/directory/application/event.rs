@@ -3338,7 +3338,12 @@ impl Execution<'_> {
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
             let passed = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
                 .map_err(|_| ReasonClass::Unavailable)?;
             // Without a label, what the receiver stores would tell everyone which
             // instance a private input names. The reason is the same wherever the

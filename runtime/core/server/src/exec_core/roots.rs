@@ -1070,6 +1070,12 @@ impl Roots {
         )
     }
 
+    /// Whether this session also reads for another person.
+    pub(super) fn has_read_grant(&self, actor: ActingSession) -> bool {
+        let auth = self.sessions.get(&actor.id);
+        auth.is_some_and(|auth| auth.has_read_grant())
+    }
+
     pub(super) fn check_shapes<'a>(
         &self,
         actor: ActingSession,
