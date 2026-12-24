@@ -789,7 +789,18 @@ fn check_work(store: Store, sizes: &[u64]) {
 
 #[test]
 fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
-    let (mut store, key, labels) = ordered_fixture();
+    let (mut store, key, mut labels) = ordered_fixture();
+    let both = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![
+                    Atom::User("reader".into()),
+                    Atom::User("other".into()),
+                ]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     let indexes = store.indexes(key).unwrap();
     store
         .write(|w| {
@@ -809,6 +820,14 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
                 }
                 w.upsert(key, &row)?;
             }
+            // This class has rows of the owner, but none with the requested key.
+            let mut row = ordered_row(&indexes, 201, 201.);
+            row.fields.insert(KEY.0, Value::number(2.));
+            row.labels.existence = both;
+            for class in row.visibility.values_mut() {
+                *class = both;
+            }
+            w.upsert(key, &row)?;
             Ok(())
         })
         .unwrap();
@@ -828,8 +847,12 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
     let mut connection = store.reader().unwrap();
     connection.take_work();
     let mut candidates = reader_page(&mut connection, key, &viewer, 50).unwrap();
-    assert_eq!(connection.take_work().rows_decoded, 51);
+    let work = connection.take_work();
+    assert_eq!(work.rows_decoded, 52);
+    assert_eq!(work.read_sorts, 0, "{work:?}");
     candidates.sort_by_key(|r| std::cmp::Reverse(r.id));
+    // A class without a match passes one row on, for the evaluator to refuse.
+    assert_eq!(candidates.remove(0).id[7], 201);
     let expected = (148..=200)
         .rev()
         .filter(|n| ![196, 197, 198].contains(n))
@@ -1048,6 +1071,8 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         let work = connection.take_work();
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(work.combined_builds, u64::from(turn == 0));
+        // The build seeks each next group in the index.
+        assert_eq!(work.read_sorts, 0, "{work:?}");
         if turn == 1 {
             assert!(work.rows_read < 100, "{work:?}");
         }
@@ -1061,6 +1086,75 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         .unwrap();
     assert_eq!(rows[0].id, replacement.id);
     assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+}
+
+/// Walks the groups of 2,000 rows from key to key, where `group` names the
+/// key of each row, and checks that no step sorts.
+fn check_group_walk(group: impl Fn(u64) -> Option<u64>) {
+    use commonfabric_core_store::binding::groups::{Groups, Range};
+    let (mut store, key, _) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let mut expected = BTreeMap::<u64, u64>::new();
+    for first in (1..=2_000).step_by(250) {
+        store
+            .write(|w| {
+                for n in first..first + 250 {
+                    let mut row = ordered_row(&indexes, n, n as f64);
+                    row.fields.remove(&KEY.0);
+                    if let Some(group) = group(n) {
+                        row.fields.insert(KEY.0, Value::number(group as f64));
+                        // The highest rank comes first in its group.
+                        expected.insert(group, n);
+                    }
+                    w.upsert(key, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let groups = Groups {
+        relation: key,
+        owner: &[1; 32],
+        time: 42,
+        ordered: Index::Declared(2),
+        grouped: Index::Declared(1),
+    };
+    let mut reader = store.reader().unwrap();
+    reader.read(|_| Ok(())).unwrap();
+    let mut previous: Option<Vec<u8>> = None;
+    let mut found = Vec::new();
+    loop {
+        reader.take_work();
+        let mut next = None;
+        reader
+            .read(|s| {
+                groups.entries(s, 0, Range::Next(previous.as_deref()), |entry| {
+                    next = Some(entry);
+                    Ok(false)
+                })
+            })
+            .unwrap();
+        let work = reader.take_work();
+        assert_eq!(work.read_sorts, 0, "{work:?}");
+        assert!(work.rows_read < 5 && work.read_steps < 500, "{work:?}");
+        let Some(entry) = next else { break };
+        found.push(u64::from_be_bytes(
+            entry.position.2[..8].try_into().unwrap(),
+        ));
+        previous = Some(entry.group);
+    }
+    assert_eq!(found, expected.into_values().collect::<Vec<_>>());
+}
+
+#[test]
+fn t_view_26_the_next_group_is_one_seek_with_one_row_in_each_group() {
+    check_group_walk(Some);
+}
+
+#[test]
+fn t_view_26_the_next_group_is_one_seek_past_rows_without_a_key() {
+    check_group_walk(|n| (n % 3 != 0).then_some(n % 40));
+    check_group_walk(|_| None);
 }
 
 #[test]

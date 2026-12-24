@@ -1167,7 +1167,9 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   spends its budget and the derived relation is built, for rows of three
   classes of which the viewer reads two, and for two groups whose first
   rows compare equal in the order, where the group whose value occurs
-  first in the relation holds the later of the two rows. After a commit
+  first in the relation holds the later of the two rows. The step from one
+  group to the next is one seek that sorts nothing, also where each group
+  holds one row and where rows lack the group's key. After a commit
   that gives a group a new first row, the next read holds it. The window
   by a key is exported with no `map`, and a row client reads it by a
   window as rows of the collection's type (PLAN-102).
