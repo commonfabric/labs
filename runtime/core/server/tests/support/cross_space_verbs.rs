@@ -2178,9 +2178,13 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
     let count = export(&spaces.board_shape, "n").id;
     exchange(&mut refused, subscription(space, instance, count)).await;
     fs::rename(&away, &file).unwrap();
+    // The board stays closed until the server tries to open it again. The call
+    // can then run before this session sees the board.
     let mut watcher = server.connect(1).await;
-    subscribe(&mut watcher, spaces.board, count).await;
-    receive(&mut watcher).await;
+    let shown = read_rows(&mut watcher, spaces.board, count).await;
+    if !contains_value(&shown, Value::Number(1.0_f64.to_bits())) {
+        receive(&mut watcher).await;
+    }
     spaces.count(1.0).await;
     spaces.stop().await;
 }

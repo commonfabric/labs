@@ -946,12 +946,10 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
-                // The Home can close during the evaluation.
-                let unread = match &sent {
-                    Ok(sent) => sent.failed.iter().any(|(_, why)| *why == Failure::Waiting),
-                    Err(failure) => *failure == Failure::Waiting,
-                };
-                let closed = match from_home && unread {
+                // The Home can close during the evaluation. A rule that asks
+                // whether the wish is ready then sends something else, or
+                // nothing.
+                let closed = match from_home {
                     true => self.closed_homes(actor, peer),
                     false => BTreeMap::new(),
                 };

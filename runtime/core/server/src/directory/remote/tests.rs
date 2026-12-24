@@ -1627,10 +1627,10 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Signs once for each person when a friend in another space has a name.
+/// Signs once when a friend in another space has a name.
 const FOLLOW: &str = r#"
 import {pattern, handler, once, type PatternState, type Default, type InstanceRef,
-    type PerUser, type Wish} from "@commonfabric/pattern-language";
+    type Wish} from "@commonfabric/pattern-language";
 type Friend = {friend:InstanceRef<{name:string}>};
 type State = {alias?:Wish<string,"home","alias">; friend?:InstanceRef<{name:string}>;
     kept:Default<{text:string}[],[]>};
@@ -1640,8 +1640,7 @@ const sign = handler<{text:string},State>(({text},s)=>{
 });
 export default pattern((s:PatternState<State>)=>({
     follow:follow(s), sign:sign(s), kept:s.kept.map(k=>k.text),
-    signed:once<PerUser<boolean>>(sign(s), s.friend?.name ? {text:"seen"} : undefined, "seen")
-        .pending
+    signed:once<boolean>(sign(s), s.friend?.name ? {text:"seen"} : undefined, "seen").pending
 }));
 "#;
 

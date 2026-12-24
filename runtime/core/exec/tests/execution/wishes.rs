@@ -543,24 +543,12 @@ fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
 fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
     use commonfabric_core_exec::{issues::Failure, wish::Sources};
 
-    for (offer, event) in [
-        (
-            r#"offer?: Wish<string, "space", "profile">"#,
-            r#"s.offer ?? "nobody""#,
-        ),
-        (
-            r#"offer: Wish<{ note: string }[], "space", "profile">"#,
-            "`${s.offer.length}`",
-        ),
-    ] {
-        let event = format!("once(send, {{ note: {event} }}).pending");
-        let outcomes = outcomes(
-            offer,
-            &event,
-            [|sources: &mut Sources, space| sources.close(space, HOLDER)],
-        );
-        assert_eq!(outcomes, [Err(Failure::Waiting)], "{offer}");
-    }
+    let outcomes = outcomes(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        r#"once(send, { note: s.offer ?? "nobody" }).pending"#,
+        [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+    );
+    assert_eq!(outcomes, [Err(Failure::Waiting)]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

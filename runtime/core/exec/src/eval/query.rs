@@ -1566,13 +1566,6 @@ impl Read<'_, '_> {
                             .wish_rows(*input, self.labels)
                             .inspect_err(|_| {
                                 self.counts.refused_wish = Some(*input);
-                                if self.evaluator.wish_waits(*input) {
-                                    self.counts.unavailable =
-                                        Some(crate::availability::Unavailable {
-                                            label: self.labels.public(),
-                                            reason: crate::availability::Reason::Syncing,
-                                        });
-                                }
                             })?;
                     return self.bound_output(output);
                 }
