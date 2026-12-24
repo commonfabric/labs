@@ -288,6 +288,8 @@ pub struct Dialog<'a> {
     pub rule: u32,
     pub stop: u32,
     pub approve: u32,
+    /// Names a principal as the labels do.
+    pub subject: fn(&[u8; 32]) -> String,
     pub verify_gesture: Gesture,
 }
 
@@ -994,7 +996,7 @@ impl Turn<'_, '_> {
                 .confidentiality
                 .extend(self.label(previous.label)?.confidentiality);
         }
-        let user = (self.check.subject)(&d.principal.0);
+        let user = (d.subject)(&d.principal.0);
         if approve {
             if !d.facts.contains(&Atom::User(user.clone())) {
                 return Err(invalid());

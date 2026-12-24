@@ -310,6 +310,7 @@ impl Fixture {
             rule: 2,
             stop: 3,
             approve: 4,
+            subject: |_| "alice".into(),
             verify_gesture: |event, proposal| {
                 (event.evidence.as_deref() == Some(&proposal.id)).then_some(2)
             },

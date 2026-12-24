@@ -40,6 +40,7 @@ impl SpaceRoles {
             Member {
                 subject: Subject::Principal(person),
                 role: Role::Owner,
+                ..
             } => Some(person),
             _ => None,
         };

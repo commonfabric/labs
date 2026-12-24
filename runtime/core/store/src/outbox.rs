@@ -248,13 +248,29 @@ pub fn bind(
         let changed = db.execute(
             "UPDATE outbox SET enqueued_at_ms=?,repeatable=?,binding=?
                     WHERE batch=? AND idempotency_key=? AND binding IS NULL",
-            params![time, repeatable, encode(binding)?, batch, key],
+            params![time, repeatable, encode_binding(binding)?, batch, key],
         )?;
         if changed != 1 {
             return Err(Error::Format("Missing committed outbox entry"));
         }
         Ok(())
     })
+}
+
+/// Servers without services by name cannot read a request without the field
+/// `grant`, and then do not send the other requests of the space either. With the
+/// field they answer this one with `Destination`, because they do not know its
+/// service.
+fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Stored<'a> {
+        grant: [u8; 32],
+        #[serde(flatten)]
+        binding: &'a Binding,
+    }
+
+    let grant = [0; 32];
+    encode(&Stored { grant, binding })
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -866,5 +882,39 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
         );
         assert_eq!(result.is_ok(), fits, "{:?}", result.err());
     }
+    Ok(())
+}
+
+#[test]
+fn an_older_server_reads_a_stored_binding() -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Older {
+        grant: [u8; 32],
+        idempotent: bool,
+        response_label: Label,
+        instance: [u8; 32],
+        handler: u32,
+        owning_row: Option<[u8; 32]>,
+    }
+    let binding = Binding {
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let bytes = encode_binding(&binding)?;
+    let older: Older = decode(&bytes)?;
+    assert_eq!(older.grant, [0; 32]);
+    let read = Binding {
+        idempotent: older.idempotent,
+        response_label: older.response_label,
+        instance: older.instance,
+        handler: older.handler,
+        owning_row: older.owning_row,
+    };
+    assert_eq!(read, binding);
+    assert_eq!(decode::<Binding>(&bytes)?, binding);
     Ok(())
 }

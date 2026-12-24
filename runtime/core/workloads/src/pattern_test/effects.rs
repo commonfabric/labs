@@ -282,9 +282,7 @@ impl Effects {
         site: &Site,
     ) -> Result<()> {
         let queued = event(store, time, self.installer, hash, site.target())?;
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         if let Some(requests) = self.requests.get_mut(&at) {
             requests.fire(&mut store.0, &check, queued).map_err(debug)?;
         }
@@ -894,6 +892,7 @@ impl Runner<'_> {
                 stop,
                 rule: rule.handler.0,
                 approve: u32::MAX,
+                subject: did,
                 verify_gesture: |_, _| None,
                 tools,
             };

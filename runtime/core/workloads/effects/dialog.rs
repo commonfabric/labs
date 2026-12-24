@@ -285,6 +285,7 @@ pub async fn run(
         rule: 2,
         stop: 3,
         approve: 4,
+        subject: did,
         verify_gesture: |e, p| (e.evidence.as_deref() == Some(&p.id)).then_some(AUTHOR),
     };
     let fire = || Action::Fire(vec![NOTE], 0);
