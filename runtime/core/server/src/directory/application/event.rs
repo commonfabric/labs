@@ -68,7 +68,8 @@ pub(super) enum Input<'a> {
     Issue(
         Option<&'a Peer>,
         RuleId,
-        [u8; 32],
+        /// The marker of the firing and its number in the chain (VIEW-70).
+        ([u8; 32], u32),
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
     ),
@@ -3628,7 +3629,7 @@ impl Execution<'_> {
                         site: binding.site,
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
-                            if let Input::Issue(_, rule, ..) = input
+                            if let Input::Issue(_, rule, (_, hops), ..) = input
                                 && rule.0 == id.0
                                 && matches!(
                                     plan.rules[&rule].principal,
@@ -3643,6 +3644,7 @@ impl Execution<'_> {
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }
                                     ),
+                                    hops,
                                 )
                                 .ok_or(ReasonClass::Invalid)?
                             } else {
@@ -3737,7 +3739,9 @@ impl Execution<'_> {
                             instance,
                             handler: effect.receiver.0,
                             owning_row: match input {
-                                Input::Issue(_, rule, marker, ..) if rule.0 == id.0 => Some(marker),
+                                Input::Issue(_, rule, (marker, _), ..) if rule.0 == id.0 => {
+                                    Some(marker)
+                                }
                                 _ => None,
                             },
                         },

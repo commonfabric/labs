@@ -1154,6 +1154,10 @@ pub(super) struct RuleWriter {
     pub actor: PrincipalId,
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// How many firings of rules led to the act already, where a session that
+    /// works on a request of an `agent` call did it (VIEW-70).
+    #[serde(default)]
+    pub hops: u32,
 }
 
 impl RuleWriter {
@@ -1168,6 +1172,7 @@ impl RuleWriter {
                 })
                 .map(|p| p.id),
             proof: peer.and_then(Peer::provenance),
+            hops: peer.map_or(0, |p| p.verified.hops),
         }
     }
 
@@ -1178,6 +1183,7 @@ impl RuleWriter {
             actor,
             session: Some(Self::ENDED),
             proof: None,
+            hops: 0,
         }
     }
 
@@ -3016,6 +3022,7 @@ impl Shared {
             {
                 let chains = self.chains.lock().unwrap();
                 let depth = chains.get(&home).map_or(0, |chain| chain.last);
+                let depth = depth.max(cause.writer.hops);
                 drop(chains);
                 let chain = (&cause.writer, depth);
                 self.catalog.queue_chain(home, cut, chain, &targets)?;
@@ -6439,6 +6446,16 @@ pub(super) mod tests {
         case: AuthorityCase,
         seed: u8,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
+        connect_run(host, (case, seed), 0)
+    }
+
+    /// The session states that its request is `hops` firings away from an act of
+    /// a person.
+    fn connect_run(
+        host: &Deployment,
+        (case, seed): (AuthorityCase, u8),
+        hops: u32,
+    ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
         let delegated = matches!(
             case,
@@ -6542,7 +6559,8 @@ pub(super) mod tests {
                 &mut Default::default(),
             )
             .unwrap();
-        let verified = lease.verified().unwrap();
+        let mut verified = lease.verified().unwrap();
+        verified.hops = hops;
         let (peer, rx) = Peer::channel(
             (
                 lease.public_id,
@@ -15009,17 +15027,64 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::FailBesideWithdrawn, Call::Once).await
     }
 
+    /// The deployment's connector to a harness, for the first effect of `plan`.
+    fn harness_for(
+        plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    ) -> HostResult<crate::connectors::Registry> {
+        use crate::connectors::{Harness, Registry, SinkBinding};
+        let mut registry = Registry::default();
+        registry.register_harness(
+            commonfabric_core_exec::outbox::SinkSpec {
+                sink_id: [7; 32],
+                ceiling: vec![],
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                    policy_id: "harness".into(),
+                    enforcer: None,
+                }],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            },
+            Harness::new([6; 32], [[5; 32]].into()),
+            vec![SinkBinding {
+                plan: commonfabric_core_ir::plan::executable_hash(plan)?,
+                effect: *plan.effects.keys().next().unwrap(),
+                name: "harness".into(),
+                site: commonfabric_core_ir::identity::SiteId([8; 32]),
+                grant: [9; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }],
+        )?;
+        Ok(registry)
+    }
+
+    /// Lets `peer` send requests to the connector of [`harness_for`].
+    fn grant_harness(store: &mut Store, peer: &Peer) -> HostResult<()> {
+        use commonfabric_core_store::labels::{Grant, LabelStore};
+        Ok(LabelStore::open(store)?.write(store, |tx| {
+            tx.record_grant(Grant {
+                id: [9; 32],
+                kind: "send".into(),
+                resource: [7; 32],
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &peer.session.principal.0,
+                )),
+                deadline: None,
+            })
+        })?)
+    }
+
     /// A sink's grant names one writer, and the commit checks it.
     #[tokio::test]
     async fn an_agent_request_refused_at_commit_reads_as_an_error() -> HostResult<()> {
-        use crate::connectors::{Harness, Registry, SinkBinding};
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_ir::plan::{self, RelationId};
         use commonfabric_core_store::{
-            labels::{Grant, LabelStore},
             members::Subject,
             schema::{RelationKey, Value},
         };
@@ -15059,32 +15124,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
         };
-        let mut registry = Registry::default();
-        registry.register_harness(
-            SinkSpec {
-                sink_id: [7; 32],
-                ceiling: vec![],
-                integrity: vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
-                    policy_id: "harness".into(),
-                    enforcer: None,
-                }],
-                response_confidentiality: vec![],
-                repeatable: false,
-                idempotent: true,
-                max_retries: 0,
-                max_response_bytes: 4096,
-            },
-            Harness::new([6; 32], [[5; 32]].into()),
-            vec![SinkBinding {
-                plan: plan::executable_hash(&plan)?,
-                effect: *plan.effects.keys().next().unwrap(),
-                name: "harness".into(),
-                site: commonfabric_core_ir::identity::SiteId([8; 32]),
-                grant: [9; 32],
-                lifetime: std::time::Duration::from_secs(60),
-                demand_installer: None,
-            }],
-        )?;
+        let registry = harness_for(&plan)?;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::with_effects(
             dir.path(),
@@ -15122,17 +15162,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             Subject::Principal(other.session.principal),
             Some(Role::Writer),
         )?;
-        LabelStore::open(&store)?.write(&mut store, |tx| {
-            tx.record_grant(Grant {
-                id: [9; 32],
-                kind: "send".into(),
-                resource: [7; 32],
-                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                    &granted.session.principal.0,
-                )),
-                deadline: None,
-            })
-        })?;
+        grant_harness(&mut store, &granted)?;
         store.park()?;
         let mut turn = shared.turn(id).await.unwrap();
         turn.slot.wake(shared, id)?;
@@ -15182,6 +15212,222 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         assert_eq!(runs[1].len(), 2, "{runs:?}");
         assert!(runs[1].contains(&refused), "{runs:?}");
         assert!(runs[1].contains(&pending), "{runs:?}");
+        Ok(())
+    }
+
+    /// Each task starts an agent, and an agent can add tasks.
+    const AGENTS: &str = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const addMany=handler<void,State>((_,s)=>{for(let n=0;n<40;n++) s.tasks.push({text:`${n}`});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),
+ addMany:addMany(s),
+ tasks:s.tasks.map(task=>{
+  const run=agent<string>({prompt:task.text});
+  return {pending:run.pending,error:run.error};
+ }),
+}));"#;
+
+    /// What the calls of a space read, with the length of the chain to each.
+    type Calls = Vec<(i64, commonfabric_core_store::schema::Value)>;
+
+    struct AgentSpace {
+        host: Deployment,
+        person: Arc<Peer>,
+        space: RuleSpace,
+        directory: super::super::Directory,
+        _session: (crate::lifecycle::Lease, DeliveryQueue),
+        _files: tempfile::TempDir,
+    }
+
+    impl AgentSpace {
+        async fn new() -> HostResult<Self> {
+            use commonfabric_core_ir::plan::{ExecutablePlan, decode_executable};
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (lease, person, output) = connect(&host);
+            let compiled = compile_rules(AGENTS);
+            let edit = |plan: &mut ExecutablePlan| {
+                plan.rules.values_mut().next().unwrap().budget.effects = 100;
+            };
+            let mut plan = decode_executable(&compiled.1.plan_bytes)?;
+            edit(&mut plan);
+            let files = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let registry = Arc::new(harness_for(&plan)?);
+            let directory = super::super::Directory::with_effects(files.path(), policy, registry)?;
+            let space = RuleSpace::install_compiled(&directory, &person, 3, compiled, edit).await?;
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+            space.edit(&directory.shared, &mut turn, |store| {
+                grant_harness(store, &person)
+            })?;
+            drop(turn);
+            Ok(Self {
+                host,
+                person,
+                space,
+                directory,
+                _session: (lease, output),
+                _files: files,
+            })
+        }
+
+        /// The person calls `verb` as event `n`, or an agent does in the session
+        /// that the person's harness opens for its request. Returns the calls
+        /// that this event started.
+        async fn submit(&self, n: u8, agent: Option<u32>, verb: &str) -> HostResult<Calls> {
+            let before = self.calls().await?;
+            let run =
+                agent.map(|hops| connect_run(&self.host, (AuthorityCase::DelegateWriter, 2), hops));
+            let peer = run.as_ref().map_or(&self.person, |(_, peer, _)| peer);
+            let shared = &self.directory.shared;
+            let mut turn = shared.turn(self.space.id).await.unwrap();
+            self.space.submit(shared, &mut turn, n, peer, verb)?;
+            drop(turn);
+            let mut calls = self.calls().await?;
+            calls.retain(|id, _| !before.contains_key(id));
+            Ok(calls.into_values().collect())
+        }
+
+        async fn calls(
+            &self,
+        ) -> HostResult<BTreeMap<[u8; 32], (i64, commonfabric_core_store::schema::Value)>> {
+            use commonfabric_core_store::schema::Value;
+            let turn = self.directory.shared.turn(self.space.id).await.unwrap();
+            let rule = self.space.plan.rules.keys().next().unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(self.space.key(rule.0)))?;
+            let calls = rows.into_iter().map(|row| {
+                let Value::Int(depth) = row.fields[&4] else {
+                    panic!("{row:?}")
+                };
+                (row.id, (depth, row.fields[&11].clone()))
+            });
+            Ok(calls.collect())
+        }
+    }
+
+    fn started(depth: u32) -> (i64, commonfabric_core_store::schema::Value) {
+        use commonfabric_core_store::schema::Value;
+        (
+            i64::from(depth),
+            Value::Record([(1, Value::Bool(true))].into()),
+        )
+    }
+
+    fn chain_ended() -> (i64, commonfabric_core_store::schema::Value) {
+        use commonfabric_core_exec::firing::{CHAIN_ENDED, HOP_LIMIT};
+        use commonfabric_core_store::schema::Value;
+        let error = Value::text(&CHAIN_ENDED.into());
+        (
+            i64::from(HOP_LIMIT) + 1,
+            Value::Record([(0, error), (1, Value::Bool(false))].into()),
+        )
+    }
+
+    /// Each agent adds a task, which starts the next agent. The chain ends when
+    /// each session states the count of its request (VIEW-70). In sessions that
+    /// state nothing, each act counts as one of the person.
+    #[tokio::test]
+    async fn agents_that_start_each_other_stop() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        for states in [false, true] {
+            let agents = AgentSpace::new().await?;
+            assert_eq!(agents.submit(0, None, "add").await?, [started(1)]);
+            for n in 1..=40 {
+                let hops = u32::from(n).min(HOP_LIMIT);
+                let run = agents.submit(n, Some(if states { hops } else { 0 }), "add");
+                let expected = match states {
+                    false => started(1),
+                    true if hops < HOP_LIMIT => started(hops + 1),
+                    true => chain_ended(),
+                };
+                assert_eq!(run.await?, [expected], "run {n}, {states}");
+            }
+            // An act of a person starts the count again, in the same instance.
+            assert_eq!(agents.submit(41, None, "add").await?, [started(1)]);
+            assert_eq!(agents.submit(42, Some(1), "add").await?, [started(2)]);
+        }
+        Ok(())
+    }
+
+    /// An agent that adds many tasks is one step in the chain of each.
+    #[tokio::test]
+    async fn an_agent_can_start_many_others() -> HostResult<()> {
+        let agents = AgentSpace::new().await?;
+        let calls = agents.submit(1, Some(5), "addMany").await?;
+        assert_eq!(calls, vec![started(6); 40]);
+        Ok(())
+    }
+
+    /// Two agents of a person are at work at the same time.
+    #[tokio::test]
+    async fn each_agent_has_a_count_of_its_own() -> HostResult<()> {
+        let agents = AgentSpace::new().await?;
+        let session = |hops| connect_run(&agents.host, (AuthorityCase::DelegateWriter, 2), hops);
+        let (first, second) = (session(5), session(20));
+        let shared = &agents.directory.shared;
+        for (n, (_, peer, _)) in (1..).zip([&first, &second, &first]) {
+            let mut turn = shared.turn(agents.space.id).await.unwrap();
+            agents.space.submit(shared, &mut turn, n, peer, "add")?;
+        }
+        let mut calls: Vec<_> = agents.calls().await?.into_values().collect();
+        calls.sort_by_key(|(depth, _)| *depth);
+        assert_eq!(calls, [started(6), started(6), started(21)]);
+        Ok(())
+    }
+
+    /// The events of `once` go on from the count of the agent as well.
+    #[tokio::test]
+    async fn an_event_after_an_act_of_an_agent_counts_from_its_request() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        use commonfabric_core_store::schema::Value;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const repeat=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const repeatTask=repeat(s);
+ return {add:add(s),repeatTask,tasks:s.tasks.map(task=>({pending:once(repeatTask,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &person, code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.effects = 100;
+        })
+        .await?;
+        let session = (AuthorityCase::DelegateWriter, 2);
+        let (_run, agent, _reads) = connect_run(&host, session, HOP_LIMIT - 2);
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &agent, "add")?;
+        let rule = space.plan.rules.keys().next().unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        let mut depths: Vec<_> = rows
+            .iter()
+            .map(|row| match row.fields[&4] {
+                Value::Int(depth) => depth,
+                _ => panic!("{row:?}"),
+            })
+            .collect();
+        depths.sort_unstable();
+        // Two events ran. The one after them is refused and recorded.
+        let limit = i64::from(HOP_LIMIT);
+        assert_eq!(depths, [limit - 1, limit, limit + 1]);
         Ok(())
     }
 
@@ -15685,7 +15931,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// the chains reach the limit only over many retries.
     #[tokio::test]
     async fn held_events_count_toward_the_hop_limit() -> HostResult<()> {
-        use commonfabric_core_exec::firing::HOP_LIMIT;
+        use commonfabric_core_exec::firing::{CHAIN_ENDED, HOP_LIMIT};
         use commonfabric_core_store::schema::Value;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _out) = connect(&host);
@@ -15741,8 +15987,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         });
         let expected = (0..sent).map(|n| Value::Int(i64::from(n / 3 + 1)));
         assert_eq!(depths, expected.collect::<Vec<_>>());
-        let refused =
-            Value::Record([(0, Value::text(&"budget".into())), (1, Value::Bool(false))].into());
+        let refused = Value::Record(
+            [
+                (0, Value::text(&CHAIN_ENDED.into())),
+                (1, Value::Bool(false)),
+            ]
+            .into(),
+        );
         let refused = rows.iter().filter(|row| row.fields[&11] == refused);
         assert_eq!(refused.count(), 3);
         Ok(())
@@ -17594,6 +17845,27 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// An agent changes the space that a rule in another space reads.
+    #[tokio::test]
+    async fn rules_of_two_spaces_count_from_the_request_of_an_agent() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let (directory, [first, second]) = install_mutual(dir.path(), &peer).await?;
+        let shared = &directory.shared;
+        let session = (AuthorityCase::DelegateWriter, 2);
+        let (_run, agent, _reads) = connect_run(&host, session, HOP_LIMIT - 2);
+        let mut turn = shared.turn(first.id).await.unwrap();
+        first.act(shared, &mut turn, (3, &agent), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        // Two events run. The one after them is refused and recorded.
+        let sent = first.sent(dir.path())? + second.sent(dir.path())?;
+        assert_eq!(sent, 3);
+        Ok(())
+    }
+
     /// The rules of a space run at depth 5. What they commit before their first
     /// event, such as a request to a model, continues the chain. The next act
     /// starts a chain of its own.
@@ -17683,6 +17955,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             actor: person(peer),
             session: Some([9; 32]),
             proof: None,
+            hops: 0,
         };
         type Writer<'a> = &'a dyn Fn(&Peer) -> RuleWriter;
         let writers: [(Writer<'_>, usize); 3] = [
@@ -17745,6 +18018,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             actor,
             session: Some(peer.id),
             proof: None,
+            hops: 0,
         };
         assert_eq!(writer.began(Some(&peer)), actor);
         drop(lease);

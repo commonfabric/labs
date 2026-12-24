@@ -238,8 +238,9 @@ pub(super) fn agent_request(
     let RulePrincipal::Writer { ceiling, .. } = plan.rules[&RuleId(effect.0)].principal else {
         return Err(ReasonClass::Policy);
     };
+    // No session of a test works on a request, so no act states a number.
     let bytes =
-        agent_bytes(payload, labels, space, ceiling.is_none()).ok_or(ReasonClass::Invalid)?;
+        agent_bytes(payload, labels, space, ceiling.is_none(), 0).ok_or(ReasonClass::Invalid)?;
     let Some(policy) = ceiling else {
         return Ok((bytes, payload.label.clone()));
     };

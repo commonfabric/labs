@@ -57,7 +57,7 @@ async fn send(peer: &mut Socket, session: u32, bytes: Vec<u8>) -> Result<()> {
     let route = Routing {
         session,
         max_sessions: (bytes[5] == 15).then_some(3),
-        reads_for: None,
+        ..Default::default()
     };
     peer.send(Message::Binary(route.attach(bytes).unwrap().into()))
         .await?;

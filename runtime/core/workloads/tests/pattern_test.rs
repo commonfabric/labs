@@ -1,6 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
+use commonfabric_core_exec::firing::CHAIN_ENDED;
 use commonfabric_core_workloads::pattern_test::{Report, ResultKind, run_test_plan};
 
 #[test]
@@ -2767,7 +2768,7 @@ const addMany = handler<{ names: string[] }, State>(({ names }, s) => {
     ada.sees(app.items, rows => rows.length === {at_once}),
     wait(5000),
     ada.sees(app.items, rows => rows.length === {rows}),
-    ada.sees(app.sent, rows => rows.filter(row => row.error === "budget").length === {chains}),
+    ada.sees(app.sent, rows => rows.filter(row => row.error === {CHAIN_ENDED:?}).length === {chains}),
     ada.sees(app.sent, rows => rows.every(row => row.error === row.told)),
     ada.sees(app.done, [])"#
             ),
@@ -2789,13 +2790,15 @@ fn a_call_outside_a_chain_does_not_count_toward_its_hop_limit() {
     sent: s.items.map(item => ({ error: once(addItem, item.name === "fig" ? { name: item.name } : undefined).error })),
     told: s.items.map(item => ({ error: once<PerUser<boolean>>(finishItem, item.name === "note" ? { name: item.name } : undefined).error })),
   };"#,
-        r#"ada.sends(app.addMany, { names: ["fig", "fig"] }),
-    ben.sends(app.addItem, { name: "note" }),
+        &format!(
+            r#"ada.sends(app.addMany, {{ names: ["fig", "fig"] }}),
+    ben.sends(app.addItem, {{ name: "note" }}),
     ada.sees(app.sent, rows => rows.every(row => row.error === undefined)),
     wait(1000),
-    ada.sees(app.sent, rows => rows.filter(row => row.error === "budget").length === 2),
+    ada.sees(app.sent, rows => rows.filter(row => row.error === {CHAIN_ENDED:?}).length === 2),
     ada.sees(app.told, rows => rows.every(row => row.error === undefined)),
-    ada.sees(app.done, [{ name: "note" }, { name: "note" }])"#,
+    ada.sees(app.done, [{{ name: "note" }}, {{ name: "note" }}])"#
+        ),
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

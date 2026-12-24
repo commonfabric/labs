@@ -1059,7 +1059,7 @@ impl Catalog {
         writer: &super::routing::RuleWriter,
         targets: &BTreeSet<SpaceId>,
     ) -> HostResult<()> {
-        self.queue_chain(source, cut, (writer, 0), targets)?;
+        self.queue_chain(source, cut, (writer, writer.hops), targets)?;
         Ok(())
     }
 

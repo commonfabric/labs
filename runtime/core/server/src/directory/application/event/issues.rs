@@ -774,6 +774,15 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
+        // The firings before this evaluation. The act of a session that works on a
+        // request of an `agent` call continues the chain of that request.
+        let hops = match (&remote, &causer, person) {
+            (Some(remote), ..) => remote.depth,
+            (None, Some(causer), _) => causer.hops,
+            (None, None, person) => person
+                .and_then(|(_, peer)| peer)
+                .map_or(0, |peer| peer.verified.hops),
+        };
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -795,7 +804,7 @@ impl Live {
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
-            Passes::after(plan, remote.as_ref().map_or(0, |remote| remote.depth))
+            Passes::after(plan, hops)
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -1129,7 +1138,7 @@ impl Live {
                         } else {
                             let execution = self.execution();
                             let prepared = execution.run(
-                                Input::Issue(peer, id, marker, &arg, &projected.labels),
+                                Input::Issue(peer, id, (marker, depth), &arg, &projected.labels),
                                 installed,
                                 instance,
                                 rule.handler,

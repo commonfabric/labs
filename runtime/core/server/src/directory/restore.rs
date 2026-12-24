@@ -1278,6 +1278,7 @@ pub(super) fn pinned_writer(
         actor: pin.actor,
         session: pin.session,
         proof: pin.proof,
+        hops: pin.depth.saturating_sub(1),
     }))
 }
 

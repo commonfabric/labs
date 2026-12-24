@@ -25,7 +25,7 @@ use commonfabric_core_abi::space::{
     CREATE, CREATED, Create, CreateResult, Created, NONCE, REVIEW, Review,
 };
 use commonfabric_core_address::{Address, parse_strict};
-use commonfabric_core_exec::space_instance::Session as SpaceSession;
+use commonfabric_core_exec::{firing::HOP_LIMIT, space_instance::Session as SpaceSession};
 use commonfabric_core_identity::MlDsa65Did;
 use futures_util::{
     SinkExt,
@@ -257,7 +257,8 @@ fn authenticate(
     {
         offers.push(commonfabric_core_protocol::presence::FEATURE.into());
     }
-    let verified = lease.verified().ok_or_else(invalid)?;
+    let mut verified = lease.verified().ok_or_else(invalid)?;
+    verified.hops = route.hops.min(HOP_LIMIT);
     let acts_for = verified.acts_for();
     let session = SpaceSession {
         principal: verified.access_principal(),

@@ -7,6 +7,7 @@ use crate::{Error, MAX_FRAME_BYTES, Result, source::SourceMessage, wire::Reader}
 const SESSION: u8 = 13;
 const READS_FOR: u8 = 11;
 const MAX_SESSIONS: u8 = 8;
+const HOPS: u8 = 17;
 
 /// CONN-24 metadata on a single envelope. Zero denotes the first session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,6 +17,10 @@ pub struct Routing<'a> {
     pub reads_for: Option<&'a [u8]>,
     /// Positive connection limit advertised by a welcome.
     pub max_sessions: Option<u32>,
+    /// On an open, how many firings of rules lead from an act of a person to
+    /// the request that the session works on (VIEW-70). Zero for a session that
+    /// works on none.
+    pub hops: u32,
 }
 
 impl<'a> Routing<'a> {
@@ -48,6 +53,12 @@ impl<'a> Routing<'a> {
                 return None;
             }
             append(READS_FOR, grant)?;
+        }
+        if self.hops != 0 {
+            if kind != 14 {
+                return None;
+            }
+            append(HOPS, &self.hops.to_le_bytes())?;
         }
         if let Some(limit) = self.max_sessions {
             if kind != 15 || limit == 0 {
@@ -89,7 +100,10 @@ fn inspect(bytes: &[u8]) -> Result<(usize, u32, Routing<'_>)> {
             (15, MAX_SESSIONS) if route.max_sessions.is_none() => {
                 route.max_sessions = Some(number()?)
             }
-            (_, SESSION) | (14, READS_FOR) | (15, MAX_SESSIONS) => return Err(Error::Encoding),
+            (14, HOPS) if route.hops == 0 => route.hops = number()?,
+            (_, SESSION) | (14, READS_FOR | HOPS) | (15, MAX_SESSIONS) => {
+                return Err(Error::Encoding);
+            }
             _ => {}
         }
     }
