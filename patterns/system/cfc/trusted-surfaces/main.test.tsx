@@ -147,14 +147,14 @@ export const directCommand =
         {},
         "TrustedPublishSnapshot",
         "TrustedDirectCommandSurface",
-        ["TrustedDirectCommandSurface"],
+        ["TrustedDirectCommandSurface", "DirectCommand"],
       ).refused("evidence"),
       alice.reviews(
         surface.captureCommand,
         {},
         "TrustedCaptureDirectCommand",
         "TrustedSaveSurface",
-        ["TrustedDirectCommandSurface"],
+        ["TrustedDirectCommandSurface", "DirectCommand"],
       ).refused("evidence"),
       alice.sees(surface.capturedCommand, ""),
       alice.reviews(
@@ -162,7 +162,7 @@ export const directCommand =
         {},
         "TrustedCaptureDirectCommand",
         "TrustedDirectCommandSurface",
-        ["TrustedDirectCommandSurface"],
+        ["TrustedDirectCommandSurface", "DirectCommand"],
       ),
       alice.sees(
         surface.capturedCommand,
@@ -1064,7 +1064,7 @@ export const recapture =
         {},
         "TrustedCaptureDirectCommand",
         "TrustedDirectCommandSurface",
-        ["TrustedDirectCommandSurface"],
+        ["TrustedDirectCommandSurface", "DirectCommand"],
       ),
       alice.reviews(
         surface.prepareBrief,
@@ -1083,7 +1083,7 @@ export const recapture =
         {},
         "TrustedCaptureDirectCommand",
         "TrustedDirectCommandSurface",
-        ["TrustedDirectCommandSurface"],
+        ["TrustedDirectCommandSurface", "DirectCommand"],
       ),
       alice.sees(surface.preparedBrief, ""),
       alice.reviews(

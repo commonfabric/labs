@@ -151,10 +151,15 @@ these fields.
 | `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
 
-A request gives no direct command, whoever wrote its text. A prompt part whose
-label names another person or an outside source is quoted material, and every
-other part is context. Under an enforcing mode, the run can make a changing call
-only to a tool whose provider declares a write sink. The mode must be
+A prompt part is a direct command where the requester gave exactly this text by
+a press on a control that declares it (`LABEL-129`). The run can then make
+changing calls. A press counts for one run: the harness records it in its store.
+Two harnesses with separate stores can each accept the same press.
+
+No other part is a command, whoever wrote its text. A part whose label names
+another person or an outside source is quoted material, and every other part is
+context. Under an enforcing mode, a run without a command can make a changing
+call only to a tool whose provider declares a write sink. The mode must be
 `enforce-explicit`, the profile must state `prompt_confidentiality`, and the
 sink must admit what the call carries. Without `prompt_confidentiality` the
 confidentiality of the write is unknown and the call is refused. The built-in

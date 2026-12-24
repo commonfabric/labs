@@ -7,6 +7,7 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
 use commonfabric_core_kernel::{CommandCapture, IntegrityAtom};
+use commonfabric_core_oplib::text::is_whitespace;
 
 /// Host snapshot for the reviewed action. The template commits to the
 /// handler and the ordered tuple, independently of the plan hash.
@@ -32,10 +33,6 @@ pub struct TemplateTarget {
     pub contract: ir::UiContract,
 }
 
-/// The name in `data-ui-event-integrity` by which a surface declares that its
-/// controls give commands.
-pub const DIRECT_COMMAND: &str = "DirectCommand";
-
 /// The texts that a person gave as commands with one press.
 pub struct GivenCommand {
     /// The capture of each text, by the digest of the text.
@@ -43,11 +40,16 @@ pub struct GivenCommand {
 }
 
 impl GivenCommand {
-    /// Binds each of `texts` to a press. `press` has the facts that they share.
+    /// Binds each of `texts` to a press, also without the white space around it,
+    /// which a handler may trim. `press` has the facts that they share.
     pub fn new(press: &CommandCapture, texts: impl IntoIterator<Item = String>) -> Self {
         let captures = texts
             .into_iter()
-            .filter(|text| !text.trim().is_empty())
+            .flat_map(|text| {
+                let trimmed = text.trim_matches(|c| is_whitespace(c.into()));
+                [trimmed.to_owned(), text]
+            })
+            .filter(|text| !text.is_empty())
             .map(|text| {
                 let value_digest = sha256(text.as_bytes());
                 let capture = CommandCapture {
@@ -330,10 +332,9 @@ impl Session {
     /// Records the commands of the press that `verify_template` just admitted.
     /// A surface that does not declare `DirectCommand` gives none.
     pub fn give_command(&mut self, command: GivenCommand) {
-        let declared = self.template_review.as_ref().is_some_and(|(.., contract)| {
-            let mut names = contract.required_event_integrity.iter();
-            names.any(|name| name == DIRECT_COMMAND)
-        });
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
+        let review = self.template_review.as_ref();
+        let declared = review.is_some_and(|(.., contract)| contract.gives_commands());
         self.command = declared.then(|| command.into());
     }
 

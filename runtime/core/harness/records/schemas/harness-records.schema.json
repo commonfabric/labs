@@ -886,6 +886,53 @@
       "pattern": "^[a-z][a-z0-9-]*$",
       "type": "string"
     },
+    "CommandCapture": {
+      "additionalProperties": false,
+      "description": "Evidence that a person gave this text by a press.",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "kernel_name": {
+          "type": "string"
+        },
+        "snapshot_digest": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 32,
+          "type": "array"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "value_digest": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 32,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kernel_name",
+        "subject",
+        "surface",
+        "event_id",
+        "value_digest",
+        "snapshot_digest"
+      ],
+      "type": "object"
+    },
     "ComparedLabel": {
       "description": "One label a decision compared.",
       "properties": {
@@ -3410,6 +3457,18 @@
           },
           "required": [
             "prompt_slot_influence"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "prompt_slot_bound": {
+              "$ref": "#/$defs/CommandCapture"
+            }
+          },
+          "required": [
+            "prompt_slot_bound"
           ],
           "type": "object"
         }

@@ -462,7 +462,9 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-122.** The view independently declares the surface with
   `data-ui-pattern` and `data-ui-event-integrity` on the same element.
   The latter lists the required certification names in order, separated
-  by spaces. The control declares `data-ui-action` and binds one
+  by spaces. The name `DirectCommand` among them says that the controls of
+  this surface give commands to agents (LABEL-129). The control declares
+  `data-ui-action` and binds one
   reviewed event. Its nearest surface in the same template includes
   the control itself. These attributes take quoted literals. The
   compiler checks all three names against the writer's contract. Each
@@ -1399,10 +1401,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. A request carries no
-  direct command, whoever wrote its words and whatever they say. The run
-  reads, reports progress and gives its result, and the request gives it no
-  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  change of it under the same key starts no second run. A part of the prompt
+  is a direct command where the person the run is for gave exactly this text by
+  a press on a control that declares it (LABEL-129). The run may then change
+  something ([AGENT-30](26-agent-harness.md)). No other text is a command,
+  whoever wrote its words and whatever they say, and the request then gives the
+  run no authority to change anything. The command is a part of its own: a text
+  that the pattern puts together from it and other words is none. A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
   somebody stores that person's words in a field that declares authorship,

@@ -33,13 +33,16 @@ export type TrustedDirectCommandSurfaceInput = {
   /** Direct command shown for review. */
   commandInput: Default<string, "">;
 
-  /** Snapshot committed by `captureCommand`. */
+  /**
+   * Snapshot committed by `captureCommand`. An agent run that gets this text
+   * unchanged takes it as the command of the person who pressed the button.
+   */
   capturedCommand: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof captureTrustedDirectCommand,
     typeof CAPTURE_COMMAND_ACTION,
     typeof TRUSTED_DIRECT_COMMAND_SURFACE,
-    [typeof TRUSTED_DIRECT_COMMAND_SURFACE]
+    [typeof TRUSTED_DIRECT_COMMAND_SURFACE, "DirectCommand"]
   >;
 
   /** Snapshot committed by `prepareBrief`. */
@@ -142,7 +145,7 @@ export const TrustedDirectCommandSurface = pattern((
           <cf-hstack gap="2" wrap>
             <cf-button
               data-ui-pattern="TrustedDirectCommandSurface"
-              data-ui-event-integrity="TrustedDirectCommandSurface"
+              data-ui-event-integrity="TrustedDirectCommandSurface DirectCommand"
               data-ui-action="TrustedCaptureDirectCommand"
               discloses={[s.commandInput]}
               onClick={captureTrustedDirectCommand(s)}

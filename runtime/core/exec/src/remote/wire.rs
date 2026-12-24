@@ -152,8 +152,7 @@ record!(
     subject,
     surface,
     event_id,
-    value_digest,
-    snapshot_digest
+    value_digest
 );
 record!(RepairRequest, previous, lease, projection, after, through);
 
@@ -678,7 +677,6 @@ fn every_claim_that_may_travel_arrives_unchanged() {
             surface: text(),
             event_id: text(),
             value_digest: [1; 32],
-            snapshot_digest: [2; 32],
         })),
     ]);
     let readers = [

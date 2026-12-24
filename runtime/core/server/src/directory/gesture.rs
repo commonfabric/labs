@@ -751,7 +751,7 @@ pub(super) fn verify_gesture(
         trusted::commit(&crypto, &mut tx, request)?;
     }
     let id = crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?;
-    if let (Some(slice), Some((state, action, plan, ..))) = (&slice, template) {
+    if let (Some(_), Some((state, action, plan, ..))) = (&slice, template) {
         let evidence: trusted::Evidence =
             serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
         // What the person typed, what the control disclosed, and its own words.
@@ -771,7 +771,6 @@ pub(super) fn verify_gesture(
             ),
             event_id: hex(&id),
             value_digest: [0; 32],
-            snapshot_digest: commonfabric_core_identity::sha256(slice),
         };
         session.give_command(GivenCommand::new(&press, texts));
     }

@@ -587,6 +587,136 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(p.views.values().all(|v| v.query != query));
 }
 
+/// A page gives each issued event a query of its own, which scans the list as
+/// the query of the page does.
+#[test]
+fn a_request_on_a_page_can_read_a_whole_list() {
+    for read in [
+        "s.orders.at(0)",
+        "(s.open ? s.orders : []).at(0)",
+        r#"s.orders.filter((o) => o.text !== "").at(0)"#,
+        "last(s.orders)",
+    ] {
+        let source = r#"import { agent, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; open: Default<boolean, true>; who: Default<string, "Ada"> }
+const last = (orders: readonly Order[]) => orders.at(-1);
+export const Work = pattern((s: PatternState<State>) => {
+    const order = READ;
+    const run = agent<{ answer: string }>(
+        order === undefined ? undefined : { prompt: [s.who, order.text], ceiling: [] });
+    return { run, [UI]: <main>{s.who}</main> };
+});"#
+        .replace("READ", read);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("{read}: {:?}", query.nodes)
+        };
+        let input = ViewInput::Relation { relation };
+        assert!(query.inputs.contains(&input), "{read}");
+    }
+}
+
+/// The request's own query passes a refused wish to the check in the pattern.
+#[test]
+fn a_request_on_a_page_can_read_a_wished_input_after_a_check() {
+    let source = r#"import { agent, isReady, pattern, UI, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Wish<Order[], "space", "orders">; name: Wish<string, "space", "name"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const text = READ;
+    const run = agent<{ answer: string }>(
+        text === undefined ? undefined : { prompt: ["Help.", text], ceiling: [] });
+    return { [UI]: <main>{run.pending}</main> };
+});"#;
+    for read in [
+        "isReady(s.orders) ? s.orders.at(0)?.text : undefined",
+        "isReady(s.name) ? s.name : undefined",
+    ] {
+        let plan = accepted(&source.replace("READ", read)).plan_bytes;
+        let plan = decode_executable(&plan).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        let query = &plan.queries[&rule.query];
+        // The guards are of the one wished input that the request reads.
+        let guarded = query.guards.iter().map(|guard| {
+            let mut parameters = query.parameters.iter();
+            let read = parameters.find(|p| p.id == guard.parameter).unwrap();
+            read.source.clone()
+        });
+        let mut guarded: Vec<_> = guarded.collect();
+        guarded.dedup();
+        assert_eq!(guarded.len(), 1, "{read}: {guarded:?}");
+    }
+    // The check can also stand in the request itself.
+    let direct = source
+        .replace(
+            "text === undefined ? undefined",
+            "!isReady(s.name) ? undefined",
+        )
+        .replace("text], c", "s.name], c")
+        .replace("READ", r#""x""#);
+    accepted(&direct);
+    let unchecked = source.replace("READ", "s.orders.at(0)?.text");
+    let refused = format!("{:?}", compile(&unchecked));
+    assert!(
+        refused.contains("handle refusal before reading"),
+        "{refused}"
+    );
+}
+
+/// A wished list is an argument of the query and a stored one is a source,
+/// whichever name comes first.
+#[test]
+fn a_wished_list_can_stand_before_a_stored_one() {
+    for name in ["a", "z"] {
+        let source = r#"import { isReady, pattern, UI, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; NAME: Wish<Order[], "space", "orders"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const count = (isReady(s.NAME) ? s.NAME.length : 0) + s.orders.length;
+    return { count, [UI]: <main>{count}</main> };
+});"#;
+        accepted(&source.replace("NAME", name));
+    }
+}
+
+/// The request's own query has the inputs of the queries that its event runs.
+#[test]
+fn a_request_on_a_page_can_read_an_answer_and_instances() {
+    for (read, text) in [
+        ("generateText({ prompt: s.who })", "read.result"),
+        (
+            r#"fetchText({ url: "https://example.com" })"#,
+            "read.result",
+        ),
+        (
+            r#"s.shops.find((shop) => shop.name === "North")"#,
+            "read?.name",
+        ),
+    ] {
+        for request in [
+            "once(send, TEXT ? { text: TEXT } : undefined)",
+            "agent<{ answer: string }>(TEXT ? { prompt: TEXT, ceiling: [] } : undefined)",
+        ] {
+            let source = r#"import { agent, fetchText, generateText, handler, once, pattern, UI, type Default, type Members, type PatternState } from "@commonfabric/pattern-language";
+interface Shop { name?: string }
+interface State { who: Default<string, "Ada">; got: Default<string, "">; shops: Members<Shop> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const read = READ;
+    const run = REQUEST;
+    return { send, waits: run.pending, [UI]: <main>{s.who}</main> };
+});"#
+                .replace("REQUEST", request)
+                .replace("READ", read)
+                .replace("TEXT", text);
+            accepted(&source);
+        }
+    }
+}
+
 #[test]
 fn generation_cannot_depend_on_session_state() {
     for request in [
@@ -1091,4 +1221,73 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
         recompile(&with_dialog, &without, LockMode::Check),
         CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
     ));
+}
+
+#[test]
+fn a_prompt_says_how_its_control_gives_a_command() {
+    let source = |names: &str, surface: &str, prompt: &str| {
+        format!(
+            r#"import {{UI,agent,handler,pattern,type Default,type PatternState,type TrustedActionWriteWithIntegrity}} from "@commonfabric/pattern-language";
+interface State {{
+  order: TrustedActionWriteWithIntegrity<Default<string,"">,typeof place,"Order","Bakery",[{names}]>;
+}}
+const place=handler<void,State>((_,s)=>{{s.order="Order bread";}});
+export default pattern((s: PatternState<State>)=>{{
+  const run=agent<{{answer:string}}>(s.order===""?undefined:{{prompt:{prompt}}});
+  return {{pending:run.pending,[UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="{surface}">
+    <button data-ui-action="Order" onClick={{place(s)}}>Order bread</button></main>}};
+}});"#
+        )
+    };
+    let notices = |source: String| {
+        let response = compile(&source);
+        let CompileResponse::Analyzed {
+            diagnostics,
+            executable: Some(_),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let ours = diagnostics.into_iter().filter(|d| d.rule == "LABEL-129");
+        ours.map(|d| d.message).collect::<Vec<_>>()
+    };
+    let quiet = r#""Bakery""#;
+    for prompt in ["s.order", r#"["Use the tools.", s.order]"#] {
+        let [message] = &notices(source(quiet, "Bakery", prompt))[..] else {
+            panic!("one notice for {prompt}")
+        };
+        assert!(
+            message.contains(r#"["Bakery", "DirectCommand"]"#),
+            "{message}"
+        );
+        assert!(
+            message.contains(r#"data-ui-event-integrity="Bakery DirectCommand""#),
+            "{message}"
+        );
+        let declared = source(
+            r#""Bakery","DirectCommand""#,
+            "Bakery DirectCommand",
+            prompt,
+        );
+        assert_eq!(notices(declared), [""; 0]);
+    }
+    // The same for the field of a row.
+    let rows = source(quiet, "Bakery", "ROW")
+        .replace(
+            "  order: T",
+            "  orders: Default<Order[],[]>;\n}\ninterface Order {\n  text: T",
+        )
+        .replace(r#"Default<string,"">"#, "string")
+        .replace(
+            r#"s.order="Order bread""#,
+            r#"s.orders.push({text:"Order bread"})"#,
+        )
+        .replace(r#"s.order===""?undefined"#, "row===undefined?undefined")
+        .replace("  const run", "  const row=s.orders.at(0);\n  const run")
+        .replace("ROW", "row.text");
+    assert_eq!(notices(rows).len(), 1);
+    // A text that the pattern puts together is no command in either case.
+    let composed = source(quiet, "Bakery", "`Please: ${s.order}`");
+    assert_eq!(notices(composed), [""; 0]);
 }

@@ -177,4 +177,5 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | LABEL-101 prompt binding | Kernel maintainers | Implement and test the ruled capture predicate. |
 | LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
 | IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |
+| [specs#169](https://github.com/commonfabric/specs/pull/169) a direct command that stays with a stored text (LABEL-129, RUN-15) | Kernel and harness maintainers | Align what a press gives and what the worker accepts with the ruling and proof, or remove both if declined. |
 | [specs#131](https://github.com/commonfabric/specs/pull/131) admission of a change without a direct command under `enforce-explicit` | Harness maintainers | Align the gate and replay checks with the ruling and proof, or remove the exception if declined. |

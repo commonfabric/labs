@@ -358,6 +358,23 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
+- **LABEL-129.** A text that a person gave by a press can keep the evidence
+  of it. Where a control's surface lists `DirectCommand` (LANG-122), the
+  server binds the texts of the press when it has verified the gesture: the
+  texts that the person entered, those that the control disclosed, and the
+  words that the template fixes inside the control. A control with no fixed
+  words has the name of its action instead. A nonempty text that the handler
+  of this event writes, and that equals one of these or one of these after
+  `trim()`, carries `PromptSlotBound` in its integrity, with the role
+  `direct-command`: the server's name as the kernel, the person as the
+  subject, the plan, the template and the control as the surface, the event,
+  and the digest of the text. It has no digest of what the control disclosed,
+  because a reader of the text need not be a reader of every value there. A
+  pattern cannot write or declare it, and a delegate's session gives none.
+  It is a claim about one value, as authorship is: an unchanged copy keeps it,
+  and any other value and a join do not. It adds no reader. A harness decides
+  what it accepts (RUN-15). The rule is proposed in
+  [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -1449,6 +1466,7 @@ proposed.
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
 | An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |
+| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press on a control that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
 | An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |

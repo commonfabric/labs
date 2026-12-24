@@ -29,6 +29,8 @@ const PLAN_CHANGES: &[&str] = &[
     "`src` takes only a stored file.",
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
+    "A request or an event on a page can read a whole list and a wished input.",
+    "A request that only a function with a parameter reads has a query of its own.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

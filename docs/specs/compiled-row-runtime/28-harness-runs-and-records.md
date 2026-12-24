@@ -242,10 +242,18 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and
      starts the turn the request holds. A request delivered twice opens
-     one session. The worker captures no command, so it presents no
-     evidence with a part, and a request holds no direct command
-     (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context. The schema
+     one session. A part is a direct command where its label holds the
+     evidence of a press (LABEL-129) with the requester as its subject and
+     the digest of this part's bytes. The worker then presents its own
+     evidence with the part (AGENT-50): its own name as the kernel, the
+     subject and the surface of the press, and the press's event as the
+     capture. This request's session accepts evidence for these surfaces and
+     for no others. The capture authorizes one turn, so a second request
+     with the text of the same press holds no command. A harness knows only the
+     captures in its own store, so two harnesses that serve one person can
+     each start a turn with one press. A part whose label names another
+     person or an outside source, or holds another person's evidence, is
+     quoted material, and every other part is context. The schema
      of the result is the pattern's text. It is a part of the prompt with
      the request's response label, and none of its words are in a message
      with the instructions' authority (AGENT-15).
@@ -576,6 +584,14 @@ Each test runs through
   provider is asked to cancel it, and an outcome it holds is recorded. Where the
   provider holds none, the record says that the effect is unknown, and so it
   does, without asking, where another worker has claimed the request since.
+- **T-RUN-18. A press gives a command.** A control with fixed words, one that
+  discloses a text and one with a text field each start a run. The run makes
+  a changing call, also where the text goes through a list and a condition or
+  where another handler copies it. The same pattern with an edited text, with
+  a control that does not declare `DirectCommand`, with a second request for
+  the same press, and with a run for another person makes no changing call. A
+  deployment that requires endorsement refuses the press of a plan it does not
+  list.
 
 ## Interfaces to other modules
 

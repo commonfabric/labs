@@ -287,6 +287,23 @@ pub(super) async fn signed_view(
     signer: u8,
     view: u32,
 ) -> (Socket, commonfabric_core_protocol::interaction::Session) {
+    let (socket, session, _) = signed_page(addr, n, hash, signer, view).await;
+    (socket, session)
+}
+
+/// Opens a page in a session that signs its events, with the page's first rows.
+#[allow(dead_code)]
+pub(super) async fn signed_page(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (
+    Socket,
+    commonfabric_core_protocol::interaction::Session,
+    FirstMessage,
+) {
     let (socket, token, session) = open_session(
         format!("ws://{addr}/ws"),
         signer,
@@ -305,7 +322,7 @@ pub(super) async fn signed_view(
         token,
     )
     .await;
-    let (socket, _) = subscription(
+    let (socket, first) = subscription(
         socket,
         key(n).did().digest().to_vec(),
         instance.to_vec(),
@@ -313,7 +330,7 @@ pub(super) async fn signed_view(
         view,
     )
     .await;
-    (socket, session.unwrap())
+    (socket, session.unwrap(), first)
 }
 
 pub(super) async fn connect(

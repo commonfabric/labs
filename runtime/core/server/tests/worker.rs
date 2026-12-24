@@ -3,6 +3,16 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "../../harness/cf-harness/tests/worker/command.rs"]
+mod command;
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[path = "support/press.rs"]
+mod press;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
 #[path = "../../harness/cf-harness/tests/worker/stock.rs"]
 mod stock;
 #[path = "../../harness/cf-harness/tests/support/mod.rs"]

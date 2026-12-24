@@ -1371,6 +1371,88 @@ notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
+## Let a button start an agent
+
+`agent(...)` asks the person's own agent for a run. The run can read and answer.
+It can change something only if the person told it to. A press tells it so where
+the control declares that it gives commands. The handler stores the text of the
+control, and the request passes this text on:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  agent,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type TrustedActionWriteWithIntegrity,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  order: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
+    typeof place,
+    "Order",
+    "Bakery",
+    ["Bakery", "DirectCommand"]
+  >;
+  baked: Default<string, "">;
+}
+
+const place = handler<void, State>((_, state) => {
+  state.order = "Order bread";
+});
+
+const bake = handler<{ loaf: string }, State>(({ loaf }, state) => {
+  state.baked = loaf;
+});
+
+export default pattern((state: PatternState<State>) => {
+  const run = agent<{ answer: string }>(
+    state.order === "" ? undefined : {
+      prompt: ["Use the tools of this bakery.", state.order],
+    },
+  );
+  return {
+    bake: bake(state),
+    baked: state.baked,
+    [UI]: (
+      <main
+        data-ui-pattern="Bakery"
+        data-ui-event-integrity="Bakery DirectCommand"
+      >
+        <button data-ui-action="Order" onClick={place(state)}>
+          Order bread
+        </button>
+        <p>{run.pending ? "Working" : state.baked}</p>
+      </main>
+    ),
+  };
+});
+```
+
+`DirectCommand` stands in two places: in `data-ui-event-integrity` on the page
+and in the type of the field. Without it the run starts and has no command.
+
+The command is one of these texts:
+
+- the fixed words of the control, here "Order bread";
+- a text that the control shows and lists in `discloses`;
+- a text that the person typed into the control.
+
+The handler of the press may `trim()` the text. After that it can go through
+lists, conditions and other handlers, and stays a command as long as nothing
+changes it. Pass it as a part of its own: `` `Please: ${state.order}` `` is a new
+text and no command. The other parts of the prompt are background for the run.
+
+A press counts for one run, and only for a run of the person who pressed. In
+another person's run the text is quoted.
+
+If a control shows another person's words, the press turns them into the
+command of the person who pressed. Show the whole text beside the button.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each

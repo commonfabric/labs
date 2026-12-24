@@ -20,8 +20,6 @@ pub struct CommandCapture {
     pub event_id: String,
     /// The SHA-256 digest of the text in UTF-8.
     pub value_digest: [u8; 32],
-    /// The digest of what the control showed.
-    pub snapshot_digest: [u8; 32],
 }
 
 impl CommandCapture {

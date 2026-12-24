@@ -125,8 +125,7 @@ fields!(CommandCapture {
     subject,
     surface,
     event_id,
-    value_digest,
-    snapshot_digest
+    value_digest
 });
 fields!(PinnedSourcePattern { url, commit_sha });
 variants!(RuntimeEnvironment{

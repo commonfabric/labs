@@ -153,8 +153,8 @@ pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
     let compilation = compile_in_process(&CompileRequest {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.into())].into(),
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -170,8 +170,8 @@ pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     installed::create(dir, 10, &key(1), &plan);
     let files = SourceFiles {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.as_bytes().to_vec())].into(),
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
         lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
     };
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
@@ -179,7 +179,7 @@ pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
         .install_plans_with_source(
             &[SourcePlan {
                 plan: &plan,
-                entry: "main.ts",
+                entry: "main.tsx",
                 export: "Work",
                 debug: Some(&compiled.debug_frame),
             }],

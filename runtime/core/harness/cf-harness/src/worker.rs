@@ -399,6 +399,7 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
 
 /// The command that `subject` gave with the text `prompt` by pressing a
 /// control, as the server's label of the text records it (RUN-15).
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/169
 fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
     let digest = Digest::of(prompt.as_bytes()).to_bytes();
     let capture = label.0.integrity.iter().find_map(|atom| match atom {
