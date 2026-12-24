@@ -372,11 +372,13 @@ a list with one keeps rows of its own. Both instances read and write the same
 rows. A row that the new instance adds belongs to the owner of the list, so it
 stays when the new instance is removed.
 
-A change through the new instance needs the access that a change in the owner
-needs, and a `WriteAuthorizedBy` condition holds in both. A created instance
-keeps the version of the pattern that created it. If the owner later declares
-other policies for the list, the created instance can still read the list, and
-the server refuses its changes.
+A change through the new instance needs a person with the role `writer` or
+`owner`, also if the event of its verb is wrapped in `AdmitsSender`. To let
+readers add rows, give the pattern that owns the list a verb that admits them. A
+`WriteAuthorizedBy` condition holds in both instances. A created instance keeps
+the version of the pattern that created it. If the owner later declares other
+policies for the list, the created instance can still read the list, and the
+server refuses its changes.
 
 The same holds for a field that a binding takes from another instance. A handler
 that sets the field changes the row that holds it. If the author of that row

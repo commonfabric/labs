@@ -550,6 +550,36 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
     server.stop().await;
 }
 
+/// CLIENT-54. The browser does not hold the members of another instance, so what
+/// a handler writes to the tab after reading one comes from the server's run.
+#[tokio::test]
+async fn a_page_keeps_the_tab_value_that_a_member_of_an_instance_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{count:number}>;total:Default<number,0>;note:PerSession<Default<string,"unread">>};
+const read=handler<void,State>((_,s)=>{s.total=s.board.count;s.note=`read ${s.board.count}`;});
+export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
+    <button type="button" onClick={read(s)}>Read</button>
+    <p>{`${s.note}, ${s.total}`}</p>
+</div>}));
+"#;
+    let lock = pattern(&mut owner, space, COUNTED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, source, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let mut viewer = browse(&server, app, &page).await;
+    assert_eq!(viewer.view().one("p").text, "unread, 0");
+    for (n, expected) in [(5, "read 1, 1"), (6, "read 2, 2")] {
+        invoke_unit(&mut owner, board, "add", n).await;
+        assert_eq!(press(&mut viewer, "Read").await, expected);
+    }
+    server.stop().await;
+}
+
 /// A created child keeps its plan, which has the policies that the list had
 /// at that time.
 #[tokio::test]
@@ -572,7 +602,7 @@ async fn a_created_child_writes_a_list_only_under_the_policies_of_its_owner() {
         lock_mode: LockMode::Update,
         bundle: SourceBundle {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), writers_named().into_bytes())].into(),
+            modules: [("main.tsx".into(), writers_named())].into(),
             lock: Some(page.to_json().unwrap().into_bytes()),
         },
     };
@@ -629,6 +659,44 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// A verb of an instance that admits everyone admits them to the state that the
+/// instance owns. A list that another instance passed to it still needs a writer
+/// (LANG-59).
+#[tokio::test]
+async fn a_verb_that_admits_readers_changes_only_the_lists_of_its_instance() {
+    let source = r#"
+import {handler,pattern,UI,type AdmitsSender,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Row {title:string}
+type State={items:Row[];count:Default<number,0>};
+const sign=handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"signed"});});
+const count=handler<AdmitsSender<{}>,State>((_,s)=>{s.count=s.count+1;});
+export const Page=pattern((s:PatternState<State>)=>({
+    sign:sign(s), count:count(s),
+    [UI]:<div>{s.items.map(row=><p>{row.title}</p>)}<p>{`count ${s.count}`}</p></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    let b = instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 4, grant).await;
+    let mut reader = server.connect(2).await;
+
+    invoke_unit(&mut reader, b, "count", 5).await;
+    titles(&server, (b, &page), &[("count 1", true)]).await;
+    let reason = refused_call(&mut reader, b, "sign", 6).await;
+    assert_eq!(reason, ReasonClass::Policy);
+    titles(&server, (a, &page), &[("signed", false)]).await;
+    invoke_unit(&mut reader, a, "sign", 7).await;
+    titles(&server, (a, &page), &[("signed", true)]).await;
+    invoke_unit(&mut owner, b, "sign", 8).await;
+    server.stop().await;
+}
+
 /// LANG-59. The field stays in the row of the instance that owns it, and only
 /// a handler that its author named may write a field with a writer condition.
 #[tokio::test]
@@ -645,14 +713,15 @@ async fn a_handler_sets_a_field_that_another_instance_passed_to_it() {
         let rows = [("items", items(&list, "source"))];
         let a = instance(&mut owner, target, &list, 2, &rows).await;
         let page = r#"
-import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+import {handler,pattern,UI,type AdmitsSender,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 type State={title:string;count:Default<number,0>;secret:PerUser<Confidential<Default<string,"hidden">,Own>>};
 const change=handler<{},State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
 const press=handler<void,State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
+const offer=handler<AdmitsSender<{}>,State>((_,s)=>{s.title=s.title+"?";});
 const copy=handler<{},State>((_,s)=>{s.title=s.secret;});
 const mark=handler<{},State>((_,s)=>{if(s.secret==="hidden") s.title="marked";});
-export const Page=pattern((s:PatternState<State>)=>({change:change(s),copy:copy(s),mark:mark(s),[UI]:<div>
+export const Page=pattern((s:PatternState<State>)=>({change:change(s),offer:offer(s),copy:copy(s),mark:mark(s),[UI]:<div>
     <button type="button" onClick={press(s)}>Change</button>
     <p>{s.title}{s.count}</p>
 </div>}));
@@ -712,7 +781,10 @@ export const Page=pattern((s:PatternState<State>)=>({change:change(s),copy:copy(
         )
         .await;
         let mut reader = server.connect(2).await;
-        refused_call(&mut reader, app, "change", 8).await;
+        for (n, verb) in [(8, "change"), (9, "offer")] {
+            let reason = refused_call(&mut reader, app, verb, n).await;
+            assert_eq!(reason, ReasonClass::Policy, "{verb}");
+        }
         titles(
             &server,
             (a, &list),
