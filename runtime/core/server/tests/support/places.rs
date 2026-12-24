@@ -299,7 +299,7 @@ struct Stage {
     events: u8,
     /// Whether a page was refused as not found although the value was only on
     /// its way from the other server. The next page of that person shows it.
-    /// Change 9.8 lets the first one wait.
+    /// Change 1.5 lets the first one wait.
     late: Cell<bool>,
 }
 
