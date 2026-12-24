@@ -40,6 +40,10 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// Whether the page or one of its parts shows a value of another instance.
+    pub reads_members: bool,
+    /// How many instances the last projection read for the ones that it shows.
+    pub nested: usize,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -59,6 +63,7 @@ impl Demand {
     /// outlive its expiry, because a row expires with no change of position.
     pub(super) fn begin(&mut self, time: u64) {
         self.targets_read.clear();
+        self.nested = 0;
         if std::mem::take(&mut self.expiry).passed(time as i64) {
             self.cache.park();
         }
@@ -541,8 +546,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part,
-        // and only the browser has the fields that a part keeps.
+        // Only the server has the values of other instances and can resolve a
+        // wish that the page leaves to a part. Only the browser has the fields
+        // that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -561,9 +567,13 @@ impl Demand {
         let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
+        let reads_in_parts = children_plans.iter().any(|hash| {
+            let part = assets.entries[hash].installed.verified().executable();
+            part.shows_member_exports(part.views.keys().copied())
+        });
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || looks_up_in_parts && !keeps_field
+            || (looks_up_in_parts || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
@@ -576,10 +586,13 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
+        let shows_members = plan.shows_member_exports(mounted.iter().copied());
+        let reads_members = shows_members || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
             || project_children
+            || shows_members
             || directory
             || columns::private(plan)
             || checked_destinations(plan)
@@ -667,6 +680,8 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            reads_members,
+            nested: 0,
             expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),

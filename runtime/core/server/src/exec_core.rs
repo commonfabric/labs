@@ -1272,6 +1272,7 @@ impl BrowserBindings {
             },
             None,
             0,
+            None,
         )?;
         let projection = &mut *guard;
         self.roots

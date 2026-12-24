@@ -873,6 +873,7 @@ impl Source for Windows<'_, '_> {
                 &visible,
                 Some(self.demand),
                 depth + 1,
+                None,
             )
             .ok()?;
         read.roots
@@ -968,7 +969,7 @@ impl Source for Windows<'_, '_> {
                 .get(&read.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
-            Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            Some(provider::Neighbors::new(read, self.worlds, self.demand, 0)),
         )
         .ok()?;
         Some(())

@@ -402,6 +402,7 @@ impl Read<'_> {
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
                 0,
+                None,
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -550,20 +551,8 @@ impl Read<'_> {
                 .clone()
                 .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
-            let externals = provider::resolve_external_handles(
-                verified,
-                &supplied,
-                world,
-                &session,
-                self.identity,
-                dictionary,
-                &self.roots.homes,
-                self.host
-                    .directory_links
-                    .get(&self.actor.id)
-                    .map(Arc::as_ref),
-                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                Some((&mut demand.targets_read, &mut demand.expiry)),
+            let externals = self.resolve_handles(
+                verified, &supplied, world, &session, dictionary, worlds, demand, 0,
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -911,7 +900,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && self.host.has_instances(self.policy.instance)
+            ) && (self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world
                     .member_unavailable
                     .values()
@@ -1290,6 +1279,7 @@ impl ExecSpaceCore {
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
             || host.has_instances(policy.instance)
+            || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses

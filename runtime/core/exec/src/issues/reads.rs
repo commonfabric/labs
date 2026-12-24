@@ -53,7 +53,7 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             _ => return None,
         }
     }
-    for id in reachable(plan, functions.iter().copied())? {
+    for id in plan.reachable(functions.iter().copied())? {
         let body = &plan.functions.get(id.0 as usize)?.body;
         if body.contains_op(|op| !computes(op)) {
             return None;
@@ -74,7 +74,7 @@ pub fn markers(
         return Some(BTreeSet::new());
     }
     let found = std::cell::RefCell::new(BTreeSet::new());
-    for id in reachable(plan, functions)? {
+    for id in plan.reachable(functions)? {
         plan.functions.get(id.0 as usize)?.body.contains_op(|op| {
             if let Operation::Issue { rule, .. } = op {
                 found.borrow_mut().insert(RelationId(rule.0));
@@ -83,25 +83,6 @@ pub fn markers(
         });
     }
     Some(found.into_inner())
-}
-
-/// `functions` with every function that they call, also through a query.
-pub(super) fn reachable(
-    plan: &ExecutablePlan,
-    functions: impl IntoIterator<Item = FunctionId>,
-) -> Option<BTreeSet<FunctionId>> {
-    let mut pending = Vec::from_iter(functions);
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id) {
-            let function = plan.functions.get(id.0 as usize)?;
-            pending.extend(&function.calls);
-            for query in &function.effects.reads.queries {
-                pending.extend(plan.queries.get(query)?.dependencies(plan).functions);
-            }
-        }
-    }
-    Some(seen)
 }
 
 /// Whether the rows of its relations decide the result of `query` for every

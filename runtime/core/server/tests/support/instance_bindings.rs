@@ -5875,3 +5875,661 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     assert_eq!(saved.revision, Some(2));
     server.stop().await;
 }
+
+const NOTE: &str = r#"
+import {pattern,handler,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:string};
+const rename = handler<{title:string},State>(({title},s)=>{s.title=title;});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, rename:rename(s), [UI]: <p>{s.title}</p>
+}));
+"#;
+
+/// A front page that reads a field of the instance that its owner chose.
+const FRONT: &str = r#"
+import {handler,pattern,type InstanceRef,type PatternState,type RequiresOwner,UI} from "@commonfabric/pattern-language";
+type Titled = {title:string};
+type State = {shown?:InstanceRef<Titled>};
+const show = handler<RequiresOwner<{shown:InstanceRef<Titled>}>,State>(({shown},s)=>{s.shown=shown;});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:"front", show:show(s),
+    [UI]: <section><p>Hello you</p>{s.shown === undefined ? null : <p>{s.shown.title}</p>}</section>
+}));
+"#;
+
+/// A [`FRONT`] page and the note that it can show.
+struct Front {
+    server: Server,
+    client: commonfabric_core_client::Client,
+    /// The page's space and the note's.
+    spaces: [Space; 2],
+    app: Space,
+    page: PlanLock,
+    note: Space,
+    card: PlanLock,
+}
+
+impl Front {
+    /// Installs a [`FRONT`] page as an ordinary instance or as the root of its space.
+    /// The note is in the same space, or `elsewhere`. Person 2 reads both.
+    async fn new(dir: &Path, source: &str, note: &str, rooted: bool, elsewhere: bool) -> Self {
+        let server = Server::start(dir, 99).await;
+        let modules = [("main.tsx", source)];
+        let none = |_: &PlanLock| Default::default();
+        let (made, page, space) =
+            install_instance(&server, 10, "main.tsx", &modules, none, rooted).await;
+        let Value::Bytes(app) = result(&made) else {
+            panic!("{made:?}")
+        };
+        let app = (space.0, app.as_slice().try_into().unwrap());
+        let mut owner = server.connect(1).await;
+        let mut place = space;
+        if elsewhere {
+            place = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+            let grant = SpaceVerb::Grant(person(2), Role::Reader);
+            commit(&mut owner, place, 4, grant).await;
+        }
+        let card = pattern(&mut owner, place, note, 5).await;
+        let note = instance(&mut owner, place, &card, 6, &[("title", text("first"))]).await;
+        let client = Self::client(&server, dir).await;
+        Self {
+            server,
+            client,
+            spaces: [space, place],
+            app,
+            page,
+            note,
+            card,
+        }
+    }
+
+    /// Makes another note beside the first one.
+    async fn another(&self, title: &str, n: u8) -> Space {
+        let mut owner = self.server.connect(1).await;
+        instance(
+            &mut owner,
+            self.spaces[1],
+            &self.card,
+            n,
+            &[("title", text(title))],
+        )
+        .await
+    }
+
+    async fn client(server: &Server, dir: &Path) -> commonfabric_core_client::Client {
+        use commonfabric_core_client::{Client, Credentials, Journal};
+        let credentials = Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        };
+        let url = format!("ws://{}", server.addr);
+        let journal = Journal(dir.join("journal"));
+        Client::connect(&url, Arc::new(credentials), journal, None)
+            .await
+            .unwrap()
+    }
+
+    fn at(&self, app: Space, path: &[&str]) -> commonfabric_core_client::Address {
+        use commonfabric_core_client::{Entity, at, parse_lenient};
+        let base = format!("cf://{}/{}", self.server.addr, did(&app.0));
+        let path = path.iter().map(|&part| part.into()).collect();
+        at(
+            &parse_lenient(&base, None).unwrap(),
+            Entity::Row(app.1),
+            path,
+        )
+        .unwrap()
+    }
+
+    /// Calls a verb as the owner of both spaces.
+    async fn call(&mut self, app: Space, verb: &str, args: serde_json::Value, n: u8) {
+        let verb = self.at(app, &[verb]);
+        let mut confirm = |_: &serde_json::Value| Ok(false);
+        let call = self.client.call(&verb, args, [n; 32], &mut confirm);
+        let reply = call.await.unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+
+    async fn show_note(&mut self, n: u8) {
+        self.show(self.app, self.note, n).await;
+    }
+
+    /// Has a [`FRONT`] page show another instance.
+    async fn show(&mut self, app: Space, shown: Space, n: u8) {
+        let shown = self.at(shown, &[]).to_string();
+        let args = serde_json::json!({ "shown": shown });
+        self.call(app, "show", args, n).await;
+    }
+
+    async fn rename(&mut self, title: &str, n: u8) {
+        let args = serde_json::json!({ "title": title });
+        self.call(self.note, "rename", args, n).await;
+    }
+
+    async fn open(&self, viewer: u8) -> ServerMessage {
+        open(&self.server, viewer, self.app, &self.page).await
+    }
+
+    /// Opens the page and returns it with its first message.
+    async fn read(&self, viewer: u8) -> (Socket, FirstMessage) {
+        let reader = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), viewer);
+        socket::subscription(
+            reader.await,
+            self.app.0.to_vec(),
+            self.app.1.to_vec(),
+            false,
+            self.page.views.active["entry#Page.[UI]"],
+        )
+        .await
+    }
+
+    /// Returns the page that a reader gets who already holds `positions` of it.
+    async fn resumed(
+        &self,
+        viewer: u8,
+        positions: commonfabric_core_protocol::protocol::Positions,
+    ) -> (Socket, ServerMessage) {
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut tab = socket::authenticate_url(url, viewer).await;
+        let view = self.page.views.active["entry#Page.[UI]"];
+        let request = subscription(self.app.0, self.app.1, view);
+        let Ok(ClientMessage::Subscribe(mut request)) = ClientMessage::decode(&request) else {
+            panic!("a subscription")
+        };
+        request.positions = Some(positions);
+        let request = ClientMessage::Subscribe(request).encode().unwrap();
+        let reply = open_view(&mut tab, request).await;
+        (tab, reply)
+    }
+
+    /// Starts the server again and returns the page that a new reader gets.
+    async fn restarted(self, dir: &Path, viewer: u8) -> ServerMessage {
+        let Self {
+            server,
+            client,
+            app,
+            page,
+            ..
+        } = self;
+        drop(client);
+        server.stop().await;
+        let server = Server::start(dir, 99).await;
+        let reply = open(&server, viewer, app, &page).await;
+        server.stop().await;
+        reply
+    }
+}
+
+/// Runs a case for an ordinary page and for a root, with the other instance in
+/// the page's space and in another one.
+async fn each_front<F: Future<Output = ()> + 'static>(case: impl Fn(bool, bool) -> F) {
+    let mut failed = vec![];
+    for (rooted, elsewhere) in [(false, false), (false, true), (true, false), (true, true)] {
+        // The client's call stays on its thread.
+        let local = tokio::task::LocalSet::new();
+        let run = local.spawn_local(case(rooted, elsewhere));
+        if local.run_until(run).await.is_err() {
+            failed.push((rooted, elsewhere));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "(as the root, note in another space): {failed:?}"
+    );
+}
+
+/// Waits until an open page shows `expected`.
+async fn follows(reader: &mut Socket, expected: &str) {
+    let shown = async {
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(reader).await else {
+                panic!("the page ended")
+            };
+            let mut deltas = frame.deltas.iter();
+            if deltas.any(|d| contains_value(&d.delta, text(expected))) {
+                return;
+            }
+        }
+    };
+    timeout(LIMIT, shown).await.expect(expected);
+}
+
+/// A [`FRONT`] page with a text editor.
+fn editing_front() -> String {
+    let source = FRONT
+        .replace("UI}", "type Default,type Text,UI}")
+        .replace("type State = {", "type State = {body:Default<Text,\"\">,")
+        .replace("<section>", "<section><cf-code-editor $value={s.body}/>");
+    assert_eq!(source.matches("body").count(), 2);
+    source
+}
+
+#[tokio::test]
+async fn a_root_reads_another_instance_as_an_ordinary_instance_does() {
+    each_front(|rooted, elsewhere| reads_and_follows(FRONT.into(), rooted, elsewhere)).await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_another_instance() {
+    each_front(|rooted, elsewhere| reads_and_follows(editing_front(), rooted, elsewhere)).await;
+}
+
+async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+    let (mut early, _) = front.read(2).await;
+    front.show_note(20).await;
+    follows(&mut early, "first").await;
+    shows(front.open(1).await, "first");
+    let (mut reader, first) = front.read(2).await;
+    assert_value(&first.rows, text("first"));
+    front.rename("second", 21).await;
+    follows(&mut early, "second").await;
+    follows(&mut reader, "second").await;
+    drop((early, reader));
+    shows(front.restarted(dir.path(), 2).await, "second");
+}
+
+// The page's own positions do not move when the other instance changes.
+#[tokio::test]
+async fn a_root_shows_what_changed_while_its_reader_was_away() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), FRONT, NOTE, rooted, elsewhere).await;
+        let other = front.another("other", 40).await;
+        front.show_note(20).await;
+        let (reader, first) = front.read(2).await;
+        assert_value(&first.rows, text("first"));
+        drop(reader);
+        front.rename("second", 21).await;
+        let (mut reader, reply) = front.resumed(2, first.positions).await;
+        let back = shows(reply, "second");
+        front.show(front.app, other, 22).await;
+        follows(&mut reader, "other").await;
+        drop(reader);
+        front.show_note(23).await;
+        let (mut reader, reply) = front.resumed(2, back.positions).await;
+        shows(reply, "second");
+        front.rename("third", 24).await;
+        follows(&mut reader, "third").await;
+    })
+    .await;
+}
+
+/// The page tests each field before it shows it.
+fn guarded_front() -> String {
+    FRONT
+        .replace("InstanceRef,", "Default,type InstanceRef,")
+        .replace("{handler,", "{handler,isUnavailable,")
+        .replace(
+            "type State = {",
+            "type State = {own:Default<string,\"mine\">,",
+        )
+        .replace("<p>Hello you</p>", "<i>{s.own}</i>")
+        .replace(
+            "<p>{s.shown.title}</p>",
+            r#"<p>{isUnavailable(s.shown.title)?"gone":s.shown.title}</p>"#,
+        )
+}
+
+// LABEL-40 does not depend on how the page was installed: the export's label
+// decides, and the rest of the page stays.
+#[tokio::test]
+async fn a_root_shows_only_the_fields_that_its_reader_may_read() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let note = r#"
+import {pattern,type Confidential,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+export const Page = pattern((s:PatternState<{title:string}>):{title:string;secret:Confidential<string,Owner>}=>({
+    title:s.title, secret:s.title+" only"
+}));
+"#
+        .replace("OWNER", &did(&id(1)));
+        let shown = "<p>{s.shown.title}</p>";
+        let source = |secret: &str| {
+            FRONT
+                .replace("{handler,", "{handler,isUnavailable,")
+                .replace("{title:string}", "{title:string;secret:string}")
+                .replace(shown, &format!("<p>{{s.shown.title}}<b>{{{secret}}}</b></p>"))
+        };
+        let guarded = source(r#"isUnavailable(s.shown.secret)?"hidden":s.shown.secret"#);
+        let mut front = Front::new(dir.path(), &guarded, &note, rooted, elsewhere).await;
+        front.show_note(20).await;
+        assert_value(&shows(front.open(1).await, "first").rows, text("first only"));
+        let page = shows(front.open(2).await, "first");
+        assert_value(&page.rows, text("hidden"));
+        assert!(!contains_value(&page.rows, text("first only")));
+        drop(front);
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = source("s.shown.secret");
+        let mut front = Front::new(dir.path(), &plain, &note, rooted, elsewhere).await;
+        front.show_note(20).await;
+        shows(front.open(1).await, "first only");
+        let reply = front.open(2).await;
+        assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_keeps_its_page_when_the_instance_that_it_reads_is_gone() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &guarded_front(), NOTE, rooted, elsewhere).await;
+        front.show_note(20).await;
+        let (mut reader, first) = front.read(2).await;
+        for expected in ["mine", "first"] {
+            assert_value(&first.rows, text(expected));
+        }
+        let mut owner = front.server.connect(1).await;
+        let mut withheld = None;
+        let place = front.spaces[1];
+        if elsewhere {
+            commit(&mut owner, place, 30, SpaceVerb::Revoke(person(2))).await;
+            follows(&mut reader, "gone").await;
+            let page = shows(front.open(2).await, "gone");
+            assert_value(&page.rows, text("mine"));
+            withheld = Some((page.rows, page.support_rows));
+            shows(front.open(1).await, "first");
+            let grant = SpaceVerb::Grant(person(2), Role::Reader);
+            commit(&mut owner, place, 31, grant).await;
+            follows(&mut reader, "first").await;
+        }
+        let remove = event(place, 32, SpaceVerbId::Remove, one(front.note.1), None);
+        assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+        follows(&mut reader, "gone").await;
+        drop((owner, reader));
+        for viewer in [1, 2] {
+            let page = shows(front.open(viewer).await, "gone");
+            assert_value(&page.rows, text("mine"));
+        }
+        // Without access to its space, a reader cannot tell that the instance
+        // was removed.
+        if let Some(withheld) = withheld {
+            let mut owner = front.server.connect(1).await;
+            commit(&mut owner, place, 33, SpaceVerb::Revoke(person(2))).await;
+            let page = shows(front.open(2).await, "gone");
+            assert_eq!(withheld, (page.rows, page.support_rows));
+        }
+        let page = shows(front.restarted(dir.path(), 2).await, "gone");
+        assert_value(&page.rows, text("mine"));
+    })
+    .await;
+}
+
+// The page reads a title that its provider reads from a third instance.
+#[tokio::test]
+async fn a_root_reads_through_another_instance() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = FRONT.replace(
+            r#"title:"front""#,
+            r#"title:s.shown === undefined ? "none" : s.shown.title"#,
+        );
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let lock = pattern(&mut owner, place, &source, 40).await;
+        let middle = instance(&mut owner, place, &lock, 41, &[]).await;
+        front.show(front.app, middle, 20).await;
+        let (mut reader, first) = front.read(2).await;
+        assert_value(&first.rows, text("none"));
+        front.show(middle, front.note, 21).await;
+        follows(&mut reader, "first").await;
+        front.rename("second", 22).await;
+        follows(&mut reader, "second").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_reads_lists_and_queries_of_the_instances_in_its_rows() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let note = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;items:Default<{name:string}[],[]>};
+const rename = handler<{title:string},State>(({title},s)=>{s.title=title;s.items.push({name:title+" item"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, rename:rename(s), items:s.items.map(i=>({name:i.name})),
+    marked:(q:{mark:string})=>s.title+q.mark
+}));
+"#;
+        let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type RequiresOwner,UI} from "@commonfabric/pattern-language";
+type Listed = {title:string;items:{name:string}[];marked:(q:{mark:string})=>string};
+type State = {rows:Default<{shown:InstanceRef<Listed>}[],[]>};
+const show = handler<RequiresOwner<{shown:InstanceRef<Listed>}>,State>(({shown},s)=>{s.rows.push({shown});});
+export const Page = pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]: <section>{s.rows.map(row=><p>{row.shown.title}<b>{row.shown.marked({mark:"!"})}</b>
+        <i>{row.shown.items.map(i=>i.name).join(",")}</i></p>)}</section>
+}));
+"#;
+        let mut front = Front::new(dir.path(), source, note, rooted, elsewhere).await;
+        front.show_note(20).await;
+        let (mut reader, first) = front.read(2).await;
+        assert_value(&first.rows, text("first"));
+        front.rename("second", 21).await;
+        follows(&mut reader, "second item").await;
+        let page = shows(front.open(2).await, "second");
+        for expected in ["second!", "second item"] {
+            assert_value(&page.rows, text(expected));
+        }
+    })
+    .await;
+}
+
+// A front page can show the titles of the front pages of other spaces.
+#[tokio::test]
+async fn a_root_reads_the_root_of_another_space() {
+    each_front(|rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = if editing {
+            editing_front()
+        } else {
+            FRONT.into()
+        };
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let note = NOTE.replace("import {", "import {type Default,").replace(
+            "{title:string};\nconst",
+            "{title:Default<string,\"first\">};\nconst",
+        );
+        let modules = [("main.tsx", note.as_str())];
+        let none = |_: &PlanLock| Default::default();
+        let (made, _, space) =
+            install_instance(&front.server, 12, "main.tsx", &modules, none, true).await;
+        let Value::Bytes(root) = result(&made) else {
+            panic!("{made:?}")
+        };
+        let root = (space.0, root.as_slice().try_into().unwrap());
+        front.show(front.app, root, 20).await;
+        let (mut reader, first) = front.read(2).await;
+        assert_value(&first.rows, text("first"));
+        let args = serde_json::json!({ "title": "second" });
+        front.call(root, "rename", args, 21).await;
+        follows(&mut reader, "second").await;
+    })
+    .await;
+}
+
+// The page holds the instance, and a part of the page reads its field.
+#[tokio::test]
+async fn a_part_of_a_root_reads_the_instance_that_it_was_given() {
+    each_front(|rooted, elsewhere| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let part = "const Card = pattern((c:PatternState<{note:InstanceRef<Titled>}>)=>({\
+                    [UI]:<b>{c.note.title}</b>}));\nexport const Page";
+        let source = FRONT
+            .replace("export const Page", part)
+            .replace("<p>{s.shown.title}</p>", "<Card note={s.shown}/>");
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+        front.show_note(20).await;
+        // The rows of a part travel beside the identifiers of the page.
+        let ServerMessage::First(first) = front.open(1).await else {
+            panic!("the page is refused")
+        };
+        assert_value(&first.dictionaries.identifiers, text("first"));
+        let (mut reader, first) = front.read(2).await;
+        assert_value(&first.dictionaries.identifiers, text("first"));
+        front.rename("second", 21).await;
+        let changed = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                    panic!("the page ended")
+                };
+                if contains_value(&frame.dictionaries.identifiers, text("second")) {
+                    return;
+                }
+            }
+        };
+        timeout(LIMIT, changed).await.unwrap();
+    })
+    .await;
+}
+
+// EXPLORATORY: becomes a test of which pages send their rows.
+#[tokio::test]
+async fn explore_which_pages_send_their_rows() {
+    let copy = "const copy = handler<{},State>((_,s)=>{if(s.shown!==undefined) s.own=s.shown.title;});\nexport const Page";
+    let part = "const Card = pattern((c:PatternState<{note:InstanceRef<Titled>}>)=>({[UI]:<a href={c.note}>there</a>}));\nexport const Page";
+    let title = "<p>{s.shown.title}</p>";
+    let cases = [
+        ("reads", FRONT.to_string()),
+        ("links", FRONT.replace(title, "<a href={s.shown}>there</a>")),
+        (
+            "part links",
+            FRONT
+                .replace("export const Page", part)
+                .replace(title, "<Card note={s.shown}/>"),
+        ),
+        (
+            "handler reads",
+            FRONT
+                .replace("InstanceRef,", "Default,type InstanceRef,")
+                .replace(
+                    "type State = {",
+                    "type State = {own:Default<string,\"mine\">,",
+                )
+                .replace("<p>Hello you</p>", "<i>{s.own}</i>")
+                .replace(title, "<p>there</p>")
+                .replace("export const Page", copy)
+                .replace("show:show(s),", "show:show(s), copy:copy(s),"),
+        ),
+    ];
+    for (name, source) in cases {
+        each_front(move |rooted, elsewhere| {
+            let source = source.clone();
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+                front.show_note(20).await;
+                match front.open(2).await {
+                    ServerMessage::First(first) => eprintln!(
+                        "EXPLORE rows {name} rooted {rooted} elsewhere {elsewhere}: rows {} support {}",
+                        first.rows.len(),
+                        first.support_rows.len()
+                    ),
+                    other => eprintln!("EXPLORE rows {name} rooted {rooted} elsewhere {elsewhere}: {other:?}"),
+                }
+            }
+        })
+        .await;
+    }
+}
+
+// EXPLORATORY: remove before review.
+#[tokio::test]
+async fn explore_a_page_reads_a_root() {
+    for (rooted, editor) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &guarded_front(), NOTE, true, false).await;
+        let source = if editor {
+            editing_front()
+        } else {
+            FRONT.into()
+        };
+        let source = if rooted {
+            source
+        } else {
+            source.replace("title:\"front\"", "title:\"other\"")
+        };
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let lock = pattern(&mut owner, place, &source, 40).await;
+        let app = instance(&mut owner, place, &lock, 41, &[]).await;
+        front.show(app, front.app, 20).await;
+        let reply = open(&front.server, 1, app, &lock).await;
+        eprintln!(
+            "EXPLORE page reads root, editor {editor} {rooted}: {}",
+            match reply {
+                ServerMessage::First(first) =>
+                    format!("first {}", contains_value(&first.rows, text("front"))),
+                other => format!("{other:?}"),
+            }
+        );
+    }
+}
+
+// EXPLORATORY: remove before review.
+#[tokio::test]
+async fn explore_a_page_with_an_editor_shows_an_instance_of_its_lineage() {
+    for reads in [false, true] {
+        each_front(move |rooted, elsewhere| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let shown = "<p>{s.shown.title}</p>";
+            let drawn = if reads {
+                "<div>{s.shown.title}{s.shown}</div>"
+            } else {
+                "<div>{s.shown}</div>"
+            };
+            let source = editing_front()
+                .replace(shown, drawn)
+                .replace(
+                    "type State = {",
+                    "type State = {label:Default<string,\"page\">,",
+                )
+                .replace("<section>", "<section><i>{s.label}</i>");
+            let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+            let mut owner = front.server.connect(1).await;
+            let lock = pattern(&mut owner, front.spaces[1], &source, 40).await;
+            let twin = instance(
+                &mut owner,
+                front.spaces[1],
+                &lock,
+                41,
+                &[("label", text("twin"))],
+            )
+            .await;
+            let name = format!("EXPLORE twin reads {reads} rooted {rooted} elsewhere {elsewhere}");
+            let verb = front.at(front.app, &["show"]);
+            let shown = front.at(twin, &[]).to_string();
+            let mut confirm = |_: &serde_json::Value| Ok(false);
+            let call = front.client.call(
+                &verb,
+                serde_json::json!({"shown": shown}),
+                [22; 32],
+                &mut confirm,
+            );
+            let reply = call
+                .await
+                .map(|r| (r["status"].clone(), r["class"].clone()));
+            eprintln!("{name}: show {reply:?}");
+            for viewer in [1, 2] {
+                match front.open(viewer).await {
+                    ServerMessage::First(first) => eprintln!(
+                        "{name} viewer {viewer}: opens, page drawn {}, twin drawn {}",
+                        contains_value(&first.rows, text("page")),
+                        contains_value(&first.rows, text("twin")),
+                    ),
+                    other => eprintln!("{name} viewer {viewer}: {other:?}"),
+                }
+            }
+        })
+        .await;
+    }
+}

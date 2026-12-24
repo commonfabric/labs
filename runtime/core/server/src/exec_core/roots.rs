@@ -1310,10 +1310,25 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
+        world::promote(
+            &self.publication.dependencies,
+            image,
+            store,
+            plan,
+            relations,
+        )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let mut relations = exports
+            .into_iter()
             .flat_map(|&id| self.export_reads(plan, id))
             .collect::<BTreeSet<_>>();
         relations.extend(
@@ -1324,13 +1339,7 @@ impl BrowserBindings {
                 .values()
                 .map(|f| f.relation),
         );
-        world::promote(
-            &self.publication.dependencies,
-            image,
-            store,
-            plan,
-            relations,
-        )
+        Ok(relations)
     }
 
     pub(super) fn publish_roots(

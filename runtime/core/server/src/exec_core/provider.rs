@@ -832,6 +832,184 @@ impl BrowserBindings {
         }
     }
 
+    /// Groups the members of a contract by the instance that declares each of
+    /// them. Also returns the fields that no instance supplies to this reader.
+    #[allow(clippy::type_complexity)]
+    fn member_owners<'a>(
+        &'a self,
+        edge: &'a commonfabric_core_store::instances::InstanceSource,
+        contract: &MinimumInterface,
+        consumer: &ExecutablePlan,
+        visible: &dyn Fn(Id) -> bool,
+    ) -> HostResult<(
+        BTreeMap<
+            [u8; 32],
+            (
+                &'a commonfabric_core_store::instances::InstanceSource,
+                composition::MemberSelection,
+            ),
+        >,
+        Vec<ExportFieldId>,
+    )> {
+        let mut owners = BTreeMap::new();
+        let mut missing = Vec::new();
+        for (&field, required) in &contract.outputs {
+            let name = String::from_utf16(&required.name.current.to_utf16())?;
+            let Some(owner) = self.field_provider(edge, &name, visible)? else {
+                missing.push(field);
+                continue;
+            };
+            let (_, members) = owners
+                .entry(owner.instance)
+                .or_insert_with(|| (owner, composition::MemberSelection::default()));
+            members.fields.insert(field);
+        }
+        for (&query, required) in &contract.queries {
+            if matches!(
+                consumer.types[required.row_type.0 as usize],
+                TypeDef::Row { .. }
+            ) {
+                continue;
+            }
+            let name = String::from_utf16(&required.name.current.to_utf16())?;
+            if let Some(owner) = self.field_provider(edge, &name, visible)? {
+                let (_, members) = owners
+                    .entry(owner.instance)
+                    .or_insert_with(|| (owner, composition::MemberSelection::default()));
+                members.queries.insert(query);
+            }
+        }
+        Ok((owners, missing))
+    }
+
+    /// Projects a provider under its own policies, with the instances that it
+    /// reads itself. Returns nothing if the actor may not read the provider or
+    /// if one of its wishes is refused.
+    ///
+    /// The image holds the rows of every provider that a declared input names.
+    /// `read` loads the rows of any other provider from the store.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn provider_frame<'w>(
+        &self,
+        plan: &VerifiedPlan<'w>,
+        provider: Id,
+        contract: &MinimumInterface,
+        worlds: &'w mut Worlds,
+        actor: ActingSession,
+        browser: &BrowserSession,
+        time: u64,
+        labels: &LabelStore,
+        source: columns::Source,
+        visible: &dyn Fn(Id) -> bool,
+        mut demand: Option<&mut Demand>,
+        depth: usize,
+        read: Option<&projection::Read>,
+    ) -> HostResult<Option<(composition::Frame, world::Projected<'w>, Role)>> {
+        let instance = *provider.as_bytes();
+        let root = self.root.as_ref().ok_or("Missing image")?;
+        let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let Some(policy) = self.reader_policy(
+            instance,
+            plan,
+            labels,
+            actor,
+            time.saturating_mul(1000).try_into()?,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut guard = worlds.project(
+            plan,
+            self.viewer(actor, instance, source),
+            &policy,
+            labels,
+            root,
+            source.overlay(),
+        )?;
+        let read = read.map(|read| projection::Read {
+            policy: &policy,
+            ..*read
+        });
+        let exports = || {
+            plan.interface
+                .outputs
+                .iter()
+                .filter(|(_, output)| {
+                    let fields = contract.outputs.values().map(|f| &f.name);
+                    let mut names = fields.chain(contract.queries.values().map(|q| &q.name));
+                    names.any(|name| output.name.accepts(name))
+                })
+                .map(|(id, _)| id)
+        };
+        if let Some(read) = &read {
+            let mut missing = self.export_relations(plan, instance, exports())?;
+            demand::include_targets(plan, &mut missing);
+            missing.retain(|r| !guard.loaded.contains(r) && !guard.activated.contains(r));
+            if !missing.is_empty() {
+                guard.activate(read, missing)?;
+            }
+        }
+        self.compose_inputs(
+            &mut guard,
+            actor,
+            browser,
+            &policy,
+            labels,
+            source,
+            visible,
+            demand.as_deref_mut(),
+            depth + 1,
+            read.as_ref(),
+        )?;
+        let (source, worlds) = guard.split();
+        self.roots
+            .check_local(actor, labels, source.classes.keys().copied())?;
+        let (session, _) = checked(policy.session(browser, 0, &source.dictionary))?;
+        let mut world = source.world.clone();
+        let homes = self.roots.attach(actor, plan, &mut world);
+        if let Some(demand) = demand.as_deref_mut() {
+            demand
+                .expiry
+                .include(ProviderExpiry::plan(plan, policy.time));
+            demand.expiry.include(source.next_expiry(policy.time));
+            homes.track(&self.roots, actor, plan, &policy, demand, true);
+        }
+        let supplied =
+            match homes.bind(plan, &mut world, &session, identity, &mut source.dictionary) {
+                Ok(supplied) => supplied,
+                // A refused wish withdraws this provider. The caller continues
+                // with the others, so that the consumer can recover in any order.
+                Err(error) if demand.is_some() && error.is::<roots::WishRefused>() => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+        if let (Some(read), Some(demand)) = (&read, demand)
+            && plan.shows_member_exports(exports().copied())
+        {
+            read.resolve_handles(
+                plan,
+                &supplied,
+                &mut world,
+                &session,
+                &mut source.dictionary,
+                worlds,
+                demand,
+                depth + 1,
+            )?;
+        }
+        let frame = composition::Frame::directory(
+            plan.hash(),
+            provider,
+            browser.clone(),
+            session,
+            world,
+            root.positions().space_position,
+        );
+        let role = policy.viewer_role.ok_or("Missing reader role")?;
+        Ok(Some((frame, guard, role)))
+    }
+
     /// Follows authenticated input edges in the reader's image. The provider
     /// gets its own policies and dictionary, including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
@@ -846,6 +1024,7 @@ impl BrowserBindings {
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
         depth: usize,
+        read: Option<&projection::Read>,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
@@ -855,7 +1034,6 @@ impl BrowserBindings {
             return Err("Instance reference depth exceeded".into());
         }
         let (parent, worlds) = projection.split();
-        let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
         for edge in self.instance_inputs(policy.instance) {
@@ -989,33 +1167,12 @@ impl BrowserBindings {
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
                     .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
                 composition::Frame::project_view(&mut parent.world, id, interface, &mark, view);
-                for (&field, required) in &contract.outputs {
-                    let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    let Some(owner) = self.field_provider(edge, &name, visible)? else {
-                        unavailable_field(parent, field);
-                        continue;
-                    };
-                    let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
-                    fields
-                        .get_or_insert_with(composition::MemberSelection::default)
-                        .fields
-                        .insert(field);
+                let (owners, missing) = self.member_owners(edge, contract, &consumer, visible)?;
+                for field in missing {
+                    unavailable_field(parent, field);
                 }
-                for (&query, required) in &contract.queries {
-                    if matches!(
-                        consumer.types[required.row_type.0 as usize],
-                        TypeDef::Row { .. }
-                    ) {
-                        continue;
-                    }
-                    let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    if let Some(owner) = self.field_provider(edge, &name, visible)? {
-                        let (_, members) = sources.entry(owner.instance).or_insert((owner, None));
-                        members
-                            .get_or_insert_with(composition::MemberSelection::default)
-                            .queries
-                            .insert(query);
-                    }
+                for (instance, (owner, members)) in owners {
+                    sources.insert(instance, (owner, Some(members)));
                 }
             } else {
                 sources.insert(edge.instance, (edge, None));
@@ -1049,79 +1206,32 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = provider.declaration().plan;
-                let Some(nested) = self.reader_policy(
-                    edge.instance,
+                let Some((frame, mut guard, role)) = self.provider_frame(
                     &plan,
-                    labels,
+                    provider_id,
+                    contract,
+                    worlds,
                     actor,
-                    policy.time.saturating_mul(1000).try_into()?,
+                    browser,
+                    policy.time,
+                    labels,
+                    source,
+                    visible,
+                    demand.as_deref_mut(),
+                    depth,
+                    read,
                 )?
                 else {
                     unavailable(parent);
                     continue;
                 };
-                let mut guard = worlds.project(
-                    &plan,
-                    self.viewer(actor, edge.instance, source),
-                    &nested,
-                    labels,
-                    root,
-                    source.overlay(),
-                )?;
-                self.compose_inputs(
-                    &mut guard,
-                    actor,
-                    browser,
-                    &nested,
-                    labels,
-                    source,
-                    visible,
-                    demand.as_deref_mut(),
-                    depth + 1,
-                )?;
-                let source = &mut *guard;
-                self.roots
-                    .check_local(actor, labels, source.classes.keys().copied())?;
-                let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
-                let mut world = source.world.clone();
-                let homes = self.roots.attach(actor, &plan, &mut world);
-                if let Some(demand) = demand.as_deref_mut() {
-                    demand
-                        .expiry
-                        .include(ProviderExpiry::plan(&plan, nested.time));
-                    demand.expiry.include(source.next_expiry(nested.time));
-                    homes.track(&self.roots, actor, &plan, &nested, demand, true);
-                }
-                if let Err(error) = homes.bind(
-                    &plan,
-                    &mut world,
-                    &session,
-                    identity,
-                    &mut source.dictionary,
-                ) {
-                    // A refused wish withdraws this provider. Continue tracking
-                    // siblings so the consumer can recover in any order.
-                    if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent);
-                        continue;
-                    }
-                    return Err(error);
-                }
-                let frame = composition::Frame::directory(
-                    plan.hash(),
-                    provider_id,
-                    browser.clone(),
-                    session,
-                    world,
-                    root.positions().space_position,
-                );
                 let site = composition::ReferenceSite {
                     handle: id,
                     interface,
                     selected,
                     label: mark.clone(),
                     audience: parent.dictionary.public(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    role,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
@@ -1202,7 +1312,252 @@ pub(crate) fn wished_handles(
     Ok(())
 }
 
-/// Projects cross-space `InstanceRef` handles stored in rows or returned by Home wishes.
+impl projection::Read<'_> {
+    /// Projects the exports of the instances whose handles the world holds.
+    /// Returns the ones in other spaces.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_handles(
+        &self,
+        verified: &VerifiedPlan,
+        supplied: &BTreeMap<InputId, Datum>,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        dictionary: &mut LabelDictionary,
+        worlds: &mut Worlds,
+        demand: &mut Demand,
+        depth: usize,
+    ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
+        resolve_external_handles(
+            verified,
+            supplied,
+            world,
+            session,
+            self.identity,
+            dictionary,
+            &self.roots.homes,
+            self.host
+                .directory_links
+                .get(&self.actor.id)
+                .map(Arc::as_ref),
+            &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+            Some(Neighbors::new(self, worlds, demand, depth)),
+        )
+    }
+}
+
+/// Reads the instances of the reader's own space for one projection.
+pub(super) struct Neighbors<'a, 'r> {
+    read: &'a projection::Read<'r>,
+    worlds: &'a mut Worlds,
+    demand: &'a mut Demand,
+    depth: usize,
+    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
+}
+
+impl<'a, 'r> Neighbors<'a, 'r> {
+    /// Instances that one projection reads for the instances that it shows.
+    /// References can lead to the same instance on many paths.
+    const NESTED: usize = 4096;
+
+    /// `depth` counts the instances between the page and this reader.
+    pub fn new(
+        read: &'a projection::Read<'r>,
+        worlds: &'a mut Worlds,
+        demand: &'a mut Demand,
+        depth: usize,
+    ) -> Self {
+        Self {
+            read,
+            worlds,
+            demand,
+            depth,
+            programs: BTreeMap::new(),
+        }
+    }
+
+    /// Projects an instance of this space for each contract that names it.
+    /// Returns false if the space has no such instance or the page shows no
+    /// value of another instance.
+    fn project(
+        &mut self,
+        reader: &VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        labels: &mut LabelDictionary,
+        id: Id,
+        edges: &[(InterfaceId, TimedLabel)],
+    ) -> HostResult<bool> {
+        let host = self.read.host;
+        if !self.demand.reads_members
+            || !host
+                .directory_instances
+                .as_ref()
+                .is_some_and(|live| live.contains(&id))
+            || !host.installations.contains_key(id.as_bytes())
+        {
+            return Ok(false);
+        }
+        for (interface, mark) in edges {
+            if world
+                .member_unavailable
+                .contains_key(&(id, *interface, None))
+            {
+                continue;
+            }
+            let projected = self
+                .exports(reader, world, session, labels, id, *interface, mark)
+                .unwrap_or_else(|error| {
+                    diagnostics::provider(&*error);
+                    false
+                });
+            if !projected {
+                crate::directory::application::unavailable_instance(
+                    world,
+                    reader,
+                    id,
+                    *interface,
+                    mark.clone(),
+                    UnavailableReason::Refused,
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exports(
+        &mut self,
+        reader: &VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        labels: &mut LabelDictionary,
+        id: Id,
+        interface: InterfaceId,
+        mark: &TimedLabel,
+    ) -> HostResult<bool> {
+        let Self {
+            read,
+            worlds,
+            demand,
+            depth,
+            programs,
+        } = self;
+        let host = read.host;
+        let visible =
+            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        if *depth >= 12 || !visible(id) {
+            return Ok(false);
+        }
+        if *depth > 0 {
+            demand.nested += 1;
+            if demand.nested > Self::NESTED {
+                return Err("Too many instance references".into());
+            }
+        }
+        let instance = *id.as_bytes();
+        let Some(directory) = &host.installations[&instance].selection.directory else {
+            return Ok(false);
+        };
+        let hash = directory.plan;
+        if !host.programs.contains_key(&hash) && !programs.contains_key(&hash) {
+            let lock = directory.lock.as_deref().ok_or("Missing provider lock")?;
+            let program =
+                crate::directory::application::Program::installed(host.assets.clone(), hash, lock)
+                    .ok_or("Missing provider declaration")?;
+            programs.insert(hash, program);
+        }
+        let program = |hash: &PlanHash| host.programs.get(hash).or_else(|| programs.get(hash));
+        let contract = &reader.interface.requires[&interface];
+        let edge = commonfabric_core_store::instances::InstanceSource {
+            instance,
+            provider: hash.0,
+            consumer: reader.hash().0,
+            input: 0,
+            interface: interface.0,
+            label: 0,
+        };
+        let plan = program(&hash).ok_or("Missing provider")?.declaration().plan;
+        let mut missing = Vec::new();
+        let owners = if plan.interface.delegate.is_some() {
+            let (owners, absent) = host.member_owners(&edge, contract, reader, &visible)?;
+            missing = absent;
+            owners.into_values().collect()
+        } else if reader.accepts_slot(interface, &plan) {
+            let members = composition::MemberSelection {
+                fields: contract.outputs.keys().copied().collect(),
+                queries: contract.queries.keys().copied().collect(),
+            };
+            vec![(&edge, members)]
+        } else {
+            return Err("Mismatched instance".into());
+        };
+        world.member_queries.remove(&(id, interface));
+        for (owner, members) in owners {
+            let provider = program(&PlanHash(owner.provider)).ok_or("Missing provider")?;
+            let declaration = provider.declaration();
+            let projected = host.provider_frame(
+                &declaration.plan,
+                Id::from_bytes(owner.instance),
+                contract,
+                worlds,
+                read.actor,
+                read.session,
+                read.policy.time,
+                read.labels,
+                columns::Source::Store(read.store),
+                &visible,
+                Some(demand),
+                *depth,
+                Some(read),
+            )?;
+            let Some((frame, guard, role)) = projected else {
+                missing.extend(members.fields);
+                continue;
+            };
+            let site = composition::ReferenceSite {
+                handle: id,
+                interface,
+                selected: Some(members),
+                label: mark.clone(),
+                audience: labels.public(),
+                role,
+            };
+            // A member query can run after this projection returns.
+            let (_, mut dictionary) = guard.into_parts();
+            frame.project_reference(
+                reader,
+                site,
+                &declaration,
+                || provider.query_plan(None),
+                read.identity,
+                labels,
+                Some((&mut dictionary, mark.clone())),
+                world,
+                session,
+            )?;
+        }
+        for field in missing {
+            let slot = (id, interface, Some(field));
+            world.member_values.remove(&slot);
+            world.member_unavailable.insert(
+                slot,
+                Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
+            );
+        }
+        let shown = if plan.interface.delegate.is_some() {
+            host.field_provider(&edge, "[UI]", &visible)?
+                .and_then(|owner| program(&PlanHash(owner.provider)))
+                .map(|p| crate::http::web_view(&p.declaration().plan).is_some())
+        } else {
+            Some(crate::http::web_view(&plan).is_some())
+        };
+        composition::Frame::project_view(world, id, interface, mark, shown);
+        Ok(true)
+    }
+}
+
+/// Projects the `InstanceRef` handles stored in rows or returned by Home wishes.
+/// Only a projection with `neighbors` reads the instances of its own space.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
@@ -1217,7 +1572,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
-    read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    neighbors: Option<Neighbors>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1253,7 +1608,7 @@ pub(super) fn resolve_external_handles(
         &mut handles,
     ))?;
     project_handles(
-        verified, world, session, labels, handles, homes, resolver, external, read,
+        verified, world, session, labels, handles, homes, resolver, external, neighbors,
     )
 }
 
@@ -1271,11 +1626,20 @@ pub(super) fn project_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
-    mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    mut neighbors: Option<Neighbors>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
     for (id, edges) in handles {
+        if let Some(neighbors) = &mut neighbors
+            && neighbors.project(verified, world, session, labels, id, &edges)?
+        {
+            neighbors
+                .demand
+                .targets_read
+                .insert(Target::Handle(*id.as_bytes()));
+            continue;
+        }
         for (interface, mut mark) in edges {
             if world
                 .member_unavailable
@@ -1287,8 +1651,11 @@ pub(super) fn project_handles(
             {
                 continue;
             }
-            if let Some((targets, _)) = &mut read {
-                targets.insert(Target::Handle(*id.as_bytes()));
+            if let Some(neighbors) = &mut neighbors {
+                neighbors
+                    .demand
+                    .targets_read
+                    .insert(Target::Handle(*id.as_bytes()));
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
@@ -1301,14 +1668,14 @@ pub(super) fn project_handles(
                     id,
                     interface,
                     &mut mark,
-                    read.is_some(),
+                    neighbors.is_some(),
                 )?,
                 None => Err(UnavailableReason::Refused),
             };
             match projected {
                 Ok((target, current)) => {
-                    if let Some((_, expiry)) = &mut read {
-                        expiry.include(current);
+                    if let Some(neighbors) = &mut neighbors {
+                        neighbors.demand.expiry.include(current);
                     }
                     resolved.push(target);
                 }
