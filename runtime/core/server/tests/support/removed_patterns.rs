@@ -42,7 +42,7 @@ const PAGE: &str = r#"
 const rename = handler<{title:string},State>(({title},s)=>{s.title=title;});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),rename:rename(s),title:s.title,titles:s.entries.map(e=>({title:e.card?.title ?? "none"})),
-    [UI]:<ul>{s.entries.map(e=><li>{e.name}{e.card}</li>)}</ul>
+    [UI]:<ul>{s.entries.map(e=><li>{e.name}{e.card ? <b>{e.card}</b> : null}</li>)}</ul>
 }));
 "#;
 
@@ -82,6 +82,7 @@ struct Board {
     dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
+    space: Space,
     app: Space,
     lock: PlanLock,
     revision: u64,
@@ -107,6 +108,7 @@ impl Board {
             dir,
             server,
             owner,
+            space,
             app,
             lock,
             revision: 1,
@@ -312,7 +314,7 @@ async fn a_card_that_cannot_be_loaded_leaves_the_rest_of_the_page() {
         move |db: &rusqlite::Connection| {
             let changed = db.execute(
                 "UPDATE plans SET has_files = ?
-                 WHERE hash = (SELECT plan_hash FROM linked_instances WHERE id = ?)",
+                 WHERE hash = (SELECT plan FROM instances WHERE id = ?)",
                 rusqlite::params![kept, card.1],
             );
             assert_eq!(changed.unwrap(), 1);
@@ -342,7 +344,7 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     let alone = (board.app.0, Value::Ref(card.1));
     let mut hosts = vec![];
     for (space, app) in [here, there, alone] {
-        let space = if space == far.0 { far } else { board.app };
+        let space = if space == far.0 { far } else { board.space };
         let n = board.next();
         let lock = pattern(&mut board.owner, space, HOST, n).await;
         let n = board.next();

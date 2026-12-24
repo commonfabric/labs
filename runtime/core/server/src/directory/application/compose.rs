@@ -175,11 +175,12 @@ impl Worker {
 
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
-    fn unreadable(&self, id: Id, plan: PlanHash) {
+    fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
         if self.unreadable.borrow_mut().insert((id, plan)) {
             let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
             let instance = format!("Instance {id} with plan {plan}");
-            crate::auth::log_error(&instance, "The instances that refer to it cannot read it");
+            let error = format!("The instances that refer to it cannot read it: {reason}");
+            crate::auth::log_error(&instance, error);
         }
     }
 
@@ -554,8 +555,18 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
 
 impl Program {
     pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
-        let assets = live.application.assets(live.core.store(), p.hash).ok()?;
-        Self::installed(assets, p.hash, p.lock.as_ref()?)
+        Self::read(live, p).ok()
+    }
+
+    /// Loads the version that an instance runs, or says why it cannot.
+    fn read(live: &Live, p: &InstancePlan) -> HostResult<Self> {
+        let assets = live.application.assets(live.core.store(), p.hash)?;
+        let lock = p
+            .lock
+            .as_ref()
+            .ok_or("The space has no lock for its plan")?;
+        let program = Self::installed(assets, p.hash, lock);
+        Ok(program.ok_or("The lock of its plan does not name its pattern")?)
     }
 
     pub(crate) fn installed(
@@ -2172,10 +2183,13 @@ impl Live {
                 }
                 Some(())
             };
-            let Some(provider) = Program::load(self, &target) else {
-                self.application.unreadable(id, target.hash);
-                withdraw(current, &mut members.host.world)?;
-                continue;
+            let provider = match Program::read(self, &target) {
+                Ok(provider) => provider,
+                Err(reason) => {
+                    self.application.unreadable(id, target.hash, reason);
+                    withdraw(current, &mut members.host.world)?;
+                    continue;
+                }
             };
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)
@@ -2195,7 +2209,8 @@ impl Live {
                 &mut members,
             );
             if composed.is_none() {
-                self.application.unreadable(id, target.hash);
+                let reason = "A value that it gives does not fit";
+                self.application.unreadable(id, target.hash, reason);
                 members
                     .exports
                     .retain(|(instance, _, _), _| *instance != id);

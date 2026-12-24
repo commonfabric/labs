@@ -1687,6 +1687,12 @@ async fn a_followed_release_keeps_a_card_whose_pattern_it_lacks() {
     let mark = format!("{space}/cfrow1:{}/mark", hex::encode(card));
     s.call(1, &["call", &mark, r#"{"text":"first"}"#]);
     until_shown(&s, copy, "one marked").await;
+    let entries = |s: &Server<'_>| {
+        let read = s.call(1, &["read", &s.address(&format!("{app}/entries"))]);
+        read["edits"].to_string()
+    };
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
 
     fs::write(&file, format!("{BOARD}{WITHOUT_CARD}{BOARD_PAGE}")).unwrap();
     let save = [
@@ -1700,10 +1706,6 @@ async fn a_followed_release_keeps_a_card_whose_pattern_it_lacks() {
     s.call(1, &[&save[..], &["--revision", "1"]].concat());
     s.call(1, &["publish", source, lineage, "--base", "1"]);
     s.wake(source, lineage, &json!({"current":1}));
-    let entries = |s: &Server<'_>| {
-        let read = s.call(1, &["read", &s.address(&format!("{app}/entries"))]);
-        read["edits"].to_string()
-    };
     let shown = entries(&s);
     assert!(shown.contains("one marked"), "{shown}");
     s.call(1, &["call", &mark, r#"{"text":"second"}"#]);
