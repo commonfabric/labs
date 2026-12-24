@@ -48,12 +48,12 @@ impl Homes {
         }
     }
 
-    /// What the home of the principal `id` offers. A head that does not name
-    /// them as its owner says nothing about it (LANG-114).
+    /// What the home of the principal `id` offers. A space at that address that
+    /// they do not own is not their home, so they have none (LANG-114).
     fn find(&self, id: [u8; 32]) -> Offers {
         let published = |head: &engine::PublishedSpaceHead| {
             if head.space != id || head.roles.role(PrincipalId(id)) != Some(Role::Owner) {
-                return Offers::Unknown;
+                return Offers::Nothing;
             }
             head.home().cloned().map_or(Offers::Nothing, Offers::From)
         };
