@@ -510,6 +510,7 @@ pub fn release_links(
 
 /// Withholds each released outside address whose label `admits` refuses. A
 /// session with a limit on its reads still gets the rest of the view.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn withhold_outside_links(
     plan: &ExecutablePlan,
     image: &mut Image,
