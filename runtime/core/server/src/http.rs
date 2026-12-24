@@ -135,8 +135,7 @@ impl Manifest {
 }
 
 /// Finds a plan that the store keeps only with a release or in the installation
-/// descriptor of a visited lineage.
-#[derive(Default)]
+/// descriptor of a visited lineage, or that only a branch has.
 struct Links {
     lineages: Vec<LineageId>,
     imports: Vec<Vec<u8>>,
@@ -385,6 +384,7 @@ impl PlanAssets {
             stack,
             &plans,
             &mut BTreeSet::new(),
+            vec![],
         )?))
     }
 
@@ -429,8 +429,8 @@ impl PlanAssets {
                 ids.remove(&row.id);
             }
         }
-        let mut assets =
-            Self::default().hydrate(store, next, stack, retained, &mut BTreeSet::new())?;
+        let current = &mut BTreeSet::new();
+        let mut assets = Self::default().hydrate(store, next, stack, retained, current, vec![])?;
         // A live instance can also supply an import to another root.
         assets
             .libraries
@@ -443,20 +443,26 @@ impl PlanAssets {
     }
 
     /// Resolves a root and the configured providers with all of their imports.
-    /// `current` names the plans whose stored bytes need no new comparison.
+    /// `current` names the plans whose stored bytes need no new comparison, and
+    /// `private` holds the bytes of plans that the store may lack.
     pub(crate) fn linked(
         store: &Store,
         root: PlanHash,
         registered: BTreeSet<PlanHash>,
         plans: &SpacePlans,
         current: &mut BTreeSet<PlanHash>,
+        private: Vec<Vec<u8>>,
     ) -> HostResult<Self> {
         let stack = [root].into_iter().chain(registered.clone()).collect();
         let next = Self {
             registered,
             ..Default::default()
         };
-        Self::default().hydrate(store, next, stack, plans, current)
+        let known = Self {
+            entries: plans.on_branch(root),
+            ..Default::default()
+        };
+        known.hydrate(store, next, stack, plans, current, private)
     }
 
     fn hydrate(
@@ -466,9 +472,13 @@ impl PlanAssets {
         mut stack: Vec<PlanHash>,
         plans: &SpacePlans,
         current: &mut BTreeSet<PlanHash>,
+        private: Vec<Vec<u8>>,
     ) -> HostResult<Self> {
         let mut pending = BTreeMap::new();
-        let mut links = Links::default();
+        let mut links = Links {
+            lineages: vec![],
+            imports: private,
+        };
         while let Some(hash) = stack.pop() {
             if pending.contains_key(&hash) {
                 continue;
