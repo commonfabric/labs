@@ -329,11 +329,12 @@ pub(super) async fn serve_work(
             },
             plan.effects
                 .keys()
-                .map(|&effect| SinkBinding {
+                .zip(SITE.0[0]..)
+                .map(|(&effect, site)| SinkBinding {
                     plan: executable_hash(plan).unwrap(),
                     effect,
                     name: "harness".into(),
-                    site: SITE,
+                    site: SiteId([site; 32]),
                     grant: GRANT,
                     lifetime: std::time::Duration::from_secs(120),
                     demand_installer: None,

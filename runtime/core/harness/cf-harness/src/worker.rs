@@ -1854,6 +1854,28 @@ mod stock_tests {
         }
     }
 
+    /// A server that holds the text of another person's press passes it on with
+    /// that person's name, so the run has to compare.
+    #[test]
+    fn run_15_a_press_commands_only_a_run_of_the_same_person_with_the_same_text() {
+        let press = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"Order bread").to_bytes(),
+        };
+        let label = Label(commonfabric_core_kernel::Label {
+            integrity: vec![IntegrityAtom::PromptSlotBound(press.into())],
+            ..Default::default()
+        });
+        assert!(command(&label, "did:ada", "Order bread").is_some());
+        assert!(command(&label, "did:ada", "Order bread and cake").is_none());
+        assert!(command(&label, "did:ben", "Order bread").is_none());
+        assert_eq!(role(&label, "did:ada"), PromptRole::Context);
+        assert_eq!(role(&label, "did:ben"), PromptRole::Quote);
+    }
+
     #[test]
     fn uncertified_prompt_and_options_never_reach_a_run() {
         let mut field = fixture();

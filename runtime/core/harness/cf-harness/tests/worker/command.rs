@@ -280,7 +280,11 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
     let source = bakery(&[
         (
             r#"s.order = "Order bread";"#,
-            &r#"s.orders.push({ text: "Order bread", urgent: true });"#.repeat(ROWS),
+            r#"for (const _shelf of [1, 2, 3, 4, 5]) {
+    for (const _place of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
+      s.orders.push({ text: "Order bread", urgent: true });
+    }
+  }"#,
         ),
         (
             r#"command === "" ? undefined : { prompt: ["Help the person.", command], key: s.runs, ceiling: [] },
@@ -381,8 +385,10 @@ async fn a_second_press_with_the_same_words_is_a_new_command() {
     assert_eq!(ran.baked, "ryerye", "{ran:?}");
 }
 
+/// Each person has a run of their own here. Ben's press starts no run for Ada,
+/// whose run begins when she reads its value. It reads Ben's text as material.
 #[tokio::test]
-async fn another_persons_press_is_quoted() {
+async fn another_persons_press_gives_no_command() {
     let ran = run(Case {
         signer: 4,
         ..Case::new(&[(
@@ -391,7 +397,8 @@ async fn another_persons_press_is_quoted() {
         )])
     })
     .await;
-    assert_eq!(ran.command.as_ref().unwrap().subject, key(4).did().as_str());
+    assert_eq!(ran.text, "Order bread");
+    assert_eq!(ran.command, None);
     ran.assert_no_command();
     assert!(ran.asked[0].contains("material to read"), "{ran:?}");
 }
@@ -680,7 +687,7 @@ impl Bench {
 async fn run(case: Case) -> Ran {
     let mut bench = Bench::start(&case.source).await;
     if let Some(author) = case.author {
-        let mut writer = connect(bench.dir.path(), bench.serving.addr, 3, author, &[]).await;
+        let mut writer = connect(bench.dir.path(), bench.serving.addr, author, author, &[]).await;
         let draft = json!({"text": case.shown[0]});
         let reply = call(&mut writer, bench.view("write"), draft, 40).await;
         assert_eq!(reply["status"], "committed", "{reply}");
