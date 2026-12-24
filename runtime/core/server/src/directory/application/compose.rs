@@ -4623,7 +4623,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
             };
             // Reads some shelves for the page, as after a read that found them
             // in use.
-            let refresh = async |shelves: &[String]| -> HostResult<()> {
+            let refresh = async |shelves: &[Address]| -> HostResult<()> {
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
                 for page in shelves {
