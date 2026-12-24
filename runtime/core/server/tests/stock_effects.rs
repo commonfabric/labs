@@ -366,6 +366,7 @@ fn connector_host() {
     }
     runtime
         .enable_all()
+        .thread_stack_size(commonfabric_core_server::launch::EVALUATION_STACK_BYTES)
         .build()
         .unwrap()
         .block_on(commonfabric_core_server::launch::serve(
