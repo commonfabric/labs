@@ -991,10 +991,11 @@ pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) 
 impl Live {
     /// Find the first declaring instance before checking the requested kind or
     /// permission. A missing or ambiguous binding ends this member lookup, and
-    /// so does an input that this person may not read.
+    /// so does an input that `person`, the reader of this peer, may not read.
     pub(super) fn member_owner(
         &self,
         peer: &Peer,
+        person: &crate::resolve::PathReader,
         mut id: [u8; 32],
         name: &ExportName,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
@@ -1005,8 +1006,7 @@ impl Live {
             }
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
-        let reader = self.path_reader(peer, None);
-        let mut path = crate::resolve::ExportPath::new(&reader);
+        let mut path = crate::resolve::ExportPath::new(person);
         let owner = loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
                 break None;
@@ -1078,6 +1078,7 @@ fn validate_target(
         .map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
+        let person = live.path_reader(peer, None);
         // A minimum can span several plans. Verify each field against the
         // declaration that will produce the value for this reader.
         for field in expected.outputs.values() {
@@ -1090,7 +1091,7 @@ fn validate_target(
                 continue;
             }
             let (_, owner) = live
-                .member_owner(peer, instance, &field.name)?
+                .member_owner(peer, &person, instance, &field.name)?
                 .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
@@ -1108,7 +1109,7 @@ fn validate_target(
                 continue;
             }
             let (_, owner) = live
-                .member_owner(peer, instance, &query.name)?
+                .member_owner(peer, &person, instance, &query.name)?
                 .owner
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
@@ -1118,7 +1119,7 @@ fn validate_target(
         }
         for verb in expected.verbs.values() {
             let (_, owner) = live
-                .member_owner(peer, instance, &verb.name)?
+                .member_owner(peer, &person, instance, &verb.name)?
                 .owner
                 .ok_or_else(invalid)?;
             if !owner

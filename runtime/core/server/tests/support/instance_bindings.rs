@@ -7722,6 +7722,119 @@ async fn a_private_input_looks_the_same_whether_it_is_set() {
     server.stop().await;
 }
 
+// VIEW-83. A page reads instances through at most twelve references. The last of
+// them can hold a private input that leads one further, and other people cannot tell
+// that it does.
+#[tokio::test]
+async fn a_long_chain_looks_the_same_whether_its_last_private_input_is_set() {
+    let last = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string;card?:Confidential<InstanceRef<{title:string}>,Owner>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let link = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<{title:string}>}>)=>({title:card.title}));
+"#;
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let titled = [("title", text("first"))];
+    let lock = pattern(&mut owner, near, TITLED, next()).await;
+    let note = instance(&mut owner, near, &lock, next(), &titled).await;
+    let last = pattern(&mut owner, near, &last, next()).await;
+    let link = pattern(&mut owner, near, link, next()).await;
+    let content = "<p>{s.log}</p>{isUnavailable(s.card.title)?null:<p>{s.card.title}</p>}";
+    let source = owned_page("card:InstanceRef<{title:string}>", content, true);
+    let page = pattern(&mut owner, near, &source, next()).await;
+    for set in [false, true] {
+        let mut bound = titled.to_vec();
+        if set {
+            bound.push(("card", Value::Ref(note.1)));
+        }
+        let mut end = instance(&mut owner, near, &last, next(), &bound).await;
+        for _ in 0..11 {
+            let bound = [("card", Value::Ref(end.1))];
+            end = instance(&mut owner, near, &link, next(), &bound).await;
+        }
+        let bound = [("card", Value::Ref(end.1))];
+        let app = instance(&mut owner, near, &page, next(), &bound).await;
+        shows(open(&server, 2, app, &page).await, "first");
+    }
+    server.stop().await;
+}
+
+// VIEW-83. A person whose connection was lost asks for the changes since then. The
+// kind of answer does not tell them whether a private input of the page is set.
+#[tokio::test]
+async fn a_private_input_looks_the_same_after_a_lost_connection() {
+    let source = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {card?:Confidential<InstanceRef<{title:string}>,Owner>;log:Default<string,"empty">};
+const copy = handler<void,State>((_,s)=>{s.log="none";});
+export const Page = pattern((s:PatternState<State>)=>({copy:copy(s),[UI]:<p>{s.log}</p>}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let mut answers = vec![];
+    for set in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let space = space_for_root(&mut owner).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, space, 10, reader).await;
+        let lock = pattern(&mut owner, space, TITLED, 11).await;
+        let title = [("title", text("first"))];
+        let note = instance(&mut owner, space, &lock, 12, &title).await;
+        let page = save_as(&mut owner, space, &source, 13, true).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let bound = if set { &bound[..] } else { &[] };
+        let root = instance(&mut owner, space, &page, 14, bound).await;
+        designate(&mut owner, root).await;
+        let first = shows(open(&server, 2, root, &page).await, "empty");
+
+        let copy = unit_event(&mut owner, root, "copy", 15).await;
+        result(&invoke_when_free(&mut owner, copy).await);
+        let resume = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 43,
+            space: space.0.to_vec(),
+            instance: root.1.to_vec(),
+            view: page.views.active["entry#Page.[UI]"],
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: Some(first.positions),
+            include_changes: false,
+            session_values: vec![],
+        });
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+        answers.push(match open_view(&mut tab, resume.encode().unwrap()).await {
+            ServerMessage::First(first) => {
+                assert_value(&first.rows, text("none"));
+                "a new view"
+            }
+            ServerMessage::Frame(frame) => {
+                let mut deltas = frame.deltas.iter();
+                assert!(deltas.any(|d| contains_value(&d.delta, text("none"))));
+                "the changes"
+            }
+            reply => panic!("{reply:?}"),
+        });
+        server.stop().await;
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
 // DATA-12. A page that is open while its owner lets a private input name another
 // instance tells other people nothing of either instance.
 #[tokio::test]

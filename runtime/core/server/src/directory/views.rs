@@ -494,15 +494,15 @@ impl Live {
         peer: &'a super::Peer,
         branch: Option<u64>,
     ) -> crate::resolve::PathReader<'a> {
-        crate::resolve::PathReader {
-            name: crate::auth::did(&peer.session.principal.0),
-            admits: Box::new(move |label, labels| {
+        crate::resolve::PathReader::new(
+            crate::auth::did(&peer.session.principal.0),
+            Box::new(move |label, labels| {
                 label
                     .clone()
                     .try_into()
                     .is_ok_and(|shape| self.admits(peer, label, &shape, labels, branch))
             }),
-        }
+        )
     }
 
     /// Checks current authority and existence labels on a retained instance.

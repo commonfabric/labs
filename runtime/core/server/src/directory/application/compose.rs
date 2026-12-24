@@ -1010,6 +1010,7 @@ impl Live {
         labels: &mut LabelDictionary,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
+        let person = self.path_reader(peer, None);
         world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
         for (&query, required) in &contract.queries {
@@ -1020,7 +1021,9 @@ impl Live {
                 continue;
             }
             // A missing entry refuses only the calls to this query.
-            let passed = self.member_owner(peer, instance, &required.name).ok()?;
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
             let Some((owner, installed)) = passed.owner else {
                 continue;
             };
@@ -1035,7 +1038,9 @@ impl Live {
                 .insert(query);
         }
         for (&field, required) in &contract.outputs {
-            let passed = self.member_owner(peer, instance, &required.name).ok()?;
+            let passed = self
+                .member_owner(peer, &person, instance, &required.name)
+                .ok()?;
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
                 let audience = passed_on(labels, &site.audience, passed.label).ok()?;
@@ -1101,7 +1106,7 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let passed = self.member_owner(peer, instance, &name).ok()?;
+        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
         let view = passed
             .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
@@ -1833,6 +1838,7 @@ impl Live {
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
+        let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;
         let mut wished = Handles::new();
         if has_wishes {
@@ -2008,7 +2014,7 @@ impl Live {
                             continue;
                         }
                         let passed = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
                         if let Some((owner, installed)) = passed.owner {
                             groups
@@ -2023,7 +2029,7 @@ impl Live {
                     }
                     for (&export, required) in &contract.outputs {
                         let passed = self
-                            .member_owner(peer, *id.as_bytes(), &required.name)
+                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
                         let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
@@ -2049,7 +2055,9 @@ impl Live {
                         current: "[UI]".into(),
                         former: Default::default(),
                     };
-                    let passed = self.member_owner(peer, *id.as_bytes(), &view).ok()?;
+                    let passed = self
+                        .member_owner(peer, &person, *id.as_bytes(), &view)
+                        .ok()?;
                     let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
                         crate::http::web_view(&installed.plan).is_some()

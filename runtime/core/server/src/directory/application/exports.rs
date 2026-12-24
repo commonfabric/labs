@@ -47,7 +47,8 @@ pub(crate) struct Exports {
 pub(crate) enum Missing {
     /// A source it reads was busy or elsewhere.
     Waiting,
-    /// Another plan of the instance's delegation chain declares it.
+    /// Another plan of the instance's delegation chain declares it, or it goes
+    /// with the label of another input.
     Separate,
     /// It does not exist, the peer may not read it, or it cannot leave.
     Unavailable,
@@ -323,9 +324,10 @@ impl SourceRead<'_> {
     }
 
     /// Finds the instance and plan that declare the first of `names` that any
-    /// plan does. A delegating instance inherits exports from others, and one
-    /// read covers one plan. The label is the one of the inputs that lead there,
-    /// and of those that should lead to a missing export.
+    /// plan does, and the label of the inputs that lead to the first name. A
+    /// delegating instance inherits exports from others, and one read covers one
+    /// plan and one such label. A name with another label is separate, whether or
+    /// not a plan declares it.
     fn declaring(
         &self,
         instance: [u8; 32],
@@ -341,24 +343,24 @@ impl SourceRead<'_> {
             return Some((instance, installed, Label::default()));
         }
         let mut declaring: Option<([u8; 32], InstancePlan)> = None;
-        let mut label = Label::default();
-        let mut join = |path: &Label| {
-            label.confidentiality =
-                join_confidentiality(&label.confidentiality, &path.confidentiality);
-        };
+        let mut label = None;
+        let person = self.live.path_reader(self.peer, None);
         for name in names {
             let name_of = export_name(name);
-            let passed = self.live.member_owner(self.peer, instance, &name_of).ok();
+            let passed = self
+                .live
+                .member_owner(self.peer, &person, instance, &name_of)
+                .ok();
             let (owner, path) = passed.map(|p| (p.owner, p.label)).unwrap_or_default();
+            if *label.get_or_insert_with(|| path.clone()) != path {
+                missing.insert(name.clone(), Missing::Separate);
+                continue;
+            }
             match (&declaring, owner.filter(|(_, plan)| visible(plan))) {
                 (_, None) => {
-                    join(&path);
                     missing.insert(name.clone(), Missing::Unavailable);
                 }
-                (None, Some(owner)) => {
-                    join(&path);
-                    declaring = Some(owner);
-                }
+                (None, Some(owner)) => declaring = Some(owner),
                 (Some((first, _)), Some((owner, _))) if *first == owner => (),
                 (Some(_), Some(_)) => {
                     missing.insert(name.clone(), Missing::Separate);
@@ -366,7 +368,7 @@ impl SourceRead<'_> {
             }
         }
         let (owner, plan) = declaring.unwrap_or((instance, installed));
-        Some((owner, plan, label))
+        Some((owner, plan, label.unwrap_or_default()))
     }
 
     /// Evaluates the exports with the peer's session, as a consumer in this
