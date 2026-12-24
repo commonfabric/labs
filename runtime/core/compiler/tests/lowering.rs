@@ -3038,7 +3038,7 @@ fn svg_follows_data() {
         interface Line {{ path:string; color:string; width?:number }}
         type State={{n:number;open:boolean;color?:string;none:string|null;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
         const Badge=pattern((_:PatternState<{{}}>)=>({{[UI]:<b>new</b>}}));
-        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        export default pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
         ))
     };
     let (_, plan) = accepted(&view(
