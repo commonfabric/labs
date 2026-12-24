@@ -1013,9 +1013,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            limited: peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || peer.verified.has_read_grant(),
+            limited: peer.has_limits(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,

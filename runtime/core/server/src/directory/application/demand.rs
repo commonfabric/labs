@@ -686,8 +686,14 @@ impl Live {
                 );
             }
             if !unanswered.is_empty() {
+                // The answer to a view's request works for its principal, whom the
+                // session of another viewer does not limit.
+                let viewed = !matches!(reader.consumer, Consumer::Rule(_));
+                let cause = reader
+                    .cause
+                    .filter(|waiter| !viewed || waiter.person == call.installer);
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
-                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
+                crate::directory::restore::replace_causes(&store, &unanswered, cause)?;
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),

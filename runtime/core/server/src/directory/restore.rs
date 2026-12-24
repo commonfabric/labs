@@ -2141,7 +2141,7 @@ mod tests {
         assert_eq!(waiters(&store, &request)?, [second, third]);
         // A record of the person alone names no session that can be open.
         write_causes(&store, &[&request], Some(vec![1; 32]), true)?;
-        let ended = super::super::routing::RuleWriter::ended(third.person).waiter();
+        let ended = super::super::routing::RuleWriter::ended(third.person).waiter(None);
         assert_eq!(waiters(&store, &request)?, [ended]);
         assert_ne!(ended.session, None);
         replace_causes(&store, &requests, None)?;

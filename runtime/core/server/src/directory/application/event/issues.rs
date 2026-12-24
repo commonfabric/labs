@@ -336,7 +336,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    (scan.writer.waiter(), admitted.then_some((actor, peer))),
+                    (scan.writer.waiter(peer), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -482,7 +482,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (writer.waiter(), person),
+                (writer.waiter(peer), person),
                 (target, &installed),
                 None,
                 (
@@ -636,7 +636,7 @@ impl Live {
         let actor = peer.session.principal;
         let (mut live, changed, held) = self.evaluate_issues(
             (
-                RuleWriter::new(actor, Some(peer)).waiter(),
+                RuleWriter::new(actor, Some(peer)).waiter(Some(peer)),
                 Some((actor, Some(peer))),
             ),
             (instance, installed),

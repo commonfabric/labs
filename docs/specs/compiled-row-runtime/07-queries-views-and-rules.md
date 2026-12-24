@@ -776,10 +776,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   call that somebody else's event made due and that has not started. Where
   several people's chains wait for one answer, that person is the first of them
   who may write. The answer to a request that only a view reads begins a chain
-  of its own, for the principal of the request. If the act, or the view, is of a
-  session with limits (IDENT-14), the host records the session too. What the
-  answer makes due for that person then has the limits of the session, and
-  nothing is due for them once the session has ended. A chain that was begun by
+  of its own, for the principal of the request. If that person acted, or opened
+  the view, in a session with less access than they have (IDENT-14), the host
+  records the session too. What the answer makes due for that person then has
+  the limits of the session, and nothing is due for them once the session has
+  ended. The chain is then that of the next who waits. A chain that was begun by
   someone who may not write to the space sends no event of an `agent` call in
   it. The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the

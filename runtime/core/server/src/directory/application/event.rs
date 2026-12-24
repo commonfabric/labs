@@ -4654,7 +4654,8 @@ impl Live {
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
             // first who may write of those who waited for it. Nobody is recorded
-            // for a request that only a session without limits made.
+            // for a request that a handler or a view made in a session without
+            // limits.
             let alone = Waiter {
                 person: reply.request.principal,
                 session: None,
@@ -4826,7 +4827,7 @@ impl Live {
     /// For whom an answer starts what is due (VIEW-90): the first of `waiters`
     /// who may write. If none may, it is the first whose authority the answer can
     /// use, or else the first.
-    fn answered(&self, waiters: &[Waiter]) -> Option<Waiter> {
+    pub(in crate::directory) fn answered(&self, waiters: &[Waiter]) -> Option<Waiter> {
         let role = |waiter: &Waiter| match waiter.session {
             None => Some(self.core.role(waiter.person)),
             Some(id) => self.limited_session(id).map(|peer| peer.access(self)),

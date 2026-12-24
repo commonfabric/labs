@@ -1133,11 +1133,15 @@ impl RuleWriter {
 
     const ENDED: SpaceId = [0; 32];
 
-    /// For whom the answer to a request continues the chain of this act.
-    pub(super) fn waiter(&self) -> Waiter {
+    /// For whom the answer to a request continues the chain of this act. If the
+    /// session of the act is `peer`, is open and has no limits, the answer does
+    /// not need it.
+    pub(super) fn waiter(&self, peer: Option<&Peer>) -> Waiter {
+        let open = peer.filter(|peer| Some(peer.id) == self.session && peer.active());
+        let needed = open.is_none_or(Peer::has_limits);
         Waiter {
             person: self.actor,
-            session: self.session,
+            session: self.session.filter(|_| needed),
         }
     }
 }
@@ -1154,15 +1158,17 @@ pub(super) struct Waiter {
 impl Waiter {
     /// The person of `peer`, if that session has limits.
     pub(super) fn limited(peer: &Peer) -> Option<Self> {
-        let waiter = RuleWriter::new(peer.session.principal, Some(peer)).waiter();
-        waiter.session.is_some().then_some(waiter)
+        peer.has_limits().then_some(Self {
+            person: peer.session.principal,
+            session: Some(peer.id),
+        })
     }
 
     /// Reads a stored waiter. A record of the person alone does not tell whether
     /// their session had limits, so it lends no authority.
     pub(super) fn decode(bytes: &[u8]) -> HostResult<Self> {
         if let Ok(person) = bytes.try_into() {
-            return Ok(RuleWriter::ended(PrincipalId(person)).waiter());
+            return Ok(RuleWriter::ended(PrincipalId(person)).waiter(None));
         }
         Ok(rmp_serde::from_slice(bytes)?)
     }
@@ -6226,6 +6232,12 @@ impl Peer {
         Some(PrincipalId(delegate.digest()))
     }
 
+    /// Whether this session may do less than its person. The device of a person
+    /// may do as much as they do (IDENT-10).
+    pub(crate) fn has_limits(&self) -> bool {
+        self.session.acts_for || !self.verified.unrestricted() || self.verified.has_read_grant()
+    }
+
     pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
         self.verified
             .provenance()
@@ -6324,7 +6336,8 @@ pub(super) mod tests {
             AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
-        let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
+        let device = matches!(case, AuthorityCase::Device);
+        let signer = SigningKey::from_seed(&[if delegated || device { 4 } else { seed }; 32]);
         let session = Session {
             principal: PrincipalId(owner.did().digest()),
             session_signing_key: signer.did().digest(),
@@ -6352,6 +6365,19 @@ pub(super) mod tests {
             )
             .unwrap();
             (vec![grant], Some(scope.encode().unwrap()))
+        } else if device {
+            let start = crate::lifecycle::now() / 1000 * 1000;
+            let link = Delegation::issue(
+                &owner,
+                signer.did().clone(),
+                Some(host.key.did().clone()),
+                Kind::Represents,
+                Scope::ALL,
+                start,
+                Some(start + 60000),
+            )
+            .unwrap();
+            (vec![link], None)
         } else if matches!(case, AuthorityCase::Narrowed) {
             (
                 vec![],
@@ -17095,6 +17121,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
         for (limits, ends, agents) in [
             (AuthorityCase::Direct, false, 1),
             (AuthorityCase::Direct, true, 1),
+            (AuthorityCase::Device, false, 1),
+            (AuthorityCase::Device, true, 1),
             (AuthorityCase::DelegateWriter, false, 1),
             (AuthorityCase::DelegateWriter, true, 0),
         ] {
@@ -17125,54 +17153,104 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A handler sends a request, and a view reads the answer to another one. Both
-    /// answers can make an agent's call due.
+    /// A handler sends a request, or a view reads the answer to one. The answer
+    /// starts the agent's call that has become due since.
     #[tokio::test]
     async fn a_request_keeps_the_session_with_limits_that_made_it() -> HostResult<()> {
         let code = r#"
-import {pattern,handler,fetch,generateText,UI,type PatternState} from "@commonfabric/pattern-language";
-interface State {text?:string; posted?:boolean}
-const add=handler<void,State>((_,s)=>{s.text="fig";});
+import {pattern,handler,fetch,agent,generateText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; posted?:boolean}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"fig"});});
 const post=handler<void,State>((_,s)=>{
  s.posted=true; fetch({method:"POST",url:"/save",body:"fig",sink:"save"});
 });
-export const Reader=pattern((s:PatternState<State>)=>({
+export const Tasks=pattern((s:PatternState<State>)=>({
  add:add(s),post:post(s),
- [UI]:<p>{generateText({prompt:s.text}).result}</p>
+ run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending,
+ [UI]:<p>{generateText({prompt:"Name a fruit"}).result}</p>
 }));"#;
-        for limits in [AuthorityCase::Direct, AuthorityCase::DelegateWriter] {
+        use AuthorityCase::{DelegateWriter, Device};
+        // The sessions belong to the creator, or to another person.
+        for (views, limits, person, ends, agents) in [
+            (false, DelegateWriter, 2, false, 1),
+            (false, DelegateWriter, 2, true, 0),
+            (false, Device, 2, true, 1),
+            (true, DelegateWriter, 2, false, 1),
+            (true, DelegateWriter, 2, true, 0),
+            (true, Device, 2, true, 1),
+            // The request of a view works for the creator of the instance.
+            (true, DelegateWriter, 5, true, 1),
+        ] {
+            let case = format!("views: {views}, {limits:?} of {person}, ends: {ends}");
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, creator, _out) = connect(&host);
-            let (_b, peer, mut output) = connect_as(&host, limits, 2);
+            let (lease, peer, mut output) = connect_as(&host, limits, person);
             let dir = tempfile::tempdir()?;
             let directory = open_watched(dir.path())?;
             let shared = &directory.shared;
+            shared.open_session(&peer);
             let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+            space.open_to_all(dir.path())?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             let asked = Arc::new(Mutex::new(vec![]));
             let services = [(7, "model"), (8, "save")];
             space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
             space.submit(shared, &mut turn, 1, &creator, "add")?;
-            space.submit(shared, &mut turn, 2, &peer, "post")?;
-            let mut views = space.plan.views.iter();
-            let (view, _) = views.find(|(_, view)| view.template.is_some()).unwrap();
-            let (instance, view) = (space.instance, view.0);
-            subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
-            let store = turn.slot.live.as_ref().unwrap().core.store();
-            let file = store.path().to_owned();
+            if views {
+                let mut views = space.plan.views.iter();
+                let (view, _) = views.find(|(_, view)| view.template.is_some()).unwrap();
+                let (instance, view) = (space.instance, view.0);
+                subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+            } else {
+                space.submit(shared, &mut turn, 2, &peer, "post")?;
+            }
+            space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
+            if ends {
+                drop(lease);
+            }
             shared.deliver(turn);
             rules_have_run(shared).await?;
-            asked.lock().unwrap().sort();
-            assert_eq!(*asked.lock().unwrap(), [7, 8]);
-            let db = rusqlite::Connection::open(file)?;
-            let mut rows = db.prepare("SELECT person FROM request_causes")?;
-            let rows = rows.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-            let waiters = rows.map(|row| Waiter::decode(&row?));
-            let waiters = waiters.collect::<HostResult<Vec<_>>>()?;
-            let limited = Waiter::limited(&peer);
-            assert_eq!(limited.is_some(), !matches!(limits, AuthorityCase::Direct));
-            assert_eq!(waiters, Vec::from_iter(limited.into_iter().cycle().take(2)));
+            assert_eq!(
+                *asked.lock().unwrap(),
+                [if views { 7 } else { 8 }],
+                "{case}"
+            );
+            assert_eq!(space.events(dir.path())?[1], agents, "{case}");
+        }
+        Ok(())
+    }
+
+    /// Several people can wait for one answer, and one person in several sessions.
+    #[tokio::test]
+    async fn an_answer_works_for_the_first_who_may_write_and_whose_session_is_open()
+    -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, creator, _out) = connect(&host);
+        let (_open, writer, _out) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
+        let (_other, elsewhere, _out) = connect_as(&host, AuthorityCase::Within([9; 32]), 2);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &creator, BOARD, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let [writer, elsewhere] = [&writer, &elsewhere].map(|peer| {
+            shared.open_session(peer);
+            Waiter::limited(peer).unwrap()
+        });
+        let person = RuleWriter::new(creator.session.principal, None).waiter(None);
+        let stranger = RuleWriter::new(PrincipalId([8; 32]), None).waiter(None);
+        let ended = RuleWriter::ended(creator.session.principal).waiter(None);
+        let live = turn.slot.live.as_ref().unwrap();
+        for (waiters, expected) in [
+            (vec![], None),
+            (vec![ended], Some(ended)),
+            (vec![ended, writer, person], Some(writer)),
+            (vec![elsewhere, person, writer], Some(person)),
+            (vec![ended, stranger, elsewhere], Some(stranger)),
+        ] {
+            assert_eq!(live.answered(&waiters), expected, "{waiters:?}");
         }
         Ok(())
     }
@@ -18824,6 +18902,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[derive(Clone, Copy, Debug)]
     pub(in crate::directory) enum AuthorityCase {
         Direct,
+        /// A device of the person, as a browser is.
+        Device,
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
