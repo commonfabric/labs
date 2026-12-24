@@ -21,9 +21,9 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
-| 22 | An embedded view stays inside its own area | SHOW-39 | runtime review | | ☐ | | | ☐ | ☐ | **open again:** the embedded view is taken out of #10891 and will be drawn in another way. The confirmation of `25cb7e1188` was for the version that does not merge |
+| 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | **do not merge yet:** contains the old #10891. After the reduced #10891 is in, merge `main` and keep only the drawing change |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | first only the attribute `transform` inside a drawing; `transform` in `style` waits for item 22 |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | free to build, both in drawings and in `style`; no check for embedded views any more; merges after item 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
@@ -240,10 +240,11 @@ the check has succeeded. A file of *another* space is other work and not part of
 
 ### 22. An embedded view stays inside its own area
 
-**Changed on 23 December.** Berni finds the embedded view of #10891 (`cf-space-view` and the check in the shell) too complex.
-It is taken out of #10891. A view of another instance will be drawn by combining the render trees in the one core of the tab.
-The fault stays open until then. The *Confirm* list holds for the new way too, and its marks are for the old one. The browser
-cases are kept by the confirmer.
+**Changed on 23 December.** Berni finds the embedded view of #10891 (`cf-space-view` and the check in the shell) too complex,
+and it is taken out. Any pattern will place an instance as `{ref}` in JSX, and the one core of the tab draws it in the same
+tree, also from another space or server. The separate mount by the shell goes away, and this fault with it. The session of
+#10891 builds that. The *Confirm* list is for the new way. That a pattern can cover the view it embeds is a finding of its own
+in the runtime review. The confirmer keeps the browser cases.
 
 **Files:** `shell/src/row/space-view.ts` as in #10891, its browser tests, and CLIENT-134 in
 `docs/specs/compiled-row-runtime/09-client-and-rendering.md`. The session that owns #10891 fixes this in #10891. It merges
@@ -310,12 +311,6 @@ The builder also expects to change `compiler/src/lower/view/style.rs`, `compiler
 
 ### 5. Turn, move and scale
 
-**Changed on 23 December.** The embedded view and its check of what a person can see are taken out of #10891, so change B below
-has nothing to build on. Item 5 is now two steps:
-1. The attribute `transform` inside a drawing. An embedded view cannot be inside a drawing; add a test that says so. This step
-   can be built now, on top of item 4.
-2. `transform` in `style`, with changes A and B. It waits until embedded views are drawn in the new way (item 22).
-
 Test patterns: [`cases/5-transform`](cases/5-transform).
 
 **Files:** those of item 4, and `client/src/render/css.ts`.
@@ -334,28 +329,23 @@ Test patterns: [`cases/5-transform`](cases/5-transform).
   lengths and percentages. No `matrix`, no 3D functions, no `var()` inside a function in this step.
 - In a drawing: the attribute `transform` with `translate`, `scale` and `rotate`, in SVG's own notation without units.
 - `transform` is allowed in `transition`. With reduced motion it is dropped, as `left` is today.
-- **Safety.** Nothing confines `left` and `top` today: an embedded view can cover the pattern around it and take its presses.
-  Two changes, decided on 23 December:
-  - **A. Every embedded view is clipped to its own area.** This fault does not need `transform` and is item 22. Item 5 does
-    not merge before it.
-  - **B. An embedded view takes no gesture while an element around it is scaled, turned or skewed.** Only a plain move is
-    allowed, at any depth, and scaling up is refused too. This goes into `unobscured` in `runtime/shell/src/row/seen.ts`, so
-    it also covers guest frames, and it reads the computed style, so it holds during a transition. CLIENT-134 changes with
-    it. This is part of item 5.
+- **Safety, decided on 23 December.** There is no check of what a person can see around an embedded view, and none will come:
+  an instance will be drawn in the same tree as the page that places it. So `transform` is judged by itself. It must not let a
+  pattern do more than `position:absolute` with a large size, `z-index` and `opacity` lets it do today. On `main` at
+  `dec2a34013` such an element, 6,000 pixels wide and high, does not cover the shell's navigation
+  ([`cases/5-transform/cover`](cases/5-transform/cover)).
+- An embedded view cannot be inside a drawing. Add a test that says so.
 
 **Confirm.**
 - [ ] `rotate-constant.tsx`, `rotate-from-data.tsx`, `svg-rotate.tsx` and `rotated-text/` work in Chrome.
   `keyframes.tsx` is still refused, with a reason.
 - [ ] The crank turns through 360 degrees and goes on in the same direction at 405.
 - [ ] With reduced motion the new angle appears at once.
-- [ ] An embedded instance with `translate(-2000px)` and `scale(50)` covers nothing outside its area, and a press outside
-  reaches what is there.
-- [ ] The same with `position:absolute` or `position:fixed` and a large `width`, `height` and `z-index`, without `transform`.
-- [ ] A press, a key and a guest frame in an embedded view do nothing while an element around it has `scale(0.2)`, `scale(3)`
-  or `rotate(180deg)`, also two views further out. With `translate(40px)` they work.
-- [ ] Inside an element with `transform`, and inside an embedded view, these still open where they should and can be used: a
-  select, a menu, a popover, a dialog and a review dialog. A trusted surface or a review control cannot be shrunk or turned
-  by the pattern and still be pressed.
+- [ ] With `scale(50)`, `translate(-2000px,-2000px)` and `rotate(45deg)`, fixed and in a transition, a pattern covers none of
+  the shell's own controls: navigation, sign-in, the message after a refused press, and a review dialog. Each takes its press.
+- [ ] Inside an element with `transform` these still open where they should and can be used: a
+  select, a menu, a popover, a dialog and a review dialog. The review dialog has its own
+  size and direction, whatever the pattern does around the button that opens it.
 - [ ] The confirmer replaces the eight crank drawings by one.
 
 ### 6. An event arrow can use what the event sends
