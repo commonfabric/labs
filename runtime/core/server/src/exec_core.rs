@@ -56,7 +56,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _labels: &mut commonfabric_core_kernel::LabelDictionary,
         _handle: Id,
         _interface: InterfaceId,
-        _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Becomes the readers of the instance's space, also for a reader who
+        // gets no value of it.
+        _audience: &mut commonfabric_core_kernel::TimedLabel,
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
@@ -1267,6 +1269,8 @@ impl BrowserBindings {
             &policy,
             &browser(&self.connections, actor),
             projection,
+            labels,
+            columns::Source::Overlay(overlay),
             |id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
@@ -2231,7 +2235,7 @@ impl BrowserBindings {
                     // A changed right to read also changes what the page may hold
                     // of the states that stay as they are.
                     let prior = peer.recipient.policy(sub);
-                    let mut stale = prior.is_none_or(|prior| prior.access != policy.access);
+                    let mut stale = prior.is_none_or(|prior| !calls::same_access(prior, &policy));
                     for &(k, id) in changed {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
@@ -2935,13 +2939,10 @@ impl Bindings for BrowserBindings {
                         .values()
                         .filter(|s| s.lineage == provider.header.lineage)
                         .flat_map(|s| s.inputs.values());
-                    world::promote(
-                        &self.publication.dependencies,
-                        image,
-                        store,
-                        &provider,
-                        inputs.map(|f| f.relation).collect(),
-                    )?;
+                    let mut relations = calls::read_by_views(&provider);
+                    relations.extend(inputs.map(|f| f.relation));
+                    let dependencies = &self.publication.dependencies;
+                    world::promote(dependencies, image, store, &provider, relations)?;
                 }
             }
         }

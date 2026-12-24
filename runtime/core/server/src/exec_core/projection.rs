@@ -494,10 +494,15 @@ impl Read<'_> {
         }
         self.roots
             .check_projection(self.actor, self.labels, projection)?;
-        self.host
-            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
-                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
-            })?;
+        self.host.bind_local_roles(
+            plan,
+            self.policy,
+            self.session,
+            projection,
+            self.labels,
+            columns::Source::Store(self.store),
+            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+        )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
@@ -1349,7 +1354,16 @@ impl ExecSpaceCore {
         if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
             let reader = host.reader(actor.principal, policy.instance);
             let stored = world::rows(old.sequenced(), plan, reader, calls)?;
-            if !stored.iter().all(|state| states.admits(&state.row)) {
+            // The positions do not say which limits an earlier session had.
+            let limited = !same_session && host.roots.limits_reads(actor);
+            let public = |row| {
+                let calls::Classes { existence, output } = calls::classes(row);
+                existence == 0 && output == 0
+            };
+            if !(stored.iter()).all(|state| match limited {
+                true => public(&state.row),
+                false => states.admits(&state.row),
+            }) {
                 return Err("A state of a call is withheld".into());
             }
         }
@@ -1449,17 +1463,14 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            actor,
-            read.labels,
-            &current.relations,
-        )?;
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        let mut rows = with_release_reader(reader.clone(), || {
+            host.reader_rows(root, release, actor, read.labels, &current.relations)
+        })?;
         rows.extend(current.prediction_rows(
             Release {
                 plan: &verified,

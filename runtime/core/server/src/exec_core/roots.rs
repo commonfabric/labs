@@ -140,7 +140,8 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
+        let root = fallback.then(|| root.within(|label| auth.admits_read_label(label)));
+        root.flatten().map(|root| (person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -185,9 +186,11 @@ impl Homes {
                 profile: own.map(|root| (address, root)),
             };
         }
-        if let Some(root) = own
-            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
-        {
+        let own = own.and_then(|root| match verified {
+            Some(verified) => root.within(|label| verified.admits_label(label)),
+            None => Some(root),
+        });
+        if let Some(root) = own {
             world.wishes.designate(address, root.clone());
             return WishInputs {
                 root: Some(root),
@@ -474,6 +477,7 @@ pub(super) struct Roots {
     pub(super) local: Arc<BTreeMap<[u8; 32], Arc<Snapshot>>>,
 }
 
+#[derive(Clone)]
 enum SnapshotRows {
     Dynamic {
         rows: Vec<ConfirmedRow>,
@@ -651,6 +655,7 @@ fn snapshot_externals_from_image(
     resolve_external_map(store, handles)
 }
 
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     generation: u64,
     role_revision: u64,
@@ -665,6 +670,9 @@ pub(crate) struct Snapshot {
     classes: BTreeMap<u32, Label>,
     externals: Arc<BTreeMap<Id, ExternalInstance>>,
     rows: SnapshotRows,
+    /// The states of calls that the session may not read. The value says whether
+    /// it may know of the state, and only the result is outside its limit.
+    unread: BTreeMap<RowKey, bool>,
 }
 
 /// Whether `row` belongs to the dynamic Home of `person` that `policy` names.
@@ -688,16 +696,61 @@ fn of_home(
 }
 
 impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
+    /// The root as a session reads it that may read only what `allows` admits,
+    /// or nothing if a row is outside that. The state of a call outside it is
+    /// left out instead.
+    fn within(self: Arc<Self>, allows: impl Fn(&Label) -> bool) -> Option<Arc<Self>> {
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
             && !directory
                 .reference_labels()
                 .all(|shape| portable_shape(shape).is_ok_and(|l| allows(&l)))
         {
-            return false;
+            return None;
         }
-        self.classes.values().all(allows)
+        let outside = self.classes.iter().filter(|(_, label)| !allows(label));
+        let outside: BTreeSet<_> = outside.map(|(&id, _)| id).collect();
+        if outside.is_empty() {
+            return Some(self);
+        }
+        let mut others: BTreeSet<_> = self.policy.bindings.values().copied().collect();
+        let mut states = BTreeMap::new();
+        for ConfirmedRow { relation, row } in self.rows().ok()? {
+            if calls::caller(&self.plan(), relation).is_some() {
+                let id = Id::from_bytes(row.id);
+                states.insert(RowKey { relation, id }, calls::classes(&row));
+            } else {
+                others.extend(row_classes(&row));
+            }
+        }
+        let of_states: BTreeSet<_> = (states.values())
+            .flat_map(|class| [class.existence, class.output])
+            .collect();
+        if !(outside.iter()).all(|id| of_states.contains(id) && !others.contains(id)) {
+            return None;
+        }
+        let mut root = Self::clone(&self);
+        root.unread = calls::unread(states.iter(), &outside);
+        Some(Arc::new(root))
+    }
+
+    /// The rows of the root, with the defaults of singletons that have none.
+    fn rows(&self) -> HostResult<Vec<ConfirmedRow>> {
+        match &self.rows {
+            SnapshotRows::Dynamic { rows, .. } => Ok(rows.clone()),
+            SnapshotRows::Resident {
+                root,
+                reader,
+                relations,
+                defaults,
+                ..
+            } => {
+                let relations = relations.iter().copied();
+                let mut rows = world::rows(root, &self.plan(), reader.clone(), relations)?;
+                rows.extend(defaults.iter().cloned());
+                Ok(rows)
+            }
+        }
     }
 
     /// Binds the dynamic Home to the same sequenced image as local readers.
@@ -784,6 +837,7 @@ impl Snapshot {
             externals,
             policy,
             rows: SnapshotRows::Dynamic { rows, lock },
+            unread: Default::default(),
         };
         Ok(Some(Arc::new(snapshot)))
     }
@@ -885,6 +939,7 @@ impl Snapshot {
                 rows,
                 lock: lock.clone(),
             },
+            unread: Default::default(),
         }))
     }
 
@@ -953,31 +1008,14 @@ impl wish::Root for Snapshot {
         }
         let mut policy = self.policy.clone();
         policy.time = time;
-        let rows = match &self.rows {
-            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
-            SnapshotRows::Resident {
-                root,
-                reader,
-                relations,
-                defaults,
-                ..
-            } => {
-                let mut rows = world::rows(
-                    root,
-                    &self.plan(),
-                    reader.clone(),
-                    relations.iter().copied(),
-                )
+        let mut rows = self.rows().map_err(|_| Refusal::Refused)?;
+        if let SnapshotRows::Resident { reader, .. } = &self.rows
+            && let Some(directory) = &reader.selection.directory
+        {
+            directory
+                .bind(&self.plan(), &policy, &mut rows)
                 .map_err(|_| Refusal::Refused)?;
-                rows.extend(defaults.iter().cloned());
-                if let Some(directory) = &reader.selection.directory {
-                    directory
-                        .bind(&self.plan(), &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
-                }
-                rows
-            }
-        };
+        }
         let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
@@ -986,6 +1024,7 @@ impl wish::Root for Snapshot {
                 .apply_references(&self.plan(), &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
+        world.unread_states = self.unread.clone();
         Ok(world)
     }
 }
@@ -1016,6 +1055,11 @@ impl Roots {
     fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
         role(person, &self.roles)?.can_read().then_some(person)
+    }
+
+    /// Whether the session may read less than its person.
+    pub(super) fn limits_reads(&self, actor: ActingSession) -> bool {
+        (self.sessions.get(&actor.id)).is_some_and(|auth| auth.has_read_grant())
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1086,7 +1130,7 @@ impl Roots {
         projection: &mut world::Projection,
     ) -> HostResult<()> {
         projection.world.unread_states = Default::default();
-        if !(self.sessions.get(&actor.id)).is_some_and(|auth| auth.has_read_grant()) {
+        if !self.limits_reads(actor) {
             return Ok(());
         }
         self.check_local(actor, labels, projection.row_classes().into_iter())?;
@@ -1098,12 +1142,7 @@ impl Roots {
                     .is_err()
             })
             .collect();
-        projection.world.unread_states = (projection.states.iter())
-            .filter_map(|(key, class)| {
-                let known = !outside.contains(&class.existence);
-                (!known || outside.contains(&class.output)).then(|| (key.clone(), known))
-            })
-            .collect();
+        projection.world.unread_states = calls::unread(projection.states.iter(), &outside);
         Ok(())
     }
 
@@ -1513,6 +1552,7 @@ impl BrowserBindings {
                 externals,
                 policy,
                 rows,
+                unread: Default::default(),
             });
             Arc::make_mut(&mut self.roots.local).insert(principal.0, snapshot.clone());
             if principal.0 == self.roots.space
@@ -1636,6 +1676,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
                 rows: vec![],
                 lock: None,
             },
+            unread: Default::default(),
         })
     };
     let roots = Roots::default();

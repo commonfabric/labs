@@ -4577,7 +4577,8 @@ async fn a_page_shows_that_a_call_is_finished() {
     app.shutdown().await;
 }
 
-/// The same for a call in an instance that another page shows.
+/// The same for a call in an instance that another page lists. A handler makes
+/// the pattern of that instance known, because no page may embed it.
 #[tokio::test]
 async fn a_page_shows_that_a_call_of_an_embedded_instance_is_finished() {
     const NOTE: &str = r#"
@@ -4593,14 +4594,37 @@ export const Note = pattern((s: PatternState<Marks>) => {
 export const Poll"#;
     let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
     let (_, after) = rest.split_once("export const Poll").unwrap();
-    let source =
-        format!("{before}{NOTE}{after}").replace("import { handler,", "import { handler, once,");
-    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let source = format!("{before}{NOTE}{after}")
+        .replace("import { handler,", "import { handler, once,")
+        .replace("  const note = Note({});\n", "")
+        .replace("<Adapter item={note}/>", "")
+        .replace(
+            "  cards: Default<",
+            "  made: Default<{ card: InstanceRef<Card> }[], []>;\n  cards: Default<",
+        )
+        .replace(
+            "export default pattern(",
+            r#"const make = handler<void, Pick<Reader, "made">>((_, s) => {
+  const card: InstanceRef<Card> = Note({});
+  s.made.push({ card });
+});
+export default pattern("#,
+        )
+        .replace(
+            "return { [UI]: <div>\n    {s.picking",
+            "return { make: make(s), [UI]: <div>\n    {s.picking",
+        );
+    let plan = || compile(&source);
+    let mut app = Harness::members(plan(), &[1, 2], None).await;
     assert_eq!(app.view(1).one("b").text, "closed");
     app.fire(0, click("Note")).await;
     for viewer in 0..2 {
         app.shows(viewer, "marked 1").await;
         app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("b").text, "marked 1");
+    }
+    let app = app.restart(plan(), &[1, 2]).await;
+    for viewer in 0..2 {
         assert_eq!(app.view(viewer).one("b").text, "marked 1");
     }
     app.shutdown().await;
@@ -4736,11 +4760,11 @@ const add ="#,
 async fn a_page_that_returns_shows_that_a_call_is_finished() {
     let mut app = Harness::install(compile(&page_with_call("", "", "")), &[1, 2]).await;
     let done = |view: &View| view.one("p").text == "marked 1";
+    let away = app.leave().await;
     app.fire(0, click("Add")).await;
     app.wait(0, done).await;
-    // The other page has not taken the frame of the call yet.
-    app.reconnect(1).await;
-    app.wait(1, done).await;
+    assert!(app.returns(away).await);
+    assert!(done(app.view(1)));
     app.shutdown().await;
 }
 
@@ -4777,9 +4801,12 @@ export const Calls"#,
     app.shutdown().await;
 }
 
-/// One call returns what only the creator may read, and another one depends on
-/// it. Everybody else keeps the page, without what shows either of them. The same
-/// holds for a session that reads for the creator with a limit of its own.
+/// One call returns what only the creator may read, and another one is sent
+/// because of it. Everybody else keeps the page, without what shows either of
+/// them. The second press takes the event of the second call back for a public
+/// reason. The others then read the call as pending, because they may not know
+/// that it was sent. The same holds for a session that reads for the creator with
+/// a limit of its own.
 #[tokio::test]
 async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
     let source = page_with_call(
@@ -4796,7 +4823,7 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
         "  return { marking,",
         r#"  const telling = tell(s);
   const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
-  const kept = once(telling, told.result === "plan" ? { by: 2 } : undefined);
+  const kept = once(telling, s.count > 1 ? undefined : told.result === "plan" ? { by: 2 } : undefined);
   return { telling, marking,"#,
     );
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
@@ -4820,8 +4847,17 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
             assert_eq!(app.view(viewer).one("b").text, "");
         }
     }
-    assert!(app.receives(1, "plan").await);
-    assert!(!app.receives(2, "plan").await);
+    app.fire(0, click("Add")).await;
+    for (viewer, told, kept) in [
+        (0, "plan", "kept"),
+        (1, "", "waits"),
+        (limited, "", "waits"),
+    ] {
+        app.wait(viewer, |view| view.one("h1").text == "2").await;
+        assert_eq!(app.view(viewer).one("i").text, told);
+        assert_eq!(app.view(viewer).one("b").text, kept);
+        assert_eq!(app.received(viewer, "plan"), viewer == 0);
+    }
     app.shutdown().await;
 }
 

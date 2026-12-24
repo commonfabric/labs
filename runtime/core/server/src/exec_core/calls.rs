@@ -1,8 +1,9 @@
 //! The states of the `once` and `agent` calls that a page shows (LANG-136).
 use super::*;
-use commonfabric_core_exec::issues;
-use commonfabric_core_kernel::Clearance;
+use commonfabric_core_exec::{RowKey, cfc::exchange_records, issues};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::image::{Row, RowLabels};
+use std::cell::RefCell;
 
 /// The fields of a state that name the instance of the call and the person whom
 /// its event ran as.
@@ -24,11 +25,26 @@ pub(super) fn read_by(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationI
     })
 }
 
-/// Whether `view` reads a call with a key. Only the server then knows which
-/// state is the current one.
-pub(super) fn keyed(plan: &ExecutablePlan, view: ViewId) -> bool {
+/// The relations that hold the states of the calls that the views of `plan` read.
+pub(super) fn read_by_views(plan: &ExecutablePlan) -> BTreeSet<RelationId> {
+    let views = plan.views.keys();
+    views.flat_map(|&view| read_by(plan, view)).collect()
+}
+
+/// Whether only the server can evaluate `view`, which reads the calls whose
+/// states `states` hold. It alone knows which state is the current one of a call
+/// with a key, and it has the rows that a result refers to.
+pub(super) fn on_server(
+    plan: &ExecutablePlan,
+    view: ViewId,
+    states: &BTreeSet<RelationId>,
+) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
     issues::keyless(plan, query.dependencies(plan).functions) != Some(true)
+        || states.iter().any(|relation| {
+            let output = &plan.relations[relation].fields[&FieldId(OUTPUT)];
+            plan.holds_reference(output.ty.ty, |_| true)
+        })
 }
 
 /// Whether the plan makes any call.
@@ -51,6 +67,31 @@ pub(super) fn classes(row: &Row) -> Classes {
         existence: row.labels.existence,
         output: *output.unwrap_or(&row.labels.derived),
     }
+}
+
+/// The states among `states` that need a class of `outside`. The value says
+/// whether that is so only for the result.
+pub(super) fn unread<'a>(
+    states: impl Iterator<Item = (&'a RowKey, &'a Classes)>,
+    outside: &BTreeSet<u32>,
+) -> BTreeMap<RowKey, bool> {
+    let unread = states.filter_map(|(key, class)| {
+        let known = !outside.contains(&class.existence);
+        (!known || outside.contains(&class.output)).then(|| (key.clone(), known))
+    });
+    unread.collect()
+}
+
+/// Whether two policies give a page the same rights to read. The release takes
+/// the fact that the reader has a role in the space out of the policy that the
+/// page keeps.
+pub(super) fn same_access(a: &BrowserPolicy, b: &BrowserPolicy) -> bool {
+    let facts = |policy: &BrowserPolicy| {
+        let facts = policy.access.facts.iter();
+        let facts = facts.filter(|fact| !matches!(fact, Atom::SpaceReader { .. }));
+        facts.cloned().collect::<Vec<_>>()
+    };
+    a.viewer_role == b.viewer_role && facts(a) == facts(b) && a.access.required == b.access.required
 }
 
 /// Where the call whose states `relation` holds is made, and in which scope.
@@ -99,6 +140,9 @@ pub(super) struct States<'a> {
     session: commonfabric_core_exec::cfc::Session,
     display: Clearance,
     labels: &'a LabelStore,
+    dictionary: RefCell<LabelDictionary>,
+    /// What `readable` has found.
+    classes: RefCell<BTreeMap<u32, bool>>,
     roots: &'a roots::Roots,
     actor: ActingSession,
     relations: BTreeSet<RelationId>,
@@ -120,9 +164,12 @@ impl BrowserBindings {
         if relations.is_empty() {
             return Ok(None);
         }
-        let dictionary = labels.dictionary();
-        let session = release.policy.session(release.session, 0, dictionary);
-        let (session, display) = checked(session)?;
+        // As the release of a row decides who may read it.
+        let policy = release.policy;
+        let mut dictionary = LabelDictionary::new();
+        dictionary.advance_positions(policy.position)?;
+        dictionary.install_exchange(checked(exchange_records(plan, policy.policy_space))?);
+        let (session, display) = checked(policy.session(release.session, 0, &dictionary))?;
         Ok(Some(States {
             identity: self.identity.as_ref().ok_or("Missing identity")?,
             roots: &self.roots,
@@ -130,6 +177,8 @@ impl BrowserBindings {
             session,
             display,
             labels,
+            dictionary: RefCell::new(dictionary),
+            classes: Default::default(),
             actor,
             relations,
         }))
@@ -170,6 +219,7 @@ impl States<'_> {
         }
         let output = (row.fields.get(&OUTPUT).cloned())
             .filter(|_| row.reference_labels.is_empty() && self.readable(class));
+        // The version of the stored row would say that it was written again.
         Some(ConfirmedRow {
             relation: *relation,
             row: Row {
@@ -180,7 +230,6 @@ impl States<'_> {
                     existence,
                     ..Default::default()
                 },
-                version: row.version,
                 field_labels: output.iter().map(|_| (OUTPUT, class)).collect(),
                 fields: output.into_iter().map(|value| (OUTPUT, value)).collect(),
                 ..Default::default()
@@ -230,13 +279,29 @@ impl States<'_> {
     }
 
     fn readable(&self, class: u32) -> bool {
-        class == 0
-            || (self.roots)
+        if class == 0 {
+            return true;
+        }
+        let known = self.classes.borrow().get(&class).copied();
+        known.unwrap_or_else(|| {
+            let within = (self.roots)
                 .check_local(self.actor, self.labels, std::iter::once(class))
-                .is_ok()
-                && self.labels.class_shape(class).is_some_and(|shape| {
-                    self.session.clearance().allows(shape) && self.display.allows(shape)
-                })
+                .is_ok();
+            let readable = within && self.cleared(class).unwrap_or(false);
+            self.classes.borrow_mut().insert(class, readable);
+            readable
+        })
+    }
+
+    fn cleared(&self, class: u32) -> HostResult<bool> {
+        let mut dictionary = self.dictionary.borrow_mut();
+        let label = dictionary.intern(portable_class(self.labels, class)?)?;
+        for clearance in [self.session.clearance(), &self.display] {
+            if !dictionary.can_access_id(clearance, &label)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

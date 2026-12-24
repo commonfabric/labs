@@ -173,7 +173,7 @@ pub(crate) fn passes_collection<'a>(
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
     child.reads_membership()
-        || (child.views.keys()).any(|&view| !calls::read_by(child, view).is_empty())
+        || !calls::read_by_views(child).is_empty()
         || checked_destinations(child)
         || child.inputs.values().any(|input| {
             matches!(
@@ -562,7 +562,10 @@ impl Demand {
             .map(|&id| (id, calls::read_by(plan, id)))
             .filter(|(_, states)| !states.is_empty())
             .collect();
-        remote.extend(calls.keys().filter(|&&id| calls::keyed(plan, id)));
+        let on_server = calls
+            .iter()
+            .filter(|(id, states)| calls::on_server(plan, **id, states));
+        remote.extend(on_server.map(|(id, _)| *id));
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
         let providers = if member_interfaces.is_empty() {
