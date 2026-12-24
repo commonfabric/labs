@@ -233,6 +233,9 @@ interface Network {
 
   /** The number of next sockets that the server refuses as unavailable. */
   unavailable: number;
+
+  /** Called for each socket that the server refused as unavailable. */
+  onUnavailable?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -274,6 +277,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
         retryAfterMs: 100,
       })));
       route.close();
+      network.onUnavailable?.();
       return;
     }
     const upstream = route.connectToServer();
@@ -451,10 +455,27 @@ async function drive(page: Page) {
             [first, owner.did],
           ),
         ).toEqual([owner.did, did, expect.any(String)]);
+        // A mount whose element leaves the page stops waiting.
+        const waiting = Promise.withResolvers<void>();
+        network.unavailable = Infinity;
+        network.onUnavailable = waiting.resolve;
+        const gone = page.evaluate((a) => {
+          const element = document.createElement("section");
+          element.id = "gone";
+          document.body.append(element);
+          return host.failure("gone", a);
+        }, address);
+        await waiting.promise;
+        await page.evaluate(() => document.getElementById("gone")!.remove());
+        expect(await gone).toBe("The element left the page");
+        const attempts = { after: 0 };
+        network.onUnavailable = () => attempts.after++;
+
         // An unavailable server delays a mount and does not end it.
         network.unavailable = 2;
         await mount("first");
         expect(network.unavailable).toBe(0);
+        expect(attempts.after).toBe(2);
         await mount("second");
         await both(1);
         expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);

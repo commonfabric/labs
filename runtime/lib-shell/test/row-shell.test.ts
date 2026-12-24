@@ -58,6 +58,7 @@ import {
   guestChannel,
   interfaceView,
   type RecoveryPeer,
+  registerHome,
   RowSession,
   ServerUnavailable,
   signGenesis,
@@ -748,6 +749,45 @@ describe("Compiled-row shell", () => {
     expect(error).toBeInstanceOf(ServerUnavailable);
     expect(error.retryAfterMs).toBe(1000);
     expect(ended).toEqual([]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
+    const listening = Promise.withResolvers<(event: MessageEvent) => void>();
+    const socket = {
+      readyState: Number(WebSocket.OPEN),
+      onclose: () => {},
+      set onmessage(listener: (event: MessageEvent) => void) {
+        listening.resolve(listener);
+      },
+      close() {
+        socket.readyState = WebSocket.CLOSED;
+        socket.onclose();
+      },
+    };
+    const registering = registerHome({
+      base: origin,
+      identity: new SigningKey().did,
+      channels: {
+        open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close() {},
+      },
+    }, new SigningKey()).catch((error) => error);
+    const receive = await listening.promise;
+    receive(
+      new MessageEvent("message", {
+        data: encodeControl({
+          kind: "refused",
+          reason: "unavailable",
+          features: [],
+          retryAfterMs: 1000,
+        }).buffer,
+      }),
+    );
+    const error = await registering;
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 

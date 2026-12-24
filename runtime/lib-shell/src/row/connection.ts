@@ -16,6 +16,7 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
+import { ServerUnavailable } from "../../../client/src/driver/connection.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
@@ -33,19 +34,12 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
+import { whenAvailable } from "./backoff.ts";
 import { type Deployment, deviceChannel } from "./reload.ts";
 import { describeSettled, invokeSettled, resolveSettled } from "./settle.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
-
-/** The server cannot open a session now, and may say how long to wait. */
-export class ServerUnavailable extends DeviceHandshakeInterrupted {
-  /** Constructs an instance with the wait in milliseconds, where one is given. */
-  constructor(readonly retryAfterMs?: number) {
-    super("Server unavailable");
-  }
-}
 
 /**
  * Starts control handling before the first challenge and keeps it through
@@ -641,21 +635,30 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await registerHome({ ...deployment, channels: undefined }, personaKey);
-  // Record the control statement in the persona's Home space while the key exists.
-  const { socket: setupSocket, profileRoot } = await directorySocket(
-    deployment.base.href,
-    deployment.identity,
+  await whenAvailable(() =>
+    registerHome({ ...deployment, channels: undefined }, personaKey)
   );
-  let setupDriver: RowDriver | undefined;
-  try {
-    setupDriver = await RowDriver.authenticate(
-      setupSocket,
-      spaceDigest(principal),
-      personaKey,
+  // Record the control statement in the persona's Home space while the key exists.
+  const { setupDriver, profileRoot } = await whenAvailable(async () => {
+    const { socket, profileRoot } = await directorySocket(
+      deployment.base.href,
       deployment.identity,
-      { authority: deployment.base.host },
     );
+    try {
+      const setupDriver = await RowDriver.authenticate(
+        socket,
+        spaceDigest(principal),
+        personaKey,
+        deployment.identity,
+        { authority: deployment.base.host },
+      );
+      return { setupDriver, profileRoot };
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  });
+  try {
     const spaceInst = await setupDriver.spaceInstance();
     const api = await setupDriver.describe(spaceInst);
     const recordVerb = api.exports.find((e) =>
@@ -672,8 +675,7 @@ export async function mintPersona(
       }
     }
   } finally {
-    if (setupDriver) await setupDriver.close();
-    else setupSocket.close();
+    await setupDriver.close();
   }
   const readsFor = await device.issueReadsFor(principal, prompt);
   // Verify delegated access through the control statement without the persona key.
@@ -684,11 +686,8 @@ export async function mintPersona(
     const profileSpaceHex = genesis.space;
     const profileDid = didFromDigest(Uint8Array.fromHex(profileSpaceHex));
     const noopEnd = () => Promise.resolve();
-    const homeConn = await connectDevice(
-      deployment,
-      personaDevice,
-      principal,
-      noopEnd,
+    const homeConn = await whenAvailable(() =>
+      connectDevice(deployment, personaDevice, principal, noopEnd)
     );
     try {
       const created = await homeConn.exchange({
@@ -699,11 +698,8 @@ export async function mintPersona(
       if (created.kind !== "created" || created.result.kind !== "created") {
         throw new Error("Persona profile creation refused");
       }
-      const profileConn = await connectDevice(
-        deployment,
-        personaDevice,
-        profileDid,
-        noopEnd,
+      const profileConn = await whenAvailable(() =>
+        connectDevice(deployment, personaDevice, profileDid, noopEnd)
       );
       try {
         const profileInst = await profileConn.driver.spaceInstance();

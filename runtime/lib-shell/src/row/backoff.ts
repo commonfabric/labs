@@ -1,9 +1,14 @@
 /** Intervals between attempts to reach a server. */
 
-import { ServerUnavailable } from "./connection.ts";
+import { ServerUnavailable } from "../../../client/src/driver/connection.ts";
+
+export { ServerUnavailable };
 
 /** The longest wait before an attempt, in milliseconds. */
 const LONGEST = 10_000;
+
+/** The longest delay of a timer. A longer one would end at once. */
+const LONGEST_TIMER = 2 ** 31 - 1;
 
 /** A connection that lasted this long was not part of a failing series. */
 const LASTED = 30_000;
@@ -37,7 +42,10 @@ export class Backoff {
     const again = this.#started !== undefined && now - this.#started < LASTED;
     this.#delay = again ? Math.min(LONGEST, this.#delay * 2 || 250) : 0;
     this.#delay = Math.max(this.#delay, least);
-    const wait = Math.round(this.#delay * (1 + this.#random() / 2));
+    const wait = Math.min(
+      LONGEST_TIMER,
+      Math.round(this.#delay * (1 + this.#random() / 2)),
+    );
     this.#started = now + wait;
     return wait;
   }
@@ -45,12 +53,14 @@ export class Backoff {
 
 /**
  * Returns what `open` opens. While the server says that it is unavailable, it
- * calls `waiting`, waits, and opens again, until `wanted` returns false.
+ * calls `pause` with the time to wait and opens again, until `wanted` returns
+ * false.
  */
 export async function whenAvailable<T>(
   open: () => Promise<T>,
   wanted: () => boolean = () => true,
-  waiting: () => void = () => {},
+  pause: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<T> {
   const backoff = new Backoff();
   backoff.next();
@@ -59,9 +69,7 @@ export async function whenAvailable<T>(
       return await open();
     } catch (error) {
       if (!(error instanceof ServerUnavailable) || !wanted()) throw error;
-      waiting();
-      const wait = backoff.next(error.retryAfterMs);
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      await pause(backoff.next(error.retryAfterMs));
       if (!wanted()) throw error;
     }
   }

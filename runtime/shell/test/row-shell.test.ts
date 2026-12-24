@@ -11,6 +11,7 @@ import {
   RowDisconnected,
   RowSession,
   RowUnavailable,
+  ServerUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
@@ -102,6 +103,8 @@ class Control {
   }
 
   remove() {
+    const siblings = this.parentNode?.children;
+    siblings?.splice(siblings.indexOf(this), 1);
     this.parentNode = undefined;
   }
 
@@ -1570,6 +1573,74 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(0);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+  });
+
+  it("waits and says so when either session of a new person is unavailable (CONN-11)", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      const shown: string[] = [];
+      const waits: (number | undefined)[] = [];
+      const server: Deployment = {
+        base: new URL("https://server.invalid/"),
+        identity: new SigningKey().did,
+        channels: {
+          open: () => Promise.reject(new Error("Unexpected socket")),
+          refresh(ms) {
+            shown.push(body.children.map((c) => c.textContent).join());
+            waits.push(ms);
+            return Promise.resolve();
+          },
+          close() {},
+        },
+      };
+      const root = new SigningKey();
+      const conn = {
+        socket: { close() {} },
+        welcome: { offers: [] },
+        driver: { resolve: () => Promise.resolve({ kind: "notFound" }) },
+      } as unknown as DeviceConnection;
+      const log: string[] = [];
+      const refusing = <T>(name: string, value: T) => {
+        let refused = false;
+        return () => {
+          log.push(name);
+          refused = !refused;
+          return refused
+            ? Promise.reject(new ServerUnavailable(1000))
+            : Promise.resolve(value);
+        };
+      };
+      const candidate = { principal: root.did } as unknown as DeviceIdentity;
+      const opened = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: refusing("connect", conn),
+          establish: refusing("establish", undefined),
+        },
+      );
+      expect(opened).toBe(conn);
+      expect(log).toEqual([
+        "connect",
+        "connect",
+        "establish",
+        "establish",
+        "connect",
+        "connect",
+      ]);
+      expect(waits.every((ms) => ms! >= 1000 && ms! <= 1500)).toBe(true);
+      expect(shown).toEqual(
+        Array(3).fill("The server is busy. Trying again…"),
+      );
+      expect(body.children).toEqual([]);
+    } finally {
+      restore();
+    }
   });
 
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {

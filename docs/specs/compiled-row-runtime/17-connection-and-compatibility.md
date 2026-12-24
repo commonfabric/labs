@@ -299,7 +299,7 @@ reads them only after it has sent `welcome`.
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits at least the stated time and connects again. It adds a random part, and waits longer after each refusal |
+  | `unavailable` | The server cannot open a session now | Waits at least the stated time and connects again. It waits longer after each refusal, up to 10 seconds or the stated time, and adds a random part |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.

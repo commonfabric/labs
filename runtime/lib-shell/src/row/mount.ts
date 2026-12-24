@@ -36,12 +36,11 @@ import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
-import { Backoff } from "./backoff.ts";
+import { Backoff, ServerUnavailable } from "./backoff.ts";
 import {
   connectDevice,
   type DeviceConnection,
   DeviceHandshakeInterrupted,
-  ServerUnavailable,
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import {
@@ -697,6 +696,7 @@ export async function mountAddress(
         }
         if (
           restartDelay === undefined &&
+          !(error instanceof ServerUnavailable) &&
           !(error instanceof DeviceHandshakeInterrupted) &&
           !(error instanceof DeploymentUnavailable)
         ) throw error;

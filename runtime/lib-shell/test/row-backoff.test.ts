@@ -2,8 +2,11 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { Backoff, whenAvailable } from "../src/row/backoff.ts";
-import { ServerUnavailable } from "../src/row/connection.ts";
+import {
+  Backoff,
+  ServerUnavailable,
+  whenAvailable,
+} from "../src/row/backoff.ts";
 
 describe("Backoff", () => {
   it("waits longer before each attempt of a series and starts over later", () => {
@@ -30,6 +33,12 @@ describe("Backoff", () => {
       .toEqual([1000, 2000, 5000, 10_000]);
   });
 
+  it("stays within the longest delay of a timer", () => {
+    for (const least of [2 ** 31 - 1, 3_000_000_000, 2 ** 32 - 1]) {
+      expect(new Backoff(() => 0, () => 0.5).next(least)).toBe(2 ** 31 - 1);
+    }
+  });
+
   it("adds up to half of an interval at random", () => {
     for (const [random, wait] of [[0, 1000], [0.5, 1250], [0.998, 1499]]) {
       expect(new Backoff(() => 0, () => random).next(1000)).toBe(wait);
@@ -47,7 +56,10 @@ describe("whenAvailable()", () => {
           ? Promise.reject(new ServerUnavailable(refusals.shift()))
           : Promise.resolve("open"),
       undefined,
-      () => waits++,
+      () => {
+        waits++;
+        return Promise.resolve();
+      },
     );
     expect(opened).toBe("open");
     expect(waits).toBe(2);
@@ -71,16 +83,19 @@ describe("whenAvailable()", () => {
   });
 
   it("stops when it is no longer wanted after a wait", async () => {
+    let wanted = true;
     let attempts = 0;
     const opening = whenAvailable(
       () => {
         attempts++;
-        return Promise.reject(new ServerUnavailable(0));
+        return Promise.reject(new ServerUnavailable());
       },
-      () => attempts < 1 || !waited,
-      () => waited = true,
+      () => wanted,
+      () => {
+        wanted = false;
+        return Promise.resolve();
+      },
     );
-    let waited = false;
     await expect(opening).rejects.toThrow("Server unavailable");
     expect(attempts).toBe(1);
   });

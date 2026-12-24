@@ -14,6 +14,7 @@ import {
   type PatternAssets,
   type RecordStatement,
   type RowSession,
+  ServerUnavailable,
   spaceDigest,
   verifiedBuild,
   whenAvailable,
@@ -55,6 +56,7 @@ import {
   registrationStatus,
 } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
+import { openFirst } from "./busy.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
@@ -246,21 +248,19 @@ async function browserRuntime(
     end,
     requestedPersona ? undefined : firstView,
   );
-  /** Opens a session, and says so while it waits for the server. */
-  const open = async (as: typeof rootDevice, did: string, address?: string) => {
-    const notice = element("output", "The server is busy. Trying again…");
-    try {
-      return await whenAvailable(
-        () => connectDevice(server, as, did, end, address),
-        () => !stopped && !ending,
-        () => {
-          // A page that is drawn already says that it reconnects.
-          if (!panels) document.body.append(notice);
-        },
-      );
-    } finally {
-      notice.remove();
-    }
+  /**
+   * Opens a session. The first one waits for an unavailable server. Later,
+   * `reconnect()` waits, with the page as it is.
+   */
+  const open = (
+    as: typeof rootDevice,
+    did: string,
+    address?: string,
+  ): Promise<DeviceConnection> => {
+    const connect = () => connectDevice(server, as, did, end, address);
+    return primary
+      ? connect()
+      : openFirst(server, connect, () => !stopped && !ending);
   };
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
@@ -427,11 +427,10 @@ async function browserRuntime(
         return;
       } catch (error) {
         // After welcome the new primary has its own close listener.
-        if (
-          !(error instanceof DeviceHandshakeInterrupted) || primary !== previous
-        ) {
-          throw error;
-        }
+        if (primary !== previous) throw error;
+        if (error instanceof ServerUnavailable) {
+          restartDelay = error.retryAfterMs;
+        } else if (!(error instanceof DeviceHandshakeInterrupted)) throw error;
       }
     }
   }
@@ -535,7 +534,7 @@ async function browserRuntime(
   ) {
     const conn = target === device
       ? await connect(target.principal)
-      : await connectRoot(target.principal);
+      : await whenAvailable(() => connectRoot(target.principal));
     const owned = target !== device;
     try {
       const { driver } = conn;
@@ -738,7 +737,7 @@ async function browserRuntime(
               if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await connectRoot(rootDevice.principal);
+                : await whenAvailable(() => connectRoot(rootDevice.principal));
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(
@@ -781,7 +780,7 @@ async function browserRuntime(
               );
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await connectRoot(rootDevice.principal);
+                : await whenAvailable(() => connectRoot(rootDevice.principal));
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(
