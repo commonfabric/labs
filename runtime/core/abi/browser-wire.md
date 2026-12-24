@@ -89,9 +89,10 @@ and the statement as a byte string whose head takes its shortest form, under the
 empty ML-DSA context. The statement is `cf-row/open-v2`, a zero byte, the
 challenge's nonce, the deployment's identity and the authority.
 
-Open tag 17 holds the number of the rule firing that started a harness run, as a
-four-byte little-endian u32 that is not zero (VIEW-70). A client that does not
-work on such a run omits it. The signature does not cover it.
+Open tag 17 holds how many firings of rules lead from an act of a person to the
+request that a harness run works on, as a four-byte little-endian u32 that is
+not zero (VIEW-70). A client that works on no such request omits it. The
+signature does not cover it.
 
 Tag 13 carries the connection-local session number as a four-byte little-endian
 u32. The first session uses no tag. A further welcome assigns a nonzero number.

@@ -1017,10 +1017,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         assert_eq!(holders, ["user"], "{:?}", view.items);
     }
     if scenario == Scenario::Private {
-        // A session with a public bound, which cannot read the result, still
-        // reads the count.
-        let public = connect(dir, addr, 2, 1, &[]).await;
-        assert_eq!(hops(&public, &counts, id).await, 1.);
+        // Somebody else, who cannot read the result, still reads the count.
+        assert_eq!(hops(&outsider, &counts, id).await, 1.);
     }
     if scenario != Scenario::Private {
         let mut other = outsider.read(&run, Read::default()).await.unwrap();

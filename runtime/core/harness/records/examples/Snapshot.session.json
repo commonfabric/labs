@@ -382,6 +382,7 @@
       "source": "caller"
     }
   },
+  "hops": 2,
   "caller": {
     "ticket": 4412,
     "shop": "north"
