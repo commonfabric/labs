@@ -38,9 +38,21 @@ where it cannot compare. It also fails where a plan differs, the changed
 compiler refuses a pattern or the lock of its earlier plan, or its verifier
 refuses an earlier plan, and the change adds no line to the list in
 `runtime/core/compiler/src/version.rs`. It fails as well where a line that the
-base has is missing, changed or moved. It covers pull requests and local
-branches. On `main` it compares nothing, because the base is then the commit
-itself.
+base has is missing, changed or moved.
+
+The new line has to name these effects at its end where an unchanged pattern
+shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
+`identifier retired`, `refused`, and `only on one side`. The last one stands for
+a plan that only one of the compilers makes, so its labels and writers were
+compared with nothing. An example is
+`"A list keeps its order. [refused, writers]"`. Naming an effect is enough. It
+records that the effect is intended, and nobody has to approve it. The task
+prints the patterns and the line to use. Where a label of stored data becomes
+looser, it also advises to wait with the merge, because a handler can be refused
+when it writes back a value stored under the old label.
+
+The task covers pull requests and local branches. On `main` it compares nothing,
+because the base is then the commit itself.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
