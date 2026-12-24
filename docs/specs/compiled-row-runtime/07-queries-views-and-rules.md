@@ -967,7 +967,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
-| A filter that keeps few rows runs its function for every row of the relation, or a faster way shows by its fuel or its refusal whether a private row matches | VIEW-111, VIEW-8 | T-VIEW-32 | |
+| A filter that keeps few rows runs its function for every row of the relation, or a faster way shows by its fuel or its refusal whether a private row matches | VIEW-111, VIEW-8 | T-VIEW-31 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -1247,7 +1247,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
 
-- **T-VIEW-32. A lookup gives the result of the full pass.** Filters over
+- **T-VIEW-31. A lookup gives the result of the full pass.** Filters over
   text, identities, references, closed sets of texts, flags, and optional
   fields run with the lookup and with a full pass. The rows, labels, refusal,
   and fuel are the same after generated changes of rows and arguments, and with

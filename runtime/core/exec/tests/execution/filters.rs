@@ -313,7 +313,7 @@ fn a_filter_ends_at_the_same_fuel_as_a_full_read() {
             let (seen, _) = board.compare(&verified, output, BUDGET);
             assert!(seen.result.is_ok(), "{filter}: {seen:?}");
             // Every budget near both ends, and a third of those between them.
-            let ends = |budget: &u64| *budget < 48 || budget + 48 > seen.fuel || budget % 3 == 0;
+            let ends = |budget: &u64| *budget < 48 || budget + 48 > seen.fuel || budget.is_multiple_of(3);
             for budget in (0..=seen.fuel).filter(ends) {
                 let (short, _) = board.compare(&verified, output, budget);
                 assert_eq!(short.result.is_ok(), budget == seen.fuel, "{filter}");
