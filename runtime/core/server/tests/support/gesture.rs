@@ -613,7 +613,7 @@ impl Harness {
     }
 
     /// Closes the page of a viewer and opens one of another instance in the same
-    /// tab: the same session and the same browser core.
+    /// tab: the same session, browser core and renderer.
     #[allow(dead_code)]
     pub(super) async fn turn(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
         let viewer = &mut self.viewers[index];
@@ -625,8 +625,8 @@ impl Harness {
             .await;
         let mut end = b"CRAB\x01\0".to_vec();
         end.extend(old.to_le_bytes());
-        success(&viewer.core.unsubscribe(&end));
-        viewer.renderer = Renderer::new();
+        let unmounted = viewer.core.unsubscribe(&end);
+        assert!(viewer.paint(b'T', unmounted).is_none());
         viewer.subscription += 1;
         viewer.request += 1;
         let (sub_id, request_id) = (viewer.subscription, viewer.request);
