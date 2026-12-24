@@ -102,7 +102,10 @@ impl Execution<'_> {
             .map(|(&view, _)| view)
             .collect::<Vec<_>>();
         if !views.is_empty() && changed && root.id == Id::from_bytes(instance) {
-            // The rows that the root had before the batch are out of date.
+            // The rows that the root had before the batch are out of date. Only
+            // a root with configured bindings gets here, when a person edits a
+            // field and presses a reviewed button in one submission. Another
+            // try would bring both again, so it could not succeed either.
             return Err(ReasonClass::Invalid);
         }
         let Some(source) = Program::load(live, &provider) else {
