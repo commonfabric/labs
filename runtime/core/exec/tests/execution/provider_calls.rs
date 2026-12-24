@@ -49,18 +49,14 @@ fn private(labels: &mut LabelDictionary) -> TimedLabel {
 /// Where the provider is. Only alice can read what it has.
 #[derive(Clone, Copy, Debug)]
 enum Provider {
-    SameSpace,
+    Same,
     /// Another space has a label dictionary of its own.
-    OtherSpace,
+    Other,
     /// Its items are public, but the space has only one reader.
-    PrivateSpace,
+    Private,
 }
 
-const PROVIDERS: [Provider; 3] = [
-    Provider::SameSpace,
-    Provider::OtherSpace,
-    Provider::PrivateSpace,
-];
+const PROVIDERS: [Provider; 3] = [Provider::Same, Provider::Other, Provider::Private];
 
 struct Plans {
     provider: Rc<InstalledPlan>,
@@ -117,11 +113,11 @@ impl Read {
         let mut labels = LabelDictionary::new();
         let public = labels.public();
         let alice = private(&mut labels);
-        let mut own = (!matches!(self.provider, Provider::SameSpace)).then(LabelDictionary::new);
+        let mut own = (!matches!(self.provider, Provider::Same)).then(LabelDictionary::new);
         let provided = own.as_mut().unwrap_or(&mut labels);
         let shared = provided.public();
         let (class, audience) = match self.provider {
-            Provider::PrivateSpace => (shared.clone(), alice.clone()),
+            Provider::Private => (shared.clone(), alice.clone()),
             _ => (private(provided), public.clone()),
         };
         let source = session(provided, self.person, 0);
@@ -264,7 +260,7 @@ fn every_limit_after_the_first_private_read_has_its_label() {
 #[test]
 fn a_person_who_cannot_read_the_space_does_not_learn_which_calls_fail() {
     let plans = plans();
-    let provider = Provider::PrivateSpace;
+    let provider = Provider::Private;
     let complete = Read::new(provider);
     let cost = complete.run(&plans).used;
     for read in limited(provider, cost).into_iter().chain([complete]) {
