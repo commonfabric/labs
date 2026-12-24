@@ -215,11 +215,11 @@ impl Declaration<'_> {
                 continue;
             }
             let value = projected_member(world, id, interface, export);
-            // A list that failed is the source of its rows too, so that a view
-            // of them fails for the same reason.
+            // A list that failed or can still arrive is the source of its rows
+            // too, so that a view of them has the same reason.
             if self.plan.array_type(required).is_some()
                 && value.as_ref().is_some_and(|value| {
-                    !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
+                    !matches!(*value.value, Value::Reason(_)) || value.gap().is_some()
                 })
             {
                 world.member_arrays.insert(
@@ -660,7 +660,7 @@ impl Frame {
         if self.hash != decl.plan.hash() {
             return Err("Plan changed".into());
         }
-        counters.take_failure_or_bound();
+        counters.take_gap_or_bound();
         let output = match Evaluator::new(
             &decl.plan,
             &self.world,
@@ -682,7 +682,7 @@ impl Frame {
                     report_export(decl, view, kind == "Limit");
                 }
                 // The label says what the failure of the whole view depends on.
-                let Some(mut datum) = counters.take_failure_or_bound() else {
+                let Some(mut datum) = counters.take_gap_or_bound() else {
                     return Ok(Err(Unreadable::Refused(unavailable.label)));
                 };
                 if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
@@ -789,6 +789,9 @@ impl Frame {
     ) -> HostResult<MemberOutcome<Projection>> {
         if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
             return Ok(Err(Unreadable::Refused(labels.public())));
+        }
+        if datum.gap() == Some(UnavailableReason::Syncing) {
+            return Ok(Err(Unreadable::Syncing(datum.label)));
         }
         Ok(Ok(Projection {
             view,
@@ -1026,8 +1029,11 @@ fn unavailable(
         let read = value.joined_label(labels)?;
         label = labels.join_ids(&label, &read)?;
     }
-    let available = value.is_some_and(|value| value.reason().is_none());
-    Ok(Datum::new(Value::Bool(!available), label))
+    let missing = match value.map(Datum::reason) {
+        Some(Some(UnavailableReason::Syncing)) => Value::Reason(UnavailableReason::Syncing),
+        reason => Value::Bool(reason != Some(None)),
+    };
+    Ok(Datum::new(missing, label))
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;

@@ -460,3 +460,69 @@ fn a_comparison_with_an_unavailable_value_fails() {
         }
     }
 }
+
+// VIEW-80. A value that can still arrive leaves a gap, as one that failed does.
+// The failed one ranks first, also if it comes second. A refused one ends the
+// view.
+#[test]
+fn a_value_that_can_still_arrive_leaves_a_gap_unless_another_one_failed() {
+    use UnavailableReason::{Error, Refused, Syncing};
+    use commonfabric_core_exec::availability::Reason;
+    let compiled = compile_pattern(
+        r#"
+import { type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Note = InstanceRef<{ title: string }>;
+export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => ({
+  both: s.left.title + s.right.title,
+}));
+"#,
+    );
+    let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+    let plan = verify_plan(&plan).unwrap();
+    let query = plan.views.values().next().unwrap().query;
+    let titles = ["left", "right"].map(|name| {
+        InputId(compiled.updated_lock.exports.active[&format!("member:Reader.{name}.title")])
+    });
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let (bindings, writers) = Default::default();
+    for (left, right, expected) in [
+        (Some(Syncing), None, Some(Syncing)),
+        (None, Some(Syncing), Some(Syncing)),
+        (Some(Syncing), Some(Syncing), Some(Syncing)),
+        (Some(Syncing), Some(Error), Some(Error)),
+        (Some(Error), Some(Syncing), Some(Error)),
+        (Some(Syncing), Some(Refused), None),
+    ] {
+        let mut labels = LabelDictionary::new();
+        let viewer = session(&labels, "reader", 0);
+        let mut world = World::default();
+        for parameter in &plan.queries[&query].parameters {
+            let ParameterSource::Input { input } = parameter.source else {
+                continue;
+            };
+            let reason = match titles.iter().position(|title| *title == input) {
+                Some(0) => left,
+                Some(_) => right,
+                None => continue,
+            };
+            let value = reason.map_or_else(|| Value::Text("title".into()), Value::Reason);
+            let value = Datum::new(value, labels.public());
+            world.query_parameters.insert((query, parameter.id), value);
+        }
+        let evaluator = Evaluator::new(&plan, &world, &viewer, &identity, &bindings, &writers);
+        let mut counters = EvalCounters::default();
+        let outcome = evaluator.available_query(query, &[], &mut labels, 10_000, &mut counters);
+        let case = format!("{left:?} and {right:?}");
+        match (outcome, expected) {
+            (Ok(output), Some(reason)) => {
+                let Value::Record(fields) = &*output.rows[0].record.value else {
+                    panic!("{case}: {:?}", output.rows[0].record)
+                };
+                let both = fields.values().next().unwrap();
+                assert_eq!(*both.value, Value::Reason(reason), "{case}");
+            }
+            (Err(unavailable), None) => assert_eq!(unavailable.reason, Reason::Refused, "{case}"),
+            (outcome, _) => panic!("{case}: {:?}", outcome.map(|output| output.rows.len())),
+        }
+    }
+}

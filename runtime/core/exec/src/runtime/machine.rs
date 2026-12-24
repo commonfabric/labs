@@ -36,8 +36,8 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
-    /// An operand that is a failed value.
-    Unavailable,
+    /// An operand that a view leaves a gap for.
+    Unavailable(UnavailableReason),
     Policy,
 }
 
@@ -64,7 +64,7 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Unavailable(reason) => Some(*reason),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -81,8 +81,16 @@ impl Failure {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn unavailable() -> Self {
-        Self(Box::new(FailureKind::Unavailable))
+    fn unavailable(reason: UnavailableReason) -> Self {
+        Self(Box::new(FailureKind::Unavailable(reason)))
+    }
+
+    /// Whether an operand can still arrive.
+    fn waits(&self) -> bool {
+        matches!(
+            *self.0,
+            FailureKind::Unavailable(UnavailableReason::Syncing)
+        )
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -495,7 +503,7 @@ pub(crate) fn execute(
     let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
-        // Nothing in the function could go on without the failed value.
+        // Nothing in the function could go on without the value.
         Err(failure) if vm.isolated && failure.reason().is_some() => {
             let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
             vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
@@ -504,7 +512,7 @@ pub(crate) fn execute(
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy | FailureKind::Unavailable => {
+                FailureKind::Policy | FailureKind::Unavailable(_) => {
                     return Err(crate::Refusal::Refused);
                 }
                 FailureKind::Run(RunFault::FuelExhausted) => {
@@ -662,21 +670,23 @@ impl<'p> Machine<'p, '_, '_> {
         self.available(value)
     }
 
-    /// Stops a computation of a view whose input failed (VIEW-80).
+    /// Stops a computation of a view whose input has no value (VIEW-80).
     fn available(&self, value: Datum) -> Step<Datum> {
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
+        if self.isolated
+            && let Some(reason) = value.gap()
+        {
+            return Err(Failure::unavailable(reason));
         }
         Ok(value)
     }
 
-    /// Stops at a value of another instance that failed. A view goes on with
-    /// the parts that did not fail. Nothing else runs on a value of which a
-    /// part failed (VIEW-84), since a comparison would answer for that part.
+    /// Stops at a value of another instance that has none. A view goes on with
+    /// the parts that have one. Nothing else runs on a value of which a part
+    /// is missing (VIEW-84), since a comparison would answer for that part.
     fn whole(&mut self, value: &Datum) -> Step<()> {
         if matches!(*value.value, Value::Reason(_)) {
             self.available(value.clone())?;
-        } else if self.isolated || !value.has_failure() {
+        } else if self.isolated || value.first_gap().is_none() {
             return Ok(());
         }
         let label = value.joined_label(self.labels)?;
@@ -687,7 +697,29 @@ impl<'p> Machine<'p, '_, '_> {
     /// Reads both operands in instruction order before any control observation.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn pair(&mut self, frame: &Frame<'_>, left: ValueId, right: ValueId) -> Step<(Datum, Datum)> {
-        Ok((self.arg(frame, left)?, self.arg(frame, right)?))
+        let left = self.arg(frame, left);
+        if left.as_ref().is_err_and(Failure::waits) {
+            self.arg(frame, right)?;
+        }
+        Ok((left?, self.arg(frame, right)?))
+    }
+
+    /// Reads operands in instruction order. An operand that failed ranks before
+    /// an earlier one that can still arrive (VIEW-80).
+    fn each(
+        &mut self,
+        ids: &[ValueId],
+        mut read: impl FnMut(&mut Self, ValueId) -> Step<Datum>,
+    ) -> Step<Vec<Datum>> {
+        let mut waits = None;
+        let values = try_map(ids, |&id| match read(self, id) {
+            Err(failure) if failure.waits() => {
+                waits.get_or_insert(failure);
+                Ok(Datum::new(Value::Undefined, self.labels.public()))
+            }
+            value => value,
+        })?;
+        waits.map_or(Ok(values), Err)
     }
 
     /// Includes a potentially faulting operand in the control label.
@@ -699,7 +731,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        try_map(ids, |&id| self.arg(frame, id))
+        self.each(ids, |vm, id| vm.arg(frame, id))
     }
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
@@ -708,14 +740,14 @@ impl<'p> Machine<'p, '_, '_> {
         let value = self.freeze(value, 0)?;
         // A collection inside this value can have become unavailable since the
         // value was made.
-        if self.isolated && mutable && value.has_failure() {
+        if self.isolated && mutable && value.first_gap().is_some() {
             self.inspect(&value, false)?;
         }
         Ok(value)
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        try_map(ids, |&id| self.frozen_arg(frame, id))
+        self.each(ids, |vm, id| vm.frozen_arg(frame, id))
     }
 
     fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
@@ -765,8 +797,10 @@ impl<'p> Machine<'p, '_, '_> {
         while let Some((value, depth)) = stack.pop() {
             self.operand(&value.label)?;
             self.branch_on()?;
-            if self.isolated && value.failed() {
-                return Err(Failure::unavailable());
+            if self.isolated
+                && let Some(reason) = value.gap()
+            {
+                return Err(Failure::unavailable(reason));
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -821,7 +855,8 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Reads a member that has no value. One that its provider failed to
     /// supply makes only the expression around it unavailable (VIEW-80), and
-    /// refuses an event by the member's name (VIEW-84). Any other ends the
+    /// refuses an event by the member's name (VIEW-84). In a view, one that
+    /// can still arrive does the same to its expression. Any other ends the
     /// read. Each carries the label of the reason (VIEW-83).
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn missing_member(
@@ -831,7 +866,11 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Option<Slot>> {
         if let Some(status) = status {
             self.use_label(&status.label)?;
-            if status.reason() == Some(UnavailableReason::Error) {
+            let reason = status.reason();
+            if self.isolated && reason == Some(UnavailableReason::Syncing) {
+                return self.immutable_result(Value::Reason(UnavailableReason::Syncing));
+            }
+            if reason == Some(UnavailableReason::Error) {
                 if self.handler.is_none() {
                     return self.immutable_result(Value::Reason(UnavailableReason::Error));
                 }
@@ -1319,9 +1358,11 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
-        // A refused read and a source that is not there yet stop the view.
-        if self.isolated && counters.take_failure().is_some() {
-            return Err(Failure::unavailable());
+        // Any other reason, such as a refused read, stops the view.
+        if self.isolated
+            && let Some(reason) = counters.take_gap().and_then(|value| value.gap())
+        {
+            return Err(Failure::unavailable(reason));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

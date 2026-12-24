@@ -439,7 +439,7 @@ impl Machine<'_, '_, '_> {
             // a view it ends only its own expression (VIEW-79).
             if left.reason().or(right.reason()).is_some() {
                 return Err(if self.isolated {
-                    Failure::unavailable()
+                    Failure::unavailable(UnavailableReason::Error)
                 } else {
                     Failure::invalid_value()
                 });
@@ -598,7 +598,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));
@@ -1501,8 +1501,8 @@ impl Machine<'_, '_, '_> {
             native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
         self.operand(&disclosure)?;
         // A prompt that could not be computed is not sent (VIEW-80).
-        if row.has_failure() {
-            return Err(Failure::unavailable());
+        if let Some(reason) = row.first_gap() {
+            return Err(Failure::unavailable(reason));
         }
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
