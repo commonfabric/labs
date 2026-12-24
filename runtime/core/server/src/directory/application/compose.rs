@@ -3273,15 +3273,24 @@ pub(super) fn model_registry(
         fn accepts(&self, bytes: &[u8]) -> bool {
             bytes.starts_with(br#"{"prompt":"Note"#)
         }
-        fn send(&mut self, _: Delivery<'_>) -> Reply {
+        fn send(&mut self, request: Delivery<'_>) -> Reply {
             self.0 += 1;
-            let text = if self.0 == 1 { "done" } else { "second" };
+            let text = match self.0 {
+                _ if request.bytes.starts_with(br#"{"prompt":"Note again""#) => "renamed",
+                1 => "done",
+                _ => "second",
+            };
             Reply::Immediate(Ok(
                 serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
             ))
         }
         fn decodes(&self, bytes: &[u8]) -> bool {
-            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
+            [
+                &br#"{"text":"done"}"#[..],
+                br#"{"text":"second"}"#,
+                br#"{"text":"renamed"}"#,
+            ]
+            .contains(&bytes)
         }
     }
     registry.register(
@@ -3435,7 +3444,8 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
-/// again, also if that space is in use when the request is to be sent.
+/// again, also if that space is in use when the request is to be sent. The page
+/// of a person who may not read the title asks nothing.
 #[tokio::test]
 async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
     let leaf = r#"
@@ -3911,15 +3921,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
 
         if let Check::Prompt { private, admitted } = check {
             use commonfabric_core_store::{members::Subject, schema::Role};
-            // Only the label that the pattern declares keeps the title from the
-            // service.
-            shared.turn(space(&note)?).await?.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                store.set_member(Subject::Everyone, Some(Role::Reader))?;
-                live.core =
-                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
-                Ok(live)
-            })?;
             let (page, lock) = install_bound(
                 &mut client,
                 20,
@@ -3944,10 +3945,62 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             };
             shared.turn(space(&page)?).await?.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
                 LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
                 live.core =
                     commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
                 configure_demand(&mut live, hash, *instance, ceiling)?;
+                Ok(live)
+            })?;
+            let requests = |live: &mut Live| -> HostResult<usize> {
+                let assets = live.application.assets(live.core.store(), hash)?;
+                let plan = assets.entries[&hash].installed.verified();
+                let rule = plan.rules.keys().next().unwrap();
+                let relation = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(rule.0),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+                Ok(rows.len())
+            };
+
+            // This person may read the page and not the note. Their page sends
+            // nothing.
+            let view = lock.views.active["entry#Page.title"];
+            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 42,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
+            let first = exchange(&mut other, subscribe.encode()?).await;
+            assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+            shared.turn(space(&page)?).await?.slot.update(|live| {
+                let mut live = live.activate_missing(&shared.policy)?;
+                assert_eq!(requests(&mut live)?, 0);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            drop(other);
+
+            // Now only the label that the pattern declares can keep the title from
+            // the service.
+            shared.turn(space(&note)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
                 Ok(live)
             })?;
             async fn answered(reader: &mut socket::Socket, text: &str) {
@@ -3970,7 +4023,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 space(&page)?.to_vec(),
                 instance.to_vec(),
                 false,
-                lock.views.active["entry#Page.title"],
+                view,
             )
             .await;
             // The answer can arrive before the page has its first rows.
@@ -3981,15 +4034,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             if private {
                 let mut turn = shared.turn(space(&page)?).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                let assets = live.application.assets(live.core.store(), hash)?;
-                let plan = assets.entries[&hash].installed.verified();
-                let rule = plan.rules.keys().next().unwrap();
-                let relation = RelationKey {
-                    lineage: plan.header.lineage,
-                    relation: RelationId(rule.0),
-                };
-                let requests = live.core.store().read(|s| s.scan_relation(relation))?;
-                assert_eq!(requests.len(), usize::from(admitted));
+                assert_eq!(requests(live)?, usize::from(admitted));
                 drop(turn);
                 stop.cancel();
                 server.await??;
@@ -4010,14 +4055,22 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 live.application.sources.get_mut().insert(leaf, source);
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
                 held = live.application.sources.get_mut().remove(&leaf);
+                shared.finish_sources(&mut live)?;
+                Ok(live)
+            })?;
+            consumer.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert!(live.held_demand().is_some());
+                assert_eq!(requests(&mut live)?, 1);
                 shared.finish_sources(&mut live)?;
                 Ok(live)
             })?;
             assert!(held.is_some());
             drop((held, consumer));
-            answered(&mut reader, "second").await;
+            answered(&mut reader, "renamed").await;
+            let mut turn = shared.turn(space(&page)?).await.unwrap();
+            assert_eq!(requests(turn.slot.live.as_mut().unwrap())?, 2);
+            drop(turn);
             stop.cancel();
             server.await??;
             return Ok(());

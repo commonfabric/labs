@@ -999,6 +999,9 @@ across tabs. Scope alone does not set confidentiality.
 
 A request can read what another instance exports, as in
 `generateText({ prompt: s.menu.title })`. That instance can be in another space.
+Its values keep their labels. If a label does not let the service have the
+value, nothing is sent, and the `error` of the request is `Denied`. A viewer who
+may not read the value causes no request.
 
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
