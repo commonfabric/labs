@@ -8,6 +8,7 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  type Control,
   decodeServerMessage,
   encodeControl,
   FrameReader,
@@ -407,20 +408,30 @@ describe("directory instances", { ignore: unavailable }, () => {
           await input.waitFor();
           let events: string[] = [];
           let withheld: PromiseWithResolvers<() => void> | undefined;
+          let blocked = false;
           const instance = page.url().split("cfrow1:")[1];
           const socket = new URL("/ws", page.url());
           socket.protocol = "ws:";
           await page.routeWebSocket(socket.href, (route) => {
             const server = route.connectToServer();
-            const end = () => {
-              route.send(Buffer.from(
-                encodeControl({ kind: "closing", reason: "authority" }),
-              ));
+            const end = (message: Control = {
+              kind: "closing",
+              reason: "authority",
+            }) => {
+              route.send(Buffer.from(encodeControl(message)));
               route.close();
               server.close();
             };
             let sent: string | undefined;
             route.onMessage((message) => {
+              if (blocked) {
+                end({
+                  kind: "refused",
+                  reason: "authentication",
+                  features: [],
+                });
+                return;
+              }
               // The page also sends events to the person's home space.
               const event = sentEvent(message);
               const id = event?.instance === instance ? event?.id : undefined;
@@ -455,8 +466,13 @@ describe("directory instances", { ignore: unavailable }, () => {
           await page.getByRole("button", { name: "Add item" }).click();
           const end = await withheld.promise;
           withheld = undefined;
+          blocked = true;
           end();
           await page.getByText("Session ended (authority).").waitFor();
+          // The server still refuses this client.
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          await page.getByText("Session ended (authentication).").waitFor();
+          blocked = false;
           await page.getByRole("button", { name: "Reconnect" }).click();
           const item = page.locator('p:text-is("Milk")');
           await item.waitFor();

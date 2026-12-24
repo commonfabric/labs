@@ -1292,6 +1292,16 @@ describe("Compiled-row shell", () => {
         expect(stranger.pending).toEqual([]);
         expect(test.sent).toEqual([]);
 
+        // The server refuses the next session of the same principal too.
+        const refused = test.open();
+        await refused.end({
+          kind: "refused",
+          reason: "authentication",
+          features: [],
+        });
+        expect([...storage.queues.values()].map((q) => q.map((r) => r.bytes)))
+          .toEqual([wire]);
+
         // The server ran the first action, and its receipt was lost.
         test.peer.queryOutcome = ({ clientEventId, createdAtMs }) => {
           test.order.push("ask " + clientEventId);
