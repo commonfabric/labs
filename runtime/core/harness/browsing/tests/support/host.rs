@@ -56,6 +56,11 @@ pub struct Log {
     pub lacks: Vec<&'static str>,
     /// Whether the host refuses to keep a label with a session.
     pub refuses_keep: bool,
+    /// Whether every link to the host is broken, as a dropped connection
+    /// breaks it.
+    pub broken: bool,
+    /// How many channels were opened to the host.
+    pub connects: usize,
     /// Whether a session's results, and its entry in a list of sessions,
     /// carry a record of labels that does not decode.
     pub garbles: bool,
@@ -123,6 +128,9 @@ struct End {
 impl Link for End {
     fn send(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), Unusable>> {
         Box::pin(async move {
+            if self.host.log.lock().unwrap().broken {
+                return Err(Unusable::Unreachable("the host".into()));
+            }
             let defers = self.host.log.lock().unwrap().defers;
             let deferred = matches!(ToHost::decode(&bytes),
                 Received::Known(ToHost::Request(r)) if Some(r.operation.action()) == defers);
@@ -166,6 +174,7 @@ impl StandIn {
 
     /// Opens a channel to the host.
     pub fn connect(&self) -> (Arc<dyn Link>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        self.log.lock().unwrap().connects += 1;
         let (replies, incoming) = mpsc::unbounded_channel();
         let channel = {
             let mut state = self.state.lock().unwrap();

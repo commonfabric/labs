@@ -242,10 +242,14 @@ impl Client {
     }
 
     /// Returns the receiver of this session's messages of the browser
-    /// relay, replacing any earlier one (agent browsing, "The link").
+    /// relay, replacing any earlier one (agent browsing, "The link"). A
+    /// server that offers no relay sends none, so it is refused.
     pub fn browser(
         &self,
     ) -> Result<mpsc::UnboundedReceiver<commonfabric_core_protocol::browser::Message>> {
+        if !self.browser_host {
+            return Err("The row server relays no browser host".into());
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let mut state = self.routes.state.lock().unwrap();
         if state.closed {

@@ -26,6 +26,21 @@ pub(super) fn admitted(value: &Label, ceiling: &Label) -> bool {
     within(&value, ceiling)
 }
 
+/// `label` without the alternatives the loop adds to a direct command's
+/// words: AGENT-58's of the profile's task class `task`, and AGENT-61's of
+/// an anonymous fetch. Each only widens a clause, so the label a caller
+/// stated and the declared prompt label are judged against what is left.
+fn without_task_alternatives(label: &Label, task: Option<&str>) -> Label {
+    let mut label = label.clone();
+    for clause in &mut label.0.confidentiality {
+        clause.retain(|atom| {
+            !matches!(atom, kernel::Atom::Resource { class, .. }
+                if task == Some(class.as_str()) || class == "web-fetch-task")
+        });
+    }
+    label
+}
+
 /// Whether `atom` is one of a web page's caveats.
 fn page_caveat(atom: &kernel::Atom) -> bool {
     matches!(atom, kernel::Atom::Caveat { kind, .. }
@@ -427,12 +442,14 @@ impl Records {
                     let mut combined: Option<Label> = None;
                     for part in parts {
                         let raw = part.raw.as_ref().ok_or("AUD-9: missing prompt record")?;
+                        let given = if part.role == PromptRole::DirectCommand {
+                            without_task_alternatives(&raw.label, profile.task.as_deref())
+                        } else {
+                            raw.label.clone()
+                        };
                         require(
-                            prompt.as_ref().is_none_or(|p| within(p, &raw.label))
-                                && raw
-                                    .stated_label
-                                    .as_ref()
-                                    .is_none_or(|l| within(l, &raw.label))
+                            prompt.as_ref().is_none_or(|p| within(p, &given))
+                                && raw.stated_label.as_ref().is_none_or(|l| within(l, &given))
                                 && (!enforcing(mode) || admitted(&raw.label, &ceiling)),
                             "AGENT-26: prompt label",
                         )?;

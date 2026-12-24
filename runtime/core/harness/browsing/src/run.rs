@@ -358,28 +358,36 @@ async fn round(b: &Browsing, call: Call<'_>, returns: &[ChildReturn]) -> Result<
 /// lists the prompt caveats of what it is given, which answer to that policy
 /// rather than to its ceiling (§13.13.19.4); they stay on every label.
 fn observing_pages(mut request: ChildRequest) -> ChildRequest {
-    // Only a clause all of whose alternatives are prompt caveats answers
-    // to the policy, so only such a clause is listed.
-    let caveats = request.parts.iter().flat_map(|(_, label)| {
-        label
-            .0
-            .confidentiality
-            .iter()
-            .filter(|clause| {
-                clause.iter().all(|atom| {
-                    matches!(atom, commonfabric_core_kernel::Atom::Caveat { kind, .. }
-                        if commonfabric_core_kernel::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
-                })
-            })
-            .flatten()
-    });
-    let listed: Vec<_> = caveats.cloned().collect();
+    let listed: Vec<_> = request
+        .parts
+        .iter()
+        .flat_map(|(_, label)| page_caveats(label))
+        .collect();
     for atom in listed {
         if !request.ceiling.contains(&atom) {
             request.ceiling.push(atom);
         }
     }
     request
+}
+
+/// The atoms of each clause of `label` all of whose alternatives are a web
+/// page's caveats: only such a clause answers to an observation policy, so
+/// only its atoms are listed for an agent whose policy admits them.
+fn page_caveats(label: &Label) -> Vec<commonfabric_core_kernel::Atom> {
+    label
+        .0
+        .confidentiality
+        .iter()
+        .filter(|clause| {
+            clause.iter().all(|atom| {
+                matches!(atom, commonfabric_core_kernel::Atom::Caveat { kind, .. }
+                    if commonfabric_core_kernel::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+            })
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 fn child(
@@ -420,6 +428,14 @@ async fn start(b: &Browsing, call: Call<'_>, returns: &[ChildReturn]) -> Result<
             // The run's answer, or how it failed: a message to the job's
             // turn cancels it (AGENT-18).
             if let [returned] = returns {
+                // The run's answer carries the caveats of the pages its sites
+                // and passages came from, which every browsing role's
+                // observation policy admits (§13.13.19.4): its main agent
+                // saw sites, whose material-risk caveat stays, since a
+                // domain name can spell words. So the job lists them
+                // (AGENT-60), and its model may be shown the answer to pass
+                // it on whole (BD34).
+                b.list(page_caveats(&returned.label));
                 return Ok(done(match (&returned.message, &returned.failed) {
                     (Some(answer), None) => {
                         // The run's answer is the answer to the person, and the

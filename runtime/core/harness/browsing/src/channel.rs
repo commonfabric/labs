@@ -209,7 +209,7 @@ impl Connect {
         .map_err(|_| unreachable("the row server"))?;
         let mut receiver = client
             .browser()
-            .map_err(|_| unreachable("the row server"))?;
+            .map_err(|_| unreachable("the row server's relay of browser hosts"))?;
         client
             .send_browser(&Message::Reach {
                 request: 1,
@@ -295,6 +295,12 @@ impl Channel {
             features,
             ..channel
         })
+    }
+
+    /// Whether the channel is still open: an ended one settles every
+    /// request as `session-ended`.
+    pub fn open(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
     }
 
     /// Whether the host listed `feature`.

@@ -210,7 +210,7 @@ fn capturing(mut step: Value, name: &str, of: usize, pointer: Option<&str>) -> V
 /// main agent cites that passage, and `ends` are the steps of the job's
 /// agent once the run has answered. A `typed` job owes a result with a
 /// string `answer`.
-fn browse(ends: Vec<Value>, typed: bool) -> (World, Row, TempDir) {
+fn browse(ends: Vec<Value>, declared: bool) -> (World, Row, TempDir) {
     let dir = TempDir::new("browsing").unwrap();
     let row = Row::start(&dir.path().join("row"));
     write_identity(dir.path());
@@ -260,7 +260,9 @@ fn browse(ends: Vec<Value>, typed: bool) -> (World, Row, TempDir) {
         ),
     ];
     steps.extend(ends);
-    let world = persons_world(steps, json!({}));
+    // The job may read the person's own data, and no site's.
+    let ceiling = json!({"confidentiality": [[{"user": person()}]], "integrity": []});
+    let world = persons_world(steps, json!({"ceiling": ceiling}));
     let profile = |role: &str, tools: &[&str]| {
         let mut profile = world.profile.clone();
         profile
@@ -270,16 +272,19 @@ fn browse(ends: Vec<Value>, typed: bool) -> (World, Row, TempDir) {
     };
     let mut job = profile("job", &["start_browsing"]);
     job.child_profiles = vec!["run".into()];
-    if typed {
-        job.loop_tools.push(LoopTool::SubmitResult);
-        job.owes = serde_json::from_value(json!([{"result":{"schema":{"type":"object",
-            "required":["answer"],"properties":{"answer":{"type":"string"}},
-            "additionalProperties":false}}}]))
-        .unwrap();
+    // The person's words may go to the sites of its runs (AGENT-58).
+    job.task = Some("browser-task".into());
+    if declared {
+        job.prompt_confidentiality =
+            Some(serde_json::from_value(json!([[{"user": person()}]])).unwrap());
     }
+    // The run's own ceiling lists nothing: what its prompt carries is listed
+    // for it as it starts.
     let mut run = profile("run", &["browser_sessions", "ask_agent"]);
+    run.ceiling = Default::default();
     run.child_profiles = vec!["research".into()];
     let mut research = profile("research", &["browse", "browser_passage"]);
+    research.ceiling = Default::default();
     research.loop_tools = vec![LoopTool::SubmitResult];
     world.write_named(&[("main", &job), ("run", &run), ("research", &research)]);
     (world, row, dir)
@@ -325,22 +330,55 @@ fn audited(world: &World, mut serving: Serving, session: &SessionId) -> std::pat
 
 #[test]
 fn the_runs_answer_cites_the_passage_its_research_agent_selected_and_no_other() {
-    let (world, _row, _dir) = browse(vec![says("Done.")], false);
-    let cited = cited(&world);
-    // The run's answer is the answer to the person; the job holds it by
-    // reference (BD35), and its own result cites no passage.
+    let (world, _row, _dir) = browse(vec![found()], false);
+    answered(&world);
+}
+
+/// A job that declares its prompt's label browses as one that does not: the
+/// person's words keep the alternative that lets them go to the run's sites.
+#[test]
+fn a_job_that_declares_its_prompts_label_browses_all_the_same() {
+    let (world, _row, _dir) = browse(vec![found()], true);
+    answered(&world);
+}
+
+/// The job's last step: its answer to the person passes on what the run
+/// found, the passage reference in the run's answer, which a withheld
+/// outcome would not hold.
+fn found() -> Value {
+    capturing(
+        says("The run found [[{{capture.found}}]]"),
+        "found",
+        0,
+        None,
+    )
+}
+
+/// Runs the job of `world`, which `browse` made, and checks that its run's
+/// answer cites the passage its research agent selected, and that the job's
+/// model was shown that answer.
+fn answered(world: &World) {
+    let cited = cited(world);
+    // The run's answer is the answer to the person, and the job passes it on
+    // whole (BD34): both cite the passage the research agent selected.
     let texts = |result: &harness_audit::CitedResult| -> Vec<Value> {
         result.passages.iter().map(|p| p["text"].clone()).collect()
     };
     let citing: Vec<_> = cited.iter().filter(|r| !r.passages.is_empty()).collect();
-    assert_eq!(citing.len(), 1, "{}", cited.len());
-    assert_eq!(
-        texts(citing[0]),
-        [json!("purchase")],
-        "the selected passage it cites, not the other"
-    );
-    assert_eq!(citing[0].passages[0]["site"], "https://bakery.test");
-    assert_eq!(citing[0].passages[0]["address"]["url"], PAGE);
+    assert_eq!(citing.len(), 2, "{}", cited.len());
+    for result in citing {
+        assert_eq!(
+            texts(result),
+            [json!("purchase")],
+            "the selected passage it cites, not the other"
+        );
+        assert_eq!(result.passages[0]["site"], "https://bakery.test");
+        assert_eq!(result.passages[0]["address"]["url"], PAGE);
+    }
+    // The job's ceiling names no site, and its model is shown the answer
+    // all the same: the page's caveats answer to its observation policy.
+    let job = asked(world, 8);
+    assert!(job.contains("The page asks: [["), "{job}");
 }
 
 /// Runs a job whose agent, given `read` in an earlier turn, starts a

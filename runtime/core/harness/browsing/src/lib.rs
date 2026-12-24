@@ -643,7 +643,9 @@ impl Browsing {
     pub(crate) async fn channel(&self, name: &str) -> Result<Arc<Channel>, Unusable> {
         let bytes = self.scope_bytes(name);
         let mut channels = self.channels.lock().await;
-        if let Some(channel) = channels.get(&bytes) {
+        // A channel whose link ended, as a connection that dropped between
+        // turns ends it, is reached again.
+        if let Some(channel) = channels.get(&bytes).filter(|channel| channel.open()) {
             return Ok(channel.clone());
         }
         let reading =

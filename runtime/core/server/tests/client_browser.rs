@@ -93,3 +93,12 @@ async fn a_host_and_an_agent_of_one_person_relay_a_channel_through_the_client() 
     drop(agent);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_server_that_relays_no_browser_host_is_refused_before_any_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let client = server.connect(Journal(dir.path().join("agent")), 1).await;
+    // A reach it sent would have no answer, so none is sent.
+    assert!(client.browser().is_err());
+}
