@@ -7,6 +7,8 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  isSyncing,
+  isUnavailable,
   type MaxConfidentiality,
   type PerSession,
   type PerSpace,
@@ -61,6 +63,21 @@ export interface ProfileEntry {
   lastUsed: number;
 }
 
+/**
+ * Reads the profile space's live display name. The space can be on another
+ * server, so the name can still be loading. A space that is gone, or that the
+ * viewer can no longer read, has no name to show.
+ */
+export function profileLabel(entry: ProfileEntry): string {
+  if (isSyncing(entry.target.profile)) return "Loading…";
+  if (isUnavailable(entry.target.profile)) return "Profile unavailable";
+  const record = entry.target.profile;
+  if (record === undefined || record.displayName.trim() === "") {
+    return "Unnamed profile";
+  }
+  return record.displayName;
+}
+
 /** Private delegation credentials for an `IDENT-11` persona controlled by the owner. */
 export interface Persona {
   principal: Principal;
@@ -76,9 +93,12 @@ interface AgentNotice {
   queue: string;
 }
 
+/** One agent request. `title` is its identifier. */
 interface Run {
   title: string;
   status: string;
+  space: Default<string, "">;
+  queue: Default<string, "">;
 }
 
 interface Journal {
@@ -146,7 +166,10 @@ interface SpaceAct {
   complete: boolean;
 }
 
-/** Home keeps the queue address only while a request is active. */
+/**
+ * Follows one request. The notice lasts while the request is active, and the
+ * run stays listed with its queue until the requester removes the request.
+ */
 const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
@@ -155,11 +178,16 @@ const announceAgent = handler<
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const run = state.runs.find((r) => r.title === requestId);
+  const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  if (status === "removed") {
+    if (notice !== undefined) state.agentNotices.remove(notice);
+    if (run !== undefined) state.runs.remove(run);
+    return;
+  }
   if (
     run !== undefined &&
     (run.status === "Completed" || run.status === "Canceled")
   ) return;
-  const notice = state.agentNotices.find((r) => r.requestId === requestId);
   if (status === "completed" || status === "canceled") {
     if (notice !== undefined) state.agentNotices.remove(notice);
   } else if (notice === undefined) {
@@ -172,8 +200,13 @@ const announceAgent = handler<
     : status === "claimed"
     ? "In progress"
     : "Waiting for a harness";
-  if (run === undefined) state.runs.push({ title: requestId, status: label });
-  else run.status = label;
+  if (run === undefined) {
+    state.runs.push({ title: requestId, status: label, space, queue });
+  } else {
+    run.status = label;
+    run.space = space;
+    run.queue = queue;
+  }
 });
 
 const startSpaceAct = handler<

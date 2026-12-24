@@ -310,6 +310,11 @@ impl CompilePool {
         Ok(receiver)
     }
 
+    /// Returns true if each compile runs in a process of its own (SERVER-50).
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.shared.child.is_some()
+    }
+
     pub fn queued(&self) -> usize {
         self.shared.queue.lock().expect("compile queue").jobs.len()
     }

@@ -19,6 +19,8 @@ use crate::{HostResult, protocol::ReasonClass};
 /// RULING-PENDING(IDENT-18) The home-space owner supplies a monotone view
 /// and appends records outside reversible row history. An unavailable view
 /// returns None. Implementations must not call back into the session registry.
+/// [`Self::revoked`] can block on I/O that the caller's runtime drives, so a
+/// caller holds no lock that a runtime worker could wait for.
 pub trait Revocations: Send + Sync {
     /// Whether this provider needs the directory to establish local authority.
     fn local_only(&self) -> bool {
@@ -35,6 +37,11 @@ pub trait Revocations: Send + Sync {
     -> Option<bool>;
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
+
+/// The longest lifetime of a delegation of any kind that a server accepts by
+/// default, 30 days in milliseconds. A revocation ends a delegation sooner
+/// (IDENT-18).
+pub const DEFAULT_LIFETIME_MS: u64 = 30 * 86_400_000;
 
 /// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
 #[derive(Clone)]
@@ -83,9 +90,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 30 * 86_400_000,
-            acts_for_ms: 3_600_000,
-            reads_for_ms: 30 * 86_400_000,
+            represents_ms: DEFAULT_LIFETIME_MS,
+            acts_for_ms: DEFAULT_LIFETIME_MS,
+            reads_for_ms: DEFAULT_LIFETIME_MS,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -94,6 +101,26 @@ impl Policy {
         self.revocations
             .revoked(&link.issuer, link.id, &link.delegate)
             != Some(false)
+    }
+
+    /// Whether the revocation of one of `session`'s delegations, or of its
+    /// read grant, is on record, so that no later check can accept them.
+    /// Unavailable records are no such evidence: they refuse the session for
+    /// as long as they are unavailable.
+    pub(crate) fn on_record(&self, session: &crate::interconnect::SessionDelegation) -> bool {
+        let revoked = |issuer: &MlDsa65Did, id, delegate: &MlDsa65Did| {
+            self.revocations.revoked(issuer, id, delegate) == Some(true)
+        };
+        session
+            .chain
+            .iter()
+            .filter_map(|link| Delegation::decode(link).ok())
+            .any(|link| revoked(&link.issuer, link.id, &link.delegate))
+            || session
+                .reads_for
+                .as_ref()
+                .and_then(|grant| ReadDelegation::decode(grant).ok())
+                .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
     fn accepts(&self, link: &Delegation) -> bool {
@@ -142,6 +169,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Bytes the transport appends after the directory encodes a description.
+    pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     /// The key the client signed its `open` with. A routed session has
@@ -234,6 +263,7 @@ pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, 
         &mut Keys::default(),
         challenge,
         None,
+        None,
         super::now(),
         [0; 32],
     )?;
@@ -258,6 +288,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: None,
@@ -288,6 +319,7 @@ pub fn verify_further_open(
         None,
         keys,
         challenge,
+        Some(host.did()),
         policy,
         time,
         *host.redaction_key(),
@@ -303,6 +335,7 @@ pub(super) fn verify_session(
     home: Option<&Genesis>,
     keys: &mut Keys,
     challenge: &[u8],
+    server: Option<&MlDsa65Did>,
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
@@ -327,6 +360,7 @@ pub(super) fn verify_session(
         reads_for,
         home,
         Some(&key_of),
+        server,
         policy,
         time,
         redaction,
@@ -340,6 +374,12 @@ pub(super) fn verify_session(
 /// grant come without their issuer's key, as an `open` carries them, and
 /// `key_of` gives the key. Without it, each carries its own key, as the
 /// interconnect forwards them.
+///
+/// `server` is the server that the client opened its session on, or none where
+/// no delegation is taken. A delegation that names another is refused
+/// (IDENT-30), and so is one that names none, except a control statement. The
+/// check comes before a space can be created from the genesis that an `open`
+/// encloses, so a saved genesis is no use with a delegation refused here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delegated(
     signer: MlDsa65Did,
@@ -349,6 +389,7 @@ pub(crate) fn verify_delegated(
     reads_for: Option<&[u8]>,
     home: Option<&Genesis>,
     key_of: Option<KeyOf<'_>>,
+    server: Option<&MlDsa65Did>,
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
@@ -367,7 +408,7 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link))
+                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -410,11 +451,12 @@ pub(crate) fn verify_delegated(
                 None => ReadDelegation::decode(bytes),
             }
             .map_err(|_| invalid)?;
-            if grant
-                .expires
-                .ok_or(invalid)?
-                .saturating_sub(grant.not_before)
-                > p.reads_for_ms
+            if !server.is_some_and(|s| grant.holds_on(s))
+                || grant
+                    .expires
+                    .ok_or(invalid)?
+                    .saturating_sub(grant.not_before)
+                    > p.reads_for_ms
             {
                 return Err(invalid);
             }
@@ -434,6 +476,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: Some(Arc::new(public_key)),
@@ -605,6 +648,30 @@ impl Verified {
         .then(|| PrincipalId(read.reads_for_principal.digest()))
     }
 
+    /// Digest of everything that limits what this session may read. It is
+    /// equal for two sessions only if they hold the same delegations.
+    pub(crate) fn read_authority(&self) -> HostResult<[u8; 32]> {
+        let mut bytes = vec![self.cap() as u8];
+        let mut part = |part: &[u8]| {
+            bytes.extend((part.len() as u64).to_be_bytes());
+            bytes.extend(part);
+        };
+        part(self.signer.as_str().as_bytes());
+        part(self.authority.principal.as_str().as_bytes());
+        match &self.authority.scope.reads {
+            Some(reads) => reads.iter().for_each(|id| part(id.as_str().as_bytes())),
+            None => part(b"all"),
+        }
+        for link in &self.links {
+            part(&link.encode()?);
+        }
+        if let Some((grant, _)) = &self.read {
+            part(b"reads-for");
+            part(&grant.encode()?);
+        }
+        Ok(commonfabric_core_identity::sha256(&bytes))
+    }
+
     pub(crate) fn has_read_grant(&self) -> bool {
         self.read.is_some()
     }
@@ -633,6 +700,18 @@ impl Verified {
 
     pub(crate) fn revoked(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_none_or(|p| p.revoked(link))
+    }
+
+    /// Whether one of `revocations` revokes a link of the chain or the read
+    /// grant.
+    pub(crate) fn revoked_by(&self, revocations: &[Revocation]) -> bool {
+        revocations.iter().any(|revocation| {
+            self.links.iter().any(|link| revocation.revokes(link))
+                || self
+                    .read
+                    .as_ref()
+                    .is_some_and(|(grant, _)| revocation.revokes(grant))
+        })
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
@@ -691,6 +770,13 @@ impl Verified {
             Ceiling::Reader => Role::Reader,
             Ceiling::Sender => Role::Sender,
         }
+    }
+
+    /// Narrows the session to reading, whatever its principal may do.
+    pub(crate) fn capped_at_reader(mut self) -> Self {
+        let role = &mut self.authority.scope.role;
+        *role = (*role).min(Ceiling::Reader);
+        self
     }
 
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
@@ -813,9 +899,8 @@ impl Verified {
 impl super::Lease {
     /// Captures only facts already authenticated by the lease registry.
     pub(crate) fn verified(&self) -> Option<Verified> {
-        let registry = self.sessions.0.lock().ok()?;
-        let session = registry.sessions.get(&self.token)?;
-        session.live(super::now()).ok()?;
-        Some(session.verified.clone())
+        self.with_live(|session, _| session.verified.clone())
+            .ok()
+            .map(Arc::unwrap_or_clone)
     }
 }

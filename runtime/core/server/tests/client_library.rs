@@ -3,14 +3,19 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+use commonfabric_core_abi::describe::Describe;
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
-    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Journal,
+    Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
+    space,
 };
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 
 const SOURCE: &str = r#"
 import { BlobRef, Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
@@ -29,6 +34,12 @@ export const List = pattern((s:PatternState<State>)=>({
 
 #[path = "support/client_server.rs"]
 mod client_server;
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
 use client_server::{Server, credentials, key};
 
 fn export(app: &Address, name: &str) -> Address {
@@ -272,7 +283,7 @@ async fn concurrent_calls_reads_and_two_follows_share_one_lease() {
     fs::remove_file(pending).unwrap();
     assert!(matches!(
         journal.clear([6; 32]),
-        Err(ClientError::Journal(_))
+        Err(ClientError::JournalPending(_))
     ));
     journal.clear([5; 32]).unwrap();
     assert!(matches!(
@@ -336,6 +347,291 @@ async fn cache_tracks_upgrades_and_visibility() {
                 matches!(result, Err(ClientError::NotFound(_))),
                 "{result:?}"
             );
+        }
+    }
+    server.stop().await;
+}
+
+/// The handler writes without a read, because a read of the space would bring
+/// a stale image up to date before the write reaches it.
+const COUNTER: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface Item { title: string }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const touch = handler<void,State>((_,s)=>{s.items.push({title:"x"});});
+export const List = pattern((s:PatternState<State>)=>({
+    touch:touch(s), count:s.items.length, items:s.items.map(i=>i.title), [UI]: <button onClick={touch(s)}>{`Items: ${s.items.length}`}</button>
+}));
+"#;
+
+/// Commits that reach the space outside its row queue.
+#[derive(Clone, Copy, Debug)]
+enum Outside {
+    NewLineage,
+    SourceOnlySave,
+    RefusedVerb,
+    Name,
+    Root,
+    ChangedSave,
+}
+
+/// A space with one `COUNTER` instance, its owner, and a second session that
+/// commits outside the row queue.
+struct Counter {
+    owner: Client,
+    editor: Client,
+    app: Address,
+    base: Address,
+    lineage: Json,
+    lock: Vec<u8>,
+    next: u8,
+}
+
+async fn send(session: &mut socket::Socket, message: Vec<u8>) {
+    session.send(Message::Binary(message.into())).await.unwrap();
+}
+
+async fn receive(session: &mut socket::Socket) -> Vec<u8> {
+    let message = timeout(Duration::from_secs(30), session.next()).await;
+    let Ok(Some(Ok(Message::Binary(bytes)))) = message else {
+        panic!("{message:?}")
+    };
+    bytes.to_vec()
+}
+
+impl Counter {
+    /// The genesis names the root lineage, which a lock from another space
+    /// already identifies.
+    async fn new(server: &Server, dir: &Path) -> Self {
+        let mut owner = server.connect(Journal(dir.join("journal")), 1).await;
+        let (app, lock) = setup_source(&mut owner, COUNTER).await;
+        let lineage = owner.handle().describe(&app).await.unwrap().lineage.0;
+        let created = owner.create(false, Some(lineage), [4; 32]).await.unwrap();
+        let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
+        let mut counter = Self {
+            owner,
+            editor: server.connect(Journal(dir.join("editor")), 1).await,
+            app,
+            base,
+            lineage: json!(hex::encode(lineage)),
+            lock,
+            next: 4,
+        };
+        counter.save(COUNTER.into(), Condition::First, true).await;
+        let arguments = json!({"lineage":counter.lineage,"bindings":{},"root":false});
+        let reply = counter.verb("instantiate", arguments).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        counter.app = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        counter
+    }
+
+    /// An event identifier that no earlier request used.
+    fn id(&mut self) -> [u8; 32] {
+        self.next += 1;
+        [self.next; 32]
+    }
+
+    async fn save(&mut self, source: String, condition: Condition, locked: bool) {
+        let event_id = self.id();
+        let update_lock = matches!(condition, Condition::Revision(_));
+        let saved = self
+            .editor
+            .send_save(
+                &self.base,
+                Save {
+                    bundle: SourceBundle {
+                        entry: "main.tsx".into(),
+                        modules: [("main.tsx".into(), source)].into(),
+                        lock: locked.then(|| self.lock.clone()),
+                    },
+                    condition,
+                    check: false,
+                    update_lock,
+                    edits: vec![],
+                    event_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["status"], "committed", "{saved}");
+    }
+
+    async fn verb(&mut self, name: &str, arguments: Json) -> Json {
+        let id = self.id();
+        let verb = at(&self.base, Entity::SpaceInstance, vec![name.into()]).unwrap();
+        self.editor
+            .call(&verb, arguments, id, &mut |_| Ok(true))
+            .await
+            .unwrap()
+    }
+
+    async fn commit(&mut self, outside: Outside) {
+        match outside {
+            Outside::NewLineage => {
+                let source = COUNTER.replace("List", "Other");
+                self.save(source, Condition::First, false).await;
+            }
+            Outside::SourceOnlySave => {
+                let before = self.owner.handle().describe(&self.app).await.unwrap();
+                let source = format!("{COUNTER}// A comment.\n");
+                self.save(source, Condition::Revision(1), true).await;
+                let after = self.owner.handle().describe(&self.app).await.unwrap();
+                assert_eq!(before.plan_hash, after.plan_hash);
+            }
+            Outside::ChangedSave => {
+                let before = self.owner.handle().describe(&self.app).await.unwrap();
+                let source = COUNTER.replace("count:s.items.length", "count:s.items.length > 0");
+                self.save(source, Condition::Revision(1), true).await;
+                let after = self.owner.handle().describe(&self.app).await.unwrap();
+                assert_ne!(before.plan_hash, after.plan_hash);
+            }
+            // The space keeps a lineage that still has an instance.
+            Outside::RefusedVerb => {
+                let reply = self.verb("forget", json!({"lineage":self.lineage})).await;
+                assert_eq!(reply["status"], "refused", "{reply}");
+            }
+            Outside::Root => {
+                let (id, instance) = (self.id(), self.instance());
+                let reply = self.editor.set_root(&self.base, instance, id).await;
+                assert_eq!(reply.unwrap()["status"], "committed");
+            }
+            Outside::Name => {
+                let instance = hex::encode(self.instance());
+                let reply = self
+                    .verb("name", json!({"name":"list","entity":instance}))
+                    .await;
+                assert_eq!(reply["status"], "committed", "{reply}");
+            }
+        }
+    }
+
+    fn instance(&self) -> [u8; 32] {
+        let Some(Entity::Row(instance)) = self.app.entity() else {
+            panic!("{:?}", self.app)
+        };
+        *instance
+    }
+
+    /// Describes the instance and calls `touch` on an engine session. A
+    /// fenced space closes the session, which then receives no outcome.
+    async fn touch(&mut self, session: &mut socket::Socket) {
+        let space = space(&self.app).unwrap();
+        let instance = self.instance();
+        let describe = Describe {
+            request_id: 1,
+            space,
+            instance,
+        };
+        send(session, describe.encode().unwrap()).await;
+        let described = Described::decode(&receive(session).await).unwrap();
+        let mut exports = described.exports.iter();
+        let touch = exports.find(|e| e.name == "touch").unwrap();
+        let id = self.id();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let event = ClientMessage::Event(EventMessage {
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            handler: touch.id,
+            client_event_id: id.to_vec(),
+            plan: Some(described.plan_hash.0),
+            created_at_ms: now.unwrap().as_millis() as f64,
+            arguments: vec![0; 4],
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        send(session, event.encode().unwrap()).await;
+        let reply = ServerMessage::decode(&receive(session).await);
+        let Ok(ServerMessage::Frame(frame)) = &reply else {
+            panic!("Expected an outcome: {reply:?}")
+        };
+        let [outcome] = &frame.outcomes[..] else {
+            panic!("{frame:?}")
+        };
+        assert_eq!(outcome.client_event_id, id);
+        assert!(
+            matches!(outcome.kind, Outcome::Committed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    async fn items(&self) -> usize {
+        let read = self
+            .owner
+            .handle()
+            .read(&export(&self.app, "items"), Read::default())
+            .await
+            .unwrap();
+        read["rows"].as_array().unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn an_engine_session_calls_an_export_after_another_session_saves_a_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let (mut engine, _) = socket::open_engine(format!("ws://{}/ws", server.addr), 1).await;
+    counter.commit(Outside::ChangedSave).await;
+    counter.touch(&mut engine).await;
+    assert_eq!(counter.items().await, 1);
+    server.stop().await;
+}
+
+/// The commits that leave an open view's engine attached. Each call leaves the
+/// image at the durable head, so each commit in turn is the only one the next
+/// call must account for. The refused verb comes first, because one that
+/// follows a row write closes the open view.
+const OUTSIDE: [Outside; 4] = [
+    Outside::RefusedVerb,
+    Outside::Root,
+    Outside::NewLineage,
+    Outside::SourceOnlySave,
+];
+
+#[tokio::test]
+async fn an_engine_session_calls_an_export_after_commits_outside_the_row_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let (mut engine, _) = socket::open_engine(format!("ws://{}/ws", server.addr), 1).await;
+    let commits = OUTSIDE.into_iter().chain([Outside::Name]);
+    for (index, commit) in commits.enumerate() {
+        counter.commit(commit).await;
+        counter.touch(&mut engine).await;
+        assert_eq!(counter.items().await, index + 1, "{commit:?}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_open_view_receives_a_call_after_commits_outside_the_row_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let (mut engine, _) = socket::open_engine(url.clone(), 1).await;
+    let lock: Json = serde_json::from_slice(&counter.lock).unwrap();
+    let entry = lock["views"]["active"]["entry#List.[UI]"].as_u64().unwrap();
+    let (tab, _) = socket::open_engine(url, 1).await;
+    let instance = counter.instance().to_vec();
+    let space = space(&counter.app).unwrap().to_vec();
+    let (mut view, _) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    for (index, commit) in OUTSIDE.into_iter().enumerate() {
+        counter.commit(commit).await;
+        counter.touch(&mut engine).await;
+        let text = format!("Items: {}", index + 1);
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let shows = |delta: &[u8]| delta.windows(text.len()).any(|bytes| bytes == text);
+        loop {
+            let message = ServerMessage::decode(&receive(&mut view).await);
+            let Ok(ServerMessage::Frame(frame)) = &message else {
+                panic!("{commit:?} ended the view: {message:?}")
+            };
+            if frame.deltas.iter().any(|change| shows(&change.delta)) {
+                break;
+            }
         }
     }
     server.stop().await;
@@ -421,7 +717,7 @@ async fn stalled_discovery_obeys_the_connect_timeout() {
     };
     let result = Client::connect_with_config(
         &format!("ws://{}", listener.local_addr().unwrap()),
-        credentials(1),
+        credentials(1, 99),
         Journal(Default::default()),
         None,
         config,
@@ -515,6 +811,7 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
         Delegation::issue(
             &key(from),
             key(to).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             now,
@@ -528,14 +825,68 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
         delegate: PrincipalId(key(2).did().digest()),
         delegation_ids: vec![delegate.id, device.id],
     };
-    let mut auth = credentials(3);
+    let mut auth = credentials(3, 99);
     Arc::get_mut(&mut auth).unwrap().chain = vec![delegate, device];
     (auth, expected)
 }
 
 #[tokio::test]
+async fn a_branch_refuses_a_delegates_write_to_a_field_that_declares_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::recording(dir.path(), None, 99, true).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let source = r#"
+import { Default, PerSpace, handler, pattern, PatternState, type AuthoredForCurrentUser,
+    type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Item { title: AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof append>> }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), items:s.items.map(i=>i.title)
+}));
+"#;
+    let (app, _) = setup_source(&mut owner, source).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = owner
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    create_home(&server, dir.path(), 1).await;
+    create_home(&server, dir.path(), 2).await;
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        delegated_writer().0,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    for request in [5, 6] {
+        let reply = writer
+            .call(
+                &export(&app, "add"),
+                json!({"title":"delegated"}),
+                [request; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["class"], "policy", "{reply}");
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
-    use commonfabric_core_store::{binding::Store, log::read_batch};
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), None, 99).await;
@@ -577,7 +928,8 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     drop((writer, owner));
     server.stop().await;
 
-    let server = Server::start(dir.path(), Some(addr), 99).await;
+    // The merge runs under a deployment that now records who wrote for whom.
+    let server = Server::recording(dir.path(), Some(addr), 99, true).await;
     let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
     let merge = owner
         .call(
@@ -596,6 +948,15 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     )
     .join("space.sqlite");
     let store = Store::open(&path).unwrap();
+    let written = Label {
+        integrity: vec![IntegrityAtom::AuthoredFor {
+            principal: key(1).did().to_string(),
+            delegate: key(2).did().to_string(),
+        }],
+        ..Label::default()
+    };
+    let labels = LabelStore::open(&store).unwrap();
+    assert!(labels.find_class(&written.try_into().unwrap()).is_some());
     let ingress = store
         .read(|s| {
             let head = s.image_positions()?;
@@ -701,13 +1062,14 @@ export const List = pattern((s:PatternState<State>)=>({
     let device = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now,
         Some(now + 120_000),
     )
     .unwrap();
-    let mut device_credentials = credentials(3);
+    let mut device_credentials = credentials(3, 99);
     Arc::get_mut(&mut device_credentials)
         .unwrap()
         .chain
@@ -905,7 +1267,7 @@ async fn merge_save_and_removal(delegated: bool) {
         let (auth, proof) = delegated_writer();
         (auth, Some(proof))
     } else {
-        (credentials(1), None)
+        (credentials(1, 99), None)
     };
     let mut writer = Client::connect(
         &format!("ws://{}", server.addr),
@@ -1003,4 +1365,77 @@ async fn merge_save_and_removal(delegated: bool) {
     for ingress in ingresses {
         assert_eq!(store.event_provenance(ingress).unwrap(), expected);
     }
+}
+
+/// Four outputs with the same items, each delivered in another form.
+const LISTS: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string; at: number }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const add = handler<Item,State>(({title,at},s)=>{s.items.push({title,at});});
+export const Lists = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    array:s.items.length ? s.items.map(i=>({title:i.title,at:i.at})) : [],
+    items:s.items.map(i=>({title:i.title,at:i.at})),
+    columns:s.items.filter(i=>i.at > 0),
+    titles:s.items.map(i=>i.title),
+}));
+"#;
+
+#[tokio::test]
+async fn a_list_reads_the_same_in_each_form_of_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup_source(&mut client, LISTS).await;
+    let lists = ["array", "items", "columns"].map(|name| export(&app, name));
+    let record = |at: f64, title: &str| {
+        let fields = [
+            (0, TypedValue::Number(at)),
+            (1, TypedValue::Text(title.into())),
+        ];
+        Some(TypedValue::Record(fields.into()))
+    };
+    let mut follows = Vec::new();
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), [], "{list}");
+        let mut follow = client.follow_list(list).await.unwrap();
+        assert_eq!(follow.next().await.unwrap(), [], "{list}");
+        follows.push(follow);
+    }
+    let mut expected = Vec::new();
+    for (at, title) in [(1u8, "one"), (2, "two")] {
+        let reply = client
+            .call(
+                &export(&app, "add"),
+                json!({"title":title,"at":at}),
+                [at + 10; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+        expected.push(record(at.into(), title));
+        for (list, follow) in lists.iter().zip(&mut follows) {
+            let next = timeout(Duration::from_secs(30), follow.next()).await;
+            assert_eq!(next.unwrap().unwrap(), expected, "{list}");
+        }
+    }
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), expected, "{list}");
+    }
+    let titles = client.read_list(&export(&app, "titles")).await.unwrap();
+    assert_eq!(
+        titles,
+        ["one", "two"].map(|title| Some(TypedValue::Text(title.into())))
+    );
+    // The outputs have to differ in their form for this test to mean anything.
+    let mut rows = Vec::new();
+    for list in &lists {
+        let delivery = client.read_typed(list, Read::default()).await.unwrap();
+        let updates = delivery.changes.values().flatten();
+        let updates = updates.filter(|edit| matches!(edit, TypedEdit::Update(_)));
+        rows.push((updates.count(), update(&delivery).fields.len()));
+    }
+    assert_eq!(rows, [(1, 1), (2, 1), (2, 2)]);
 }

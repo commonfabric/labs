@@ -20,6 +20,17 @@ pub struct ConfirmedRow {
     pub row: image::Row,
 }
 
+impl ConfirmedRow {
+    /// Whether the row has expired and no longer belongs to its collection.
+    pub fn expired(&self, time: u64) -> bool {
+        self.row.expiry.is_some_and(|end| expired(end, time))
+    }
+}
+
+fn expired(end: i64, time: u64) -> bool {
+    end < 0 || (end as u64) < time
+}
+
 /// Checks a session field supplied by a client against its declared type.
 pub fn valid_input(plan: &ExecutablePlan, field: &FieldType, value: &Datum) -> bool {
     (field.optional && matches!(*value.value, Value::Undefined))
@@ -49,7 +60,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
     let child = |ty, value| stored(plan, ty, value);
     let ty = &plan.types[ty.0 as usize];
     Ok(Some(match (ty, &*datum.value) {
-        (TypeDef::Unit, Value::Undefined) => Stored::Unit,
+        (TypeDef::Unit, Value::Undefined) | (TypeDef::Null, Value::Null) => Stored::Unit,
         (TypeDef::Optional { .. }, Value::Undefined) => return Ok(None),
         (TypeDef::Optional { value }, Value::Some(inner)) => return child(*value, inner),
         (TypeDef::Bool, Value::Bool(v)) => Stored::Bool(*v),
@@ -283,7 +294,7 @@ fn pack_principals(
 fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
     use schema::key::Kind as K;
     image::FieldKind::Value(match &plan.types[ty.0 as usize] {
-        TypeDef::Unit => K::Unit,
+        TypeDef::Unit | TypeDef::Null => K::Unit,
         TypeDef::Bool => K::Bool,
         TypeDef::Number => K::Number,
         TypeDef::Int | TypeDef::Time | TypeDef::Date => K::Int,
@@ -503,7 +514,7 @@ impl Decoded {
 impl RowIndex {
     fn expire(&self, world: &mut World, time: u64) {
         for &(id, end) in self.expiry.iter() {
-            if end < 0 || (end as u64) < time {
+            if expired(end, time) {
                 let key = RowKey {
                     relation: self.references[id.as_bytes()],
                     id,
@@ -617,13 +628,11 @@ pub fn update_rows(
             classes.get(&class).cloned().ok_or(Refusal::Refused)
         }
     };
-    for ConfirmedRow { relation, row } in rows {
-        if row
-            .expiry
-            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
-        {
+    for confirmed in rows {
+        if confirmed.expired(policy.time) {
             continue;
         }
+        let ConfirmedRow { relation, row } = confirmed;
         let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
         let existence = label(row.labels.existence)?;
         let key = RowKey {
@@ -918,6 +927,7 @@ pub(super) fn decode(
     let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
     let value = match (ty, value) {
         (TypeDef::Unit, S::Unit) => Value::Undefined,
+        (TypeDef::Null, S::Unit) => Value::Null,
         (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
         (TypeDef::Int, S::Int(value)) => Value::Int(value),
         (TypeDef::Number, S::Number(value)) => Value::Number(Number::new(f64::from_bits(value))),

@@ -93,8 +93,8 @@ pub enum Boundary {
     /// The caller.
     Caller,
     /// The run itself: it ended at a limit, it ended while it owed
-    /// something, or every attempt of a model request came back empty
-    /// (AGENT-10, AGENT-15, AGENT-17).
+    /// something, or its model answered with nothing (AGENT-10, AGENT-15,
+    /// AGENT-17).
     Run,
 }
 

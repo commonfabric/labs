@@ -2,7 +2,13 @@
 
 use std::cell::RefCell;
 
-use super::{effects::*, reasons::*, *};
+use super::{
+    effects::*,
+    imports::interface_work,
+    reasons::*,
+    schema::{RecordFields, scan_work},
+    *,
+};
 
 mod arrays;
 mod data;
@@ -22,6 +28,7 @@ enum Tag {
     #[default]
     Unknown,
     Case(u32),
+    Index(u32),
     IsSome(ValueId),
 }
 
@@ -117,7 +124,7 @@ struct Body<'s, 'p> {
     return_type: TypeId,
     parameter_origins: u128,
     records: RefCell<Vec<PlanMap<u32, Provenance>>>,
-    array_writes: RefCell<ArrayWrites>,
+    array_writes: &'s RefCell<ArrayWrites>,
     array_analysis: ArrayAnalysis<'s>,
     mutation_origins: &'s RefCell<MutationOrigins>,
     regexes: &'s CompiledRegexes,
@@ -197,7 +204,9 @@ impl Schema<'_> {
             required: vec![0; self.plan.functions.len()],
             callers: vec![PlanMap::new(); self.plan.functions.len()],
         });
+        let array_writes = RefCell::new(ArrayWrites::new(self.plan.types.len()));
         for (index, function) in self.plan.functions.iter().enumerate() {
+            array_writes.borrow_mut().next_function();
             let (parameters, result) = self.signature(function.signature)?;
             require(
                 function.body.parameters == parameters && function.body.result.is_none(),
@@ -233,7 +242,7 @@ impl Schema<'_> {
                 return_type: result,
                 parameter_origins,
                 records: RefCell::default(),
-                array_writes: RefCell::default(),
+                array_writes: &array_writes,
                 array_analysis,
                 mutation_origins: &mutation_origins,
                 regexes,
@@ -278,6 +287,9 @@ impl<'p> Body<'_, 'p> {
         self.schema.limit(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
         )?;
+        // Callers copy the locals for the block, and at most three exits merge
+        // them.
+        self.schema.charge(scan_work(locals.len() * 4))?;
         require(
             arguments
                 .iter()
@@ -319,6 +331,15 @@ impl<'p> Body<'_, 'p> {
                 provenance = Provenance::default();
             }
             let tag = match instruction.operation {
+                Operation::Constant { constant } => {
+                    match &self.schema.plan.constants[constant.0 as usize] {
+                        Constant::Value {
+                            value: Literal::Int { value },
+                            ..
+                        } => u32::try_from(*value).map_or(Tag::Unknown, Tag::Index),
+                        _ => Tag::Unknown,
+                    }
+                }
                 Operation::OptionalSome { .. } => Tag::Case(1),
                 Operation::OptionalNone => Tag::Case(0),
                 Operation::UnionNew { tag, .. } => Tag::Case(tag),
@@ -461,6 +482,7 @@ impl<'p> Body<'_, 'p> {
         if matches!(
             operation,
             Operation::Issue { .. }
+                | Operation::Request { .. }
                 | Operation::Embedding { .. }
                 | Operation::ReasonOf { .. }
                 | Operation::PrincipalOf { .. }
@@ -667,6 +689,38 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn exact_result(&self, ty: Option<TypeId>) -> Check {
         require(self.result == ty, ResultType)
+    }
+
+    /// Requires the result of a decoder for `value`: a union of the records
+    /// `{ status, value }` and `{ reason, status }`.
+    fn decoded(&self, value: TypeId) -> Check {
+        let schema = self.schema();
+        let string = |ty| -> Check<bool> { Ok(*schema.ty(ty)? == TypeDef::String) };
+        let fields = |case| -> Check<[TypeId; 2]> {
+            let TypeDef::Record { fields } = schema.ty(case)? else {
+                return Err(ResultType);
+            };
+            let slot = |slot| match fields.get(&slot) {
+                Some(field) if !field.optional && field.requires_integrity.is_none() => {
+                    Ok(field.ty)
+                }
+                _ => Err(ResultType),
+            };
+            require(fields.len() == 2, ResultType)?;
+            Ok([slot(0)?, slot(1)?])
+        };
+        let TypeDef::Union { cases } = self.outcome()? else {
+            return Err(ResultType);
+        };
+        let (Some(&fulfilled), Some(&rejected), 2) = (cases.get(&0), cases.get(&1), cases.len())
+        else {
+            return Err(ResultType);
+        };
+        let ([status, decoded], [reason, refused]) = (fields(fulfilled)?, fields(rejected)?);
+        require(
+            decoded == value && string(status)? && string(reason)? && string(refused)?,
+            ResultType,
+        )
     }
 
     fn field_value(&self, id: ValueId, field: &FieldType) -> Check<&Value> {

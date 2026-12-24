@@ -85,16 +85,37 @@ its tests build without the network, and points the Cargo builds of every
 suite that needs it at one target directory with one profile, so that their
 builds share what they can.
 
-A change reaches each of these as it reaches the Deno counterpart. A Rust
-target is reached by the files under its directory, and a Deno test or a
-pattern test by its own file. `cargo fmt` and clippy, like `deno fmt` and
-`deno lint`, are reached by no path. A check that builds crates, like the type
-check, is reached through the crates it builds and those they depend on by
-path, and the size budget and the ABI's two builds by the lockfile and the
-toolchain too. Beyond what a change reaches, each is chosen by its history,
-like any other test. A package's own unit suite leaves out the files
-`native.ts` claims, so a member whose tests all run there has no Deno units to
-measure, independently of the coverage exclusion list.
+A change reaches each of these as it reaches the Deno counterpart. A Deno test
+or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
+written in: those of the module it is in, or of the nearest module around it
+that has files of its own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
+those from the target's root by the rules rustc follows, for the forms the
+runtime's crates use: inline modules, `path` attributes, and files
+`include!("…")` pastes in. It throws at topology load for any other form, naming
+the file and the form, such as a path `cfg_attr` gives or a module a macro's
+rules declare, and a test in `base/ci/test/cargo/` holds it to the files rustc
+reads. A target run whole is one test, written in all its files. A change to a
+file holding tests none of its target's recorded tests is written in, such as a
+new test module, makes the target's cheapest recorded test mandatory where
+nothing else of it is, so that the target runs and its tests nothing has
+recorded with it. A change to another file of a Rust target, such as one holding
+no tests, makes none of its tests mandatory. `cargo fmt`, like `deno fmt` and
+`deno lint`, is reached by no path. The two clippy checks over the whole
+workspace are reached by its Rust files, manifests, lockfile and toolchain, so a
+pull request that changes any of them runs both. The third,
+`cargo-clippy-abi-wasm`, lints the ABI crate alone, and is reached by that crate
+and those it depends on by path, the workspace's manifest, the lockfile and the
+toolchain. A check that builds crates, like the type check, is reached through
+the crates it builds and those they depend on by path, and the size budget and
+the ABI's two builds by the lockfile and the toolchain too. Two tests of the
+pattern language start the compiler: `compare.test.ts` compares what it refuses
+with a record, and `table-parity.test.ts` compares its table with the
+declarations. A change to the compiler's crates, or to another file that
+`native.ts` names for the test, reaches them as well. Beyond what a change
+reaches, each is chosen by its history, like any other test. A package's own
+unit suite leaves out the files `native.ts` claims, so a member whose tests all
+run there has no Deno units to measure, independently of the coverage exclusion
+list.
 
 ## The modes
 
@@ -1612,20 +1633,35 @@ next. Each asks it of the identity the lane wrote, before the alias file
 rewrites anything, so no line in that file can turn a lane's overhead
 into a test's score.
 
-Left out of everything scored, they are not discarded. The publisher keeps
-them in its rolling aggregate over `COST_WINDOW_DAYS`, the same window it
-measures a test's cost over, and reads `setupCost` and each suite's fit from
-them for the next manifest. A lane writes one record per capability it opens
-and five per batch: what the batch spent, what the tests of its units and
-their hooks took between them, how many times its passes opened a unit, and
-how many passes it made, and a fifth that the fit does not read: what the
-packer charged the lane for the batch, which [When the cost model
+Left out of everything scored, they are not discarded. The publisher keeps them
+in its rolling aggregate over `COST_WINDOW_DAYS`, the same window it measures a
+test's cost over, and reads `setupCost` and each suite's fit from them for the
+next manifest. A lane writes one record per capability it opens and, for a batch
+that started a pass and whose units the packer priced, six, and the first four
+and the last for any other batch: what the batch spent, what the tests of its
+units and their hooks took between them, how many times its passes opened a
+unit, how many passes it made, what the packer priced the tests and hooks of
+those passes at, each pass counted whole, and what the packer charged the lane
+for the batch, which the fit does not read and which [When the cost model
 breaks](#when-the-cost-model-breaks) reads with the three a lane writes once
-about its work as a whole. None of the first four can be recovered from the
-records the batch produced: a reader of those records cannot tell which of
-them came from which batch. The second, third and fourth are what the
+about its work as a whole. None of the first five can be recovered from the
+records the batch produced: a reader of those records cannot tell which of them
+came from which batch. The priced tests, the units and the passes are what the
 correction, the per-unit charge and the per-pass charge are fitted to, and a
-batch missing any of them is not read. [What a lane is
+batch missing any of the first four is not read. The correction is fitted
+against the tests' prices rather than what they took because the packer
+multiplies it by their prices: a test's price is read from every run of it
+alike, so a run slowed by something the prices take no account of, such as
+coverage, is charged that factor through the correction. A suite is fitted
+against what its tests took only while none of its batches says what its tests
+were priced at, as for batches stored before the lanes wrote it, and once
+`COST_WINDOW_DAYS` have passed since every lane of a repository wrote it, no
+batch the fit reads lacks it. A batch the lane's stop cut short marks its
+figures failed, since they describe only the part it ran, and, where it started
+a pass, writes one more: the floor the longest units of the passes it made set,
+a pass the stop came before it started a command being none it made, which
+passes where none of its commands failed by itself and says that the others
+bound those passes from below. [What a lane is
 charged](../specs/test-selection.md#what-a-lane-is-charged) says how. A lane
 also writes one record for each time a pass opened a unit whose hooks its
 results timed, `ci-lane hooks <suite> in <unit>`, which is where each unit's
@@ -1757,21 +1793,55 @@ entry there is charged nothing for its hooks.
 
 A suite's three figures are fitted to what its batches spent by least squares:
 `overhead` for each pass, `unitOverhead` for each time a pass opened a unit, and
-`correction` for each second of its units' tests and their hooks, none of them
-below zero. The correction is fitted only from at least `MIN_CORRECTION_SAMPLES`
-batches whose tests and hooks took times spanning at least
+`correction` for each second its units' tests and their hooks were priced at,
+none of them below zero. One fit never mixes prices with what tests took: a
+suite is fitted on the batches that say what their tests were priced at wherever
+any does, and on what its tests took only where none does. The correction is
+fitted only from at least `MIN_CORRECTION_SAMPLES` batches whose figures for
+their tests and hooks, their prices or what they took as above, span at least
 `MIN_CORRECTION_SPAN_SECONDS`, and only where it comes out above zero; otherwise
-it is one, and the other two are fitted to what the batches spent beyond their
-tests and hooks. The fit is what a batch of its
-shape spends on average. The packer charges a batch the fit, except that it charges
-the batch's tests no less than what the longest unit of each pass takes, added
-together, since a pass does not finish before its longest unit does. So a lane
-is charged about what the batches it holds spend between them on average. Lanes spend
-either side of that. The safety margin `LANE_SAFETY_SECONDS` absorbs a lane
-that spends more by up to its own size, and one that spends more than that runs
-past its bound. The packer also reads each test at the ninetieth percentile of
-its own executions, which is above what the test usually takes, so a lane's
-tests are usually charged more than they take.
+it is one, and the other two are fitted to what the batches spent beyond those
+figures. The fit is what a batch of its shape spends on average.
+
+The packer charges a batch the fit, except that it charges the batch's tests no
+less than what the longest unit of each pass takes, added together, since a pass
+does not finish before its longest unit does. So a lane is charged about what
+the batches it holds spend between them on average. Lanes spend either side of
+that. The safety margin `LANE_SAFETY_SECONDS` absorbs a lane that spends more by
+up to its own size, and one that spends more than that runs past its bound. The
+packer reads each test at the ninetieth percentile of its own executions, which
+is above what the test usually takes, but a correction fitted against those
+prices absorbs the difference, so a suite with a fitted correction is charged
+about what its batches spend on average, and only one charged by a correction of
+one is charged its tests' ninetieth percentiles.
+
+A batch the lane's stop cut short is censored: the passes it made, the one the
+stop cut short counted whole, take at least as long as it had run, and how much
+longer is unknown. One with a command that failed by itself bounds nothing,
+since a batch that waited out a failing test says nothing of what running the
+suite costs. A stopped batch bounds its suite's charge from below where it is
+larger, in its tests' prices, than every batch of the suite run the same way
+that finished, by more than `MIN_CORRECTION_SPAN_SECONDS`, the most by which the
+fit cannot tell two batches apart: there the fit is read beyond the batches it
+came from, which is where a batch too long to finish lies. One no larger than a
+batch that finished would have finished but for something, such as a test that
+hung until the stop ended it, and is passed over; a fit of averages would
+otherwise be raised to the slowest such batch for the whole cost window. A test
+that hangs in a batch larger than any that finished cannot be told from a slow
+one, and is read as one. The bound, being in the tests' prices, starts from a
+charge read from prices that a run of that kind makes of the suite: the fit of
+its finished batches where it read their prices, or else the fit run the other
+way, where that one read prices, as that way is charged once its own bounds are
+in, or else a correction of one. Each stopped batch then raises the correction
+to the least at which the passes it made are charged at least what it had run,
+counting its tests at the larger of the corrected tests and their floor, priced
+as the manifest it was packed by priced them. A bound that raises nothing leaves
+a fit read from prices as it was, and replaces one read from what tests took. So
+the next manifest charges a suite whose larger batches the stop cuts short at
+least what they were seen to take, and the packer spreads its tests over more
+lanes rather than packing them into one they cannot finish in. The correction is
+the figure the bound moves because a larger per-unit or per-pass charge would be
+paid in full by every lane that opens a unit, and would split nothing.
 
 A run charges each suite the fit for how it runs that suite's batches:
 `pricedForRun` in `base/ci/src/test-selection/census.ts` charges the coverage-on fit
@@ -1782,8 +1852,8 @@ coverage the coverage-on fit errs high. Charging a run with coverage the fit
 without it is short by whatever instrumenting costs. Either is nearer than
 charging nothing. A lane runs first the batches of a suite whose charge was not
 fitted the way this run runs it. A lane is stopped part way through only by its
-step timeout or by a cancellation, and one that is has then measured
-what the model most needs. Within each of those two groups, the batch the
+step timeout or by a cancellation, and one that is has then bounded what the
+model most needs. Within each of those two groups, the batch the
 packer charged the lane most for its tests goes first, so a lane cut short
 has spent its time on its largest batches. The suite's identifier breaks a
 tie, so every attempt at a lane runs its batches in the same order.

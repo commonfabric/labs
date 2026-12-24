@@ -4,11 +4,12 @@ use commonfabric_core_protocol::interaction as wire;
 
 async fn authenticate(
     s: &mut Socket,
-    server: &Server,
+    addr: SocketAddr,
     challenge: &[u8],
     slot: u16,
     signer: u8,
     live: bool,
+    chain: &[Vec<u8>],
 ) -> wire::Session {
     let Control::Challenge {
         nonce, identity, ..
@@ -17,6 +18,7 @@ async fn authenticate(
         panic!("challenge")
     };
     let client_nonce = [11; 16];
+    let socket::Detached { chain, keys, .. } = socket::detach(chain, None);
     let open = Control::Open(Open {
         kind: ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
             formats: vec![1],
@@ -29,10 +31,10 @@ async fn authenticate(
         },
         requires: vec!["d52-compact".into()],
         client_nonce,
-        keys: vec![],
+        keys,
         signing_key: key(signer).public_key().to_vec(),
-        signature: open_proof(&key(signer), &nonce, &identity, &server.addr.to_string()).unwrap(),
-        chain: vec![],
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
+        chain,
         scope: None,
         client: None,
     });
@@ -55,7 +57,15 @@ async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session
     socket_features(server, signer, true).await
 }
 async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wire::Session) {
-    let mut request = format!("ws://{}/ws", server.addr)
+    delegated_socket(server.addr, signer, live, &[]).await
+}
+async fn delegated_socket(
+    addr: SocketAddr,
+    signer: u8,
+    live: bool,
+    chain: &[Vec<u8>],
+) -> (Socket, wire::Session) {
+    let mut request = format!("ws://{addr}/ws")
         .into_client_request()
         .unwrap();
     request
@@ -67,6 +77,6 @@ async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wi
         instance: [0; 32],
     };
     let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0, signer, live).await;
+    let a = authenticate(&mut s, addr, &challenge, 0, signer, live, chain).await;
     (s, a)
 }

@@ -21,18 +21,30 @@ on:
       - ".github/workflows/compiled-row-publish.yml"
   workflow_dispatch:
 
-# A newer push supersedes a build that has not finished.
+# A started publication finishes, so frequent merges cannot keep Watershed
+# from receiving a build. The newest waiting push replaces older ones.
 concurrency:
   group: compiled-row-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
+
+# A publication holds back every later one until it ends, so each job has a
+# bound. GitHub's own is six hours. See "Step And Job Timeouts" in
+# docs/development/CI_PERFORMANCE.md for how the bounds relate.
+env:
+  INSTALL_TIMEOUT_MINUTES: &install-timeout 10
+  WORK_TIMEOUT_MINUTES: &work-timeout 30
+  JOB_TIMEOUT_MINUTES: &job-timeout 40
+  # The time the runner's package mirrors have to deliver WebKit's packages.
+  MIRROR_TIMEOUT_MINUTES: 4
 
 jobs:
   build:
     if: &release github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: *job-timeout
     steps:
       - &checkout
         name: Check out the repository
@@ -42,12 +54,14 @@ jobs:
 
       - &deno
         name: 🔧 Set up Deno
+        timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-setup
         with:
           cache: "false"
 
       - &toolchain
         name: 🔧 Install the workspace toolchain and browser build tools
+        timeout-minutes: *install-timeout
         working-directory: runtime/core
         run: |
           rustup show
@@ -56,15 +70,18 @@ jobs:
 
       - &assets
         name: 🏗️ Build the browser assets
+        timeout-minutes: *work-timeout
         run: deno task row-assets
 
       - &build-cf
         name: 🏗️ Build cf with the browser build embedded
+        timeout-minutes: *work-timeout
         working-directory: runtime/core
         run: cargo build --locked --release -p commonfabric-core-cf --features embed-assets
 
       - &package
         name: 📝 Record the binary and its source
+        timeout-minutes: *work-timeout
         run: |
           mkdir -p "$RUNNER_TEMP/publication"
           cp runtime/core/target/release/cf "$RUNNER_TEMP/publication/cf"
@@ -83,6 +100,7 @@ jobs:
   build-macos-arm64:
     if: *release
     runs-on: macos-latest
+    timeout-minutes: *job-timeout
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
@@ -90,6 +108,7 @@ jobs:
       - *deno
       - *toolchain
       - name: 🔎 Verify the native Rust target
+        timeout-minutes: *work-timeout
         working-directory: runtime/core
         run: |
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
@@ -105,6 +124,7 @@ jobs:
           if-no-files-found: error
 
       - name: 📝 Record the macOS ARM64 pin
+        timeout-minutes: *work-timeout
         working-directory: ${{ runner.temp }}/publication
         run: |
           {
@@ -121,12 +141,14 @@ jobs:
     if: *release
     # The lanes' runner, so the WebKit this checks is the one they test.
     runs-on: ubuntu-latest
+    timeout-minutes: *job-timeout
     steps:
       - *checkout
       - *deno
       - *toolchain
 
       - name: 🔧 Verify Playwright and its stable Chrome channel
+        timeout-minutes: *install-timeout
         working-directory: runtime/client
         run: |
           deno run -A --frozen playwright-core --version
@@ -134,9 +156,31 @@ jobs:
             deno run -A --frozen playwright-core install --with-deps chrome
           fi
           test -x /opt/google/chrome/chrome
-          # The native client's web views run WebKit. Deno's Node layer
-          # stops while Playwright unpacks WebKit, so Node installs the
-          # version the package pins.
+
+      # WebKit needs about 140 MB of Ubuntu packages, and `apt` stays with a
+      # mirror that is slow but answers. When this download fails or takes too
+      # long, the next step gets the packages from Ubuntu's own server, which
+      # has the security updates too. `timeout` runs as root because only root
+      # can stop `apt`, and `apt` only downloads here, so stopping it leaves no
+      # package half installed.
+      - name: 🔧 Download the packages WebKit needs
+        timeout-minutes: *install-timeout
+        working-directory: runtime/client
+        run: |
+          echo 'APT::Get::Download-Only "true";' > "$RUNNER_TEMP/download-only.conf"
+          sudo env APT_CONFIG="$RUNNER_TEMP/download-only.conf" \
+            timeout --verbose "${MIRROR_TIMEOUT_MINUTES}m" \
+            npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install-deps webkit ||
+            echo 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
+
+      # The native client's web views run WebKit, and the tests of them are
+      # ignored where it is missing, so a failure here fails the job. Deno's
+      # Node layer stops while Playwright unpacks WebKit, so Node installs the
+      # version the package pins.
+      - name: 🔧 Install WebKit
+        timeout-minutes: *install-timeout
+        working-directory: runtime/client
+        run: |
           npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install --with-deps webkit
 
       - &download
@@ -153,12 +197,14 @@ jobs:
           echo "CF_RELEASE=$PWD/publication/cf" >> "$GITHUB_ENV"
 
       - name: 🏗️ Build the standalone server and compiler
+        timeout-minutes: *work-timeout
         working-directory: runtime/core
         run: cargo build --locked --bin commonfabric-row-server --bin commonfabric-compiler
 
       - *assets
 
       - name: 🧪 Run the shell against the native server and packaged assets
+        timeout-minutes: *work-timeout
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/shell/test/row-shell-browser.test.ts \
@@ -172,6 +218,7 @@ jobs:
     if: *release
     needs: [build, test]
     runs-on: ubuntu-24.04
+    timeout-minutes: *job-timeout
     permissions:
       contents: read
       id-token: write
@@ -180,11 +227,13 @@ jobs:
       - *download
 
       - name: 📝 Attest the binary's provenance
+        timeout-minutes: *work-timeout
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: publication/cf
 
       - name: 📝 Name the publication for infra's releases/watershed.json
+        timeout-minutes: *work-timeout
         run: |
           {
             echo "### cf for watershed"

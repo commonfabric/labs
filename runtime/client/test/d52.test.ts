@@ -242,11 +242,96 @@ describe("D52 session-bound interactions", () => {
     });
   });
 
+  it("gives a journal the events that never left when the view closes", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    subscribe();
+    host.submit(click);
+    listener.connected(false);
+    const { clientEventId } = event;
+    event.clientEventId = bytes(32, 7).toHex();
+    host.submit(click);
+    const events = () =>
+      sent.map((b) => decodeClientMessage(b)).flatMap((m) =>
+        m.kind === "event" ? [m.clientEventId] : []
+      );
+    expect(events()).toEqual([clientEventId]);
+    await host.close();
+    expect(events()).toEqual([clientEventId, event.clientEventId]);
+  });
+
+  it("gives a journal the events of a view that the server refuses", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    try {
+      subscribe();
+      // A sequence gap holds events behind a replacement baseline.
+      listener.receive(encodeMessage({
+        kind: "frame",
+        seq: 2n,
+        deltas: [],
+        outcomes: [],
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+      }));
+      host.submit(click);
+      const request = decodeClientMessage(sent.at(-1)!);
+      if (request.kind !== "subscribe") throw new Error("Expected a read");
+      listener.receive(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+      }));
+      expect(decodeClientMessage(sent.at(-1)!)).toMatchObject({
+        kind: "event",
+        clientEventId: event.clientEventId,
+      });
+    } finally {
+      await host.close();
+    }
+  });
+
   const receipt = {
     kind: "undisclosed",
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  it("sends the next action after an outcome that only the journal received", async () => {
+    const outcomes: EventOutcome[] = [];
+    // The journal has nothing left to ask for.
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      {
+        recoverEvents: () => Promise.resolve(),
+        onOutcome: (outcome) => outcomes.push(outcome),
+      },
+    );
+    try {
+      subscribe();
+      host.submit(click);
+      const { clientEventId } = event;
+      listener.connected(false);
+      host.settle({ ...receipt, clientEventId });
+      listener.connected(true);
+      expect(outcomes).toEqual([{ ...receipt, clientEventId }]);
+      expect(host.accessForTestingOnly.pendingEventSpace(clientEventId))
+        .toBeUndefined();
+      event.clientEventId = bytes(32, 7).toHex();
+      host.submit(click);
+      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 3]);
+    } finally {
+      await host.close();
+    }
+  });
+
   const missing = { kind: "rejected", reason: { class: "not-found" } } as const;
   for (
     const [result, reply, expected] of [
@@ -1351,7 +1436,7 @@ describe("D52 session-bound interactions", () => {
       delta: boolean,
       column: number,
       label: number,
-      value: string | Bytes = "Room",
+      value: string | Bytes | ((w: FrameWriter) => void) = "Room",
     ) => {
       const w = new FrameWriter("payload");
       w.u32(delta ? 1 : 0);
@@ -1374,7 +1459,8 @@ describe("D52 session-bound interactions", () => {
       w.bool(true);
       w.bool(false);
       w.bool(true);
-      if (typeof value === "string") {
+      if (typeof value === "function") value(w);
+      else if (typeof value === "string") {
         w.u8(4);
         w.text(value);
       } else {
@@ -1418,6 +1504,63 @@ describe("D52 session-bound interactions", () => {
     );
     update("did:peer:other");
     expect(labels.bindings(target, "confirmed")).toBeUndefined();
+  });
+
+  it("compares the scalar inside a confirmed union with the displayed text", () => {
+    const { labels, packet, target } = confirmedProjection();
+    target.disclosed["0"] = "3";
+    const update = (tag: number, payload: (w: FrameWriter) => void) =>
+      labels.apply(
+        packet(true, 2, 1, (w) => {
+          w.u8(11);
+          w.u32(tag);
+          w.bool(true);
+          payload(w);
+        }),
+        true,
+      );
+    const number = (value: number) => (w: FrameWriter) => {
+      w.u8(3);
+      w.f64(value);
+    };
+    update(0, number(3));
+    expect(labels.bindings(target, "confirmed")).toEqual(
+      labels.bindings(target),
+    );
+    update(0, number(4));
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+    update(1, (w) => {
+      w.u8(4);
+      w.text("3");
+    });
+    expect(labels.bindings(target, "confirmed")).toBeDefined();
+    update(2, (w) => {
+      w.u8(9);
+      w.u32(0);
+    });
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+  });
+
+  it("compares the name of a confirmed literal with the displayed text", () => {
+    const { labels, packet, target } = confirmedProjection();
+    target.disclosed["0"] = "yellow";
+    const cases = new Map([["0", new Map([[0, "green"], [1, "yellow"]])]]);
+    const confirmed = () => labels.bindings({ ...target, cases }, "confirmed");
+    const update = (tag: number) =>
+      labels.apply(
+        packet(true, 2, 1, (w) => {
+          w.u8(7);
+          w.u32(tag);
+        }),
+        true,
+      );
+    update(1);
+    expect(confirmed()).toEqual(labels.bindings(target));
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+    update(0);
+    expect(confirmed()).toBeUndefined();
+    update(2);
+    expect(confirmed()).toBeUndefined();
   });
 
   it("uses only checked windows when a review also receives prediction rows", () => {

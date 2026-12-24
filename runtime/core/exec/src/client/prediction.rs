@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Reference, RowKey,
     eval::{EventOrigin, OutputRow},
-    runtime::Observations,
+    runtime::{Observations, RunFault},
 };
 use commonfabric_core_ir::identity::Id;
 
@@ -158,7 +158,7 @@ pub(super) fn arguments(
                 } else {
                     vec![row.ok_or(Refusal::Missing)?.record.clone()]
                 };
-                let run = evaluator.function(*function, args, labels, BUDGET)?;
+                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
                 observed.extend_reads(run.observations);
                 run.result.map_err(|_| Refusal::Refused)?
@@ -179,6 +179,10 @@ pub(super) fn arguments(
                 | EventArgument::Constant { .. }
         ) {
             field_payload(plan, input, &mut value, labels)?;
+        }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if value.reason().is_some() {
+            return Err(Refusal::Refused);
         }
         fields.insert(field.0, value);
     }
@@ -218,20 +222,52 @@ pub(super) fn captured(
         }
         Binding::Constant { constant } => evaluator.constant(*constant, labels)?,
         Binding::Compute { function } => {
-            let run =
-                evaluator.function(*function, vec![mounted()?.record.clone()], labels, BUDGET)?;
+            let row = mounted()?.record.clone();
+            let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
+            observed.extend_reads(run.observations);
             run.result.map_err(|_| Refusal::Refused)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,
         _ => return Err(Refusal::Refused),
     };
-    if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
-        .map_err(|_| Refusal::Refused)?
+    if value.reason().is_some()
+        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+            .map_err(|_| Refusal::Refused)?
     {
         return Err(Refusal::Refused);
     }
     Ok(value)
+}
+
+/// Whether a run stopped at a row that this browser does not hold.
+pub(super) fn lacks_row(run: &crate::runtime::Run) -> bool {
+    matches!(&run.result, Err(fault) if fault.fault == RunFault::MissingRow)
+}
+
+/// The message of a handler that refused its gesture with a `throw` or a
+/// refused library call, which the server reports in the same way. The person
+/// may read it only if they may read what made the handler fail.
+pub(super) fn thrown(
+    run: &crate::runtime::Run,
+    session: &Session,
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<Change, Refusal> {
+    let Err(fault) = &run.result else {
+        return Err(Refusal::Refused);
+    };
+    let RunFault::FailedAssertion(text) = &fault.fault else {
+        return Err(Refusal::Refused);
+    };
+    for label in [&run.branch_label, &fault.label] {
+        for clearance in [session.clearance(), display] {
+            if labels.can_access_id(clearance, label) != Ok(true) {
+                return Err(crate::cfc::Cause::Clearance.refused());
+            }
+        }
+    }
+    Ok(Change::Threw { text: text.clone() })
 }
 
 pub(super) fn resolve(

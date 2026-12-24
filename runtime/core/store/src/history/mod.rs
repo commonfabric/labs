@@ -24,7 +24,8 @@ use crate::{
     members::Role,
     schema::RelationKey,
     sequencer::{
-        BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowId, Sequencer,
+        BatchLimits, BatchOptions, DeriveHook, EventOverlay, OverlayView, QueuedEvent, RowId,
+        Sequencer,
     },
 };
 
@@ -177,7 +178,7 @@ fn commit(
     mut overlay: EventOverlay,
     policy: Option<policy::Policy>,
 ) -> Result<u64> {
-    let event = QueuedEvent {
+    let mut event = QueuedEvent {
         ingress: input.ingress,
         principal: input.actor.0,
         target: operation.to_vec(),
@@ -196,8 +197,9 @@ fn commit(
     }
     let mut writes = Some(overlay);
     let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
+    event.admitted_at_ms = event.admitted_at_ms.max(sequencer.coarse_time_ms());
     let options = BatchOptions {
-        coarse_time_ms: input.now_ms.max(sequencer.coarse_time_ms()),
+        coarse_time_ms: event.admitted_at_ms,
         write_plane: policy.map(|policy| -> crate::sequencer::PlaneWriter<'_> {
             Box::new(move |writer, _| policy.persist(writer))
         }),
@@ -212,7 +214,7 @@ fn commit(
         },
         options,
     )?;
-    Ok(report.durable.batch)
+    Ok(report.require_accepted()?.durable.batch)
 }
 
 /// Includes the policy dictionary in the same writer turn as the released report.
@@ -221,6 +223,7 @@ fn commit_event(
     event: &crate::space::SpaceEvent<'_>,
     mut overlay: EventOverlay,
     policy: policy::Policy,
+    derive: Option<&mut dyn DeriveHook>,
     result: crate::space::SpaceResult,
 ) -> Result<()> {
     overlay.plane_records = policy.records()?;
@@ -230,9 +233,11 @@ fn commit_event(
         overlay,
         BatchOptions {
             write_plane: Some(Box::new(move |writer, _| policy.persist(writer))),
+            derive,
             ..Default::default()
         },
         |_| Ok(result),
-    )?;
+    )?
+    .require_accepted()?;
     Ok(())
 }

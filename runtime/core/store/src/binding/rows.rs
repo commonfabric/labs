@@ -176,6 +176,14 @@ impl super::Reader {
 }
 
 impl Snapshot<'_> {
+    /// The generation and the number of the last batch in the log.
+    pub fn log_head(&self) -> Result<(u64, u64)> {
+        Ok((
+            crate::log::meta(self.db, "generation")?,
+            crate::log::meta(self.db, "batch")?,
+        ))
+    }
+
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -666,11 +674,26 @@ pub(super) fn cover_windows(
     relation: RelationKey,
     schema: &Schema,
 ) -> Result<()> {
-    use commonfabric_core_ir::plan::{IndexDef, Operator};
-    let table = schema.table(relation);
     for ddl in projection_indexes(relation, schema) {
         db.batch(&ddl)?;
     }
+    for (physical, ddl) in uncovered_windows(db, plan, relation, schema)? {
+        db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+    }
+    Ok(())
+}
+
+/// The names and definitions of the window indexes that `cover_windows`
+/// would build again.
+pub(super) fn uncovered_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<(String, String)>> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = schema.table(relation);
+    let mut uncovered = Vec::new();
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -728,11 +751,11 @@ pub(super) fn cover_windows(
                 |row| row.get::<_, String>(0),
             )?;
             if current.first() != Some(&ddl) {
-                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+                uncovered.push((physical, ddl));
             }
         }
     }
-    Ok(())
+    Ok(uncovered)
 }
 
 fn window_query<'a>(
@@ -829,12 +852,28 @@ impl WindowRead<'_> {
         self.limit - self.rows.len()
     }
 
+    /// Reads the rows of `query` in the order of the keys from `position` on.
     fn seek(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, false)
+    }
+
+    /// The same for a query that excludes rows without a value for the key at
+    /// `position`.
+    fn seek_present(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, true)
+    }
+
+    fn seek_keys(&mut self, query: &Seek, position: usize, first_present: bool) -> Result<()> {
         if !self.access.keys[position..]
             .iter()
             .any(|&(column, _)| self.external(column))
         {
-            let order = self.schema.order(self.access, self.reverse, position);
+            let order = if first_present {
+                self.schema
+                    .order_present(self.access, self.reverse, position)
+            } else {
+                self.schema.order(self.access, self.reverse, position)
+            };
             self.rows.extend(select_rows(
                 self.db,
                 &query.select(&self.columns, &order),
@@ -846,7 +885,7 @@ impl WindowRead<'_> {
 
         let (column, descending) = self.access.keys[position];
         let (name, key, _) = self.schema.column(column);
-        let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+        let nullable = !first_present && matches!(column, Column::Field(_) | Column::Occurrence);
         let present = if nullable {
             query
                 .clone()
@@ -1013,6 +1052,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
+            self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1038,6 +1078,15 @@ impl Writer<'_> {
         })
     }
 
+    fn note_change(&self, relation: RelationKey) {
+        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
+            changed.insert(relation);
+        }
+        if self.committing_batch.get().is_none() {
+            self.unlogged.set(true);
+        }
+    }
+
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         self.row_operation(|| {
@@ -1046,6 +1095,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
+            self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
@@ -2038,10 +2088,10 @@ impl WindowRead<'_> {
             } else {
                 present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
             };
-            self.seek(&rest, pos)?;
+            self.seek_present(&rest, pos)?;
             if nullable && self.remaining() > 0 {
                 self.seek(
-                    &seek.constrain(&format!("({name} IS NULL) = 1"), []),
+                    &seek.constrain(&format!("({name} IS NULL) = 1 AND {key} IS NULL"), []),
                     pos + 1,
                 )?;
             }

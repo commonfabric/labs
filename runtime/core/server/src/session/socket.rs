@@ -6,14 +6,15 @@ mod first_view;
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::interconnect::{
-    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, WritePermit, read_frame,
-    write_frame,
+    ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
+    WritePermit, read_frame, write_frame,
 };
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
+    resolve::RoutedSession,
 };
 use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
@@ -48,12 +49,7 @@ pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<St
 }
 
 fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
-    let deployment = &state.auth.deployment;
-    let expected = deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let expected = state.authority();
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let local = host == expected
         || state.address.ip().is_loopback()
@@ -397,6 +393,15 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn description_suffix_bytes(signed: bool) -> usize {
+    if signed {
+        // Field 16 carries the space key with a tag and a length.
+        1 + size_of::<u32>() + size_of::<commonfabric_core_identity::PublicKey>()
+    } else {
+        0
+    }
+}
+
 fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
     bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
@@ -418,9 +423,10 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     })
 }
 
-struct Routing {
+/// A session's place in the directory, which it leaves when dropped.
+pub(crate) struct Routing {
     state: Arc<HttpState>,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     output: DeliveryQueue,
     /// What an interconnect stream's session may act on, and the gate's
     /// changes since it opened.
@@ -731,39 +737,43 @@ impl Routing {
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
         ) || matches!(&request, Request::View(crate::protocol::ClientMessage::Event(m), _)
                 if m.handler == commonfabric_core_exec::space_instance::SpaceVerbId::Merge as u32);
-        let (request, extensions, compiled) = if prepare
-            && let Some(turn) = directory.route(&peer, &request, permit.take()).await
-        {
-            let host = directory.clone();
-            let sender = peer.clone();
-            let compiler = state.compiler.clone();
-            let (request, extensions, work) = state
-                .lookup(move || {
-                    let work = host.prepare_source(turn, &sender, &request, &extensions, &compiler);
-                    (request, extensions, work)
-                })
-                .await
-                .map_err(|_| Closing::Restart)?;
-            let compiled = match work.map_err(|_| Closing::Restart)? {
-                Some(work) => work.finish(&state.compiler, &peer).await,
-                None => Default::default(),
+        let (request, extensions, compiled) =
+            if prepare && let Some(turn) = directory.route(&peer, &request, permit.take()).await {
+                let host = directory.clone();
+                let sender = peer.clone();
+                let (request, extensions, work) = state
+                    .lookup(move || {
+                        let work = host.prepare_source(turn, &sender, &request, &extensions);
+                        (request, extensions, work)
+                    })
+                    .await
+                    .map_err(|_| Closing::Restart)?;
+                let compiled = match work.map_err(|_| Closing::Restart)? {
+                    Some(work) => work.finish(&state.compiler, &peer).await,
+                    None => Default::default(),
+                };
+                // The snapshot's permit settled with its turn, so that a slow
+                // compilation does not hold up a seal.
+                permit = match Self::admit(state, &peer, scope, &request) {
+                    Ok(permit) => permit,
+                    Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                };
+                (request, extensions, compiled)
+            } else {
+                (request, extensions, Default::default())
             };
-            // The snapshot's permit settled with its turn, so that a slow
-            // compilation does not hold up a seal.
-            permit = match Self::admit(state, &peer, scope, &request) {
-                Ok(permit) => permit,
-                Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
-            };
-            (request, extensions, compiled)
-        } else {
-            (request, extensions, Default::default())
-        };
         if !prepare
             && extensions.branch.is_none()
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
             return match directory
-                .enqueue(state, peer, (admission, permit), request, extensions)
+                .enqueue(
+                    &state.lookups,
+                    peer,
+                    (admission, permit),
+                    request,
+                    extensions,
+                )
                 .await
             {
                 Ok(()) => Ok(()),
@@ -974,7 +984,7 @@ struct Packet {
 
 // Publish the authenticated peer before the welcome makes its token
 // usable by the HTTP bootstrap route.
-fn register(
+pub(crate) fn register(
     state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
@@ -983,6 +993,7 @@ fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
     if let Some(welcome) = &lease.interaction.welcome {
@@ -1983,28 +1994,32 @@ async fn multiplex(
     result
 }
 
-/// Serves one interconnect stream as one session: the header's principal
-/// acting as itself, confined to the header's space, while `gate` admits
-/// that space at the header's epoch. A refusal is the stream's last frame.
-/// The router renews and ends the client's session, so a session that ends
-/// here for any other reason ends the stream without a CRAB `closing`.
+/// Serves one interconnect stream under a lease of its own: the header's
+/// principal acting as itself, confined to the header's space, while `gate`
+/// admits that space at the header's epoch. The stream shares the identifiers
+/// sent to its client with the other streams of the same routed session. A
+/// refusal is the stream's last frame. The router renews and ends the
+/// client's session, so a session that ends here for any other reason ends
+/// the stream without a CRAB `closing`. The exception is a session with a
+/// delegation whose revocation is on record, whether it is open or refused
+/// here: the router knows no revocations, so the stream's last frame is
+/// `closing(authority)`, on which the router ends the client's session for
+/// good.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
     require_session_binding: bool,
-    router_identity: Option<String>,
+    router: Option<ConnectedRouter>,
     header: StreamOpenHeader,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
-    let authority = state
-        .auth
-        .deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let routed_session = router
+        .as_ref()
+        .and_then(|router| RoutedSession::new(router, &header));
+    let router_identity = router.map(|router| router.name);
+    let authority = state.authority();
     let client_kind = match header.client_kind() {
         Ok(kind) => kind,
         Err(reason) => {
@@ -2033,6 +2048,7 @@ pub(super) async fn routed(
             return;
         }
     };
+    let opened_on = header.opened_on();
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -2056,12 +2072,38 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     }
+    // Only a proof that names the server its session opened on is evidence
+    // that another server accepts.
+    let evidence = opened_on
+        .as_ref()
+        .filter(|_| binding_proof_verified)
+        .and_then(|_| header.forwarded(&authority));
     let scope = Arc::new(Scope {
         space: header.space,
         epoch: header.target_epoch,
         gate,
         refused: Default::default(),
     });
+    // The last frame of a stream whose session has a revoked delegation. It
+    // is asked for again when the session is refused or ends, because either
+    // also happens while the records are unavailable or the gate is closed,
+    // and the client must then be free to try again.
+    let revocation = || {
+        let session = delegation.as_ref()?;
+        let policy = state.auth.deployment.config.delegations.as_ref()?;
+        let last = policy
+            .on_record(session)
+            .then(|| closing(Closing::Authority));
+        last?.encode().map(HostMsg::Crab)
+    };
+    let log_refused = |reason: &str| {
+        let router = router_identity.as_deref().unwrap_or("unknown");
+        let space = crate::auth::redacted_space(&scope.space.digest());
+        crate::auth::log_error(
+            "Refused routed interconnect stream",
+            format!("router={router} space={space} reason={reason} (authority={authority:?})"),
+        );
+    };
     // Subscribe between two checks, so that a refusal on either side of the
     // subscription is seen, and an unknown space gains no subscription.
     let admitted = scope.check().and_then(|()| {
@@ -2071,7 +2113,14 @@ pub(super) async fn routed(
     let changes = match admitted {
         Ok(changes) => changes,
         Err(refusal) => {
-            let _ = write_frame(&mut send, &HostMsg::Refused(refusal).encode()).await;
+            let last = match revocation() {
+                Some(last) => {
+                    log_refused("delegation revoked");
+                    last
+                }
+                None => HostMsg::Refused(refusal),
+            };
+            let _ = write_frame(&mut send, &last.encode()).await;
             let _ = send.finish();
             let _ = recv.stop(refused);
             return;
@@ -2088,6 +2137,7 @@ pub(super) async fn routed(
             &client_kind,
             &authority,
             router_identity.clone(),
+            opened_on.as_ref(),
             require_session_binding,
         )
         .ok()
@@ -2100,18 +2150,30 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(evidence) = evidence {
+                let remote = state.directory.shared.remote.as_ref();
+                routing.peer.lend(remote, evidence);
+            }
+            if let Some(session) = routed_session {
+                routing.peer.share_ids(state.routed_sessions.join(session));
+            }
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {
-        let router = router_identity.as_deref().unwrap_or("unknown");
-        let space = crate::auth::redacted_space(&scope.space.digest());
-        crate::auth::log_error(
-            "Refused routed interconnect stream",
-            format!(
-                "router={router} space={space} reason=failed to open or register routed session (authority={authority:?})"
-            ),
-        );
-        let _ = send.reset(refused);
+        let last = revocation();
+        log_refused(match last {
+            Some(_) => "delegation revoked",
+            None => "failed to open or register routed session",
+        });
+        let told = match last {
+            Some(last) => write_frame(&mut send, &last.encode()).await.is_ok(),
+            None => false,
+        };
+        let _ = if told {
+            send.finish()
+        } else {
+            send.reset(refused)
+        };
         let _ = recv.stop(refused);
         return;
     };
@@ -2141,16 +2203,21 @@ pub(super) async fn routed(
             }
         };
         let writer = {
-            let (send, packets, scope) = (&mut send, &mut packets, &scope);
+            let (send, packets, scope, revocation) = (&mut send, &mut packets, &scope, &revocation);
             async move {
                 while let Some(packet) = packets.recv().await {
-                    if packet.end.is_some() {
+                    let last = packet.end.is_some();
+                    let lost = matches!(packet.end, Some(End::Session(Closing::Authority)));
+                    if !last || lost && revocation().is_some() {
+                        write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
+                    }
+                    if last {
                         break;
                     }
-                    write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
                 }
                 if let Some(refusal) = scope.refused.get() {
-                    write_frame(send, &HostMsg::Refused(*refusal).encode()).await?;
+                    let last = revocation().unwrap_or(HostMsg::Refused(*refusal));
+                    write_frame(send, &last.encode()).await?;
                 }
                 std::io::Result::Ok(())
             }
@@ -2183,6 +2250,16 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn only_signed_descriptions_need_room_for_the_space_key() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let mut bytes = vec![0; 22];
+        let start = bytes.len();
+        append_field(&mut bytes, 16, key.public_key());
+        assert_eq!(description_suffix_bytes(true), bytes.len() - start);
+        assert_eq!(description_suffix_bytes(false), 0);
+    }
 
     #[test]
     fn resolve_matches_normalized_authorities() {

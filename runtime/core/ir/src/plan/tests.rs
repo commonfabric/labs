@@ -1,6 +1,11 @@
+use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
+
 use super::*;
 
 mod golden;
+mod operands;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod wire;
 
 const ROW: TypeId = TypeId(7);
@@ -225,6 +230,42 @@ fn generated_plan(seed: u32) -> Plan {
             multiline: false,
             dot_all: false,
             unicode: true,
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: JsonShape::Literals {
+                values: vec![Literal::Number {
+                    value: Number::new(f64::from(seed)),
+                }],
+            },
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: match seed % 7 {
+                0 => JsonShape::Scalar,
+                1 => JsonShape::Array {
+                    element: ConstantId(3),
+                },
+                2 => JsonShape::Optional {
+                    value: ConstantId(3),
+                },
+                3 => JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: Text::from_utf16(&[seed as u16, 0xd800]),
+                        shape: ConstantId(3),
+                    }],
+                },
+                4 => JsonShape::Tuple {
+                    elements: vec![ConstantId(3); 2],
+                },
+                5 => JsonShape::Union {
+                    cases: vec![ConstantId(3)],
+                },
+                _ => JsonShape::Tagged {
+                    tag: "kind".into(),
+                    cases: vec![ConstantId(3)],
+                },
+            },
         },
     ];
     let relation = RelationDef {
@@ -908,6 +949,460 @@ fn template_events_encode_local_handlers_and_passed_references() {
     }
 }
 
+// The server follows a provider's changes only for plans that read one.
+#[test]
+fn a_plan_that_only_queries_an_instance_reads_its_exports() {
+    let interface = InterfaceId(0);
+    let mut plan = generated_plan(0).executable;
+    let ExportQuery {
+        name, parameters, ..
+    } = plan.interface.queries[&ExportQueryId(0)].clone();
+    let operation = LibraryOpId::member(LibraryOpId::MEMBER_QUERY, ROW, ExportFieldId(0)).unwrap();
+    plan.functions[1].body.instructions.push(Instruction {
+        result: Some(TypeId(6)),
+        operation: Operation::Library {
+            op: operation,
+            arguments: vec![ValueId(0)],
+            regex: None,
+        },
+    });
+    let mut reads = |outputs: bool, parameters: Option<Vec<Parameter>>| {
+        let contract = plan.interface.requires.get_mut(&interface).unwrap();
+        if !outputs {
+            contract.outputs.clear();
+        }
+        contract.queries.clear();
+        if let Some(parameters) = parameters {
+            contract.queries.insert(
+                ExportQueryId(0),
+                ContractQuery {
+                    name: name.clone(),
+                    parameters,
+                    row_type: TypeId(6),
+                },
+            );
+        }
+        plan.reads_member_exports()
+    };
+    assert!(reads(true, None));
+    assert!(!reads(false, None));
+    // A web presentation is a query without a caller argument.
+    assert!(!reads(false, Some(vec![])));
+    assert!(reads(false, Some(parameters)));
+
+    plan.functions[1].body.instructions.pop();
+    assert!(!plan.reads_member_exports());
+}
+
+/// The first type a test appends to the generated plan.
+const ADDED: TypeId = TypeId(12);
+
+fn instance_type(interface: u32) -> TypeDef {
+    TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(interface),
+        },
+    }
+}
+
+#[test]
+fn an_instance_is_found_at_any_depth_of_a_type() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 9] = [
+        |ty| TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(3)), (FieldId(2), typed(ty.0))]),
+        },
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |value| TypeDef::Optional { value },
+        |value| TypeDef::Available { value },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(0)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        let array = TypeDef::Array { element: ADDED };
+        plan.types
+            .extend([instance_type(1), array, wrap(TypeId(13)), wrap(TypeId(3))]);
+        let holds = |ty, interface: Option<u32>| {
+            plan.holds_instance(TypeId(ty), interface.map(InterfaceId))
+        };
+        assert!(holds(14, None), "{i}");
+        assert!(holds(14, Some(1)), "{i}");
+        assert!(!holds(14, Some(0)), "{i}");
+        assert!(!holds(15, None), "{i}");
+    }
+
+    // A type can contain itself.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(!plan.holds_instance(ADDED, None));
+}
+
+// DATA-32. A creating handler can write only values that hold no reference.
+#[test]
+fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 7] = [
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |value| TypeDef::Optional { value },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(3)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        plan.types.extend([
+            TypeDef::String,
+            wrap(ADDED),
+            instance_type(1),
+            wrap(TypeId(14)),
+        ]);
+        assert!(plan.is_data(TypeId(13)), "{i}");
+        assert!(!plan.is_data(TypeId(15)), "{i}");
+    }
+
+    for (scalar, data) in [
+        (TypeDef::Decimal { scale: 2 }, true),
+        (TypeDef::Time, true),
+        (TypeDef::Date, true),
+        (TypeDef::Null, true),
+        (TypeDef::Blob, false),
+        (TypeDef::Opaque, false),
+    ] {
+        let mut plan = generated_plan(0).executable;
+        plan.types.push(scalar.clone());
+        assert_eq!(plan.is_data(ADDED), data, "{scalar:?}");
+    }
+
+    // A type can contain itself, and an unknown type is not data.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(plan.is_data(ADDED));
+    assert!(!plan.is_data(TypeId(99)));
+}
+
+// DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
+// other list as a reference to the rows of a collection.
+#[test]
+fn a_list_input_names_the_row_type_of_its_collection() {
+    let mut plan = generated_plan(0).executable;
+    let (rows, collection) = (TypeId(13), TypeId(14));
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Array { element: ADDED },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Array {
+            element: collection,
+        },
+    ]);
+    assert_eq!(plan.row_list(rows), Some(ROW));
+    assert_eq!(plan.row_list(collection), Some(ROW));
+    for other in [ADDED, TypeId(15), ROW, TypeId(99)] {
+        assert_eq!(plan.row_list(other), None, "{other:?}");
+    }
+
+    let input = *plan.inputs.keys().next().unwrap();
+    let mut list = |ty, default| {
+        let slot = plan.inputs.get_mut(&input).unwrap();
+        slot.ty = ty;
+        slot.default = default;
+        plan.list_input(input)
+    };
+    assert_eq!(list(rows, Some(ConstantId(0))), Some(ROW));
+    assert_eq!(list(rows, None), None);
+    assert_eq!(list(collection, None), Some(ROW));
+    assert_eq!(list(ROW, None), None);
+    assert_eq!(plan.list_input(InputId(99)), None);
+}
+
+/// A plan that reads one member of an instance only through a window.
+fn windowed() -> ExecutablePlan {
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(instance_type(0));
+    read_member(&mut plan, LibraryOpId::MEMBER_WINDOW, 0);
+    plan
+}
+
+fn read_member(plan: &mut ExecutablePlan, kind: u8, field: u32) {
+    plan.functions[1].body.instructions.push(Instruction {
+        result: Some(TypeId(6)),
+        operation: Operation::Library {
+            op: LibraryOpId::member(kind, ADDED, ExportFieldId(field)).unwrap(),
+            arguments: vec![ValueId(0)],
+            regex: None,
+        },
+    });
+}
+
+fn window_only(plan: &ExecutablePlan) -> bool {
+    plan.window_only(InterfaceId(0), ExportFieldId(0))
+}
+
+// The server sends a consumer no complete list for a member it reads only
+// through windows. Any other use of the member needs the list.
+#[test]
+fn a_member_read_another_way_needs_more_than_its_window() {
+    assert!(!window_only(&generated_plan(0).executable));
+    let contract = typed(11).ty;
+
+    type Change = fn(&mut ExecutablePlan);
+    let unrelated: [Change; 4] = [
+        |_| {},
+        |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 1),
+        |plan| {
+            plan.functions[0].body.instructions.push(Instruction {
+                result: Some(TypeId(6)),
+                operation: Operation::Library {
+                    op: LibraryOpId::UNAVAILABLE,
+                    arguments: vec![ValueId(0)],
+                    regex: None,
+                },
+            });
+        },
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.parameters[0].ty = TypeId(11);
+        },
+    ];
+    for (i, change) in unrelated.into_iter().enumerate() {
+        let mut plan = windowed();
+        change(&mut plan);
+        assert!(window_only(&plan), "{i}");
+    }
+
+    let complete: [Change; 6] = [
+        |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 0),
+        |plan| read_member(plan, LibraryOpId::MEMBER_UNAVAILABLE, 0),
+        |plan| read_member(plan, LibraryOpId::MEMBER_SYNCING, 0),
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.nodes[0].operator = Operator::Input {
+                input: InputId(2),
+                arguments: PlanTable::new(),
+            };
+        },
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.parameters[0].ty = TypeId(11);
+            query.parameters[0].source = ParameterSource::Input { input: InputId(2) };
+        },
+        |plan| {
+            let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+            handler.state = PlanTable::from([(ParameterId(1), InputId(2))]);
+        },
+    ];
+    for (i, change) in complete.into_iter().enumerate() {
+        let mut plan = windowed();
+        let input = InputDef {
+            ty: contract,
+            ..plan.inputs[&InputId(1)].clone()
+        };
+        plan.inputs.insert(InputId(2), input);
+        assert!(window_only(&plan), "{i}");
+        change(&mut plan);
+        assert!(!window_only(&plan), "{i}");
+    }
+}
+
+// A child that receives the instance can read any member of it.
+#[test]
+fn a_member_needs_more_than_its_window_when_a_child_receives_the_instance() {
+    type Change = fn(&mut ExecutablePlan);
+    let row: Change = |plan| {
+        plan.types[ROW.0 as usize] = TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(ADDED.0)), (FieldId(2), typed(5))]),
+        };
+    };
+    let bindings: [(Binding, Change); 6] = [
+        (Binding::Input { input: InputId(1) }, |plan| {
+            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ADDED;
+        }),
+        (
+            Binding::Compute {
+                function: FunctionId(0),
+            },
+            |plan| {
+                plan.types[8] = TypeDef::Signature {
+                    parameters: vec![ROW],
+                    result: ADDED,
+                };
+            },
+        ),
+        (
+            Binding::Query {
+                query: QUERY,
+                captured: PlanMap::new(),
+            },
+            row,
+        ),
+        (Binding::Collection { relation: RELATION }, |plan| {
+            let relation = plan.relations.get_mut(&RELATION).unwrap();
+            relation.fields.get_mut(&FIELD).unwrap().ty = typed(ADDED.0);
+        }),
+        (Binding::Column { field: FIELD }, row),
+        (
+            Binding::FieldRef {
+                row: FieldId(2),
+                field: FIELD,
+            },
+            row,
+        ),
+    ];
+    for (binding, change) in bindings {
+        let bound = PlanTable::from([(InputId(1), binding)]);
+        let mut per_row = windowed();
+        per_row
+            .sub_plans
+            .get_mut(&SubPlanUseId(0))
+            .unwrap()
+            .bindings = bound.clone();
+
+        let mut nested = windowed();
+        nested.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().bindings = PlanTable::new();
+        nested.templates.insert(
+            TemplateId(1),
+            PlanTemplate::from(TemplateDef {
+                view: VIEW,
+                root: TemplateNode::Fragment {
+                    children: vec![TemplateNode::Component {
+                        component: "cf-card".into(),
+                        properties: PlanTable::new(),
+                        events: PlanTable::new(),
+                        children: vec![TemplateNode::Application {
+                            sub_plan: SubPlanUseId(0),
+                            bindings: bound.clone(),
+                        }],
+                    }],
+                },
+                holes: PlanTable::new(),
+            }),
+        );
+        for mut plan in [per_row, nested] {
+            assert!(window_only(&plan), "{bound:?}");
+            change(&mut plan);
+            assert!(!window_only(&plan), "{bound:?}");
+        }
+    }
+
+    let mut plan = windowed();
+    plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().bindings = PlanTable::from([(
+        InputId(1),
+        Binding::Constant {
+            constant: ConstantId(0),
+        },
+    )]);
+    row(&mut plan);
+    assert!(window_only(&plan));
+}
+
+#[test]
+fn a_projection_names_the_function_whose_results_its_rows_share() {
+    let shared = |field| QueryArgument::Shared {
+        function: FunctionId(1),
+        field,
+    };
+    let arguments = vec![
+        QueryArgument::Constant { id: ConstantId(0) },
+        QueryArgument::Parameter { id: ParameterId(2) },
+        shared(0),
+        shared(1),
+    ];
+    let (fixed, values) = QueryArgument::split_shared(&arguments);
+    assert_eq!((fixed, values), arguments.split_at(2));
+    assert_eq!(QueryArgument::shared_function(values), Some(FunctionId(1)));
+    assert_eq!(
+        QueryArgument::shared_function(&arguments),
+        Some(FunctionId(1))
+    );
+    assert_eq!(QueryArgument::split_shared(fixed), (fixed, &[][..]));
+    assert_eq!(QueryArgument::shared_function(fixed), None);
+
+    let mut plan = generated_plan(0).executable;
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments,
+            function: FunctionId(0),
+            filter: false,
+            first: false,
+        },
+    });
+    let bytes = encode_executable(&plan).unwrap();
+    assert_eq!(decode_executable(&bytes).unwrap(), plan);
+
+    // What the shared function reads is a dependency of the query.
+    let functions = plan.queries[&QUERY].dependencies(&plan).functions;
+    assert!(functions.contains(&FunctionId(0)));
+    assert!(functions.contains(&FunctionId(1)));
+}
+
+#[test]
+fn a_function_reads_nothing_only_if_every_part_of_its_summary_is_empty() {
+    let function = FunctionId(0);
+    let mut plan = generated_plan(0).executable;
+    assert!(!plan.reads_nothing(function));
+    plan.functions[0].effects.reads = ReadSummary::default();
+    assert!(plan.reads_nothing(function));
+    plan.functions[0].effects.reads.through_parameters =
+        PlanTable::from([(ParameterId(0), PlanKeys::from([FIELD]))]);
+    assert!(!plan.reads_nothing(function));
+    assert!(!plan.reads_nothing(FunctionId(u32::MAX)));
+}
+
+#[test]
+fn member_operations_name_their_kind_contract_and_field() {
+    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_SYNCING {
+        let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();
+        assert_eq!(
+            operation.member_parts(),
+            Some((kind, TypeId(3), ExportFieldId(4095)))
+        );
+    }
+    for (kind, interface, field) in [
+        (LibraryOpId::MEMBER_SYNCING + 1, 0, 0),
+        (LibraryOpId::MEMBER_WINDOW, 4096, 0),
+        (LibraryOpId::MEMBER_WINDOW, 0, 4096),
+    ] {
+        assert_eq!(
+            LibraryOpId::member(kind, TypeId(interface), ExportFieldId(field)),
+            None
+        );
+    }
+    assert_eq!(LibraryOpId::VIEWER_MEMBERS.member_parts(), None);
+}
+
 #[test]
 fn plan_hash_excludes_the_entire_debug_frame() {
     let mut plan = generated_plan(0);
@@ -1151,7 +1646,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
     }
 
     let mut bytes = encode_plan(&plan).unwrap();
-    bytes[72] = 24; // The retired null type tag inside the optional field type.
+    bytes[72] = 24; // A tag that no type has, inside the optional field type.
     assert_eq!(
         decode_plan(&bytes),
         Err(CodecError::UnknownTag(codec::detail(24)))
@@ -1159,166 +1654,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
 }
 
 #[test]
-fn rejects_function_local_null_in_stored_schemas() {
-    type SchemaCase = (&'static str, fn(&mut ExecutablePlan, TypeId));
-    let cases: [SchemaCase; 8] = [
-        ("row field", |plan, ty| {
-            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-                panic!("expected a row type");
-            };
-            fields.get_mut(&FIELD).unwrap().ty = ty;
-        }),
-        ("stored field", |plan, ty| {
-            plan.relations
-                .get_mut(&RELATION)
-                .unwrap()
-                .fields
-                .get_mut(&FIELD)
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("relation default", |plan, ty| {
-            let Constant::Value {
-                ty: default_type, ..
-            } = &mut plan.constants[0]
-            else {
-                panic!("expected a default constant");
-            };
-            *default_type = ty;
-        }),
-        ("input", |plan, ty| {
-            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ty;
-        }),
-        ("query parameter", |plan, ty| {
-            plan.queries.get_mut(&QUERY).unwrap().parameters[0].ty = ty;
-        }),
-        ("output", |plan, ty| {
-            plan.interface
-                .outputs
-                .get_mut(&VIEW)
-                .unwrap()
-                .fields
-                .get_mut(&ExportFieldId(0))
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("event", |plan, ty| {
-            plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = ty;
-        }),
-        ("template event", |plan, ty| {
-            let TemplateNode::Element { events, .. } =
-                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
-            else {
-                panic!("expected an element with a binding");
-            };
-            events.values_mut().next().unwrap().argument_row_type = ty;
-        }),
-    ];
-
-    for (name, declare_type) in cases {
-        let mut plan = generated_plan(1);
-        let optional = TypeId(plan.executable.types.len() as u32);
-        let union = TypeId(optional.0 + 1);
-        let leaf = TypeId(1);
-        plan.executable.types.extend([
-            TypeDef::Optional { value: union },
-            TypeDef::Union {
-                cases: PlanTable::from([(0, TypeId(3)), (1, leaf)]),
-            },
-        ]);
-        declare_type(&mut plan.executable, optional);
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-#[test]
-fn rejects_function_local_null_on_internal_query_edges() {
-    let mut plan = generated_plan(1);
-    let leaf = TypeId(1);
-    let optional = TypeId(plan.executable.types.len() as u32);
-    let nested = TypeId(optional.0 + 1);
-    plan.executable.types.extend([
-        TypeDef::Optional { value: leaf },
-        TypeDef::Array { element: optional },
-    ]);
-    let invalid = QueryEdge {
-        row_type: nested,
-        ..edge(1)
-    };
-    let join = |left, right| Operator::Join {
-        left,
-        right,
-        on: vec![],
-        kind: JoinKind::Inner,
-        site: SITE,
-    };
-
-    for (name, operator) in [
-        (
-            "window input",
-            Operator::Window {
-                from: QueryEdge {
-                    row_type: optional,
-                    ..edge(1)
-                },
-                spec: window(),
-            },
-        ),
-        (
-            "join left input",
-            join(
-                QueryEdge {
-                    row_type: nested,
-                    ..edge(0)
-                },
-                edge(1),
-            ),
-        ),
-        ("join right input", join(edge(0), invalid.clone())),
-        (
-            "union second input",
-            Operator::Union {
-                sources: vec![edge(0), invalid.clone()],
-            },
-        ),
-        (
-            "apply second input",
-            Operator::Apply {
-                sources: vec![edge(0), invalid],
-                function: FunctionId(0),
-            },
-        ),
-    ] {
-        let mut plan = plan.clone();
-        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
-fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
-    let mut bytes = encode_plan(&plan).unwrap();
-    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
-
-    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    };
-    let error = CodecError::FunctionLocalType(codec::detail(leaf));
-    assert_eq!(encode_plan(&plan), Err(error), "{name}");
-    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
-
-    // Replace the encoded Bool leaf with the function-local type.
-    assert_eq!(bytes[73], 1);
-    bytes.splice(73..74, [25, 0]);
-    executable_bytes.splice(73..74, [25, 0]);
-    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
-    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
-}
-
-#[test]
-fn function_local_null_and_undefined_round_trip_as_distinct_values() {
+fn null_and_undefined_round_trip_as_distinct_values() {
     let mut plan = empty_plan();
     let null = TypeId(0);
     let string = TypeId(1);
@@ -1326,9 +1662,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
     let nullable = TypeId(3);
     let signature = TypeId(4);
     plan.executable.types = vec![
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
+        TypeDef::Null,
         TypeDef::String,
         TypeDef::Optional { value: string },
         TypeDef::Union {
@@ -1367,7 +1701,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
 
     let bytes = encode_plan(&plan).unwrap();
     assert_eq!(decode_plan(&bytes).unwrap(), plan);
-    assert_eq!(&bytes[71..74], &[5, 25, 0]); // Function-local null type.
+    assert_eq!(&bytes[71..74], &[5, 25, 5]); // Five types, `null`, `string`.
     assert!(bytes.windows(6).any(|bytes| bytes == [1, 0, 94, 1, 2, 17]));
 }
 
@@ -1673,4 +2007,1192 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
         SuccessionStatement::decode(&frame),
         Err(CodecError::InvalidMagic)
     );
+}
+
+#[test]
+fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let direct = atom(atom_kind::AUTHORED_BY, ContextValue::Principal);
+    let either = atom(atom_kind::AUTHORED_FOR, ContextValue::Principal);
+    assert!(direct.implies(&direct));
+    assert!(either.implies(&either));
+    assert!(direct.implies(&either));
+    assert!(!either.implies(&direct));
+
+    let represents = atom(atom_kind::REPRESENTS_PRINCIPAL, ContextValue::Principal);
+    assert!(!direct.implies(&represents));
+    assert!(!represents.implies(&either));
+    let other = PolicyAtom {
+        parameters: vec![AtomParameter::Int { value: 1 }],
+        ..either.clone()
+    };
+    assert!(!direct.implies(&other));
+}
+
+#[test]
+fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Int { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = |atoms: &[PolicyAtom]| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: atoms
+                .iter()
+                .map(|atom| PolicyClause {
+                    alternatives: [atom.clone()].into(),
+                })
+                .collect(),
+        }),
+    };
+    let first = atom(atom_kind::HANDLER, 1);
+    let owner = atom(atom_kind::OWNER_PRINCIPAL, 0);
+    let one = policy(&[first.clone(), owner.clone()]);
+    assert_eq!(one.sole_handler(), Some(HandlerId(1)));
+    assert!(one.has_write_conditions());
+    assert_eq!(one.condition(atom_kind::OWNER_PRINCIPAL), Some(&owner));
+    assert_eq!(one.condition(atom_kind::UI_ACTION), None);
+
+    let two = policy(&[first, atom(atom_kind::HANDLER, 2)]);
+    assert_eq!(two.sole_handler(), None);
+    assert!(!two.has_write_conditions());
+    assert_eq!(policy(&[]).sole_handler(), None);
+}
+
+/// A plan whose last constant is the shape of
+/// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
+fn json_plan() -> (ExecutablePlan, ConstantId) {
+    let mut plan = empty_plan().executable;
+    let optional = |ty| FieldType {
+        optional: true,
+        ..typed(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    plan.types = vec![
+        TypeDef::Bool,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Enum {
+            cases: [(0, "x".into()), (1, "y".into())].into_iter().collect(),
+        },
+        TypeDef::Array { element: TypeId(1) },
+        record(vec![typed(2), optional(4), optional(0)]),
+        record(vec![typed(2), typed(3)]),
+        record(vec![typed(2), typed(6)]),
+        TypeDef::Union {
+            cases: [(0, TypeId(5)), (1, TypeId(7))].into_iter().collect(),
+        },
+    ];
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    plan.constants = [
+        (1, JsonShape::Scalar),
+        (2, JsonShape::Scalar),
+        (3, JsonShape::Scalar),
+        (2, tag("a")),
+        (2, tag("b")),
+        (
+            0,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        (4, JsonShape::Array { element: shape(0) }),
+        (
+            5,
+            JsonShape::Record {
+                fields: vec![named("kind", 3), named("list", 6), named("mark", 5)],
+            },
+        ),
+        (
+            6,
+            JsonShape::Tuple {
+                elements: vec![shape(1), shape(2)],
+            },
+        ),
+        (
+            7,
+            JsonShape::Record {
+                fields: vec![named("kind", 4), named("é.", 8)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "kind".into(),
+                cases: vec![shape(7), shape(9)],
+            },
+        ),
+    ]
+    .map(|(ty, shape)| Constant::Json {
+        ty: TypeId(ty),
+        shape,
+    })
+    .into();
+    (plan, shape(10))
+}
+
+#[test]
+fn json_text_round_trips_through_its_shape() {
+    let (plan, shape) = json_plan();
+    for (source, written) in [
+        (r#"{"kind":"a"}"#, r#"{"kind":"a"}"#),
+        (
+            r#" { "mark" : true, "list" : [ 1.50, -0, 1e21 ], "kind" : "a" } "#,
+            r#"{"kind":"a","list":[1.5,0,1e+21],"mark":true}"#,
+        ),
+        // The last of two equal names decides, and undeclared names are dropped.
+        (
+            r#"{"kind":"b","kind":"a","list":[],"other":{"deep":[null]}}"#,
+            r#"{"kind":"a","list":[]}"#,
+        ),
+        (
+            r#"{"\u00e9.":["\ud800\n","y"],"kind":"b"}"#,
+            r#"{"kind":"b","é.":["\ud800\n","y"]}"#,
+        ),
+    ] {
+        let mut fuel = Fuel::new(1_000_000);
+        let value = plan.parse_json(shape, &source.into(), &mut fuel).unwrap();
+        assert_eq!(
+            plan.stringify_json(shape, value, &mut fuel).unwrap(),
+            written.into(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
+    let (plan, shape) = json_plan();
+    let refused =
+        |source: &str| match plan.parse_json(shape, &source.into(), &mut Fuel::new(100_000_000)) {
+            Err(JsonError::Refused(message)) => String::from_utf16(&message.to_utf16()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+    for (source, message) in [
+        (
+            r#"{"kind":"secret"}"#,
+            r#": expected an object with "kind" set to "a" or "b", found another object"#,
+        ),
+        // An optional literal field does not take part in choosing the case.
+        (
+            r#"{"kind":"a","mark":false}"#,
+            " at mark: expected true, found another boolean",
+        ),
+        (
+            r#"{"kind":"a","list":[1,"secret"]}"#,
+            " at list[1]: expected a number, found a string",
+        ),
+        (
+            r#"{"kind":"b"}"#,
+            r#" at ["é."]: expected an array of length 2, found nothing"#,
+        ),
+        (
+            r#"{"kind":"b","é.":["","z"]}"#,
+            r#" at ["é."][1]: expected "x" or "y", found another string"#,
+        ),
+        ("", ": the text is not valid JSON near the end"),
+        (r#"{"kind":"#, ": the text is not valid JSON near the end"),
+        ("[secret]", ": the text is not valid JSON near character 2"),
+        ("[] []", ": the text is not valid JSON near character 4"),
+    ] {
+        assert_eq!(refused(source), format!("JSON.parse{message}"), "{source}");
+    }
+    let limit = "exceeds a limit of 1048576 characters, 4096 entries in one array or object, 32 levels of nesting, or 32 MiB near character";
+    for source in [
+        format!(r#"{{"kind":"a","list":[{}0]}}"#, "0,".repeat(4096)),
+        "[".repeat(40),
+        " ".repeat(1_048_577),
+    ] {
+        assert!(refused(&source).contains(limit), "{}", refused(&source));
+    }
+}
+
+/// Returns the message of a refusal.
+fn json_refusal(plan: &ExecutablePlan, shape: ConstantId, source: &str) -> String {
+    match plan.parse_json(shape, &source.into(), &mut Fuel::new(1_000_000)) {
+        Err(JsonError::Refused(message)) => String::from_utf16(&message.to_utf16()).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Returns a plan with these types and shapes, and the last shape.
+fn json_shapes(types: Vec<TypeDef>, shapes: Vec<(u32, JsonShape)>) -> (ExecutablePlan, ConstantId) {
+    let mut plan = empty_plan().executable;
+    plan.types = types;
+    plan.constants = shapes
+        .into_iter()
+        .map(|(ty, shape)| Constant::Json {
+            ty: TypeId(ty),
+            shape,
+        })
+        .collect();
+    let last = ConstantId(plan.constants.len() as u32 - 1);
+    (plan, last)
+}
+
+fn json_texts(values: impl IntoIterator<Item = String>) -> JsonShape {
+    let literal = |value: String| Literal::String {
+        value: value.as_str().into(),
+    };
+    JsonShape::Literals {
+        values: values.into_iter().map(literal).collect(),
+    }
+}
+
+#[test]
+fn json_keeps_the_place_of_an_absent_element() {
+    let array = |element| JsonShape::Array {
+        element: ConstantId(element),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::Number,
+            TypeDef::Optional { value: TypeId(0) },
+            TypeDef::Array { element: TypeId(1) },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Optional {
+                    value: ConstantId(0),
+                },
+            ),
+            (2, array(1)),
+        ],
+    );
+    let mut fuel = Fuel::new(1_000_000);
+    let number = |value| Literal::Number {
+        value: Number::new(value),
+    };
+    let some = |value| Literal::Some {
+        value: Box::new(number(value)),
+    };
+    assert_eq!(
+        plan.parse_json(shape, &"[1]".into(), &mut fuel),
+        Ok(Literal::Array {
+            elements: vec![some(1.0)]
+        })
+    );
+    // A present element can come with or without its wrapper.
+    let elements = vec![some(1.0), Literal::None, number(2.0)];
+    assert_eq!(
+        plan.stringify_json(shape, Literal::Array { elements }, &mut fuel),
+        Ok("[1,null,2]".into())
+    );
+    assert_eq!(
+        json_refusal(&plan, shape, "[null]"),
+        "JSON.parse at [0]: expected a number, found null"
+    );
+}
+
+#[test]
+fn json_keeps_the_text_of_an_unknown_value() {
+    let record = |types: &[u32]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| typed(ty))).collect(),
+    };
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let (plan, page) = json_shapes(
+        vec![
+            TypeDef::Opaque,
+            TypeDef::String,
+            TypeDef::Array { element: TypeId(0) },
+            record(&[1, 0]),
+            record(&[2, 3]),
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (2, JsonShape::Array { element: shape(0) }),
+            (
+                3,
+                JsonShape::Tuple {
+                    elements: vec![shape(1), shape(0)],
+                },
+            ),
+            (
+                4,
+                JsonShape::Record {
+                    fields: vec![named("items", 2), named("pair", 3)],
+                },
+            ),
+        ],
+    );
+    let item = |text: &str| Bytes(text.as_bytes().to_vec());
+    let mut fuel = Fuel::new(1_000_000);
+    let source = r#"{"pair":["x",{"b":1.50,"a":[null]}],"other":1,"items":[7," y "]}"#;
+    let value = plan.parse_json(page, &source.into(), &mut fuel).unwrap();
+    assert_eq!(
+        plan.stringify_json(page, value.clone(), &mut fuel),
+        Ok(r#"{"items":[7," y "],"pair":["x",{"a":[null],"b":1.5}]}"#.into())
+    );
+    // An item is read again with the same rules.
+    assert_eq!(plan.decode_json(page, &item(source), &mut fuel), Ok(value));
+    let Err(JsonError::Refused(message)) = plan.decode_json(page, &item("[]"), &mut fuel) else {
+        panic!("expected a refusal")
+    };
+    let expected = "decode: expected an object, found an array";
+    assert_eq!(message, expected.into());
+    // No JSON text gave these values.
+    for text in [b"{".to_vec(), vec![0xff]] {
+        let value = Literal::Opaque { value: Bytes(text) };
+        assert_eq!(
+            plan.stringify_json(shape(0), value, &mut fuel),
+            Err(Error::InvalidOperands)
+        );
+    }
+}
+
+#[test]
+fn json_names_an_array_or_object_that_it_expected_or_found() {
+    let shapes = |last| {
+        json_shapes(
+            vec![
+                TypeDef::Bool,
+                TypeDef::Array { element: TypeId(0) },
+                TypeDef::Record {
+                    fields: PlanTable::new(),
+                },
+            ],
+            vec![
+                (0, JsonShape::Scalar),
+                (
+                    1,
+                    JsonShape::Array {
+                        element: ConstantId(0),
+                    },
+                ),
+                (2, JsonShape::Record { fields: vec![] }),
+            ][..=last]
+                .to_vec(),
+        )
+    };
+    for (last, source, message) in [
+        (0, "[]", "expected a boolean, found an array"),
+        (0, "{}", "expected a boolean, found an object"),
+        (1, "true", "expected an array, found a boolean"),
+        (1, "{}", "expected an array, found an object"),
+        (2, "[1]", "expected an object, found an array"),
+        (2, "2", "expected an object, found a number"),
+    ] {
+        let (plan, shape) = shapes(last);
+        assert_eq!(
+            json_refusal(&plan, shape, source),
+            format!("JSON.parse: {message}")
+        );
+    }
+}
+
+#[test]
+fn json_escapes_the_names_and_texts_in_its_message() {
+    let (plan, shape) = json_tagged("a\"b\n", vec!["\\ or \"c".into()]);
+    assert_eq!(
+        json_refusal(&plan, shape, "{}"),
+        r#"JSON.parse: expected an object with "a\"b\u000a" set to "\\ or \"c", found another object"#
+    );
+}
+
+#[test]
+fn json_refuses_a_shape_that_its_type_or_value_contradicts() {
+    let scalar = || JsonShape::Scalar;
+    let zero = || vec![ConstantId(0)];
+    let field = || JsonField {
+        name: "a".into(),
+        shape: ConstantId(0),
+    };
+    let tagged = |tag: &str| JsonShape::Tagged {
+        tag: tag.into(),
+        cases: zero(),
+    };
+    // The verifier refuses each of these plans. A caller that skips it gets an
+    // error and no value.
+    for (types, shapes, source) in [
+        (
+            vec![TypeDef::Number],
+            vec![
+                (0, scalar()),
+                (
+                    0,
+                    JsonShape::Record {
+                        fields: vec![field()],
+                    },
+                ),
+            ],
+            "{}",
+        ),
+        (
+            vec![TypeDef::Number],
+            vec![(0, scalar()), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, scalar()), (9, scalar())],
+            "true",
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, JsonShape::Record { fields: vec![] }), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+    ] {
+        let (plan, shape) = json_shapes(types, shapes);
+        let mut fuel = Fuel::new(1_000_000);
+        assert_eq!(
+            plan.parse_json(shape, &source.into(), &mut fuel),
+            Err(JsonError::Operation(Error::InvalidOperands)),
+            "{source}"
+        );
+    }
+    let (plan, shape) = json_plan();
+    let write = |shape, value| plan.stringify_json(shape, value, &mut Fuel::new(1_000_000));
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let wrong = Literal::Bool { value: true };
+    let record = Literal::Record {
+        fields: vec![LiteralField {
+            field: 9,
+            value: wrong.clone(),
+        }],
+    };
+    for (shape, value) in [
+        (shape, union(9, wrong.clone())),
+        (shape, union(0, record.clone())),
+        (shape, wrong.clone()),
+        (ConstantId(0), wrong),
+        // A tuple has no tenth element.
+        (ConstantId(8), record),
+        (ConstantId(99), Literal::None),
+    ] {
+        assert_eq!(
+            write(shape, value.clone()),
+            Err(Error::InvalidOperands),
+            "{value:?}"
+        );
+    }
+}
+
+/// Returns a union of records that one field tells apart.
+fn json_tagged(tag: &str, values: Vec<String>) -> (ExecutablePlan, ConstantId) {
+    let count = values.len() as u32;
+    let record = TypeDef::Record {
+        fields: [(0, typed(0))].into(),
+    };
+    let cases = (0..count).map(|case| (case, TypeId(1))).collect();
+    let mut shapes = vec![];
+    for value in values {
+        let value_shape = ConstantId(shapes.len() as u32);
+        shapes.push((0, json_texts([value])));
+        let field = JsonField {
+            name: tag.into(),
+            shape: value_shape,
+        };
+        shapes.push((
+            1,
+            JsonShape::Record {
+                fields: vec![field],
+            },
+        ));
+    }
+    let cases_of = (0..count).map(|case| ConstantId(2 * case + 1)).collect();
+    shapes.push((
+        2,
+        JsonShape::Tagged {
+            tag: tag.into(),
+            cases: cases_of,
+        },
+    ));
+    json_shapes(
+        vec![TypeDef::String, record, TypeDef::Union { cases }],
+        shapes,
+    )
+}
+
+#[test]
+fn json_refusals_list_few_values_and_have_a_limited_length() {
+    let names = |count: u32| (0..count).map(|id| format!("v{id}")).collect::<Vec<_>>();
+    let eight = r#""v0" or "v1" or "v2" or "v3" or "v4" or "v5" or "v6" or "v7""#;
+    for (count, listed) in [(8, eight.to_string()), (20, format!("{eight} or 12 more"))] {
+        let (plan, shape) = json_shapes(vec![TypeDef::String], vec![(0, json_texts(names(count)))]);
+        assert_eq!(
+            json_refusal(&plan, shape, r#""w""#),
+            format!("JSON.parse: expected {listed}, found another string")
+        );
+        let (plan, shape) = json_tagged("kind", names(count));
+        assert_eq!(
+            json_refusal(&plan, shape, r#"{"kind":"w"}"#),
+            format!(
+                r#"JSON.parse: expected an object with "kind" set to {listed}, found another object"#
+            )
+        );
+    }
+    let (plan, shape) = json_shapes(
+        vec![TypeDef::String],
+        vec![(0, json_texts(["a".repeat(100_000), "b".into()]))],
+    );
+    let message = json_refusal(&plan, shape, "1");
+    assert!(message.starts_with(r#"JSON.parse: expected "aaa"#));
+    assert_eq!(message.len(), 500);
+}
+
+#[test]
+fn json_unions_choose_a_case_by_value() {
+    let number = |value| Literal::Number {
+        value: Number::new(value),
+    };
+    let union = TypeDef::Union {
+        cases: [(0, TypeId(0)), (1, TypeId(1)), (2, TypeId(2))].into(),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::Enum {
+                cases: [(3, "all".into()), (5, "none".into())].into(),
+            },
+            TypeDef::Number,
+            TypeDef::Bool,
+            union,
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Literals {
+                    values: vec![number(0.), number(1.5)],
+                },
+            ),
+            (2, JsonShape::Scalar),
+            (
+                3,
+                JsonShape::Union {
+                    cases: vec![ConstantId(0), ConstantId(1), ConstantId(2)],
+                },
+            ),
+        ],
+    );
+    for (source, tag, payload) in [
+        (r#""none""#, 0, Literal::Enum { tag: 5 }),
+        ("1.5", 1, number(1.5)),
+        // The two zeros are equal, and the value keeps its sign.
+        ("-0", 1, number(-0.)),
+        ("false", 2, Literal::Bool { value: false }),
+    ] {
+        let value = plan.parse_json(shape, &source.into(), &mut Fuel::new(1000));
+        let expected = Literal::Union {
+            tag,
+            payload: Box::new(payload),
+        };
+        assert_eq!(value, Ok(expected), "{source}");
+    }
+    assert_eq!(
+        json_refusal(&plan, shape, "2"),
+        r#"JSON.parse: expected "all" or "none" or 0 or 1.5 or a boolean, found a number"#
+    );
+}
+
+#[test]
+fn json_writes_null_for_an_absent_element() {
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::String,
+            TypeDef::Optional { value: TypeId(0) },
+            TypeDef::Record {
+                fields: [(0, typed(1)), (1, typed(0)), (2, typed(1))].into(),
+            },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Optional {
+                    value: ConstantId(0),
+                },
+            ),
+            (
+                2,
+                JsonShape::Tuple {
+                    elements: vec![ConstantId(1), ConstantId(0), ConstantId(1)],
+                },
+            ),
+        ],
+    );
+    let text = Literal::String { value: "a".into() };
+    let element = |field| LiteralField {
+        field,
+        value: text.clone(),
+    };
+    let written =
+        |fields| plan.stringify_json(shape, Literal::Record { fields }, &mut Fuel::new(1000));
+    assert_eq!(written(vec![element(1)]), Ok(r#"[null,"a",null]"#.into()));
+    assert_eq!(
+        written(vec![element(0), element(1)]),
+        Ok(r#"["a","a",null]"#.into())
+    );
+    assert_eq!(
+        written(vec![element(1), element(3)]),
+        Err(Error::InvalidOperands)
+    );
+}
+
+/// Returns the fuel that a conversion of this text uses.
+fn json_fuel(plan: &ExecutablePlan, shape: ConstantId, source: &str) -> u64 {
+    let mut fuel = Fuel::new(1_000_000_000);
+    let _ = plan.parse_json(shape, &source.into(), &mut fuel);
+    1_000_000_000 - fuel.remaining()
+}
+
+#[test]
+fn json_charges_for_each_case_and_each_character_that_it_compares() {
+    let more =
+        |(plan, shape): (ExecutablePlan, ConstantId), source: &str| json_fuel(&plan, shape, source);
+    let names = |count: usize, length: usize| {
+        (0..count)
+            .map(|id| format!("{id:0>length$}"))
+            .collect::<Vec<_>>()
+    };
+    let source = |length: usize| format!(r#"{{"kind":"{}"}}"#, "x".repeat(length));
+    // A thousand more cases, then texts of the same length to compare.
+    let few = more(json_tagged("kind", names(10, 9)), &source(8));
+    let many = more(json_tagged("kind", names(1010, 9)), &source(8));
+    assert!(many - few >= 1000, "{few} {many}");
+    let short = more(json_tagged("kind", names(100, 8)), &source(8));
+    let long = more(json_tagged("kind", names(100, 8000)), &source(8000));
+    assert!(long - short >= 100 * 8000 / 8, "{short} {long}");
+    // The values of one literal type, and of an enum.
+    for shape in [
+        |values: Vec<String>| json_shapes(vec![TypeDef::String], vec![(0, json_texts(values))]),
+        |values: Vec<String>| {
+            let cases = (0..)
+                .zip(values.iter().map(|value| value.as_str().into()))
+                .collect();
+            json_shapes(vec![TypeDef::Enum { cases }], vec![(0, JsonShape::Scalar)])
+        },
+    ] {
+        let few = more(shape(names(10, 9)), r#""x""#);
+        let many = more(shape(names(1010, 9)), r#""x""#);
+        assert!(many - few >= 1000, "{few} {many}");
+    }
+    // Each case finds the tag among its own fields.
+    let short = more(json_tagged("k", names(100, 1)), r#"{"k":"x"}"#);
+    let long = "k".repeat(8000);
+    let long = more(
+        json_tagged(&long, names(100, 1)),
+        &format!(r#"{{"{long}":"x"}}"#),
+    );
+    assert!(long - short >= 100 * 8000 / 8, "{short} {long}");
+    // The tag is looked up by name in every object.
+    let objects = |name: usize| {
+        let (mut plan, shape) = json_tagged(&"n".repeat(name), names(1, 1));
+        plan.types.push(TypeDef::Array { element: TypeId(2) });
+        plan.constants.push(Constant::Json {
+            ty: TypeId(3),
+            shape: JsonShape::Array { element: shape },
+        });
+        let object = format!(r#"{{"{}":"0"}}"#, "n".repeat(name));
+        let source = format!("[{}{object}]", format!("{object},").repeat(9));
+        json_fuel(&plan, ConstantId(shape.0 + 1), &source) - source.len() as u64
+    };
+    assert!(objects(1000) - objects(10) >= 10 * 990);
+}
+
+#[test]
+fn json_reads_a_thousand_records_with_a_fraction_of_a_handler_s_fuel() {
+    let text = |shape: usize| JsonField {
+        name: ["id", "loaves", "note"][shape].into(),
+        shape: ConstantId(shape as u32 % 2),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::String,
+            TypeDef::Number,
+            TypeDef::Record {
+                fields: [(0, typed(0)), (1, typed(1)), (2, typed(0))].into(),
+            },
+            TypeDef::Array { element: TypeId(2) },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (
+                2,
+                JsonShape::Record {
+                    fields: vec![text(0), text(1), text(2)],
+                },
+            ),
+            (
+                3,
+                JsonShape::Array {
+                    element: ConstantId(2),
+                },
+            ),
+        ],
+    );
+    let page = |count: usize| {
+        let order = |id| {
+            format!(
+                r#"{{"id":"order-{id}","loaves":{},"note":"by noon"}}"#,
+                id % 7
+            )
+        };
+        format!("[{}]", (0..count).map(order).collect::<Vec<_>>().join(","))
+    };
+    // A handler has 1,000,000 units.
+    let (small, large) = (
+        json_fuel(&plan, shape, &page(1000)),
+        json_fuel(&plan, shape, &page(4000)),
+    );
+    assert!(small < 220_000 && large < 800_000, "{small} {large}");
+    let long = json_fuel(
+        &plan,
+        ConstantId(0),
+        &format!("\"{}\"", "a".repeat(400_000)),
+    );
+    assert!(long < 1_000_000, "{long}");
+}
+
+#[test]
+fn json_work_follows_the_length_of_the_text() {
+    let (plan, shape) = json_plan();
+    let used = |items: usize| {
+        let source = format!(r#"{{"kind":"a","list":[{}1]}}"#, "1,".repeat(items - 1));
+        let mut fuel = Fuel::new(1_000_000_000);
+        let value = plan
+            .parse_json(shape, &source.as_str().into(), &mut fuel)
+            .unwrap();
+        let read = 1_000_000_000 - fuel.remaining();
+        plan.stringify_json(shape, value, &mut fuel).unwrap();
+        (read, 1_000_000_000 - read - fuel.remaining())
+    };
+    let (small, large) = (used(100), used(4_000));
+    assert!(
+        large.0 < small.0 * 40 && large.1 < small.1 * 40,
+        "{small:?} {large:?}"
+    );
+    // Each run ends when its fuel does.
+    let text = r#"{"kind":"a","list":[1,2,3]}"#.into();
+    let mut fuel = Fuel::new(1_000_000);
+    plan.parse_json(shape, &text, &mut fuel).unwrap();
+    for available in 0..1_000_000 - fuel.remaining() {
+        assert_eq!(
+            plan.parse_json(shape, &text, &mut Fuel::new(available)),
+            Err(JsonError::Operation(Error::Fault(Fault::Fuel)))
+        );
+    }
+}
+
+#[test]
+fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
+    const OPEN: PolicyId = PolicyId(0);
+    const CLAIMED: PolicyId = PolicyId(1);
+    const LINKED: PolicyId = PolicyId(2);
+    let atom = |kind| PolicyAtom {
+        kind,
+        parameters: vec![],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let policy = |kind| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [atom(kind)].into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let policies = PlanTable::from([
+        (OPEN, policy(0)),
+        (
+            CLAIMED,
+            PolicyDef {
+                integrity: IntegrityExpr::Atom { atom: atom(0) },
+                ..policy(0)
+            },
+        ),
+        (LINKED, policy(atom_kind::MODULE_POLICY)),
+    ]);
+    let field = |storage, floor| FieldDef {
+        ty: typed(0),
+        nested_path: None,
+        storage,
+        default: None,
+        floor,
+        write_ceiling: None,
+    };
+    let relation = |scope, fields: Vec<FieldDef>, declared_floor| RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope,
+        fields: (0..).map(FieldId).zip(fields).collect(),
+        owner_column: None,
+        policies: RelationPolicies {
+            declared_floor,
+            ..Default::default()
+        },
+        allow_skip: false,
+        indexes: PlanTable::new(),
+        source: RelationSource::Stored,
+    };
+    let packed = |floor| field(StorageClass::Packed, floor);
+    let presence = || field(StorageClass::Presence, None);
+    let ceiling = FieldDef {
+        write_ceiling: Some(OPEN),
+        ..packed(None)
+    };
+    let required = FieldDef {
+        ty: FieldType {
+            requires_integrity: Some(OPEN),
+            ..typed(0)
+        },
+        ..packed(None)
+    };
+    use Scope::{PerSession, PerSpace, PerUser};
+    for (relation, name, local) in [
+        (
+            relation(PerSpace, vec![packed(None)], None),
+            "PerSpace",
+            false,
+        ),
+        (
+            relation(PerUser, vec![packed(None)], None),
+            "PerUser",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        (relation(PerSession, vec![], None), "PerSession", true),
+        (
+            relation(PerSession, vec![presence()], None),
+            "Presence",
+            true,
+        ),
+        // One other field makes the relation an ordinary one.
+        (
+            relation(PerSession, vec![presence(), packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        // A rule on readers can be applied in the browser.
+        (
+            relation(PerSession, vec![packed(Some(OPEN))], Some(OPEN)),
+            "PerSession",
+            true,
+        ),
+        // A claim, a policy of a module and a rule on writers need the server.
+        (
+            relation(PerSession, vec![packed(Some(CLAIMED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], Some(CLAIMED)),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(LINKED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(PolicyId(9)))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![ceiling], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![required], None),
+            "PerSession",
+            false,
+        ),
+    ] {
+        assert_eq!(relation.scope_name(), name, "{relation:?}");
+        assert_eq!(relation.session_local(&policies), local, "{relation:?}");
+    }
+}
+
+/// Nests `inner` in one instruction of each kind that has blocks.
+fn enclosed(inner: &Block) -> [Operation; 5] {
+    let arm = |body: &Block| {
+        let (arguments, body) = (vec![], body.clone());
+        Box::new(Arm { arguments, body })
+    };
+    let empty = ends(Exit::Yield { value: None });
+    let arms = |body: &Block| [(0, *arm(body))].into();
+    [
+        Operation::Block { arm: arm(inner) },
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(&empty),
+            no: arm(inner),
+        },
+        Operation::Loop {
+            initial: vec![],
+            body: Box::new(inner.clone()),
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(inner),
+            default: None,
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(&empty),
+            default: Some(arm(inner)),
+        },
+    ]
+}
+
+fn ends(exit: Exit) -> Block {
+    Block {
+        parameters: vec![],
+        result: None,
+        instructions: vec![],
+        exit,
+    }
+}
+
+fn holds(operation: Operation) -> Block {
+    Block {
+        instructions: vec![Instruction {
+            result: None,
+            operation,
+        }],
+        ..ends(Exit::Yield { value: None })
+    }
+}
+
+/// A branch counts its target from the innermost block that encloses it, so
+/// the same branch leaves an instruction or stays in it depending on how many
+/// blocks of the instruction are around the branch.
+#[test]
+fn an_instruction_reports_how_its_blocks_can_end() {
+    let branch = |depth| Branch {
+        depth,
+        kind: BranchKind::Leave,
+        arguments: vec![],
+    };
+    let to = |depth| Exit::Branch {
+        target: branch(depth),
+    };
+    let either = |yes, no| Exit::BranchIf {
+        condition: ValueId(0),
+        yes: branch(yes),
+        no: branch(no),
+    };
+    let reason = ValueId(0);
+    // For one enclosing block and for two: whether the exit leaves the
+    // instruction.
+    for (exit, leaves, throws) in [
+        (Exit::Yield { value: None }, [false, false], false),
+        (Exit::InvalidValue, [false, false], false),
+        (Exit::Fault { reason }, [false, false], true),
+        (Exit::Return { value: None }, [true, true], false),
+        (to(0), [false, false], false),
+        (to(1), [true, false], false),
+        (to(2), [true, true], false),
+        (either(0, 0), [false, false], false),
+        (either(1, 0), [true, false], false),
+        (either(0, 2), [true, true], false),
+    ] {
+        for outer in enclosed(&ends(exit.clone())) {
+            assert_eq!(outer.may_leave_block(), leaves[0], "{outer:?}");
+            assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            assert!(outer.assigned_locals().is_empty());
+            for outer in enclosed(&holds(outer)) {
+                assert_eq!(outer.may_leave_block(), leaves[1], "{outer:?}");
+                assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            }
+        }
+    }
+    let not = Operation::Not { value: reason };
+    assert!(!not.may_leave_block() && !not.may_throw());
+}
+
+#[test]
+fn an_instruction_reports_the_variables_that_its_blocks_assign() {
+    let set = |id| Operation::LocalSet {
+        local: LocalId(id),
+        value: ValueId(0),
+    };
+    // The instruction that assigns has no block that does.
+    assert!(set(1).assigned_locals().is_empty());
+    for outer in enclosed(&holds(set(1))) {
+        assert_eq!(outer.assigned_locals(), [LocalId(1)]);
+        let mut both = holds(outer);
+        both.instructions.push(Instruction {
+            result: None,
+            operation: set(2),
+        });
+        for outer in enclosed(&both) {
+            let mut locals = outer.assigned_locals();
+            locals.sort();
+            assert_eq!(locals, [LocalId(1), LocalId(2)]);
+        }
+    }
+}
+
+// A policy on data names its module's rules by this digest. Rules that differ
+// in any part must not share one.
+#[test]
+fn a_policy_digest_covers_every_part_of_its_rules() {
+    let export = |symbol: &str| WitnessStep::Export {
+        symbol: symbol.into(),
+    };
+    let through =
+        |chain: Vec<WitnessStep>, to_seal| ExchangeGuard::Transformation { chain, to_seal };
+    let reader = |variable: &str| ExchangeGuard::Reader {
+        variable: variable.into(),
+    };
+    let policy = |module, symbol: &str, rules: &[(&str, ExchangeGuard)]| ModulePolicy {
+        module: [module; 32],
+        symbol: symbol.into(),
+        rules: rules
+            .iter()
+            .map(|(name, guard)| ExchangeRule {
+                name: (*name).into(),
+                guard: guard.clone(),
+            })
+            .collect(),
+    };
+    let long = "release".repeat(10);
+    let chain = vec![export("summary"), export("redact")];
+    let sealed = vec![export("summary"), WitnessStep::CustodySeal];
+    let policies = [
+        policy(1, "Release", &[("read", reader("viewer"))]),
+        policy(2, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Publish", &[("read", reader("viewer"))]),
+        policy(1, &long, &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("show", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader("member"))]),
+        policy(1, "Release", &[("read", through(chain.clone(), false))]),
+        policy(1, "Release", &[("read", through(chain.clone(), true))]),
+        policy(
+            1,
+            "Release",
+            &[("read", through(chain[..1].to_vec(), false))],
+        ),
+        policy(1, "Release", &[("read", through(sealed.clone(), false))]),
+        policy(
+            1,
+            "Release",
+            &[
+                ("read", reader("viewer")),
+                ("share", through(chain.clone(), false)),
+            ],
+        ),
+        policy(
+            1,
+            "Release",
+            &[
+                ("share", through(chain.clone(), false)),
+                ("read", reader("viewer")),
+            ],
+        ),
+    ];
+    let digests: PlanKeys<_> = policies.iter().map(|p| p.digest().unwrap()).collect();
+    assert_eq!(digests.len(), policies.len());
+
+    let both = &policies[10];
+    let named: Vec<_> = both.transformations().cloned().collect();
+    assert_eq!(named, ["summary".into(), "redact".into()]);
+    assert!(both.mentions(&"redact".into()));
+    assert!(!both.mentions(&"viewer".into()));
+
+    let unordered = vec![WitnessStep::CustodySeal, export("summary")];
+    let early = vec![
+        export("summary"),
+        WitnessStep::CustodySeal,
+        export("redact"),
+    ];
+    let deep = vec![export("summary"); 5];
+    for refused in [
+        policy(0, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[]),
+        policy(1, "", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader(""))]),
+        policy(1, "Release", &[("read", through(vec![], false))]),
+        policy(1, "Release", &[("read", through(unordered, false))]),
+        policy(1, "Release", &[("read", through(early, false))]),
+        policy(1, "Release", &[("read", through(deep, false))]),
+    ] {
+        assert_eq!(refused.digest(), None, "{refused:?}");
+    }
+}
+
+#[test]
+fn only_a_module_policy_atom_refers_to_a_module() {
+    let atom = PolicyAtom {
+        kind: atom_kind::MODULE_POLICY,
+        parameters: vec![
+            AtomParameter::Digest { bytes: [1; 32] },
+            AtomParameter::Text {
+                value: "Release".into(),
+            },
+            AtomParameter::Digest { bytes: [2; 32] },
+        ],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let reference = (&[1; 32], &"Release".into(), &[2; 32]);
+    assert_eq!(atom.module_reference(), Some(reference));
+
+    let mut other = atom.clone();
+    other.kind = atom_kind::AUTHORED_BY;
+    assert_eq!(other.module_reference(), None);
+    let mut short = atom;
+    short.parameters.pop();
+    assert_eq!(short.module_reference(), None);
+}
+
+#[test]
+fn only_the_date_and_a_time_bucket_have_a_period() {
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    assert_eq!(ViewInput::CurrentDate.period(), Some(86_400));
+    assert_eq!(bucket(3600).period(), Some(3600));
+    // The verifier refuses this bucket. Without a length it never ends.
+    assert_eq!(bucket(0).period(), None);
+    assert_eq!(ViewInput::Viewer.period(), None);
+    let expiry = ViewInput::NextExpiry { relation: RELATION };
+    assert_eq!(expiry.period(), None);
 }

@@ -4,7 +4,9 @@
 
 use std::{fs, path::Path};
 
-use commonfabric_core_identity::{Delegation, Kind, Revocation, Scope, SigningKey, Target};
+use commonfabric_core_identity::{
+    Delegation, Kind, MAX_DELEGATION_CHAIN_LEN, Revocation, Scope, SigningKey, Target,
+};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{InputId, LineageId, PlanHash},
@@ -394,10 +396,15 @@ fn an_open_invitation_leaves_only_a_digest_in_the_database_and_wal() {
     let store = Outbox::open(admission).unwrap().into_store();
     assert_eq!(
         files(dir.path()),
-        ["space.sqlite", "space.sqlite-shm", "space.sqlite-wal"]
+        [
+            "space.sqlite",
+            "space.sqlite-shm",
+            "space.sqlite-synced",
+            "space.sqlite-wal"
+        ]
     );
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
     let mut store = Store::open(&path).unwrap();
     for (actor, verb, key) in [(OWNER, 5, 1), (USER, 8, 2), (OWNER, 7, 3), (USER, 8, 4)] {
         assert!(matches!(
@@ -651,7 +658,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     assert!(Branch::open(&store, OWNER, 43).is_err());
     assert!(store.write(|w| w.fork_branch(42, 0)).is_err());
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
 }
 
 #[test]
@@ -677,11 +684,11 @@ fn undo_and_reviewed_recovery_share_the_history_batch() {
     assert!(store.review_nonce([21; 32], 100).unwrap().is_none());
     let undo = fresh(&mut store, OWNER, 16, 2);
     let db = fail_batches(&path);
-    assert!(undo_event(&mut store, 1, &event(&undo), |_| Value::Unit.into()).is_err());
+    assert!(undo_event(&mut store, 1, &event(&undo), None, |_| Value::Unit.into()).is_err());
     absent(&store, &undo, 2);
     resume(db);
     assert_eq!(
-        undo_event(&mut store, 1, &event(&undo), |_| Value::Unit.into())
+        undo_event(&mut store, 1, &event(&undo), None, |_| Value::Unit.into())
             .unwrap()
             .batch,
         2
@@ -725,6 +732,7 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         Delegation::issue(
             &key,
             delegate.did().clone(),
+            Some(SigningKey::from_seed(&[91; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             0,
@@ -779,10 +787,36 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         assert!(copy.delegations(issuer).unwrap() == store.delegations(issuer).unwrap());
         assert!(copy.revocations(issuer).unwrap() == store.revocations(issuer).unwrap());
         assert!(store.delegations(issuer).unwrap() == [link.clone()]);
+        assert!(store.delegation_recorded(issuer, link.id).unwrap());
+        assert!(!store.delegation_recorded(issuer, unlisted.id).unwrap());
+        assert!(!store.delegation_recorded(OWNER, link.id).unwrap());
         assert_eq!(store.revocations(issuer).unwrap().len(), n);
         assert_eq!(store.delegation_revoked(&link).unwrap(), n > 0);
         assert_eq!(store.delegation_revoked(&unlisted).unwrap(), n == 2);
     }
+
+    // A chain with a revoked signer revokes nothing, and neither does one that
+    // is too long.
+    let statement = Revocation::sign(&key, key.did().clone(), Target::Id(unlisted.id)).unwrap();
+    let admission = fresh(&mut store, issuer, 81, 3);
+    let mut call = event(&admission);
+    call.space = issuer.0;
+    for (length, reason) in [
+        (1, "Revoked signer"),
+        (
+            MAX_DELEGATION_CHAIN_LEN + 1,
+            "Invalid revocation chain length",
+        ),
+    ] {
+        let chain = vec![link.clone(); length];
+        let refused = submit(&mut store, &call, |tx| {
+            tx.revoke_delegation(&statement, &chain)?;
+            Ok(Value::Unit.into())
+        });
+        assert!(format!("{:?}", refused.unwrap_err()).contains(reason));
+    }
+    absent(&store, &admission, 3);
+    assert_eq!(store.revocations(issuer).unwrap().len(), 2);
 }
 
 #[test]

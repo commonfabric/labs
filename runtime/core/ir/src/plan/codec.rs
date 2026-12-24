@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    Constant, DebugInfo, ExecutablePlan, FlowCheck, FlowPair, InputKind, LabelExpr, Operator, Plan,
-    PlanHash, PlanMap, PlanSet, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
+    DebugInfo, ExecutablePlan, FlowCheck, FlowPair, LabelExpr, Plan, PlanHash, PlanMap, PlanSet,
+    PolicyDef, PolicyId, Text,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -50,7 +50,6 @@ pub enum CodecError {
     LimitExceeded,
     TrailingBytes,
     InvalidDebugHash,
-    FunctionLocalType(Detail<TypeId>),
 }
 
 impl fmt::Display for CodecError {
@@ -138,18 +137,23 @@ pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
-/// Reads an executable payload and checks canonical syntax and stored types.
+/// Reads an executable payload and checks canonical syntax.
 pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
     decode_executable_located(bytes).map_err(|error| error.rule)
 }
 
+/// Counts the executables decoded in isolated measurements.
+#[cfg(feature = "measure")]
+pub static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Reads a canonical executable and retains the decoder cursor on failure.
 pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes)?;
     let mut decode = || {
         let executable = reader.decode::<ExecutablePlan>()?;
         reader.finish()?;
-        check_stored_types(&executable)?;
         Ok(executable)
     };
     decode().map_err(|rule| DecodeError {
@@ -166,8 +170,10 @@ pub fn decode_hashed_executable(
     Ok((plan, digest(bytes)))
 }
 
-/// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
+/// Reads a complete plan and checks canonical syntax and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
+    #[cfg(feature = "measure")]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;
     let executable = reader.decode::<ExecutablePlan>()?;
     let executable_end = reader.position();
@@ -187,7 +193,6 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
         tag => return Err(CodecError::UnknownTag(detail(tag))),
     };
     reader.finish()?;
-    check_stored_types(&executable)?;
     Ok(Plan { executable, debug })
 }
 
@@ -230,246 +235,7 @@ fn executable_writer(plan: &ExecutablePlan) -> Result<Writer> {
         budget: Budget::default(),
     };
     plan.write(&mut writer)?;
-    check_stored_types(plan)?;
     Ok(writer)
-}
-
-/// Rejects function-local types reachable through stored schema declarations.
-fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
-    if !plan
-        .types
-        .iter()
-        .any(|ty| matches!(ty, TypeDef::FunctionLocal { .. }))
-    {
-        return Ok(());
-    }
-    let mut pending = Vec::new();
-    for (index, ty) in plan.types.iter().enumerate() {
-        if matches!(ty, TypeDef::Row { .. } | TypeDef::Reference { .. }) {
-            pending.push(TypeId(index as u32));
-        }
-    }
-    for relation in plan.relations.values() {
-        pending.push(relation.row_type);
-        for field in relation.fields.values() {
-            pending.push(field.ty.ty);
-        }
-    }
-    for input in plan.inputs.values() {
-        pending.push(input.ty);
-        if let InputKind::Query { parameters } = &input.kind {
-            for param in parameters {
-                pending.push(param.ty);
-            }
-        }
-    }
-    for query in plan.queries.values() {
-        for param in &query.parameters {
-            pending.push(param.ty);
-        }
-        for node in &query.nodes {
-            pending.push(node.row_type);
-            match &node.operator {
-                Operator::Project { from, sources, .. } => {
-                    pending.push(from.row_type);
-                    for edge in sources {
-                        pending.push(edge.row_type);
-                    }
-                }
-                Operator::FirstRows { from, .. }
-                | Operator::Sort { from, .. }
-                | Operator::Lookup { from, .. }
-                | Operator::Filter { from, .. }
-                | Operator::Map { from, .. }
-                | Operator::Group { from, .. }
-                | Operator::Window { from, .. }
-                | Operator::PerRow { from, .. }
-                | Operator::PerRowRef { from, .. }
-                | Operator::Members { from, .. }
-                | Operator::Distinct { from, .. }
-                | Operator::TextSearch { from, .. }
-                | Operator::Nearest { from, .. }
-                | Operator::RecomputedSearch { from, .. } => pending.push(from.row_type),
-                Operator::Join { left, right, .. } => {
-                    pending.push(left.row_type);
-                    pending.push(right.row_type);
-                }
-                Operator::Union { sources }
-                | Operator::Apply { sources, .. }
-                | Operator::ApplyWithArguments { sources, .. } => {
-                    for edge in sources {
-                        pending.push(edge.row_type);
-                    }
-                }
-                Operator::IndexedSearch { rows, sources, .. } => {
-                    pending.push(*rows);
-                    for source in sources {
-                        pending.push(source.from.row_type);
-                    }
-                }
-                Operator::Present { .. }
-                | Operator::Scan { .. }
-                | Operator::Input { .. }
-                | Operator::PointRead { .. }
-                | Operator::CollectionPointRead { .. } => {}
-            }
-        }
-        pending.push(query.output.row_type);
-    }
-    for view in plan.views.values() {
-        pending.push(view.row_type);
-    }
-    for constant in &plan.constants {
-        if let Constant::Value { ty, .. } = constant {
-            pending.push(*ty);
-        }
-    }
-    for handler in plan.handlers.values() {
-        pending.push(handler.argument_row_type);
-        pending.push(handler.result);
-    }
-    for effect in plan.effects.values() {
-        pending.push(effect.response);
-    }
-    for template in plan.templates.values() {
-        for hole in template.holes.values() {
-            pending.push(hole.ty);
-        }
-        let mut nodes = vec![&template.root];
-        while let Some(node) = nodes.pop() {
-            match node {
-                TemplateNode::Element {
-                    children, events, ..
-                }
-                | TemplateNode::Component {
-                    children, events, ..
-                } => {
-                    for event in events.values() {
-                        pending.push(event.argument_row_type);
-                    }
-                    nodes.extend(children);
-                }
-                TemplateNode::Guest { frame, events } => {
-                    pending.extend(frame.bindings.iter().map(|b| b.ty));
-                    pending.extend(events.values().map(|e| e.argument_row_type));
-                }
-                TemplateNode::Fragment { children } => nodes.extend(children),
-                TemplateNode::Text { .. }
-                | TemplateNode::Hole { .. }
-                | TemplateNode::Region { .. }
-                | TemplateNode::List { .. }
-                | TemplateNode::Application { .. }
-                | TemplateNode::MemberView { .. } => {}
-            }
-        }
-    }
-    for output in plan.interface.outputs.values() {
-        pending.push(output.row_type);
-        for field in output.fields.values() {
-            pending.push(field.ty.ty);
-        }
-    }
-    for query in plan.interface.queries.values() {
-        pending.push(query.row_type);
-        for param in &query.parameters {
-            pending.push(param.ty);
-        }
-    }
-    for verb in plan.interface.verbs.values() {
-        pending.push(verb.argument_row_type);
-        pending.push(verb.result);
-    }
-    for interface in plan
-        .interface
-        .provides
-        .values()
-        .chain(plan.interface.requires.values())
-    {
-        for fields in [&interface.inputs, &interface.outputs] {
-            for field in fields.values() {
-                pending.push(field.ty.ty);
-            }
-        }
-        for query in interface.queries.values() {
-            pending.push(query.row_type);
-            for param in &query.parameters {
-                pending.push(param.ty);
-            }
-        }
-        for verb in interface.verbs.values() {
-            pending.push(verb.argument_row_type);
-            pending.push(verb.result);
-        }
-    }
-
-    // Shared types may appear in many schemas or form cycles. The plan
-    // verifier checks reference validity separately.
-    let mut visited = vec![false; plan.types.len()];
-    while let Some(id) = pending.pop() {
-        let Some(seen) = visited.get_mut(id.0 as usize) else {
-            continue;
-        };
-        if std::mem::replace(seen, true) {
-            continue;
-        }
-        match &plan.types[id.0 as usize] {
-            TypeDef::FunctionLocal { .. } => return Err(CodecError::FunctionLocalType(detail(id))),
-            TypeDef::Record { fields } => {
-                for field in fields.values() {
-                    pending.push(field.ty);
-                }
-            }
-            TypeDef::Row { fields } => {
-                for field in fields.values() {
-                    pending.push(field.ty);
-                }
-            }
-            TypeDef::Union { cases } => {
-                for &ty in cases.values() {
-                    pending.push(ty);
-                }
-            }
-            TypeDef::Array { element } | TypeDef::Set { element } => pending.push(*element),
-            TypeDef::Optional { value } | TypeDef::Available { value } => pending.push(*value),
-            TypeDef::Map { key, value } => {
-                pending.push(*key);
-                pending.push(*value);
-            }
-            TypeDef::Signature { parameters, result } => {
-                pending.extend_from_slice(parameters);
-                pending.push(*result);
-            }
-            TypeDef::Reference { kind } => match kind {
-                RefKind::RowRef { row_type }
-                | RefKind::FieldRef { row_type, .. }
-                | RefKind::Writable { row_type, .. }
-                | RefKind::Collection { row_type }
-                | RefKind::Output { row_type } => pending.push(*row_type),
-                RefKind::Query { signature } | RefKind::Verb { signature } => {
-                    pending.push(*signature)
-                }
-                RefKind::PerRowRef { owner, .. } => pending.push(*owner),
-                RefKind::Members { .. } | RefKind::PatternRef { .. } | RefKind::Instance { .. } => {
-                }
-            },
-            TypeDef::Unit
-            | TypeDef::Bool
-            | TypeDef::Number
-            | TypeDef::Int
-            | TypeDef::Decimal { .. }
-            | TypeDef::String
-            | TypeDef::Bytes
-            | TypeDef::Principal
-            | TypeDef::Time
-            | TypeDef::Date
-            | TypeDef::Opaque
-            | TypeDef::Blob
-            | TypeDef::Enum { .. }
-            | TypeDef::UnavailableReason
-            | TypeDef::Vector { .. } => {}
-        }
-    }
-    Ok(())
 }
 
 fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeError> {
@@ -1285,7 +1051,7 @@ fn grouped_ids_keep_their_namespaces_and_error_offsets() {
 
 #[test]
 fn grouped_operands_stop_at_the_variant_boundary() {
-    use super::{JoinKind, NodeId, Operation, QueryEdge, SiteId, ValueId};
+    use super::{JoinKind, NodeId, Operation, Operator, QueryEdge, SiteId, TypeId, ValueId};
 
     // Three variable-width IDs precede the count and elements of the insert.
     let bytes = [84, 0, 128, 1, 255, 1, 2, 3, 4];

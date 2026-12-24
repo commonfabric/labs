@@ -3,12 +3,7 @@
 
 /** A private, single-owner Home over compiled rows. */
 
-import {
-  isUnavailable,
-  pattern,
-  type PatternState,
-  UI,
-} from "@commonfabric/pattern-language";
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
@@ -37,7 +32,7 @@ import {
   matches,
   openSpace,
   pin,
-  type ProfileEntry,
+  profileLabel,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -63,16 +58,6 @@ import {
   pruneOffers,
   unblockSender,
 } from "./inbox.ts";
-
-/** Reads the profile space's live display name, falling back while unnamed or unavailable. */
-function profileLabel(entry: ProfileEntry): string {
-  if (isUnavailable(entry.target.profile)) return "Unnamed profile";
-  const record = entry.target.profile;
-  if (record === undefined || record.displayName.trim() === "") {
-    return "Unnamed profile";
-  }
-  return record.displayName;
-}
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
@@ -154,6 +139,19 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     agentNotices: state.agentNotices.map(
       (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
     ),
+    // Ended requests stay here until their requester removes them.
+    agentRuns: state.runs.map((r) => ({
+      queue: r.queue,
+      requestId: r.title,
+      space: r.space,
+      status: r.status === "Completed"
+        ? "completed"
+        : r.status === "Canceled"
+        ? "canceled"
+        : r.status === "In progress"
+        ? "claimed"
+        : "pending",
+    })),
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
     pendingSpaceActs: state.spaceActs.filter((row) =>

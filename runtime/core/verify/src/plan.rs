@@ -32,16 +32,12 @@ commonfabric_core_oplib::select_build! {
             };
         }
 
-        fn stored_null(_: std::marker::PhantomData<TypeId>) -> PlanRejection {
-            PlanRejection::StoredNull
-        }
         #[cfg(target_arch = "wasm32")]
         type TypePairs = commonfabric_core_kernel::index::Index<(TypeId, TypeId), bool>;
         #[cfg(not(target_arch = "wasm32"))]
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
     full {
-        use reasons::StoredNull as stored_null;
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
 }
@@ -51,16 +47,24 @@ mod derivations;
 mod editors;
 pub use editors::TextEditor;
 mod effects;
+mod facts;
 mod flows;
 mod imports;
+mod member_query;
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
 mod profile;
 mod query;
-pub use lookup::{Equality, Lookup, ReferenceLookup, reference_lookup, row_lookup};
+pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_lookup, row_lookup};
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{safe_preview_url, safe_property, safe_url};
+pub use sections::{
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
+    safe_property, safe_url, url_parameter,
+};
+mod viewer;
+pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
@@ -158,7 +162,6 @@ rejections! {
     TypeDepth,
     RecursiveValueType,
     NonCanonicalFloat,
-    StoredNull(TypeId),
     StoredCollection(TypeId),
     UnknownType(TypeId),
     UnknownRelation(RelationId),
@@ -242,7 +245,6 @@ rejections! {
 impl From<CodecError> for PlanRejection {
     fn from(value: CodecError) -> Self {
         match value {
-            CodecError::FunctionLocalType(ty) => stored_null(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
             other => diagnostics::Encoding(other),
@@ -295,6 +297,7 @@ struct Artifacts {
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
     editors: editors::Editors,
+    listed_attributes: bool,
 }
 
 enum Checks<'a> {
@@ -399,6 +402,19 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
+    /// Applies the rules that only a plan entering a space must meet: the
+    /// attribute list, and a stored file for every `src`. A space verifies its
+    /// stored plans whenever it opens, so a plan that an earlier compiler
+    /// produced must still verify there. The renderer refuses what such a plan
+    /// sets against these rules.
+    pub fn admit_new(&self) -> Admission<()> {
+        if self.checks.get().listed_attributes {
+            Ok(())
+        } else {
+            Err(PlanRejection::InvalidTemplate)
+        }
+    }
+
     /// Whether the function uses the entry slot, including passing it to another block.
     pub fn reads_parameter(&self, function: FunctionId, parameter: ParameterId) -> bool {
         self.checks.get().parameter_reads[function.0 as usize] & (1 << parameter.0) != 0
@@ -692,6 +708,10 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
     imports.iter().map(|p| (p.hash, &p.plan)).collect()
 }
 
+/// Counts the plans checked in isolated measurements.
+#[cfg(feature = "measure")]
+pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Checks the schema and its dependent sections against one shared work budget.
 fn check_sections(
     plan: &ExecutablePlan,
@@ -699,12 +719,13 @@ fn check_sections(
     budget: &schema::Budget,
     predecessor: bool,
 ) -> Check<Artifacts> {
+    #[cfg(feature = "measure")]
+    CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget)?;
-    schema.predecessor = predecessor;
+    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -726,6 +747,7 @@ fn check_sections(
         labels,
         editors,
         person_inputs,
+        listed_attributes: schema.listed_attributes.get(),
     })
 }
 
@@ -755,6 +777,7 @@ mod kind {
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
     pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const DRAWN: u16 = BOOL | INDEX | STRING | DATE_TIME_ENUM;
     pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
 
     pub fn accepts(ty: &TypeDef, mask: u16) -> bool {

@@ -1,3 +1,4 @@
+PRAGMA secure_delete=ON;
 PRAGMA wal_autocheckpoint=0;
 PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS origin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL);
@@ -15,5 +16,6 @@ CREATE TABLE IF NOT EXISTS bounds(bound INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS gaps(generation INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dispatch(id BLOB NOT NULL,attempt INTEGER NOT NULL,
 terminal INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(id,attempt,terminal));
+CREATE INDEX IF NOT EXISTS unanswered ON dispatch(id,attempt) WHERE terminal=0;
 CREATE TABLE IF NOT EXISTS plane(kind TEXT NOT NULL,id INTEGER NOT NULL,record BLOB NOT NULL,
 PRIMARY KEY(kind,id));

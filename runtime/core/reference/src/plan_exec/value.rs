@@ -64,20 +64,17 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
-    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
-        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
-        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -87,7 +84,6 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
-        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -156,10 +152,6 @@ pub struct Datum {
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
-    // Selection follows projections and aliases, even after a snapshot.
-    // Only paths with deferred work need rebuilding at the boundary.
-    pub(super) pending_selection: bool,
-    pub(super) selected: bool,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
@@ -226,15 +218,12 @@ impl Datum {
             .max()
             .unwrap_or(0);
         let nested_aliases = value.children().any(Datum::has_aliases);
-        let pending_selection = value.children().any(|child| child.pending_selection);
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
-            pending_selection,
-            selected: false,
             alias: None,
         }
     }
@@ -249,8 +238,6 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
-        self.selected |= other.selected;
-        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -265,18 +252,11 @@ impl Datum {
             .max()
             .unwrap_or(0);
         self.nested_aliases = self.value.children().any(Datum::has_aliases);
-        self.pending_selection = self.value.children().any(|child| child.pending_selection);
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
-        self.pending_selection |= child.pending_selection;
-    }
-
-    pub(super) fn mark_selected(&mut self) {
-        self.pending_selection |= !self.selected && self.height != 0;
-        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {
@@ -392,6 +372,16 @@ impl Value {
         }
     }
 
+    /// Whether the value is `NaN`, also as a case of a union. It has a key, but
+    /// `===` holds for no value beside it, not even for another `NaN`.
+    pub(super) fn is_nan(&self) -> bool {
+        match self.key_payload() {
+            Self::Number(n) => f64::from_bits(n.bits()).is_nan(),
+            Self::Union { payload, .. } => payload.value.is_nan(),
+            _ => false,
+        }
+    }
+
     /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
@@ -458,6 +448,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -485,6 +476,53 @@ impl Value {
                 components: components.clone(),
             },
         }
+    }
+
+    /// Returns plain data as a plan literal without its labels, or `None` for
+    /// a value that plain data cannot hold.
+    pub(crate) fn to_literal(&self) -> Option<Literal> {
+        let child = |value: &Datum| value.value.to_literal();
+        Some(match self {
+            Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
+            Self::Opaque(value) => Literal::Opaque {
+                value: value.clone(),
+            },
+            Self::Bool(value) => Literal::Bool { value: *value },
+            Self::Number(value) => Literal::Number { value: *value },
+            Self::Text(value) => Literal::String {
+                value: value.clone(),
+            },
+            Self::Enum(tag) => Literal::Enum { tag: *tag },
+            Self::Some(value) => Literal::Some {
+                value: Box::new(child(value)?),
+            },
+            Self::Array(values) => Literal::Array {
+                elements: values.iter().map(child).collect::<Option<_>>()?,
+            },
+            Self::Record(fields) => Literal::Record {
+                fields: fields
+                    .iter()
+                    .filter(|(_, value)| *value.value != Self::Undefined)
+                    .map(|(&field, value)| {
+                        // An optional field can hold a wrapped value.
+                        let value = match &*value.value {
+                            Self::Some(value) => value,
+                            _ => value,
+                        };
+                        Some(LiteralField {
+                            field,
+                            value: child(value)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
+            Self::Union { tag, payload } => Literal::Union {
+                tag: *tag,
+                payload: Box::new(child(payload)?),
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -553,4 +591,14 @@ fn optional_scalar_keys_agree_in_scans_and_indexes() {
     assert!(wrapped.same_key(&some(bare.clone())));
     assert!(!wrapped.same_key(&Value::Undefined));
     assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
+}
+
+#[test]
+fn null_and_absence_stay_apart_as_literals() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let null = Value::literal(&Literal::Null, &public);
+    assert!(matches!(null, Value::Null));
+    assert!(matches!(null.to_literal(), Some(Literal::Null)));
+    let absent = Value::literal(&Literal::None, &public);
+    assert!(matches!(absent.to_literal(), Some(Literal::None)));
 }

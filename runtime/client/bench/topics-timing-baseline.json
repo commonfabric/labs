@@ -1,0 +1,6 @@
+{
+  "commit": "0fdf80a46123c7792e34039f5abaf244aa3dc4b4",
+  "limitPercent": 15,
+  "bytesLimitPercent": 2,
+  "actionBytesLimitPercent": { "cold": 10, "reload": 10 }
+}

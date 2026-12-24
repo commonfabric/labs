@@ -14,6 +14,7 @@ import type {
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
 import type { ValueShape } from "../../client/src/render/ir.ts";
+import { changedReview } from "../../client/src/render/renderer.ts";
 import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -297,6 +298,16 @@ function change(read: FrameReader): Change {
         slot: read.u32(),
         reason: "error",
       };
+    case 11:
+      return {
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "handler", detail: read.text() },
+      };
+    case 12:
+      return { kind: "Refused", event: undefined, reason: changedReview };
+    case 13:
+      return { kind: "Baseline" };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -559,6 +570,13 @@ function batch(read: FrameReader): RenderBatch {
     const root = node(read);
     const holes = entries(read, () => read.u32(), () => hole(read));
     const constants = entries(read, () => read.u32(), () => value(read));
+    for (let left = read.u32(); left > 0; left--) {
+      const id = read.u32();
+      const hole = holes.get(id);
+      if (!hole) throw new TypeError("Unknown hole");
+      const cases = new Map(hole.cases).set(read.u32(), read.text());
+      holes.set(id, { ...hole, cases });
+    }
     return { key, definition: { view, root, holes }, constants };
   });
   return { templates, changes: read.list(() => change(read)) };
@@ -644,13 +662,14 @@ function publications(render: RenderBatch, tail: Bytes): RenderBatch {
 
 /** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
 export const browserCoreCodec: HostCoreCodec = {
-  encodeGesture(event: RenderEvent): Bytes {
+  encodeGesture(event: RenderEvent, behind = 0): Bytes {
     const write = new FrameWriter();
     writeInstance(write, event.instance);
     write.u32(event.bindingIndex);
     write.text(event.eventType);
     gestures(write, event.handles, writeHandle);
     gestures(write, event.payload ?? {}, writeValue);
+    write.u32(behind);
     return write.finish();
   },
 

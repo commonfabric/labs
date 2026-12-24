@@ -58,7 +58,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let value = self.value(*row)?;
                 let row = self.row_type(value, false)?;
                 if matches!(s.ty(value.ty)?, TypeDef::Reference { .. })
-                    && s.relations_for(row).is_empty()
+                    && s.relations_for(row)?.is_empty()
                 {
                     self.binding_read(value, row)?;
                 } else {
@@ -137,17 +137,28 @@ impl InstructionCheck<'_, '_, '_> {
                     OperandType,
                 )?;
                 require(s.plan.issue_key(self.value(*key)?.ty), OperandType)?;
-                if let Some(owner) = owner {
-                    require(
-                        matches!(
-                            self.ty(*owner)?,
-                            TypeDef::Reference {
-                                kind: RefKind::RowRef { .. }
-                            }
-                        ),
-                        OperandType,
-                    )?;
-                }
+                self.owner(owner)?;
+                0
+            }
+            Operation::Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                let output = s.plan.reply(*rule).ok_or(InvalidRule)?;
+                self.exact_result(Some(output))?;
+                let relation = RelationId(rule.0);
+                require(
+                    effects.reads.relations.contains(&relation)
+                        && effects.reads.fields.contains(&FieldUse {
+                            relation,
+                            field: ExecutablePlan::REPLY,
+                        }),
+                    UndeclaredRead,
+                )?;
+                self.query_arguments(s.plan.rules[rule].query, arguments)?;
+                self.owner(owner)?;
                 0
             }
             Operation::Embedding { sink, text } => {
@@ -211,10 +222,9 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(QueryOrder);
                     };
                     let column = rel.fields.get(&field).ok_or(InvalidRelationShape)?;
+                    // A key is never absent, so it matches no absent field.
                     require(
-                        !column.ty.optional
-                            && column.ty.requires_integrity.is_none()
-                            && column.nested_path.is_none(),
+                        column.ty.requires_integrity.is_none() && column.nested_path.is_none(),
                         OperandType,
                     )?;
                     self.typed(*value, column.ty.ty)?;
@@ -300,7 +310,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.row_type(reference, true)?;
                 self.require_mutation_origin(reference)?;
                 self.exact_result(None)?;
-                let relations = s.relations_for(row);
+                let relations = s.relations_for(row)?;
                 require(
                     !relations.is_empty()
                         && relations.iter().all(|id| effects.removes.contains(id)),
@@ -328,6 +338,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::TextSearch { query, arguments }
             | Operation::Nearest { query, arguments } => {
                 let def = s.query(*query)?;
+                s.charge_scan(def.nodes.len())?;
                 require(
                     def.nodes.iter().any(|node| {
                         matches!(
@@ -470,6 +481,7 @@ impl InstructionCheck<'_, '_, '_> {
                         if *out != interface {
                             let target = s.interface(interface)?;
                             let result = s.interface(*out)?;
+                            s.charge(interface_work(target))?;
                             require(
                                 result.inputs.is_empty()
                                     && target.outputs == result.outputs
@@ -541,6 +553,7 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let result = s.interface(*remaining)?;
+                    s.charge(interface_work(contract))?;
                     require(
                         contract
                             .inputs
@@ -585,7 +598,9 @@ impl InstructionCheck<'_, '_, '_> {
                 require(
                     matches!(
                         *kind,
-                        atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+                        atom_kind::AUTHORED_BY
+                            | atom_kind::AUTHORED_FOR
+                            | atom_kind::REPRESENTS_PRINCIPAL
                     ) && !values.is_empty(),
                     InvalidBinding,
                 )?;
@@ -756,7 +771,7 @@ impl InstructionCheck<'_, '_, '_> {
     ) -> Check<bool> {
         let s = self.schema();
         let mut found = false;
-        for &id in s.relations_for(row) {
+        for &id in s.relations_for(row)? {
             if let RelationSource::Occurrences { order, .. } = s.relation(id)?.source {
                 found = true;
                 if !covers(&self.body.function.effects, id, order) {
@@ -784,7 +799,7 @@ impl InstructionCheck<'_, '_, '_> {
         let reads = &self.body.function.effects.reads;
         require(
             self.schema()
-                .relations_for(row)
+                .relations_for(row)?
                 .iter()
                 .all(|id| reads.relations.contains(id)),
             UndeclaredRead,
@@ -799,7 +814,7 @@ impl InstructionCheck<'_, '_, '_> {
             require_reference_origin(value.provenance.origins)?;
         }
         let relations = if !reference || value.provenance.origins & LOCAL != 0 {
-            s.relations_for(row)
+            s.relations_for(row)?
         } else {
             &[]
         };
@@ -876,8 +891,31 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(())
     }
 
+    /// A derived event or request belongs to at most one stored row.
+    fn owner(&self, owner: &Option<ValueId>) -> Check {
+        let Some(owner) = owner else { return Ok(()) };
+        require(
+            matches!(
+                self.ty(*owner)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            ),
+            OperandType,
+        )
+    }
+
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
-        let def = self.schema().query(query)?;
+        self.query_arguments(query, arguments)?;
+        self.cardinality(
+            self.schema().strict_query(query)?.output.row_type,
+            cardinality,
+        )
+    }
+
+    fn query_arguments(&self, query: QueryId, arguments: &[ValueId]) -> Check {
+        let def = self.schema().strict_query(query)?;
+        self.schema().charge_scan(def.parameters.len())?;
         let params: Vec<_> = def
             .parameters
             .iter()
@@ -888,8 +926,7 @@ impl InstructionCheck<'_, '_, '_> {
         require(
             self.body.function.effects.reads.queries.contains(&query),
             UndeclaredRead,
-        )?;
-        self.cardinality(def.output.row_type, cardinality)
+        )
     }
 
     fn cardinality(&self, row: TypeId, cardinality: &Cardinality) -> Check {
@@ -912,6 +949,7 @@ impl InstructionCheck<'_, '_, '_> {
                 InvalidBinding,
             )?;
         }
+        let mut filled = PlanKeys::new();
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {
@@ -930,8 +968,15 @@ impl InstructionCheck<'_, '_, '_> {
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
                     let expected = remote.inputs.get(&input).ok_or(UnknownInput(input))?;
-                    self.schema()
-                        .import_type(self.value(value)?.ty, remote, expected.ty)?;
+                    let ty = self.value(value)?.ty;
+                    if let TypeDef::Record { fields } = self.schema().ty(ty)?
+                        && let Some(row) = remote.list_input(input)
+                    {
+                        let relation = self.schema().first_rows(fields, remote, row)?;
+                        require(filled.insert(relation), InvalidBinding)?;
+                    } else {
+                        self.schema().import_type(ty, remote, expected.ty)?;
+                    }
                 }
             }
         }
@@ -972,7 +1017,7 @@ impl InstructionCheck<'_, '_, '_> {
             RefKind::Writable { row_type, field } => (row_type, field, true),
             _ => return Err(InvalidReferenceKind),
         };
-        let relations = s.relations_for(row);
+        let relations = s.relations_for(row)?;
         require(!relations.is_empty(), InvalidRelationShape)?;
         for id in relations {
             require(

@@ -189,6 +189,27 @@ impl Reply {
     }
 }
 
+/// The document that holds a guest is the same on every deployment, and its
+/// origin is opaque however a browser opens it.
+#[test]
+fn t_client_16_serves_the_document_that_holds_a_guest_with_an_opaque_origin() {
+    let server = Server::start();
+    let reply = server.request("GET", "/.guest", AUTHORITY, &[]);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.all("content-type"), ["text/html;charset=utf-8"]);
+    assert_eq!(
+        reply.all("content-security-policy"),
+        ["sandbox allow-scripts allow-pointer-lock"]
+    );
+    for directive in [
+        "default-src 'none'",
+        "connect-src 'none'",
+        "frame-src 'none'",
+    ] {
+        assert!(reply.body.contains(directive), "{directive}");
+    }
+}
+
 /// Answers the challenge with an unchained `open` signed over `authority`.
 fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
     let message = socket.read().unwrap();
@@ -486,6 +507,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
             };
             let reply = server.request(method, path, &address, &[origin]);
             assert_eq!(reply.all("access-control-allow-origin"), [origin], "{path}");
+            assert_eq!(reply.all("access-control-expose-headers"), ["retry-after"]);
             assert!(reply.varies_by_origin(), "{path}");
             let preflight = server.request("OPTIONS", path, &address, &[origin]);
             assert_eq!(preflight.status, 204, "{path}");

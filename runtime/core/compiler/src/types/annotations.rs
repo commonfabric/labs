@@ -54,6 +54,7 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "Reclassified"
         | "ExactCopy"
         | "AuthoredByCurrentUser"
+        | "AuthoredForCurrentUser"
         | "RepresentsCurrentUser" => Wrapper::Policy,
         "Default" => Wrapper::Default,
         _ => return None,
@@ -245,7 +246,7 @@ impl<'a> Checker<'a, '_> {
                 TSFunctionType(f) => {
                     let args = c.parameters(&f.params, &[])?;
                     let result = c.annotation(&f.return_type.type_annotation)?;
-                    T::Function(args.into(), result.into(), Effect::Pure)
+                    T::Function(args.into(), result.into(), Effect::PURE)
                 }
                 TSTypeReference(r) => {
                     let origin = c.type_name(&r.type_name);
@@ -320,6 +321,17 @@ impl<'a> Checker<'a, '_> {
                     }
                     if let Some(o) = origin {
                         c.named(o, &args, s)?
+                    } else if let TSTypeName::QualifiedName(q) = &r.type_name
+                        && let TSTypeName::IdentifierReference(id) = &q.left
+                        && id.name == "Temporal"
+                        && c.symbol(id).is_none()
+                        && args.is_empty()
+                    {
+                        let name = q.right.name.as_str();
+                        T::Temporal(
+                            Temporal::named(name)
+                                .ok_or_else(|| c.error(s, &temporal::missing(name)))?,
+                        )
                     } else if let TSTypeName::IdentifierReference(id) = &r.type_name {
                         c.intrinsic(id.name.as_str(), &args, s)?
                     } else {
@@ -549,7 +561,7 @@ impl<'a> Checker<'a, '_> {
                 while let Some(t) = pending.pop() {
                     self.budget.charge(&self.file, 1)?;
                     match t {
-                        T::Optional(t) | T::Nullable(t) => pending.push(t),
+                        T::Optional(t) => pending.push(t),
                         T::Record(fields) | T::Row(_, fields) => {
                             pending.extend(fields.values().map(|f| &f.ty))
                         }
@@ -565,15 +577,15 @@ impl<'a> Checker<'a, '_> {
                         | T::Literal(_)
                         | T::Numeric(_)
                         | T::Boolean(_)
-                        | T::Undefined
-                        | T::Null => {}
+                        | T::Temporal(_)
+                        | T::Undefined => {}
                         _ => {
                             return Err(Diagnostic::at(
                                 &self.file,
                                 self.source().program.source_text,
                                 p.span.start as usize,
                                 "PLAN-80",
-                                "Presence requires a scalar, a literal union or a record of those values",
+                                "Presence requires a scalar, a literal union or a record of those values, without `null`",
                             ));
                         }
                     }
@@ -641,10 +653,20 @@ impl<'a> Checker<'a, '_> {
         let mut optional = false;
         let mut null = false;
         let mut items = vec![];
-        for t in ts {
+        let mut pending = ts;
+        pending.reverse();
+        while let Some(t) = pending.pop() {
             match t {
                 T::Undefined => optional = true,
                 T::Null => null = true,
+                T::Optional(t) => {
+                    optional = true;
+                    pending.push((*t).clone())
+                }
+                T::Nullable(t) => {
+                    null = true;
+                    pending.push((*t).clone())
+                }
                 T::Union(xs) => {
                     self.budget.charge(&self.file, xs.len())?;
                     items.extend(xs.iter().cloned())
@@ -652,10 +674,26 @@ impl<'a> Checker<'a, '_> {
                 _ => items.push(t),
             }
         }
+        if items.contains(&T::Opaque) {
+            // Every value of parsed JSON has this type, also `null`.
+            if null || items.iter().any(|item| *item != T::Opaque) {
+                return Err(self.error(
+                    s,
+                    "`unknown` covers every value of parsed JSON, also `null`. Write it alone, \
+                     and do not mix such values with others in a list or a choice.",
+                ));
+            }
+            items.truncate(1);
+        }
         let mut t = if items.len() == 1 {
             items.remove(0)
         } else if items.is_empty() {
-            T::Undefined
+            let empty = if null { T::Null } else { T::Undefined };
+            return Ok(if null && optional {
+                empty.optional()
+            } else {
+                empty
+            });
         } else {
             if !items.iter().all(|item| item.upper_bound().printable()) {
                 let Some(fields) = items[0].fields() else {
@@ -822,6 +860,7 @@ impl<'a> Checker<'a, '_> {
                     for item in items {
                         let wrapper = match item.principal_claim() {
                             Some("authored-by") => "AuthoredByCurrentUser",
+                            Some("authored-for") => "AuthoredForCurrentUser",
                             Some("represents-principal") => "RepresentsCurrentUser",
                             _ => {
                                 tags.push(item.clone());
@@ -883,12 +922,14 @@ impl<'a> Checker<'a, '_> {
                     ("utcDay", T::Number),
                     (
                         "random",
-                        T::Function(vec![].into(), T::Number.into(), Effect::Pure),
+                        T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
-                ("PatternContext", []) => {
-                    T::record([("viewer", T::Principal), ("utcDay", T::Number)])
-                }
+                ("PatternContext", []) => T::record([
+                    ("viewer", T::Principal),
+                    ("utcDay", T::Number),
+                    ("time", T::Author("time".into())),
+                ]),
                 (
                     "PerUser"
                     | "PerSpace"
@@ -897,6 +938,7 @@ impl<'a> Checker<'a, '_> {
                     | "AllowListingSkip"
                     | "Kept"
                     | "AuthoredByCurrentUser"
+                    | "AuthoredForCurrentUser"
                     | "RepresentsCurrentUser",
                     [t],
                 )
@@ -1047,7 +1089,7 @@ impl<'a> Checker<'a, '_> {
                                 if !field.attributes.is_empty()
                                     || !matches!(
                                         field.ty,
-                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null
                                     )
                                 {
                                     return Err(
@@ -1076,7 +1118,7 @@ impl<'a> Checker<'a, '_> {
                             }
                         }
                     } else {
-                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
+                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_) | T::Null) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
                         let value = if let T::Writable(inner) = t { inner } else { t };
@@ -1162,7 +1204,7 @@ impl<'a> Checker<'a, '_> {
                         T::Function(
                             vec![row.clone()].into(),
                             T::Array(T::String.into(), Mode::Readonly).into(),
-                            Effect::Pure,
+                            Effect::PURE,
                         ),
                     ),
                     ("prefix", T::Bool.optional()),
@@ -1245,10 +1287,14 @@ impl<'a> Checker<'a, '_> {
     fn stored_at(&mut self, t: &Ty, s: Span, name: &str, input: bool) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Null | T::Nullable(_) => {
+                T::Opaque => {
                     return Err(c.error(
                         s,
-                        &format!("null in stored state at {name}; use | undefined"),
+                        &format!(
+                            "`unknown` in {name} cannot be stored, sent or shown. {UNKNOWN} \
+                             Declare the type of a parsed text with `type`, because an \
+                             `interface` declares a stored row."
+                        ),
                     ));
                 }
                 T::Array(x, _) => {
@@ -1260,9 +1306,12 @@ impl<'a> Checker<'a, '_> {
                     }
                     c.stored(x, s, name)?
                 }
-                T::Writable(x) | T::Available(x) | T::Optional(x) | T::Instance(x) | T::Verb(x) => {
-                    c.stored(x, s, name)?
-                }
+                T::Writable(x)
+                | T::Available(x)
+                | T::Optional(x)
+                | T::Nullable(x)
+                | T::Instance(x)
+                | T::Verb(x) => c.stored(x, s, name)?,
                 T::Function(ps, ret, _) => {
                     for p in ps.iter() {
                         c.stored(p, s, "query parameter")?
@@ -1276,6 +1325,18 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Map(..) | T::Set(_) => {
                     return Err(c.error(s, "Map and Set are local to a function"));
+                }
+                T::Headers(_) => {
+                    return Err(c.error(
+                        s,
+                        "response headers are not data to store or pass on. Read each one with `headers.get(name)`",
+                    ));
+                }
+                T::Match(_) => {
+                    return Err(c.error(
+                        s,
+                        "a match is not data to store or pass on. Read its texts, such as `match[1]`",
+                    ));
                 }
                 T::Row(_, fs) | T::Record(fs) => {
                     for (k, f) in fs.iter() {

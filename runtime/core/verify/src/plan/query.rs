@@ -3,26 +3,6 @@
 use super::{reasons::*, *};
 use schema::Fields;
 
-fn operator_work(operator: &Operator) -> usize {
-    match operator {
-        Operator::Input { arguments, .. } => arguments.len(),
-        Operator::Project {
-            sources, arguments, ..
-        }
-        | Operator::ApplyWithArguments {
-            sources, arguments, ..
-        } => sources.len() + arguments.len(),
-        Operator::IndexedSearch { sources, .. } => {
-            sources.iter().map(|source| 1 + source.parts.len()).sum()
-        }
-        Operator::Join { on, .. } => on.len(),
-        Operator::Group { aggregates, .. } => aggregates.len(),
-        Operator::Window { spec, .. } => spec.order.len(),
-        Operator::Union { sources } | Operator::Apply { sources, .. } => sources.len(),
-        _ => 0,
-    }
-}
-
 /// Compares all operator fields except node numbers. Each corresponding
 /// edge contributes a pair of nodes to the same identity walk.
 fn corresponding(
@@ -252,12 +232,8 @@ impl Schema<'_> {
                 interface: *interface,
             },
         };
-        self.plan
-            .types
-            .iter()
-            .position(|ty| *ty == member)
-            .map(|index| TypeId(index as u32))
-            .ok_or(InvalidReferenceKind)
+        self.find_type(|ty| *ty == member)
+            .map_err(|_| InvalidReferenceKind)
     }
 
     fn view_input(&self, input: &ViewInput) -> Check {
@@ -304,7 +280,9 @@ impl Schema<'_> {
             ViewInput::View { view } => {
                 self.view(*view)?;
             }
-            ViewInput::TimeBucket { seconds } => require(*seconds > 0, InvalidParameter)?,
+            ViewInput::TimeBucket { seconds } => {
+                require(*seconds >= MIN_PERIOD_SECONDS, InvalidParameter)?
+            }
             ViewInput::PolicyPosition
             | ViewInput::GrantPosition
             | ViewInput::Viewer
@@ -313,7 +291,48 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Checks the order of a window.
     pub fn order(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| self.ordered(ty))
+    }
+
+    /// Checks the key of a declared index. A lookup compares its fields for
+    /// equality, so it also accepts values that have no order, and `null`.
+    pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| {
+            let ty = self.beside_null(ty)?;
+            let row = matches!(
+                self.ty(ty)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    /// Returns the type `T` of a value of type `T | null`, which is a union of
+    /// `null` and `T`. Returns any other type unchanged.
+    fn beside_null(&self, ty: TypeId) -> Check<TypeId> {
+        let TypeDef::Union { cases } = self.ty(ty)? else {
+            return Ok(ty);
+        };
+        let (Some(&null), Some(&value), 2) = (cases.get(&0), cases.get(&1), cases.len()) else {
+            return Ok(ty);
+        };
+        Ok(if *self.ty(null)? == TypeDef::Null {
+            value
+        } else {
+            ty
+        })
+    }
+
+    fn key_columns(
+        &self,
+        row: TypeId,
+        keys: &[OrderKey],
+        accepts: &dyn Fn(TypeId) -> Check<bool>,
+    ) -> Check {
         require(
             matches!(
                 keys.last().map(|key| &key.column),
@@ -324,7 +343,7 @@ impl Schema<'_> {
         for key in &keys[..keys.len() - 1] {
             match key.column {
                 OrderColumn::Field { field } => {
-                    require(self.ordered(self.row_field(row, field)?.ty)?, QueryOrder)?
+                    require(accepts(self.row_field(row, field)?.ty)?, QueryOrder)?
                 }
                 OrderColumn::InputOrder => {}
                 OrderColumn::RowIdentity => return Err(QueryOrder),
@@ -349,6 +368,24 @@ impl Schema<'_> {
     fn ordered(&self, ty: TypeId) -> Check<bool> {
         Ok(kind::accepts(self.ty(ty)?, kind::ORDERED))
     }
+
+    /// Whether rows can be grouped by this type. A field that is absent is a
+    /// key of its own. `null` and other unions are not keys.
+    pub(super) fn groups(&self, ty: TypeId) -> Check<bool> {
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            self.charge(1)?;
+            match self.ty(ty)? {
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } => {}
+                _ if self.ordered(ty)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(super) struct QueryCheck<'s, 'p> {
@@ -372,9 +409,9 @@ impl QueryCheck<'_, '_> {
 
     // A guard list alone cannot account for refusal. The output must
     // actually pass the availability argument to the named consumer.
-    fn guarded_wish(&self, input: InputId) -> bool {
+    fn guarded_wish(&self, input: InputId) -> Check<bool> {
         let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
-            return false;
+            return Ok(false);
         };
         let (function, arguments) = match &output.operator {
             Operator::ApplyWithArguments {
@@ -387,9 +424,12 @@ impl QueryCheck<'_, '_> {
                 arguments,
                 ..
             } => (function, arguments),
-            _ => return false,
+            _ => return Ok(false),
         };
-        arguments.iter().any(|arg| {
+        let entries = self.query.guards.len() + self.query.parameters.len();
+        self.schema
+            .charge_scan(arguments.len().saturating_mul(entries))?;
+        Ok(arguments.iter().any(|arg| {
             let QueryArgument::GuardedParameter {
                 id,
                 path,
@@ -409,7 +449,14 @@ impl QueryCheck<'_, '_> {
                     .parameters
                     .iter()
                     .any(|p| p.id == *id && p.source == ParameterSource::Input { input })
-        })
+        }))
+    }
+
+    /// Checks that this query declares every input of a query that it reads.
+    fn covers_inputs(&self, query: QueryId) -> Check {
+        let inputs = &self.schema.query(query)?.inputs;
+        self.schema.charge(inputs.len())?;
+        require(inputs.is_subset(&self.query.inputs), UndeclaredQueryInput)
     }
 
     fn dependencies(&self) -> Check {
@@ -428,7 +475,7 @@ impl QueryCheck<'_, '_> {
                                     kind: RefKind::Collection { .. } | RefKind::Output { .. }
                                 }
                         ) {
-                            require(self.guarded_wish(input), InvalidInputKind)?;
+                            require(self.guarded_wish(input)?, InvalidInputKind)?;
                         }
                     }
                 }
@@ -457,7 +504,8 @@ impl QueryCheck<'_, '_> {
                         target: relation, ..
                     }
                     | ViewInput::BindingRelation { relation, .. } => {
-                        require(self.schema.relation(*relation)?.allow_skip, QueryRowSetMode)?
+                        let allowed = self.schema.relation(*relation)?.allow_skip;
+                        require(allowed || self.only_asks(*relation)?, QueryRowSetMode)?
                     }
                     ViewInput::Members { interface, .. } => require(
                         self.schema.interface(*interface)?.allow_skip,
@@ -468,6 +516,29 @@ impl QueryCheck<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `relation` holds replies and no step of this query reads it as
+    /// a source of its own. A reply that a listed row asked for has the label
+    /// of that row, so the policy of the row's relation decides whether it can
+    /// be left out. Only a scan leaves rows out. Every other read refuses the
+    /// query.
+    fn only_asks(&self, relation: RelationId) -> Check<bool> {
+        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+            return Ok(false);
+        }
+        self.schema.charge_scan(self.query.nodes.len())?;
+        Ok(!self.query.nodes.iter().any(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { relation: read }
+                    | Operator::PointRead { relation: read, .. }
+                    | Operator::CollectionPointRead {
+                        collection: CollectionSource::Relation { relation: read },
+                        ..
+                    } if read == relation
+            )
+        }))
     }
 
     fn function_dependencies(&self, id: FunctionId) -> Check {
@@ -491,6 +562,7 @@ impl QueryCheck<'_, '_> {
         }
         let effects = &self.schema.function(id)?.effects;
         if effects.context.contains(&ContextValue::Time) {
+            self.schema.charge_scan(self.query.inputs.len())?;
             require(
                 self.query
                     .inputs
@@ -516,13 +588,7 @@ impl QueryCheck<'_, '_> {
             self.input(ViewInput::Binding { input })?;
         }
         for &query in &reads.queries {
-            require(
-                self.schema
-                    .query(query)?
-                    .inputs
-                    .is_subset(&self.query.inputs),
-                UndeclaredQueryInput,
-            )?;
+            self.covers_inputs(query)?;
         }
         Ok(())
     }
@@ -564,6 +630,48 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// One function supplies every shared value of a projection. It takes the
+    /// arguments that stay the same for each row and returns one record.
+    fn shared_arguments(
+        &self,
+        sources: usize,
+        fixed: &[QueryArgument],
+        shared: &[QueryArgument],
+        inputs: &[TypeId],
+        values: &[TypeId],
+    ) -> Check {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let record = self.function(*function, inputs)?;
+        self.consumer_arguments(*function, &inputs[sources..], fixed)?;
+        let TypeDef::Record { fields } = self.schema.ty(record)? else {
+            return Err(FunctionSignature);
+        };
+        // The evaluator hands over the operands of the last instruction.
+        let body = &self.schema.plan.functions[function.0 as usize].body;
+        let results = body.instructions.iter().filter(|i| i.result.is_some());
+        let slots = (inputs.len() + results.count()) as u32;
+        require(
+            matches!(
+                body.instructions.last().map(|i| &i.operation),
+                Some(Operation::RecordNew { fields })
+                    if fields.iter().zip(0..).all(|(entry, field)| entry.field == field)
+            ) && matches!(body.exit, Exit::Return { value: Some(id) } if id.0.checked_add(1) == Some(slots)),
+            FunctionSignature,
+        )?;
+        for (argument, ty) in shared.iter().zip(values) {
+            require(
+                matches!(argument, QueryArgument::Shared { function: f, field }
+                if f == function && fields.get(field).is_some_and(|f| {
+                    f.ty == *ty && !f.optional && f.requires_integrity.is_none()
+                })),
+                FunctionSignature,
+            )?;
+        }
+        Ok(())
+    }
+
     fn consumer_argument(
         &self,
         function: FunctionId,
@@ -576,6 +684,9 @@ impl QueryCheck<'_, '_> {
                 path,
                 available,
             } => {
+                let guards = self.query.guards.len();
+                self.schema
+                    .charge_scan(guards.saturating_mul(1 + path.len()))?;
                 require(
                     self.query.guards.iter().any(|guard| {
                         guard.consumer == function && guard.parameter == *id && guard.path == *path
@@ -602,6 +713,8 @@ impl QueryCheck<'_, '_> {
         match argument {
             QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
             QueryArgument::GuardedParameter { .. } => Err(InvalidAvailability),
+            // Only a projection has the rows that share one of these values.
+            QueryArgument::Shared { .. } => Err(QueryOperatorType),
             QueryArgument::Constant { id } => self.schema.value_constant(*id),
             QueryArgument::Column { field } => {
                 let ty = self
@@ -618,6 +731,7 @@ impl QueryCheck<'_, '_> {
     }
 
     fn parameter_path(&self, id: ParameterId, path: &[FieldId]) -> Check<TypeId> {
+        self.schema.charge_scan(self.query.parameters.len())?;
         let mut ty = self
             .query
             .parameters
@@ -646,6 +760,7 @@ impl QueryCheck<'_, '_> {
         let caller = params
             .iter()
             .filter(|param| param.source == ParameterSource::Caller);
+        self.schema.charge_scan(params.len())?;
         let mut count = 0;
         for param in caller {
             let arg = arguments.get(&param.id).ok_or(UnknownParameter(param.id))?;
@@ -854,7 +969,7 @@ impl QueryCheck<'_, '_> {
             let producer = source.nodes.get(producer.0 as usize).ok_or(QueryIdentity)?;
             require(consumer.row_type == producer.row_type, QueryIdentity)?;
             self.schema
-                .charge(operator_work(&consumer.operator) + operator_work(&producer.operator))?;
+                .charge(consumer.operator.entries() + producer.operator.entries())?;
             require(
                 corresponding(&consumer.operator, &producer.operator, &mut pending),
                 QueryIdentity,
@@ -961,7 +1076,7 @@ impl QueryCheck<'_, '_> {
             Operator::Input { input, arguments } => {
                 let binding = s.input(*input)?;
                 if binding.wish.is_some() {
-                    require(self.guarded_wish(*input), InvalidInputKind)?;
+                    require(self.guarded_wish(*input)?, InvalidInputKind)?;
                 }
                 self.input(ViewInput::Binding { input: *input })?;
                 match s.ty(binding.ty)? {
@@ -981,6 +1096,13 @@ impl QueryCheck<'_, '_> {
                         equal(*row_type)?;
                         require(arguments.is_empty(), InvalidParameter)?;
                     }
+                    TypeDef::Optional { value } if matches!(binding.kind, InputKind::Value) => {
+                        let TypeDef::Array { element } = s.ty(*value)? else {
+                            return Err(QueryOperatorType);
+                        };
+                        equal(*element)?;
+                        require(arguments.is_empty(), InvalidParameter)?;
+                    }
                     TypeDef::Reference {
                         kind: kind @ RefKind::Members { .. },
                     } => {
@@ -997,13 +1119,8 @@ impl QueryCheck<'_, '_> {
                     return Err(InvalidReferenceKind);
                 };
                 equal(*row_type)?;
-                s.charge(
-                    s.relations_for(source)
-                        .len()
-                        .saturating_mul(s.relations_for(*row_type).len()),
-                )?;
-                for &relation in s.relations_for(source) {
-                    for &target in s.relations_for(*row_type) {
+                for &relation in s.relations_for(source)? {
+                    for &target in s.relations_for(*row_type)? {
                         self.input(ViewInput::ThroughField {
                             field: FieldUse {
                                 relation,
@@ -1013,7 +1130,8 @@ impl QueryCheck<'_, '_> {
                         })?;
                     }
                 }
-                for &target in s.relations_for(*row_type) {
+                for &target in s.relations_for(*row_type)? {
+                    s.charge_scan(self.query.inputs.len())?;
                     require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
                         || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
                 }
@@ -1112,17 +1230,7 @@ impl QueryCheck<'_, '_> {
             } => {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
-                require(
-                    s.ordered(key)?
-                        || matches!(
-                            s.ty(key)?,
-                            TypeDef::Record { .. }
-                                | TypeDef::Reference {
-                                    kind: RefKind::RowRef { .. }
-                                }
-                        ),
-                    QueryOperatorType,
-                )?;
+                require(s.groups(key)?, QueryOperatorType)?;
                 let columns = s.row(out)?;
                 require(columns.len() == aggregates.len() + 1, QueryOperatorType)?;
                 for (&field, ty) in columns {
@@ -1194,6 +1302,7 @@ impl QueryCheck<'_, '_> {
                 )?;
                 let columns = s.row(out)?;
                 require(contract.outputs.len() == columns.len(), QueryOperatorType)?;
+                s.charge(columns.len())?;
                 for (id, field) in &contract.outputs {
                     require(
                         s.row_field(out, FieldId(id.0))? == &field.ty,
@@ -1228,7 +1337,10 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 self.array_sources(index, sources, actual)?;
-                self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                self.consumer_arguments(*function, &actual[sources.len()..], fixed)?;
+                let (inputs, values) = actual.split_at(sources.len() + fixed.len());
+                self.shared_arguments(sources.len(), fixed, shared, inputs, values)?;
                 let source = edge(from)?;
                 require(actual.last() == Some(&source), FunctionSignature)?;
                 self.function_dependencies(*function)?;
@@ -1388,10 +1500,7 @@ impl QueryCheck<'_, '_> {
                     CollectionSource::Binding { input } => {
                         self.input(ViewInput::Binding { input: *input })?
                     }
-                    CollectionSource::Query { query } => require(
-                        s.query(*query)?.inputs.is_subset(&self.query.inputs),
-                        UndeclaredQueryInput,
-                    )?,
+                    CollectionSource::Query { query } => self.covers_inputs(*query)?,
                     CollectionSource::Field { field } => {
                         self.collection_field_inputs(field, out)?
                     }
@@ -1405,9 +1514,8 @@ impl QueryCheck<'_, '_> {
         self.input(ViewInput::Relation {
             relation: field.relation,
         })?;
-        let targets = self.schema.relations_for(row);
+        let targets = self.schema.relations_for(row)?;
         require(!targets.is_empty(), UndeclaredQueryInput)?;
-        self.schema.charge(targets.len())?;
         for &target in targets {
             self.input(ViewInput::ThroughField {
                 field: field.clone(),
@@ -1434,8 +1542,13 @@ impl QueryCheck<'_, '_> {
         sources: &[Option<RelationId>],
         operator: &Operator,
     ) -> Check {
-        let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
+        // Each index of the source can compare its keys with that many columns.
+        let source = |edge: &QueryEdge, columns: usize| -> Check<_> {
+            let source = s.relation(sources[edge.node.0 as usize].ok_or(QueryIncremental)?)?;
+            s.charge_scan(source.indexes.len().saturating_mul(columns))?;
+            Ok(source)
+        };
         match operator {
             Operator::FirstRows { .. }
             | Operator::Sort { .. }
@@ -1445,14 +1558,14 @@ impl QueryCheck<'_, '_> {
             | Operator::IndexedSearch { .. }
             | Operator::RecomputedSearch { .. } => Err(QueryIncremental),
             Operator::Lookup { from, field } => {
-                let source = s.relation(source(from)?)?;
+                let source = source(from, 1)?;
                 require(source.indexes.values().any(|index| matches!(index, IndexDef::Inverse { reference } if reference == field)), QueryIncremental)
             }
             Operator::Join {
                 left, right, on, ..
             } => {
                 for (side, is_left) in [(left, true), (right, false)] {
-                    let source = s.relation(source(side)?)?;
+                    let source = source(side, on.len())?;
                     require(
                         source.indexes.values().any(|index| {
                             let IndexDef::Ordered { keys } = index else {
@@ -1472,7 +1585,7 @@ impl QueryCheck<'_, '_> {
                 Ok(())
             }
             Operator::Window { from, spec } => {
-                let source = s.relation(source(from)?)?;
+                let source = source(from, spec.order.len())?;
                 let implicit = spec.order.len() == 1
                     || (spec.order.len() == 2
                         && spec.order[0].column == OrderColumn::InputOrder
@@ -1533,6 +1646,7 @@ impl QueryCheck<'_, '_> {
             output.len() == left.len() + right.len() + usize::from(matched.is_some()),
             QueryOperatorType,
         )?;
+        self.schema.charge(output.len())?;
         for (fields, optional) in [(left, false), (right, matched.is_some())] {
             for (&id, field) in fields {
                 let mut field = field.clone();

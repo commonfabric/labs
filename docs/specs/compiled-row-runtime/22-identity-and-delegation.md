@@ -155,16 +155,18 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Identifier | 16 random bytes |
   | Issuer | The principal whose access is delegated |
   | Delegate | The identifier of the key that receives it |
+  | Server | The identity of the one deployment that takes it in a session (IDENT-30). A control statement has no such part |
   | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
   | Signature | By the issuer's key (IDENT-1), alone |
   | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
 
-  The statement is the purpose `cf-row/delegation-v2` and every part
-  ahead of the signature. A delegation is a `COSE_Sign1` that carries the
-  statement (IDENT-1), and the signature covers its `Sig_structure`. A
-  verifier derives an identifier from the
+  The statement is a purpose and every part ahead of the signature. The
+  purpose is `cf-row/delegation-v3` where the delegation names a server and
+  `cf-row/delegation-v2` where it names none. A delegation is a
+  `COSE_Sign1` that carries the statement (IDENT-1), and the signature
+  covers its `Sig_structure`. A verifier derives an identifier from the
   issuer's key and refuses the delegation where that identifier differs
   from the issuer, then verifies the signature with that key.
 
@@ -199,10 +201,40 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
-  accepts for each kind. A statement is tested against the time of the
+  accepts for each kind. For an `acts-for` delegation the bound is 30 days
+  where the configuration states none. The default for the other kinds is
+  [not ruled](#open-questions). A statement is tested against the time of the
   event or the read it is used for
-  ([SERVER-16](11-server-host.md#sessions)), not against
-  the time the session opened.
+  ([SERVER-16](11-server-host.md#sessions)), not against the time the session
+  opened.
+- **IDENT-30.** Every delegation except a control statement names one
+  server, by the identity its deployment signs with
+  ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
+  only on that server: every link of a chain, and a `reads-for` delegation,
+  names the server the client opened the session on, or is a control
+  statement. Where a router carries the session, that server is the one the
+  client's proof names, and a proof that names none admits no delegation.
+  Any other `open` is refused as an unauthenticated one is, before a home
+  space is created for it (CONN-8). A client refuses to present a
+  delegation to a server it does not name.
+
+  A person can have a home space on several servers, and none of them knows
+  of the others. A revocation (IDENT-18) is recorded at one. Because a
+  delegation opens a session on one server, a revocation held for that
+  server ends it everywhere, whether or not another home can be reached. A
+  delegate cannot use a delegation on a new server either, with or without
+  a copy of the person's signed genesis. A device that is to act on two
+  servers holds two delegations.
+
+  The server is part of opening a session and of nothing else. A signature
+  that a delegate made while its delegation held stays valid after the
+  delegation is revoked, for every reader and on every server: a release
+  statement is tested at the time its source recorded
+  ([FOLLOW-8](25-releases-and-following.md#publishing)), and a reader asks
+  neither which server its links name nor whether they were revoked since.
+  A revocation stops new signatures from being taken. A delegation that
+  expires and names no server is read in such a statement and opens no
+  session. The owner ruled this.
 
 ```rust
 // Shown for illustration only.
@@ -210,6 +242,7 @@ struct Delegation {
     id: [u8; 16],
     issuer: PrincipalId,
     delegate: PrincipalId,
+    server: Option<DeploymentId>, // None only in a control statement
     kind: Kind, // Represents or ActsFor
     scope: Scope,
     not_before: u64,
@@ -243,17 +276,19 @@ enum Covered<T> { All, Only(Vec<T>) }
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
   time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). The root key signs
+  presents it with the device's first `open` (CONN-8). A saved delegation
+  that names no server is discarded, and one for another server is not used:
+  the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a
   session, and the browser saves its key after verifying `welcome`. A
   service that holds a person's root key for them (IDENT-27) is not one
   of the person's devices, and a device it links holds no copy of the
   root key.
 - **IDENT-11.** A profile is a principal with a _control statement_: a
-  `represents` delegation, issued by the profile's key to a person, with
-  every space and verb in scope, the `owner` role, further delegation
-  permitted, and no expiry. The profile's key signs it and the genesis of
-  the profile's home space
+  `represents` delegation, issued by the profile's key to a person, with no
+  server, with every space and verb in scope, the `owner` role, further
+  delegation permitted, and no expiry. The profile's key signs it and the
+  genesis of the profile's home space
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)), which names the
   profile as first owner, and is then discarded. The person, and each device
   that represents the person, opens a session as the profile by presenting
@@ -298,53 +333,54 @@ A person's root key may be made and kept for them by a service, such as a
 host that runs the person's own instance. The person then has no root key
 to enter on a device, and IDENT-10 alone would let them link none.
 
-- **IDENT-27.** A service that holds a person's root key links a device
-  by issuing a `represents` delegation to a key the device made, with the
+- **IDENT-27.** A service that holds a person's root key links a device by
+  issuing a `represents` delegation to a key the device made, with the
   scope the browser shell gives a device (IDENT-10): every space and verb,
-  the `owner` role, and no further delegation. It signs the delegation
-  with the root key and records it in the person's home space in a
-  session the root key opens, as IDENT-19 has a client record what it
-  issues. It records every delegation it issues, renewals included, so
-  the person's list of delegations shows each linked device. The service
-  uses the root key for nothing else that this module describes: it
-  issues, records and revokes device delegations, and acts as the person
-  in no other way on its own account. The device asks with a request that
-  its own key signs over the request itself, naming the service, and that
+  the `owner` role, and no further delegation. The delegation names the
+  server that holds the person's home space (IDENT-30). The service signs
+  the delegation with the root key and records it in the person's home space
+  in a session the root key opens, as IDENT-19 has a client record what it
+  issues. It records every delegation it issues, renewals included, so the
+  person's list of delegations shows each linked device. The service uses
+  the root key for nothing else that this module describes: it issues,
+  records and revokes device delegations, and acts as the person in no
+  other way on its own account. The device asks with a request that its
+  own key signs over the request itself, naming the service, and that
   holds for minutes at most; renewals are asked for the same way. A
-  request whose signature does not verify is refused before anything
-  else is judged and spends nothing, so a delegation goes only to a key
-  whose holder asked for it, and a copied request is good for nothing
-  later. The first request from a device carries a one-time code that
-  the service made for the person and that reached them by another
-  route, and the identifier of the principal the device expects. A code
-  is drawn at random from at least 2^50 values. It holds until a time the
-  service sets, which the deployment's configuration bounds, and a new
-  code for the person ends the one before. A code links one device: the
-  first request it admits spends it, and it admits no other. A service
-  that others than the person's own devices can reach limits how many
-  requests carrying a code it judges, counting every one it refuses, so
-  that a code is not found by guessing within its lifetime. Once the code
-  matches, a request whose expected principal is not the root key's is
-  refused before anything is issued or spent, so a device given a code
-  meant for another person, or for another service, learns that and
-  loses nothing. A code that matches nothing is refused the same way
-  whatever else the request holds. The code is the only thing that tells
-  the person's device from another, and whoever presents it first is
-  linked, so the person's list of delegations is how they check that a
-  linked device is theirs. The device keeps a delegation only after
-  checking that the delegate is its own key, that the issuer is the
-  principal it expected, and that the signature verifies.
+  request whose signature does not verify is refused before anything else
+  is judged and spends nothing, so a delegation goes only to a key whose
+  holder asked for it, and a copied request is good for nothing later. The
+  first request from a device carries a one-time code that the service
+  made for the person and that reached them by another route, and the
+  identifier of the principal the device expects. A code is drawn at
+  random from at least 2^50 values. It holds until a time the service
+  sets, which the deployment's configuration bounds, and a new code for
+  the person ends the one before. A code links one device: the first
+  request it admits spends it, and it admits no other. A service that
+  others than the person's own devices can reach limits how many requests
+  carrying a code it judges, counting every one it refuses, so that a code
+  is not found by guessing within its lifetime. Once the code matches, a
+  request whose expected principal is not the root key's is refused before
+  anything is issued or spent, so a device given a code meant for another
+  person, or for another service, learns that and loses nothing. A code
+  that matches nothing is refused the same way whatever else the request
+  holds. The code is the only thing that tells the person's device from
+  another, and whoever presents it first is linked, so the person's list
+  of delegations is how they check that a linked device is theirs. The
+  device keeps a delegation only after checking that the delegate is its
+  own key, that the issuer is the principal it expected, and that the
+  signature verifies.
 - **IDENT-28.** A linked device renews its delegation with neither the
   person nor the root key. While the device is linked, a request its key
   signs gets a new delegation from the service, of the same kind and
-  scope and to the same key, with an expiry within the deployment's
-  bound (IDENT-8). The device asks before its delegation expires, and may
-  ask after while its link holds. A link lapses when its device has not
-  renewed for a period that the deployment's configuration bounds, as it
-  bounds a delegation's lifetime, and the service then removes the device
-  (IDENT-29). A device that keeps renewing stays linked until it is
-  removed: removal, not expiry, is what stops a device that someone else
-  holds and uses.
+  scope, for the same server and to the same key, with an expiry within
+  the deployment's bound (IDENT-8). The device asks before its delegation
+  expires, and may ask after while its link holds. A link lapses when its
+  device has not renewed for a period that the deployment's configuration
+  bounds, as it bounds a delegation's lifetime, and the service then
+  removes the device (IDENT-29). A device that keeps renewing stays linked
+  until it is removed: removal, not expiry, is what stops a device that
+  someone else holds and uses.
 - **IDENT-29.** Removing a device ends its link. The person removes a
   device at the service, or the device removes itself. To remove a
   device, the service records a revocation of the device's key
@@ -371,13 +407,15 @@ to enter on a device, and IDENT-10 alone would let them link none.
   chain's first issuer as its principal, as a session of `represents` links
   has. It is that principal in
   [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence): its
-  events run with the issuer as the acting principal, and its writes carry
-  the issuer's integrity. Three things set it apart from a session that
+  events run with the issuer as the acting principal, and a row it creates
+  can represent the issuer. Four things set it apart from a session that
   represents the issuer: its access is narrowed by each link (IDENT-14), it
-  carries no evidence of a gesture (IDENT-15), and each of its events
-  records the delegate (IDENT-16). An agent that is the acting principal of
-  its own events, with integrity of its own, is not provided, and is an open
-  question of this module.
+  carries no evidence of a gesture (IDENT-15), each of its events records
+  the delegate (IDENT-16), and what it writes does not carry the issuer's
+  authorship
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  An agent that is the acting principal of its own events, with integrity of
+  its own, is not provided, and is an open question of this module.
 - **IDENT-14.** The access of a session with a chain is the access of the
   chain's first issuer, narrowed by every link:
 
@@ -407,9 +445,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
   with the event, the delegate of the last such link and the identifier of
   each delegation in the chain. The record is readable where the event's
-  record is. It is what tells an event a delegate sent from one the issuer
-  sent: no label and no integrity carries the difference, and no policy of a
-  pattern reads it.
+  record is, and no policy of a pattern reads it. A label shows the
+  difference in one place: a value the delegate wrote lacks the issuer's
+  `AuthoredBy`, and holds `AuthoredFor` where the deployment records it
+  (LABEL-112).
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
@@ -441,11 +480,13 @@ to enter on a device, and IDENT-10 alone would let them link none.
   delegate's key to end every delegation to it. It is recorded by the verb
   `revoke-delegation` of the space instance of the issuer's home space,
   from a session whose principal is the issuer and whose chain has no
-  `acts-for` link. Revocations are part of the monotone plane of that
-  space ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A
-  revoked delegation never holds again. A revocation that names a key
-  ends every delegation from the issuer to that key, those issued after
-  the revocation included.
+  `acts-for` link. Where the issuer has a home space on the server that the
+  delegation names, it is recorded there. Revocations are part of the
+  monotone plane of that space
+  ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A revoked
+  delegation never holds again. A revocation that names a key ends every
+  delegation from the issuer to that key, those issued after the revocation
+  included.
 - **IDENT-19.** A delegation is valid without being recorded anywhere.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
@@ -454,8 +495,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A
-  session whose chain no longer holds receives `closing`
+  the expiry, or after a revocation the server holds, is refused. A host
+  that takes over the files of a home space holds the revocations recorded
+  in them from then on, without a restart. A session whose chain no longer
+  holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
   class `policy`.
@@ -510,7 +553,7 @@ own instrument, and a label that named the device would make data
 unreadable when a phone is replaced. An agent does not, because a person
 did not write what an agent writes, and a policy that asks for a person's
 authorship has to be able to tell. The alternative for an agent is that
-its writes carry the issuer's integrity as well, bounded by the scope.
+its writes carry the issuer's authorship as well, bounded by the scope.
 That would let an agent take any action a policy reserves for the person
 unless every scope excluded it, so it is not proposed. The alternative for
 a profile is that a profile's session acts as the person, as the store
@@ -531,6 +574,7 @@ social space, and a profile exists so that it does not.
 | A page or a host attached to a client's worker has the person's whole access | IDENT-22 | T-IDENT-9 | E-066 |
 | A harness cannot bound what a model is shown, because the bound is checked only in the client | IDENT-17 | T-IDENT-8 | E-064 |
 | A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
+| A person has homes on two servers, and a device revoked at one is still accepted at the other, or opens a home on a third with a saved genesis | IDENT-30 | T-IDENT-18 | E-062 |
 | Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
 | The engine accepts a signature by a key of the earlier kind, so whoever can forge one acts as any principal that ever had such a key | IDENT-23 | T-IDENT-13 | E-065 |
 | A person whose root key a host keeps can link no device, or each device is given a copy of the root key | IDENT-27, IDENT-28 | T-IDENT-17 | |
@@ -568,10 +612,11 @@ social space, and a profile exists so that it does not.
   scope of one space and the `writer` role, opened with the agent's own key.
   It reads what the person may read in that space, reads the person's
   user-scope rows, and gets the refusal of a missing space for a second
-  space the person is a member of. Its write to a field that requires the
-  person's authorship commits and carries the person's integrity, and the
-  event's record holds the agent's principal and the delegation's
-  identifier. The same write from the person's device records neither. With
+  space the person is a member of. Its write to a field that declares the
+  person's authorship commits without that authorship, its write to a field
+  that requires that authorship is refused, and the event's record holds the
+  agent's principal and the delegation's identifier. The same writes from the
+  person's device commit with the person's authorship and record neither. With
   a bound on reads, a row above the bound is absent from its frames in two
   worlds that differ only in that row. A member entry for the agent's own
   principal changes none of these results.
@@ -585,8 +630,15 @@ social space, and a profile exists so that it does not.
   receives `closing` with the reason `authority`, the event is refused,
   and a new session with the same chain is refused, before and after a
   restart of the server and after a restore of a backup taken before the
-  revocation. A delegation that expires while its session is open stops
-  at the first use after the expiry, by the event's time.
+  revocation. An idle agent's session under an `acts-for` delegation of 30
+  days, which a server accepts by default, ends in the same way, and a new
+  one is refused before and after a restart. A longer delegation is refused.
+  The home space moves to another host, which records a revocation, and back
+  to the first. If the first host kept running, the agent's idle session
+  there ends. A new session is refused, also if the first host was stopped
+  when the home space returned.
+  A delegation that expires while its session is open stops at the first use
+  after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
@@ -675,6 +727,15 @@ social space, and a profile exists so that it does not.
   request its key signs is refused, a session with its earlier
   delegation is refused, and a delegation issued to that key after the
   removal is refused when it opens a session.
+- **T-IDENT-18. One server for each delegation.** A person has a home space
+  on two servers and a delegation to one device key for each. Each server
+  refuses the delegation for the other, before and after a revocation, with
+  the other server stopped, and in a chain, a `reads-for` grant and a link
+  that a delegate issued. A device with a revoked delegation and a copy of
+  the person's signed genesis opens no session on a server that holds no
+  home for the person, and no home is created there. A control statement
+  opens a session on either server. A release statement that a device signed
+  verifies for a reader of either server after the device is revoked.
 
 ## Interfaces to other modules
 
@@ -711,7 +772,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
 | The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
-| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
+| Whose integrity an agent's write carries | LABEL-112: it can represent the issuer and never carries the issuer's authorship. `AuthoredFor` names both behind a setting | The agent's, with a record of the issuer. The issuer's, bounded by the scope |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
 | A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
@@ -722,17 +783,36 @@ them: the owner has ruled on it (D37), and it is a row of
 
 ## Open questions
 
+- **Revoking a control statement on several servers.** A control statement
+  names no server, because the key that would sign another is discarded.
+  A person who revokes one at a profile's home on one server has not
+  revoked it at the profile's home on another. It has to be revoked at each,
+  and a statement that is to hold on every server needs a revocation that
+  every server learns of.
+- **A device that signs a read from another server.** A viewer can sign a
+  request that one server, the consumer, sends to another, the source
+  ([XSPACE-17](12-across-spaces-and-servers.md#messages-between-servers)).
+  The source takes the viewer's own signature and no chain, so a device
+  with a delegation cannot sign one. IDENT-30 does not decide what a chain
+  there would have to name. The proposal is that each link names the
+  consumer that the request names, where the device has its session. The
+  source then has to learn of a revocation, or bound its exposure by a
+  short expiry and by the consumer dropping the requests it holds. The rule
+  that an earlier signature stays valid after a revocation serves release
+  statements, and a live read needs a rule of its own.
+- **A server restored from an old copy of its disk.** Recovery keeps
+  revocations ([SERVER-48](11-server-host.md)). A whole disk put back to an
+  earlier state loses those recorded since, and the server that a
+  delegation names then takes it until it expires.
 - **Replacing a root key.** A person whose root key is lost or exposed
   needs a new key under the same identifier, or a new identifier that
   every member relation accepts in place of the old. The identity library
   decides the form. Until it does, a person's identifier is one key.
 - **An agent as its own acting principal.** IDENT-13 runs an agent's
-  events as the principal it acts for, and the event's record is all that
-  tells them from the person's. A session whose acting principal is the
-  agent, whose writes carry the agent's integrity, and which a pattern's
-  policy can tell from the person's is still needed, so that a field can
-  require that a person wrote it and not an agent. It needs a ruling on
-  an acting principal that reads with another principal's access.
+  events as the principal it acts for. A field can require that the person
+  wrote it (LABEL-112). A session whose acting principal is the agent, and
+  whose writes carry the agent's own integrity, is not provided. It needs a
+  ruling on an acting principal that reads with another principal's access.
 - **A finer scope for reading as a person.** The scope of a `reads-for`
   delegation has the parts of IDENT-6: spaces and a bound on reads. A
   person with several profiles may want one of them to read a part of
@@ -748,5 +828,6 @@ them: the owner has ruled on it (D37), and it is a row of
   the length of one request is a rule of
   [Effects and agents](10-effects-and-agents.md#open-questions) and of the
   specification.
-- **The lifetime a server accepts** for each kind of delegation is
-  configuration with no default.
+- **The lifetime a server accepts** for a `represents` or a `reads-for`
+  delegation is configuration, and its default is not ruled (Q18). The
+  default for an `acts-for` delegation is 30 days (IDENT-8).

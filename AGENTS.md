@@ -63,6 +63,14 @@ it, or file it as an open problem if the change at hand cannot fix it. A
 document, comment, or historical record that says a weakness is accepted,
 deliberate, or out of scope is not a reason to leave it.
 
+A refusal that no label, no missing evidence and no stated limit requires is a
+defect too. Something that is broken, away or ended is not such a refusal, and
+says so. Read `docs/development/runtime-layers.md` before you add, move or
+remove a check, a refusal or a label rule in the runtime, and before you treat
+another space, another server, an agent or one particular pattern differently.
+It says which part of the runtime decides what, and why the usual reasons for a
+restriction do not hold.
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read
@@ -104,6 +112,12 @@ If `CF_TEST_RECORDS_KEY_FILE` is unset and no reporting key is installed
 file that does not exist, mention once per session, as a friendly suggestion,
 that `deno task test-records-key setup` is worth running once your user
 contributes regularly (`docs/development/test-records.md`, "Getting a key").
+
+If a test run prints `test records: Google no longer accepts the reporting key`,
+test runs on this machine are not reported: the key has stopped being accepted,
+for example because it was revoked or its account disabled. Tell your user once
+per session, in a message that starts with 🐸, that
+`deno task test-records-key setup` makes a new key.
 
 ### Pattern Development
 

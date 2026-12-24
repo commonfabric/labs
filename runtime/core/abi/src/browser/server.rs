@@ -47,6 +47,7 @@ fn write_literal(out: &mut Writer, value: &Literal, depth: usize) -> Result<()> 
             out.byte(5)?;
             blob_out(out, &value.0)
         }
+        Literal::Null => out.byte(6),
         Literal::Unit => out.byte(super::UNIT_LITERAL),
         Literal::Array { elements } => {
             out.byte(8)?;
@@ -129,6 +130,16 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             if let Some(subject) = entry.subject {
                 write.bytes(&subject)?;
             }
+        }
+    }
+    if !p.undrawn.is_empty() {
+        write.u32(u32::MAX - 3)?;
+        count(write, p.undrawn.len())?;
+        for place in &p.undrawn {
+            write.u32(place.parent)?;
+            write.u32(place.template.0)?;
+            write.bytes(place.row.as_bytes())?;
+            write.u32(place.slot)?;
         }
     }
     if let Some(mounts) = &p.mounts {
@@ -437,15 +448,17 @@ fn frame(
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         let projection = views.get(&delta.subscription);
-        if !delta.edits.is_empty() || delta.window.is_some() || projection.is_some() {
-            count(
-                &mut edits,
-                delta.edits.len() + usize::from(projection.is_some()),
-            )?;
+        let entries = delta.edits.len() + delta.session.len() + usize::from(projection.is_some());
+        if entries != 0 || delta.window.is_some() {
+            count(&mut edits, entries)?;
         }
         if let Some(projected) = projection {
             edits.byte(3)?;
             super::views::write(&mut edits, projected, expose)?;
+        }
+        for result in &delta.session {
+            edits.byte(4)?;
+            super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
             match edit {
@@ -561,6 +574,7 @@ mod tests {
                 params: vec![Literal::Array {
                     elements: vec![
                         Literal::Unit,
+                        Literal::Null,
                         Literal::None,
                         Literal::Array { elements: vec![] },
                         Literal::Record {
@@ -583,6 +597,7 @@ mod tests {
                 plans: vec![],
                 settlements: vec![],
                 deltas: vec![ConfirmedDelta {
+                    session: vec![],
                     window: None,
                     policy: Some(policy.clone()),
                     request_id: None,
@@ -635,7 +650,7 @@ mod tests {
     #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
-        use commonfabric_core_exec::client::views::Mount;
+        use commonfabric_core_exec::client::views::{Mount, Undrawn};
         use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
         let window = |slot| Mount {
             parent: 0,
@@ -650,6 +665,12 @@ mod tests {
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
             mounts: Some(vec![window(3), window(1), window(2)]),
+            undrawn: vec![Undrawn {
+                parent: 1,
+                template: TemplateId(4),
+                row: id_from_bytes(&[5; 32]),
+                slot: 6,
+            }],
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };
@@ -699,6 +720,7 @@ mod tests {
                         .insert(hash, id_from_bytes(&[subscription as u8; 32]));
                 }
                 message.deltas.push(ConfirmedDelta {
+                    session: vec![],
                     subscription,
                     policy: Some(policy),
                     request_id: None,
@@ -743,6 +765,39 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_carries_the_session_values_of_an_event_among_the_edits() {
+        use commonfabric_core_exec::client::SessionResult;
+        use commonfabric_core_ir::plan::PlanHash;
+        let result = SessionResult {
+            event: vec![7; 24],
+            plan: PlanHash([5; 32]),
+            values: vec![],
+        };
+        let message = Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![result.clone()],
+                subscription: 9,
+                policy: None,
+                request_id: None,
+                space_position: 1,
+                user_position: None,
+                edits: vec![],
+                window: None,
+            }],
+        };
+        let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
+        let mut edits = Writer::payload();
+        edits.u32(1).unwrap();
+        edits.byte(4).unwrap();
+        super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
+        let edits = edits.finish();
+        assert!(bytes.windows(edits.len()).any(|part| part == edits));
+    }
+
+    #[test]
     fn stored_and_literal_numbers_require_canonical_nan() {
         use super::super::{Reader, literal, stored};
         for bits in [0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0000] {
@@ -760,6 +815,7 @@ mod tests {
             sequence: 1,
             plans: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 policy: None,
                 request_id: Some(2),

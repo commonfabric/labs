@@ -10,11 +10,45 @@ import {
   excludedAuthoringExports,
   fixtureAuthoringImports,
 } from "./authoring-matrix.ts";
-import { evaluateFixture } from "./compare.ts";
+import { evaluateFixture, refusedRecord } from "./compare.ts";
 import { fixtureCases } from "./coverage.ts";
 import { createHarnessProgram } from "./program.ts";
-import { declaredStdlibMembers, stdlibMatrix } from "./stdlib-matrix.ts";
+import {
+  declaredStdlibMembers,
+  stdlibContexts,
+  stdlibMatrix,
+} from "./stdlib-matrix.ts";
 import { authoredSyntaxKinds, syntaxMatrix } from "./syntax-matrix.ts";
+
+/** The document whose standard library table lists what does not compile yet. */
+const languageDocument = new URL(
+  "../../../../docs/specs/compiled-row-runtime/02-pattern-language.md",
+  import.meta.url,
+);
+
+/** Names a member as the table does, such as `pop` or `Object.keys`. */
+function tableName(owner: string, member: string): string {
+  if (owner.endsWith("Constructor") || owner === "Map" || owner === "Set") {
+    return `\`${owner.replace(/Constructor$/u, "")}.${member}\``;
+  }
+  return `\`${member}\``;
+}
+
+/** Reads the entries in the table's column of forms that do not compile yet. */
+async function notYetCompiled(): Promise<string[]> {
+  const lines = (await Deno.readTextFile(languageDocument)).split("\n");
+  const start = lines.findIndex((line) =>
+    line.startsWith("| On |") && line.endsWith("| Not yet compiled |")
+  );
+  expect(start).toBeGreaterThan(-1);
+  const entries = new Set<string>();
+  for (const line of lines.slice(start + 2)) {
+    if (!line.startsWith("|")) break;
+    const cell = line.split(/(?<!\\)\|/u)[4].trim();
+    for (const entry of cell.split(", ")) if (entry) entries.add(entry);
+  }
+  return [...entries].sort();
+}
 
 describe("harness", () => {
   describe("matrix completeness", () => {
@@ -50,6 +84,20 @@ describe("harness", () => {
       );
       expect(new Set(keys).size).toBe(keys.length);
       expect(new Set(keys)).toEqual(declaredStdlibMembers());
+    });
+
+    it("states in the language table what the compiler refuses", async () => {
+      const refused = new Set(
+        (await Deno.readTextFile(refusedRecord)).trimEnd().split("\n")
+          .map((line) => line.split("\t")[0]),
+      );
+      const names = [
+        ...stdlibMatrix.flatMap(({ owner, member }) =>
+          refused.has(`${owner}.${member}`) ? [tableName(owner, member)] : []
+        ),
+        ...Object.keys(stdlibContexts).filter((name) => refused.has(name)),
+      ];
+      expect(await notYetCompiled()).toEqual([...new Set(names)].sort());
     });
 
     it("exercises the package's exported authoring types and helpers", () => {

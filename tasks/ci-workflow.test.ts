@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { expect } from "@std/expect";
 import { expandGlob } from "@std/fs";
 import { fromFileUrl, normalize, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
@@ -702,6 +703,7 @@ interface Workflow {
   name: string;
   on: Record<string, unknown>;
   env?: Record<string, string | number>;
+  concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
 }
 
@@ -845,6 +847,43 @@ test("the lanes run as many lanes, and with the arguments, the plan says", async
     tests.env?.LANE_ARGS,
     `--lane \${{ matrix.lane }} --of ${of} \${{ needs.plan.outputs.args }}`,
   );
+});
+
+test("every job restoring the runtime's Rust builds keys the cache alike", async () => {
+  // The Rust cache action keys on some of its inputs, on the toolchains
+  // installed when it runs, and on every variable the job holds under these
+  // prefixes, after setting `CARGO_INCREMENTAL` to 0 itself. The lanes find
+  // what the `rust-cache` job saved only where those agree, so this holds
+  // every input but `save-if` to agreeing, and the steps before the restore to
+  // agreeing on whether they run Rust's tools.
+  const ci = await parsedWorkflow("deno.yml");
+  const restores = Object.entries(ci.jobs).flatMap(([id, job]) =>
+    (job.steps ?? []).flatMap((step, index, steps) => {
+      if (!step.uses?.startsWith("Swatinem/rust-cache@")) return [];
+      const { "save-if": _saves, ...inputs } = step.with ?? {};
+      const env = Object.entries({
+        ...ci.env,
+        ...job.env,
+        ...step.env,
+        CARGO_INCREMENTAL: "0",
+      }).filter(([name]) => /^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)/.test(name));
+      const toolsBefore = steps.slice(0, index)
+        .some((earlier) => /\b(rustup|cargo)\b/.test(earlier.run ?? ""));
+      return [[id, {
+        inputs,
+        env: Object.fromEntries(env),
+        toolsBefore,
+      }]] as const;
+    })
+  );
+  expect(restores.map(([id]) => id).sort()).toEqual(
+    [...LANE_JOBS, "rust-cache"].sort(),
+  );
+  const keyed = Object.fromEntries(restores);
+  for (const id of LANE_JOBS) {
+    expect(keyed[id], `${id} keys the Rust cache unlike rust-cache`)
+      .toEqual(keyed["rust-cache"]);
+  }
 });
 
 test("a lane runs the lane runner and holds the token alone", async () => {
@@ -1858,6 +1897,81 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   }
 });
 
+test("a merge lets the publication in progress finish", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  assertEquals(release.concurrency, {
+    group: "compiled-row-publish-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
+});
+
+test("a publication that hangs ends and lets the next one start", async () => {
+  // The next publication waits for this one, and GitHub's own bound on a job
+  // is six hours.
+  const contents = await workflow("compiled-row-publish.yml");
+  const anchors = anchoredMinutes(contents);
+  for (const bound of contents.matchAll(/^ +timeout-minutes: (.+)$/gm)) {
+    assert(
+      boundMinutes(anchors, bound[1]!) !== null,
+      `timeout-minutes ${bound[1]} is not an anchored bound`,
+    );
+  }
+  const { env, jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  assert(
+    Number(env?.MIRROR_TIMEOUT_MINUTES) < Number(env?.INSTALL_TIMEOUT_MINUTES),
+    "the step that downloads from the mirrors ends before it can change them",
+  );
+  const headroom = 10;
+  let browserInstalls = 0;
+  for (const [id, job] of Object.entries(jobs)) {
+    const jobBound = job["timeout-minutes"];
+    assert(typeof jobBound === "number", `${id}: job has no timeout-minutes`);
+    assert(jobBound <= 60, `${id}: a bound of ${jobBound} minutes is too long`);
+    for (const step of job.steps!) {
+      const name = step.name ?? step.uses;
+      const installs = step.run?.includes("playwright-core") ?? false;
+      if (installs) browserInstalls++;
+      const works = step.name !== undefined && phaseOf(step.name) === "work";
+      if (!installs && !works) continue;
+      const stepBound = step["timeout-minutes"];
+      assert(
+        typeof stepBound === "number",
+        `${id}: "${name}" has no timeout-minutes`,
+      );
+      assert(
+        jobBound - stepBound >= headroom,
+        `${id}: "${name}" leaves under ${headroom} minutes to its job's bound`,
+      );
+    }
+  }
+  assertEquals(browserInstalls, 3, "the steps that install the browsers");
+});
+
+for (
+  const [name, id, script] of [
+    ["Topics", "topics-timing", "bench-topics-guard"],
+    ["server", "server-timing", "bench-server-guard"],
+  ]
+) {
+  test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {
+    const { jobs } = await parsedWorkflow(id + ".yml");
+    const job = jobs[id];
+    // An empty value in an argument of its own is refused.
+    const compare = job.steps!.find((step) => step.run?.includes(script));
+    assertStringIncludes(compare!.run!, '--passed="$PASSED"');
+    const look = job.steps!.find((step) => step.id === "slowdowns")!;
+    assertEquals(look.if, "always()");
+    assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
+    const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
+    assertEquals(
+      upload.if,
+      "always() && steps.slowdowns.outputs.none != 'true'",
+    );
+    assertEquals(upload.with?.name, "benchmark-finding");
+    assertEquals(upload.with?.["if-no-files-found"], "error");
+  });
+}
+
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const notify = await parsedWorkflow("notify-watershed.yml");
@@ -1877,24 +1991,27 @@ test("Watershed receives successful main publications", async () => {
   ) assertStringIncludes(condition, "github.event.workflow_run." + guard);
 });
 
-test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
+test("the Topics engine is timed on the machine that the charted report describes", async () => {
   const { jobs } = await parsedWorkflow("benchmarks.yml");
-  const row = jobs["compiled-row"].steps!;
-  const measurement = row.find((step) => step.run?.includes("topics-figures"))!;
-  assertEquals(measurement["working-directory"], "runtime/core");
-  assertStringIncludes(measurement.run!, "cargo test --release --locked");
-  assertStringIncludes(
-    measurement.run!,
-    '--test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"',
+  const steps = jobs.benchmarks.steps!;
+  const measurement = steps.findIndex((step) =>
+    step.run?.includes("--test topics-figures -- --measure")
   );
-  const upload = row.find((step) =>
-    step.uses?.startsWith("actions/upload-artifact@")
-  )!;
-  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  assertStringIncludes(
+    steps[measurement].run!,
+    "cargo test --release --locked",
+  );
+  // Without a condition, a failed measurement uploads and charts nothing.
+  const [upload, report] = steps.slice(measurement + 1);
+  assertEquals([upload.if, report.if], [undefined, undefined]);
   assertEquals(upload.with?.name, "compiled-row-bench-results");
-  const deno = jobs.benchmarks.steps!.find((step) =>
-    step.run?.includes("deno bench")
-  )!;
+  assertStringIncludes(
+    report.run!,
+    'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +
+      "bench-results/results.json",
+  );
+  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  const deno = steps.find((step) => step.run?.includes("deno bench"))!;
   assert(
     !/runtime\/(runner|piece|memory)\/|base\/data-model\//.test(deno.run!),
   );

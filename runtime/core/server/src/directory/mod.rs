@@ -318,9 +318,11 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
-pub use application::Child;
+pub use application::{Child, attach};
+mod calls;
 pub mod catalog;
 pub mod catchup;
+mod clock;
 #[path = "../config.rs"]
 pub mod config;
 mod create;
@@ -339,6 +341,7 @@ mod federation;
 mod fence;
 mod gesture;
 mod receipts;
+pub mod remote;
 mod review;
 pub mod system;
 pub use gesture::{Surface, SurfaceKind};

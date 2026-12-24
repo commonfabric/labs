@@ -374,10 +374,13 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "clap",
+ "commonfabric-core-abi",
  "commonfabric-core-client",
  "commonfabric-core-compiler",
+ "commonfabric-core-exec",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
+ "commonfabric-core-kernel",
  "commonfabric-core-server",
  "commonfabric-core-store",
  "commonfabric-core-workloads",
@@ -389,6 +392,8 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -417,6 +422,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -468,6 +474,7 @@ dependencies = [
  "commonfabric-core-reference",
  "commonfabric-core-store",
  "commonfabric-core-verify",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -532,8 +539,10 @@ dependencies = [
 name = "commonfabric-core-oplib"
 version = "0.0.0"
 dependencies = [
+ "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]
@@ -568,7 +577,9 @@ dependencies = [
 name = "commonfabric-core-server"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
+ "base64",
  "commonfabric-core-abi",
  "commonfabric-core-address",
  "commonfabric-core-client",
@@ -594,11 +605,11 @@ dependencies = [
  "quinn",
  "rayon-core",
  "rcgen",
- "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2",
  "tempfile",
@@ -635,6 +646,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-testgen"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-exec",
+ "commonfabric-core-ir",
+ "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
+ "commonfabric-core-reference",
+ "commonfabric-core-store",
+ "commonfabric-core-verify",
+]
+
+[[package]]
 name = "commonfabric-core-verify"
 version = "0.0.0"
 dependencies = [
@@ -642,6 +666,7 @@ dependencies = [
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
  "commonfabric-core-oplib",
+ "serde_json",
 ]
 
 [[package]]
@@ -662,6 +687,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
  "commonfabric-core-protocol",
  "commonfabric-core-reference",
  "commonfabric-core-server",
@@ -1133,6 +1159,7 @@ dependencies = [
  "commonfabric-core-kernel",
  "harness-records",
  "harness-store",
+ "regex-lite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1313,6 +1340,12 @@ checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
 ]
+
+[[package]]
+name = "html5gum"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2ccf7fd3df0a813616f38ff8f557cdae34f06664ceb81a67241cc54bc2626"
 
 [[package]]
 name = "http"
@@ -2639,6 +2672,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "ring"

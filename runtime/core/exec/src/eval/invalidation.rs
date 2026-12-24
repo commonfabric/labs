@@ -41,11 +41,10 @@ impl Positions {
     /// Advances ambient revisions without opening a database snapshot.
     pub fn tick(&mut self, now: u64) {
         for (input, revision) in &mut self.inputs {
-            match input {
-                ViewInput::CurrentDate => *revision = now / 86400,
-                ViewInput::TimeBucket { seconds } if *seconds > 0 => *revision = now / seconds,
-                ViewInput::NextExpiry { .. } if now >= *revision => *revision = 0,
-                _ => {}
+            if let Some(period) = input.period() {
+                *revision = now / period;
+            } else if matches!(input, ViewInput::NextExpiry { .. }) && now >= *revision {
+                *revision = 0;
             }
         }
     }
@@ -270,6 +269,13 @@ pub struct ExportRevision {
     pub instance: [u8; 32],
     pub plan: commonfabric_core_ir::plan::PlanHash,
     pub export_rev: u64,
+
+    /// The batch at which the supplier last loaded its image. A load can
+    /// follow a change that no row write reports, such as a new value for an
+    /// input that no row holds yet. A producer counts `export_rev` on its own,
+    /// so the two numbers have no common order.
+    pub loaded: u64,
+
     pub authority: commonfabric_core_kernel::MemoPosition,
     pub roles: u64,
     pub clock: u64,

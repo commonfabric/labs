@@ -8,6 +8,9 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod tests;
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +22,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{PublicKey, SigningKey, verify_cose};
+use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -115,7 +118,7 @@ impl Requirements {
 }
 
 struct Active {
-    verified: chain::Verified,
+    verified: Arc<chain::Verified>,
     expires: u64,
     requirements: Requirements,
     end: watch::Sender<Option<Closing>>,
@@ -137,6 +140,38 @@ pub struct Sessions(
 );
 
 impl Sessions {
+    /// A registry that holds only the server's own session for `principal`.
+    /// The session has the rights of that person acting as themselves, belongs
+    /// to no connection and has no end. Returns it with its token.
+    pub(crate) fn detached(
+        principal: PrincipalId,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        let random = || random().map_err(|_| "No randomness for a session");
+        let token = random()?;
+        let verified = chain::direct(principal, None, now(), random()?)
+            .map_err(|_| "Invalid principal of a detached session")?;
+        let session = Active {
+            verified: Arc::new(verified.clone()),
+            expires: u64::MAX,
+            requirements: Requirements {
+                understands: vec![],
+                requires: vec![],
+            },
+            end: watch::channel(None).0,
+            _client: None,
+            router_identity: None,
+        };
+        let registry = Registry {
+            presence_configured: false,
+            features: Features {
+                offers: vec![],
+                requires: vec![],
+            },
+            sessions: BTreeMap::from([(token, session)]),
+        };
+        Ok((Self(Arc::new(Mutex::new(registry)), None), verified, token))
+    }
+
     /// Bound only for a deployment configured with presence limits.
     pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
         self.1.as_ref()
@@ -151,7 +186,7 @@ impl Sessions {
         }
         registry.sessions.retain(|_, s| {
             if s.requirements.check(&features).is_err() {
-                s.end.send_replace(Some(Closing::Features));
+                close(&s.end, Closing::Features);
                 return false;
             }
             true
@@ -178,41 +213,89 @@ impl Sessions {
     /// RULING-PENDING(IDENT-20) The home-space writer calls this after
     /// publishing records made outside the local session registry.
     pub fn refresh_authority(&self) {
-        self.0.lock().expect("sessions").refresh_authority(now());
+        let sessions: Vec<_> = self
+            .0
+            .lock()
+            .expect("sessions")
+            .sessions
+            .iter()
+            .map(|(&token, s)| (token, s.verified.clone()))
+            .collect();
+        for (token, verified) in sessions {
+            if verified.live(now()).is_err() {
+                let mut registry = self.0.lock().expect("sessions");
+                if let Some(s) = registry.sessions.remove(&token) {
+                    close(&s.end, Closing::Authority);
+                }
+            }
+        }
+    }
+
+    /// Ends the sessions that one of `revocations` revokes. This asks no
+    /// provider, so a session whose issuer's records are unavailable stays
+    /// open, and its next use is refused.
+    pub(crate) fn end_revoked(&self, revocations: &[Revocation]) {
+        let mut registry = self.0.lock().expect("sessions");
+        registry.sessions.retain(|_, s| {
+            let revoked = s.verified.revoked_by(revocations);
+            if revoked {
+                close(&s.end, Closing::Authority);
+            }
+            !revoked
+        });
     }
 
     pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
-        let (verified, end, expires) = {
-            let registry = self.0.lock().ok()?;
-            let session = registry.sessions.get(token)?;
-            (
-                session.verified.clone(),
-                session.end.clone(),
-                session.expires,
-            )
+        self.with_live(token, |s, _| PrincipalId(s.verified.principal().digest()))
+            .ok()
+    }
+
+    /// Whether the session is registered, open and unexpired. This never asks
+    /// the revocation provider, so a caller may hold a lock. It is no evidence
+    /// of authority: check [`Self::principal`] before releasing anything.
+    pub(crate) fn registered(&self, token: &[u8; 32]) -> bool {
+        self.0.lock().is_ok_and(|registry| {
+            registry
+                .sessions
+                .get(token)
+                .is_some_and(|s| s.open(now()).is_ok())
+        })
+    }
+
+    /// Applies `act` to a session whose authority holds at the current time.
+    ///
+    /// The provider can wait on the network, and a runtime worker that waits
+    /// for the registry can be the one that would read the provider's reply.
+    /// So the check runs without the registry, and the session must still be
+    /// registered and open afterwards.
+    fn with_live<T>(
+        &self,
+        token: &[u8; 32],
+        act: impl FnOnce(&mut Active, u64) -> T,
+    ) -> Result<T, Closing> {
+        let (verified, end) = {
+            let registry = self.0.lock().map_err(|_| Closing::Restart)?;
+            let session = registry.sessions.get(token).ok_or(Closing::Authority)?;
+            if let Some(reason) = *session.end.borrow() {
+                return Err(reason);
+            }
+            (session.verified.clone(), session.end.clone())
         };
+        if let Err(reason) = verified.live(now()) {
+            close(&end, reason);
+            return Err(reason);
+        }
+        let mut registry = self.0.lock().map_err(|_| Closing::Restart)?;
+        let session = registry.sessions.get_mut(token).ok_or(Closing::Authority)?;
         let time = now();
-        if end.borrow().is_some() || time >= expires {
-            return None;
-        }
-        if let Err(reason) = verified.live(time) {
-            end.send_replace(Some(reason));
-            return None;
-        }
-        let registry = self.0.lock().ok()?;
-        let current = registry.sessions.get(token)?;
-        (current.end.same_channel(&end) && end.borrow().is_none() && now() < current.expires)
-            .then(|| PrincipalId(verified.principal().digest()))
+        session.open(time)?;
+        Ok(act(session, time))
     }
 }
 
 impl Active {
-    fn live(&self, time: u64) -> Result<(), Closing> {
+    fn open(&self, time: u64) -> Result<(), Closing> {
         if let Some(reason) = *self.end.borrow() {
-            return Err(reason);
-        }
-        if let Err(reason) = self.verified.live(time) {
-            self.end.send_replace(Some(reason));
             return Err(reason);
         }
         if time >= self.expires {
@@ -222,16 +305,13 @@ impl Active {
     }
 }
 
-impl Registry {
-    fn refresh_authority(&mut self, time: u64) {
-        self.sessions.retain(|_, s| {
-            if s.verified.live(time).is_err() {
-                s.end.send_replace(Some(Closing::Authority));
-                return false;
-            }
-            true
-        });
-    }
+/// Ends a session. The first reason stands.
+fn close(end: &watch::Sender<Option<Closing>>, reason: Closing) {
+    end.send_if_modified(|current| {
+        let first = current.is_none();
+        current.get_or_insert(reason);
+        first
+    });
 }
 
 pub(crate) struct Deployment {
@@ -305,7 +385,7 @@ impl Deployment {
             "identity":self.key.did().as_str(),"socket":"/ws",
             "offers":policy.offers,"requires":policy.requires,
             "plans":plans,
-            "compiler":{"version":env!("CARGO_PKG_VERSION"),"languages":[1]},
+            "compiler":{"version":commonfabric_core_compiler::VERSION.to_string(),"languages":[1]},
             "builds":self.config.builds,"serverBuild":self.config.server_build,
             "validFor":self.config.valid_for_ms,
         });
@@ -364,11 +444,13 @@ impl Deployment {
             home,
             keys,
             &open_bytes(nonce, self.key.did().as_str(), authority),
+            Some(self.key.did()),
             self.config.delegations.as_ref(),
             now(),
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let verified = Arc::new(verified);
         let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {
             session_slot: 0,
@@ -430,9 +512,7 @@ impl Deployment {
         let (end, ended) = watch::channel(None);
         let mut registry = self.sessions.0.lock().expect("sessions");
         requirements.check(&registry.features)?;
-        let time = now();
-        verified.live(time).map_err(|_| invalid())?;
-        let configured = time + self.config.lifetime_ms;
+        let configured = now() + self.config.lifetime_ms;
         let deadline = verified.expires();
         let expires = configured.min(deadline.unwrap_or(u64::MAX));
         // RULING-PENDING(IDENT-20) Even an idle subscription must close
@@ -443,11 +523,7 @@ impl Deployment {
                 tokio::select! {
                     _ = notify.closed() => {},
                     _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))) => {
-                        notify.send_if_modified(|reason| {
-                            if reason.is_some() { return false; }
-                            *reason = Some(Closing::Authority);
-                            true
-                        });
+                        close(&notify, Closing::Authority);
                     }
                 }
             });
@@ -459,7 +535,7 @@ impl Deployment {
         registry.sessions.insert(
             token,
             Active {
-                verified,
+                verified: verified.clone(),
                 expires,
                 requirements,
                 end,
@@ -501,30 +577,31 @@ impl Deployment {
         {
             relay.connect(public_id, principal);
         }
-        Ok((
-            Lease {
-                signed,
-                routed: false,
-                router_identity: None,
-                live_edits,
-                restore_gap,
-                mount_reuse,
-                release_session,
-                interaction,
-                presence,
-                authority: authority.to_owned(),
-                sessions: self.sessions.clone(),
-                public_id,
-                engine: matches!(m.kind, ClientKind::Engine(_)),
-                signing_key,
-                renewal_nonce,
-                configured,
-                deadline,
-                token,
-                ended,
-            },
-            welcome,
-        ))
+        let lease = Lease {
+            signed,
+            routed: false,
+            router_identity: None,
+            live_edits,
+            restore_gap,
+            mount_reuse,
+            release_session,
+            interaction,
+            presence,
+            authority: authority.to_owned(),
+            sessions: self.sessions.clone(),
+            public_id,
+            engine: matches!(m.kind, ClientKind::Engine(_)),
+            signing_key,
+            renewal_nonce,
+            configured,
+            deadline,
+            token,
+            ended,
+        };
+        // A refresh evicts only the sessions it finds. Check once this one is
+        // registered, so that a concurrent revocation reaches it either way.
+        verified.live(now()).map_err(|_| invalid())?;
+        Ok((lease, welcome))
     }
 }
 
@@ -537,6 +614,10 @@ impl Deployment {
     /// the lease has no expiry of its own beyond any delegation expiry; it
     /// ends when dropped, when a delegation expires, or when the operator
     /// revokes it as any other.
+    ///
+    /// `server` is the identity that the router's `challenge` named, which the
+    /// client signed: a delegation has to name it (IDENT-30). A proof that
+    /// names no server admits no delegation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_routed(
         &self,
@@ -547,6 +628,7 @@ impl Deployment {
         client_kind: &ClientKind,
         authority: &str,
         router_identity: Option<String>,
+        server: Option<&commonfabric_core_identity::MlDsa65Did>,
         require_binding: bool,
     ) -> Result<Lease, Closing> {
         if (require_binding || delegation.is_some())
@@ -573,6 +655,7 @@ impl Deployment {
                     del.reads_for.as_deref(),
                     None,
                     None,
+                    server,
                     self.config.delegations.as_ref(),
                     time,
                     *self.key.redaction_key(),
@@ -606,7 +689,7 @@ impl Deployment {
                 verified
             }
         };
-        verified.live(time)?;
+        let verified = Arc::new(verified);
         let signing_key = verified.public_key.clone();
         let unavailable = |_: Box<Control>| Closing::Restart;
         let public_id = random().map_err(unavailable)?;
@@ -628,11 +711,7 @@ impl Deployment {
                 tokio::select! {
                     _ = notify.closed() => {},
                     _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))) => {
-                        notify.send_if_modified(|reason| {
-                            if reason.is_some() { return false; }
-                            *reason = Some(Closing::Authority);
-                            true
-                        });
+                        close(&notify, Closing::Authority);
                     }
                 }
             });
@@ -654,7 +733,7 @@ impl Deployment {
         registry.sessions.insert(
             token,
             Active {
-                verified,
+                verified: verified.clone(),
                 expires,
                 requirements,
                 end,
@@ -691,7 +770,7 @@ impl Deployment {
                 welcome: None,
             },
         };
-        Ok(Lease {
+        let lease = Lease {
             signed: binding.is_some(),
             routed: true,
             router_identity,
@@ -711,7 +790,10 @@ impl Deployment {
             deadline,
             token,
             ended,
-        })
+        };
+        // As in `open_with_home`, check once the session is registered.
+        verified.live(now())?;
+        Ok(lease)
     }
 }
 
@@ -751,15 +833,14 @@ impl Lease {
     }
 
     pub fn live(&self) -> Result<(), Closing> {
-        if let Some(reason) = *self.ended.borrow() {
-            return Err(reason);
-        }
-        let registry = self.sessions.0.lock().expect("sessions");
-        registry
-            .sessions
-            .get(&self.token)
-            .ok_or(Closing::Authority)?
-            .live(now())
+        self.with_live(|_, _| ())
+    }
+
+    /// As [`Sessions::with_live`]. An ended session reports why it ended.
+    fn with_live<T>(&self, act: impl FnOnce(&mut Active, u64) -> T) -> Result<T, Closing> {
+        self.sessions
+            .with_live(&self.token, act)
+            .map_err(|reason| self.ended.borrow().unwrap_or(reason))
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
@@ -767,20 +848,15 @@ impl Lease {
         verify_cose(key, &renew_bytes(&self.renewal_nonce), signature)
             .map_err(|_| Closing::Authority)?;
         let nonce = random().map_err(|_| Closing::Restart)?;
-        let mut registry = self.sessions.0.lock().expect("sessions");
-        let session = registry
-            .sessions
-            .get_mut(&self.token)
-            .ok_or_else(|| self.ended.borrow().unwrap_or(Closing::Authority))?;
-        let time = now();
-        session.live(time)?;
+        let (configured, expires) = self.with_live(|session, time| {
+            let configured = time + lifetime;
+            session.expires = configured.min(session.verified.expires().unwrap_or(u64::MAX));
+            (configured, session.expires)
+        })?;
         self.renewal_nonce = nonce;
-        self.configured = time + lifetime;
-        session.expires = self
-            .configured
-            .min(session.verified.expires().unwrap_or(u64::MAX));
+        self.configured = configured;
         Ok(Control::Renewed {
-            expires: session.expires,
+            expires,
             renewal_nonce: nonce,
         })
     }

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod bundle;
+mod bytes;
 mod checked;
 pub mod emit;
 pub mod explanation;
@@ -59,6 +60,7 @@ pub mod table {
     }
 }
 mod types;
+mod version;
 
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
@@ -68,6 +70,7 @@ pub use frontend::{
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
+pub use version::{VERSION, is_older, recorded_version};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.
@@ -88,14 +91,15 @@ pub struct CompileRequest {
     pub edits: BTreeMap<String, lock::Edits>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Severity {
     Error,
     Notice,
 }
 
-/// Lines and UTF-16 columns are one-based.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+/// Lines and UTF-16 columns are one-based. Diagnostics sort by their place in
+/// the source.
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub file: String,
     pub line: usize,
@@ -185,7 +189,9 @@ pub enum CompileResponse {
         bundle_hash: [u8; 32],
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
-        /// Source notices for the whole bundle, including type-only checks.
+        /// Notices for the whole bundle, each once. A type-only check has the
+        /// flow notices, and a build adds those about cost, prediction and
+        /// lookups that no index serves.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<Diagnostic>,
     },

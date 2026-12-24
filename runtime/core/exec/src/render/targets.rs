@@ -59,7 +59,7 @@ pub(crate) fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    native: bool,
+    pub native: bool,
     pub local: bool,
     pub style: bool,
 }
@@ -185,16 +185,8 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     // The verifier restricts native properties to scalar controls.
                     ordinary
                 } else {
-                    matches!(
-                        (tag, name),
-                        // CLIENT-93: the renderer retains these arguments in
-                        // the shell's proposal. Only confirmation sends their
-                        // values. Routing fields still require a public sink.
-                        (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
-                            | (b"cf-markdown", b"content")
-                            | (b"cf-textarea", b"rows")
-                            | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
-                    )
+                    let text = |key| std::str::from_utf8(key).unwrap_or_default();
+                    commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;
@@ -222,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_shell_held_space_arguments_are_local_to_the_viewer() {
+    fn values_held_by_the_shell_are_local_to_the_viewer() {
         let hole = HoleId(0);
         let component = |name: &str, property: &str| TemplateNode::Component {
             component: name.into(),
@@ -240,6 +232,8 @@ mod tests {
             };
             assert!(!hole_targets(&both)[&hole].local);
         }
+        assert!(hole_targets(&component("cf-url-param", "value"))[&hole].local);
+        assert!(!hole_targets(&component("cf-url-param", "name"))[&hole].local);
         // The names of a value do not change where it may go.
         let mut named = component("cf-space-act", "subjects");
         if let TemplateNode::Component { properties, .. } = &mut named {

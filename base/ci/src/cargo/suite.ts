@@ -4,7 +4,10 @@
  * module records a Deno test.
  */
 
-import { skipListOf } from "@commonfabric/test-support/records";
+import {
+  skipListOf,
+  unqualifiedName,
+} from "@commonfabric/test-support/records";
 import * as path from "@std/path";
 import {
   claimsIdentity,
@@ -20,10 +23,14 @@ import { type CargoTarget, featuresOff } from "./targets.ts";
 /** The driver a batch of a suite of Rust tests runs. */
 const DRIVER = path.fromFileUrl(new URL("./run.ts", import.meta.url));
 
-/** One `cargo build` a batch runs before it builds its tests. */
+/**
+ * One `cargo build` a batch runs before it builds its tests, of binaries
+ * some of its tests start. It selects the whole workspace, as every build of
+ * every batch does.
+ */
 export interface CargoBuild {
-  /** What follows `cargo build`, such as `-p tools --bin helper`. */
-  args: readonly string[];
+  /** The binaries it builds, by name. */
+  bins: readonly string[];
 
   /**
    * The units whose tests need what it builds. A batch holding none of them
@@ -67,8 +74,8 @@ export interface CargoSuiteOptions {
 
   /**
    * Arguments every `cargo` command of the suite takes, such as `--locked`.
-   * The targets a batch runs are chosen with `-p` and the target's kind and
-   * name, and nothing here may choose others.
+   * The targets a batch runs are chosen by kind and name from the whole
+   * workspace, and nothing here may choose others.
    */
   cargoArgs?: readonly string[];
 
@@ -156,7 +163,13 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     }
   }
   const records = { ...options.records, qualifiedByFile: true };
-  const packages = [...new Set(options.targets.map((t) => t.package))].sort();
+  const targetOf = (unit: string): CargoTarget => {
+    const target = byUnit.get(unit);
+    if (target === undefined) {
+      throw new Error(`the suite ${options.id} holds no unit ${unit}`);
+    }
+    return target;
+  };
   const suite: Suite = {
     id: options.id,
     recordSurfaces: [options.records],
@@ -175,6 +188,23 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       return byUnit.get(unit)?.sources ?? [];
     },
 
+    // A target run whole is one test, written in all its files. Any other
+    // test is named for its module path and then its own name.
+    filesOfTest(unit, test) {
+      const target = targetOf(unit);
+      if (!target.harness) return target.sources;
+      const segments = unqualifiedName(unit, test.n).split("::").slice(0, -1);
+      for (let depth = segments.length; depth >= 0; depth--) {
+        const files = target.modules.get(segments.slice(0, depth).join("::"));
+        if (files !== undefined) return files;
+      }
+      throw new Error(`the target ${unit} has no root module`);
+    },
+
+    filesHoldingTests(unit) {
+      return targetOf(unit).tested;
+    },
+
     locate(record) {
       return claimsIdentity(suite, record.test) &&
           record.file !== undefined && byUnit.has(record.file)
@@ -183,13 +213,7 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     },
 
     async command(requests, context) {
-      const targets = requests.map(({ unit }) => {
-        const target = byUnit.get(unit);
-        if (target === undefined) {
-          throw new Error(`the suite ${options.id} holds no unit ${unit}`);
-        }
-        return target;
-      });
+      const targets = requests.map(({ unit }) => targetOf(unit));
       if (targets.length === 0) return [];
       const chosen = new Set(targets.map((target) => target.unit));
       const coverage: PlannedCoverage[] = [];
@@ -203,13 +227,12 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       const plan: CargoPlan = {
         root: context.root,
         workspace: path.join(context.root, options.workspace),
-        packages,
         cargoArgs: [...options.cargoArgs ?? []],
         features: [...features],
         env: { ...options.env },
         builds: (options.builds ?? []).flatMap((build) => {
           const units = build.for.filter((unit) => chosen.has(unit));
-          return units.length === 0 ? [] : [{ args: [...build.args], units }];
+          return units.length === 0 ? [] : [{ bins: [...build.bins], units }];
         }),
         prepares: (options.prepares ?? []).flatMap((step) => {
           const [program, ...args] = step.command;

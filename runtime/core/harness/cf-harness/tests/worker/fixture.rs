@@ -62,13 +62,16 @@ pub struct Pattern {
     pub expired_person: bool,
     pub profile: &'static str,
     pub window: u32,
-    pub authored: bool,
+    /// The person the prompt's label names as its author, if any.
+    pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
     pub until: u64,
     pub result: Option<String>,
+    /// The requester has canceled the request.
+    pub canceled: bool,
 }
 
 impl Pattern {
@@ -80,17 +83,18 @@ impl Pattern {
             expired_person: false,
             profile: "main",
             window: 100,
-            authored: true,
+            author: Some(1),
             response: None,
             trigger: None,
             progress: false,
             history: vec![],
             until: 0,
             result: None,
+            canceled: false,
         }
     }
 
-    // A claimed stock request with a confidential key and public command.
+    // A claimed stock request with a confidential key and a public prompt.
     // Supply the trigger only on the certified fields to exercise the
     // worker independently of the connector's prompt serialization.
     pub fn private_key() -> Self {
@@ -121,6 +125,7 @@ impl Pattern {
         let link = Delegation::issue(
             &key(1),
             key(signer).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now() - 1000,
@@ -141,7 +146,7 @@ impl Pattern {
         )
         .unwrap();
         let queue = json!({
-            "profile":self.profile,"surface":"worker","lease_ms":lease,"progress_ms":1500,
+            "profile":self.profile,"lease_ms":lease,"progress_ms":1500,
             "fabric":{"target":target.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],
                     "deployment":did(99),"journal":path.join("journal")}});
         let mut queues = vec![queue.clone()];
@@ -149,6 +154,7 @@ impl Pattern {
             let expired = Delegation::issue(
                 &key(4),
                 key(signer).did().clone(),
+                Some(key(99).did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 now() - 60_000,
@@ -160,7 +166,7 @@ impl Pattern {
             other["fabric"]["delegation"] = json!([path.join("expired")]);
             queues.push(other);
         }
-        world.configure(&json!({"surfaces":{"worker":[did(1)]},"requests":queues}));
+        world.configure(&json!({"requests":queues}));
         let child = world
             .command("serve")
             .args(["--requests", "--stdio"])
@@ -204,7 +210,9 @@ impl Pattern {
             .iter()
             .map(|&(n, at)| Some(Data::Record([(0, seconds(at)), (1, principal(n))].into())))
             .collect();
-        let status = if self.result.is_some() {
+        let status = if self.canceled {
+            "canceled"
+        } else if self.result.is_some() {
             "completed"
         } else if self.history.is_empty() {
             "pending"
@@ -228,7 +236,7 @@ impl Pattern {
             fields.insert(9, Data::Bool(true));
         }
         if self.trigger.is_some() {
-            let command = Label {
+            let authored = Label {
                 integrity: vec![IntegrityAtom::AuthoredBy {
                     sender: did(self.requester),
                     message_id: None,
@@ -244,7 +252,7 @@ impl Pattern {
                 (6, text("")),
                 (7, Data::Bool(false)),
                 (8, text(PROMPT)),
-                (9, text(&json!([[PROMPT, command]]).to_string())),
+                (9, text(&json!([[PROMPT, authored]]).to_string())),
                 (10, text("")),
                 (11, text(&self.id())),
                 (12, principal(self.requester)),
@@ -288,15 +296,17 @@ impl Pattern {
             } else if let Some(response) = &self.response
                 && i == labels - 2 - usize::from(self.progress)
             {
-                w.u32(if self.authored { 2 } else { 1 }).unwrap();
+                w.u32(if self.author.is_some() { 2 } else { 1 }).unwrap();
                 evidence::encode(&mut w, response).unwrap();
-            } else if self.authored && i == labels - 5 - usize::from(self.progress) {
+            } else if let Some(author) = self.author
+                && i == labels - 5 - usize::from(self.progress)
+            {
                 w.u32(1).unwrap();
                 evidence::encode(
                     &mut w,
                     &Label {
                         integrity: vec![IntegrityAtom::AuthoredBy {
-                            sender: did(self.requester),
+                            sender: did(author),
                             message_id: None,
                         }],
                         ..Default::default()
@@ -347,6 +357,7 @@ impl Pattern {
         let accepted = worker.elevated == self.response.is_some()
             && self.requester == 1
             && self.result.is_none()
+            && !self.canceled
             && match event.handler {
                 CLAIM => self.until <= time && worker.lease <= 45_000,
                 RENEW => self.holds(worker.signer) && worker.lease <= 45_000,
@@ -578,18 +589,31 @@ impl Worker {
     }
 
     pub fn superseded(&mut self) {
+        self.reports("superseded");
+    }
+
+    /// Waits until the worker's standard error contains `text`.
+    pub fn reports(&mut self, text: &'static str) {
         let stderr = self.child.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains("superseded") {
-                    let _ = tx.send(());
+                if tx.send(line).is_err() {
                     break;
                 }
             }
         });
-        rx.recv_timeout(super::support::LIMIT)
-            .expect("a durable superseded failure");
+        let deadline = std::time::Instant::now() + super::support::LIMIT;
+        let mut said = vec![];
+        while let Ok(line) =
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            if line.contains(text) {
+                return;
+            }
+            said.push(line);
+        }
+        panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
     fn next(&mut self) -> ClientMessage {
@@ -619,6 +643,7 @@ impl Worker {
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
                     plan_hash: PLAN,
+                    system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,
@@ -685,6 +710,25 @@ impl Worker {
     }
 
     pub fn event(&mut self, handler: u32) -> EventMessage {
+        let e = self.any_event();
+        assert_eq!(e.handler, handler);
+        e
+    }
+
+    /// Reads an event of `handler` and accepts every renewal before it. A
+    /// slow machine can take longer than a short lease leaves between two.
+    pub fn event_after_renewals(&mut self, handler: u32, pattern: &mut Pattern) -> EventMessage {
+        loop {
+            let e = self.any_event();
+            if e.handler == handler {
+                return e;
+            }
+            assert_eq!(e.handler, RENEW);
+            assert!(pattern.apply(self, &e, ""));
+        }
+    }
+
+    fn any_event(&mut self) -> EventMessage {
         let e = loop {
             match self.next() {
                 ClientMessage::Event(e) => break e,
@@ -696,7 +740,6 @@ impl Worker {
                 _ => panic!("Expected event"),
             }
         };
-        assert_eq!(e.handler, handler);
         assert_eq!(e.instance, INSTANCE);
         assert_eq!(e.plan, Some(PLAN.0));
         e

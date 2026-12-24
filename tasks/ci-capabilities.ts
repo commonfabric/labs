@@ -167,10 +167,9 @@ const toolchain = cargoCapability([".", "runtime/core"]);
 /**
  * That toolchain, with the Cargo builds of every batch needing it pointed at
  * one target directory and one profile, so that builds share what they can:
- * without
- * debug information, which makes the binaries several times the size and
- * slower to link for nothing a run reads, and without incremental
- * compilation, whose files a run never reuses. Builds sharing one target
+ * without incremental compilation, whose files a run never reuses. The debug
+ * information is the workspace profile's, as it is for every other Cargo
+ * build of the checkout. Builds sharing one target
  * directory share one toolchain too, the one the runtime's workspace pins,
  * wherever they run from: two releases of Cargo writing into one directory
  * at once corrupt each other's work. Some of the runtime's tests build with
@@ -197,7 +196,6 @@ const cargo: LabsCapability = {
       env: {
         ...opened.env,
         CARGO_TARGET_DIR: path.join(core, "target"),
-        CARGO_PROFILE_DEV_DEBUG: "0",
         CARGO_INCREMENTAL: "0",
         ...active === undefined ? {} : { RUSTUP_TOOLCHAIN: active },
       },

@@ -67,10 +67,11 @@ fn input_heap_bytes(input: &Input) -> usize {
     }
 }
 
-fn versions(world: &crate::World) -> [Rc<()>; 7] {
+fn versions(world: &crate::World) -> [Rc<()>; 8] {
     [
         world.positions.version(),
         world.tombstones.version(),
+        world.omitted.version(),
         world.field_labels.version(),
         world.existence.version(),
         world.policies.version(),
@@ -82,7 +83,7 @@ fn versions(world: &crate::World) -> [Rc<()>; 7] {
 /// A position identifies a source row in the exact order of the scan.
 /// Reverse postings also cover missing targets of optional resolutions.
 struct Index {
-    metadata: [Rc<()>; 7],
+    metadata: [Rc<()>; 8],
     version: Rc<()>,
     sort_cost: u64,
     ids: Vec<Id>,
@@ -385,19 +386,18 @@ impl Read<'_, '_> {
             ),
             order: ordinal(0),
         };
-        self.project_row(function, &args, &guarded, true, &row, Default::default())
-            .ok()?
-            .is_none()
-            .then_some(())?;
+        let rejects = |read: &mut Self| {
+            let row = read.for_row(|read| {
+                read.project_row(function, &args, &guarded, true, &row, Default::default())
+            });
+            row.ok()?.is_none().then_some(())
+        };
+        rejects(self)?;
         // Repeat under the joined observation to measure the steady cost.
         let observed = self.observation.clone();
         let fuel = self.fuel.remaining();
-        if self
-            .project_row(function, &args, &guarded, true, &row, Default::default())
-            .ok()?
-            .is_some()
-            || observed != self.observation
-        {
+        rejects(self)?;
+        if observed != self.observation {
             return None;
         }
         let cost = fuel - self.fuel.remaining();
@@ -471,22 +471,14 @@ impl Read<'_, '_> {
         }
         let site = (e.plan.hash(), relation, function, references);
         if i == 0 && project && e.mounted.is_some() {
-            let before = (
-                self.observation.clone(),
-                self.counts.clone(),
-                self.fuel.remaining(),
-                self.row_bytes,
-            );
+            let start = self.mark();
             // A nested collection read shares its caller's scan allowance.
             let saved_omitted_fuel = self.omitted_fuel;
             if self.rejects_all(site, params, arguments).is_some() {
                 return Some(vec![]);
             }
             self.omitted_fuel = saved_omitted_fuel;
-            self.observation = before.0;
-            *self.counts = before.1;
-            self.fuel = Fuel::new(before.2);
-            self.row_bytes = before.3;
+            self.rewind(start);
         }
         let mut cache = e.world.rows.cache.try_borrow_mut().ok()?;
         if cache
@@ -508,18 +500,10 @@ impl Read<'_, '_> {
         if !windowed && n > MAX_ELEMENTS {
             return None;
         }
-        let before = (
-            self.observation.clone(),
-            self.counts.clone(),
-            self.fuel.remaining(),
-            self.row_bytes,
-        );
+        let start = self.mark();
         let result = self.probe(index, site, params, arguments, first, project);
         if result.is_none() {
-            self.observation = before.0;
-            *self.counts = before.1;
-            self.fuel = Fuel::new(before.2);
-            self.row_bytes = before.3;
+            self.rewind(start);
         }
         result
     }
@@ -539,7 +523,9 @@ impl Read<'_, '_> {
         let n = index.ids.len();
         self.existence(site.1).ok()?;
         let fuel = self.fuel.remaining();
-        let sample = self.index_row(index, site.1, site.3, 0).ok()?;
+        let sample = self
+            .for_row(|read| read.index_row(index, site.1, site.3, 0))
+            .ok()?;
         let cost = fuel - self.fuel.remaining();
         self.fuel
             .charge(
@@ -583,14 +569,17 @@ impl Read<'_, '_> {
                     cursor = next;
                     continue;
                 }
-                let branch = self.observation.clone();
+                let branch = (self.observation.clone(), self.shared.clone());
                 let fuel = self.fuel.remaining();
                 let steps = self.counts.function_steps;
-                let row = self.materialize(index, site, cursor, &scan_label, &sample)?;
-                if self.filter_row(site.2, &args, project, &row).ok()? {
+                let mut row = self.materialize(index, site, cursor, &scan_label, &sample)?;
+                if self
+                    .filter_row(site.2, &args, project, first, &mut row)
+                    .ok()?
+                {
                     return None;
                 }
-                if self.observation == branch {
+                if (&self.observation, &self.shared) == (&branch.0, &branch.1) {
                     costs[index.entries[cursor].group] = Some((
                         fuel - self.fuel.remaining(),
                         self.counts.function_steps - steps,
@@ -603,15 +592,18 @@ impl Read<'_, '_> {
             if hit == n {
                 break;
             }
-            let branch = self.observation.clone();
-            let row = self.materialize(index, site, hit, &scan_label, &sample)?;
-            if self.filter_row(site.2, &args, project, &row).ok()? {
+            let branch = (self.observation.clone(), self.shared.clone());
+            let mut row = self.materialize(index, site, hit, &scan_label, &sample)?;
+            if self
+                .filter_row(site.2, &args, project, first, &mut row)
+                .ok()?
+            {
                 self.push_row(&mut output, row).ok()?;
                 if first {
                     break;
                 }
             }
-            if self.observation != branch {
+            if (&self.observation, &self.shared) != (&branch.0, &branch.1) {
                 costs.fill(None);
             }
             cursor = hit + 1;
@@ -646,27 +638,40 @@ impl Read<'_, '_> {
         if i == 0 {
             return Some(sample.clone());
         }
-        let branch = std::mem::replace(&mut self.observation, scan_label.clone());
+        let observation = self.observation.clone();
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
-        let row = self.index_row(index, site.1, site.3, i).ok()?;
-        self.observation = branch;
+        let row = self.for_row(|read| {
+            read.shared.clone_from(scan_label);
+            read.index_row(index, site.1, site.3, i)
+        });
+        let row = row.ok()?;
+        self.observation = observation;
         self.fuel = fuel;
         Some(row)
     }
 
+    /// Tests one row and labels it as `transform` does.
     fn filter_row(
         &mut self,
         function: FunctionId,
         args: &[Datum],
         project: bool,
-        row: &OutputRow,
+        first: bool,
+        row: &mut OutputRow,
     ) -> Result<bool, Refusal> {
-        if !project {
-            return self.predicate(function, row);
+        let shared = self.shared.clone();
+        self.depend(&row.record.label)?;
+        let kept = if project {
+            self.project_row(function, args, &[], true, row, Default::default())?
+                .is_some()
+        } else {
+            self.predicate(function, row)?
+        };
+        row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+        if !first {
+            self.shared = shared;
         }
-        Ok(self
-            .project_row(function, args, &[], true, row, Default::default())?
-            .is_some())
+        Ok(kept)
     }
 }
 

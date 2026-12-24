@@ -1065,7 +1065,7 @@ it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
     );
     await writer(room);
     await open(room);
-    const guest = page.frameLocator("cf-iframe iframe");
+    const guest = page.frameLocator("cf-iframe iframe").frameLocator("iframe");
     await guest.getByText("true", { exact: true }).waitFor();
     const press = async (name: string) => {
       await page.getByRole("button", { name, exact: true }).click();
@@ -1943,6 +1943,8 @@ describe("row-assets", () => {
       const recovered = Promise.withResolvers<void>();
       let connections = 0;
       const sessions: number[] = [];
+      /** Types of the messages on the last connection, sent (>) or received (<). */
+      const messages: string[] = [];
       let restart: (() => void) | undefined;
       await page.routeWebSocket("**/*", (socket) => {
         if (++connections === 2) {
@@ -1966,7 +1968,17 @@ describe("row-assets", () => {
               })));
             }
           };
-        } else recovered.resolve();
+        } else {
+          socket.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push(">" + bytes[5]);
+            peer.send(bytes);
+          });
+          peer.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push("<" + bytes[5]);
+            socket.send(bytes);
+          });
+          recovered.resolve();
+        }
       });
       await page.reload();
       await increment.waitFor();
@@ -1982,7 +1994,12 @@ describe("row-assets", () => {
       restart();
       await withStuckNet(recovered.promise, "Directory reconnect");
       await increment.click();
-      await page.getByText("Counter is the 1st number").waitFor();
+      await page.getByText("Counter is the 1st number").waitFor().catch(
+        (error) => {
+          console.error("Messages:", messages.join(" "));
+          throw error;
+        },
+      );
       await settled(page);
       expect([discoveries, connections]).toEqual([5, 3]);
     }, true));
@@ -2289,6 +2306,7 @@ describe("row-assets", () => {
       const activity = await topics.allTextContents();
       await search.pressSequentially("lun");
       await settled(page);
+      expect(await search.inputValue()).toBe("lun");
       expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
       await search.fill("  SAL  ");
       await settled(page);
@@ -2303,6 +2321,39 @@ describe("row-assets", () => {
       expect(await topics.allTextContents()).toEqual([
         "#2 Dinner · 0 comments",
       ]);
+      // Entering the text that was left with Activity searches for it again,
+      // whether the viewer types it or composes it with an input method.
+      const composition = (type: string) =>
+        search.evaluate((node, type) => {
+          node.dispatchEvent(
+            new CompositionEvent(type, { bubbles: true, composed: true }),
+          );
+        }, type);
+      const compose = async (text: string) => {
+        await composition("compositionstart");
+        await search.fill(text);
+        await composition("compositionend");
+      };
+      for (
+        const enter of [
+          (text: string) => search.pressSequentially(text),
+          compose,
+        ]
+      ) {
+        await page.getByRole("button", { name: "Activity" }).click();
+        await settled(page);
+        expect(await topics.allTextContents()).toEqual(activity);
+        await search.selectText();
+        await enter("din");
+        await settled(page);
+        await search.selectText();
+        await enter("  SAL  ");
+        await settled(page);
+        expect(await search.inputValue()).toBe("  SAL  ");
+        expect(await topics.allTextContents()).toEqual([
+          "#2 Dinner · 0 comments",
+        ]);
+      }
       await search.fill("missing");
       await settled(page);
       expect(await topics.count()).toBe(0);

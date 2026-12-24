@@ -2,9 +2,10 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::initial_occurrence;
-use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
+use commonfabric_core_exec::space_instance::{
+    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
@@ -27,6 +28,17 @@ pub(crate) fn has_reference(v: &Value) -> bool {
 
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
+}
+
+/// Refuses, with `class`, inputs whose label cannot be recorded. A failure to read
+/// or write the database stays an error.
+fn refusal(class: ReasonClass) -> impl Fn(commonfabric_core_store::labels::Error) -> AdminError {
+    use commonfabric_core_store::{binding, labels::Error};
+    move |error| match error {
+        Error::Binding(error) => error.into(),
+        Error::Decode(_) => binding::Error::Format("Cannot read labels").into(),
+        Error::Kernel(_) | Error::Write(_) => class.into(),
+    }
 }
 
 #[derive(Default)]
@@ -113,15 +125,24 @@ fn empty_collection(
                     relation: id,
                     field,
                 })
-                && matches!(
-                    plan.types[def.ty.ty.0 as usize],
-                    TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. }
-                )
+                && is_plain_scalar(&plan.types, def.ty.ty)
         }))
     .then_some(id)
 }
 
 impl Inputs {
+    /// The checked arguments of an instance that a handler creates.
+    pub fn owned(
+        bindings: BTreeMap<InputId, Binding>,
+        collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+    ) -> Self {
+        Self {
+            bindings,
+            collections,
+            ..Self::default()
+        }
+    }
+
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
         for (&id, default) in &plan.interface.collection_defaults {
@@ -386,7 +407,7 @@ impl Inputs {
                         if column.ty.requires_integrity.is_some() {
                             return Err(invalid());
                         }
-                        if let Some(stored) = fields.get(&id.0) {
+                        if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
                                 kind: RefKind::Instance { interface },
                             } = plan.types[column.ty.ty.0 as usize]
@@ -397,6 +418,9 @@ impl Inputs {
                                 validate_handle(live, peer, hash, plan, interface, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
+                            } else {
+                                *stored =
+                                    stored_value(plan, column.ty.ty, stored).ok_or_else(invalid)?;
                             }
                         } else if let Some(c) = column.default {
                             let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
@@ -477,7 +501,8 @@ impl Inputs {
         actor: PrincipalId,
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
-        let roles = roles(plan, &self.bindings).ok_or_else(invalid)?;
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+        let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -491,7 +516,7 @@ impl Inputs {
                 )
             {
                 let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
-                if self::roles(plan, &owner).as_ref() != Some(&roles) {
+                if self::roles(plan, &owner, Some(&classes)).as_ref() != Some(&roles) {
                     return Err(invalid());
                 }
             }
@@ -504,7 +529,6 @@ impl Inputs {
                 shapes.push(exec_core::audience(def, &name, &roles).map_err(|_| invalid())?);
             }
         }
-        let mut classes = LabelStore::open(store).map_err(|_| invalid())?;
         classes
             .write(store, |tx| {
                 for label in shapes {
@@ -512,7 +536,7 @@ impl Inputs {
                 }
                 Ok(())
             })
-            .map_err(|_| invalid())?;
+            .map_err(refusal(ReasonClass::Invalid))?;
         let mut policy = BrowserPolicy::default();
         bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
@@ -531,7 +555,7 @@ impl Inputs {
                 label.confidentiality.extend(shape.confidentiality);
                 let id = classes
                     .write(store, |tx| tx.intern_class(label))
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(refusal(ReasonClass::Policy))?;
                 raised.insert(class, id);
             }
         }
@@ -570,7 +594,7 @@ impl Inputs {
                         Some(id) => id,
                         None => classes
                             .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(|_| ReasonClass::Policy)?,
+                            .map_err(refusal(ReasonClass::Policy))?,
                     };
                     row.visibility.insert(index, id);
                 }
@@ -600,32 +624,6 @@ impl Inputs {
     }
 }
 
-/// Checks mandatory outputs and verb names at binding. Dispatch verifies
-/// the selected handler's argument and result against its own declaration.
-pub(super) fn accepts(
-    reader: &commonfabric_core_exec::VerifiedPlan,
-    contract: &MinimumInterface,
-    provider: &commonfabric_core_exec::VerifiedPlan,
-) -> bool {
-    contract.outputs.values().all(|f| {
-        f.ty.optional
-            || matches!(reader.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
-            || provider.interface.outputs.values().any(|out| {
-                out.name.accepts(&f.name)
-                    && out.fields.values().any(|field| {
-                        field.name.accepts(&f.name)
-                            && reader.accepts_export(f.ty.ty, provider, field.ty.ty)
-                    })
-            })
-    }) && contract.verbs.values().all(|v| {
-        provider
-            .interface
-            .verbs
-            .values()
-            .any(|p| p.name.accepts(&v.name))
-    })
-}
-
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
     plan.policies
         .values()
@@ -649,19 +647,25 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
+/// The people that each role names, or `None` where a role has nobody or not
+/// everyone may read who has it. A name can have an author, as one that a person
+/// chose in a page does.
 pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
-    roles_with_references(plan, bindings, &References::new())
+    roles_with_references(plan, bindings, &References::new(), labels)
 }
 
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
+    let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
@@ -670,10 +674,10 @@ pub(crate) fn roles_with_references(
             continue;
         };
         let value = match &bindings.get(input)?.source {
-            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Value(v) if public(v.label) => &v.value,
             Source::Reference(_) => {
                 let reference = references.get(input)?;
-                if reference.label != FactoredLabel::default() {
+                if !reference.label.is_public() {
                     return None;
                 }
                 &reference.value
@@ -711,11 +715,13 @@ impl Reference {
     }
 }
 
-/// Resolves the source at the reader's snapshot.
+/// Resolves the source at the reader's snapshot. `plan` returns the plan that the
+/// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
@@ -740,6 +746,17 @@ pub(crate) fn reference(
         || stored.partition != 0
         || stored.reference_labels.contains_key(&edge.field)
     {
+        return Ok(None);
+    }
+    // Each person or session has its own value of such a field, and a link has
+    // one value for every reader.
+    let column = FieldUse {
+        relation: key.relation,
+        field: FieldId(edge.field),
+    };
+    let personal =
+        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
+    if personal {
         return Ok(None);
     }
     Ok((|| {
@@ -813,7 +830,8 @@ pub(super) fn bind_roles(
     store: &LabelStore,
     actor: PrincipalId,
 ) -> Option<()> {
-    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+    let roles = roles(plan, bindings, Some(store))?;
+    bind_roster(plan, &roles, policy, store, actor)
 }
 
 pub(crate) fn bind_roster(
@@ -842,6 +860,7 @@ pub(crate) fn collection_owner(
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
     let def = &plan.relations[&relation];
@@ -863,8 +882,8 @@ pub(crate) fn collection_owner(
                 let owner = snapshot.bindings(source)?;
                 if snapshot.instance_label(source)?.unwrap_or(0) != 0
                     || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                    || inputs::roles(plan, &owner, labels)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
                 {
                     return Err(commonfabric_core_store::binding::Error::Format(
                         "Changed collection authority",
@@ -887,11 +906,8 @@ pub(crate) fn collection_owner(
     Ok(collection)
 }
 
-pub(crate) fn attach(
-    plan: &ExecutablePlan,
-    policy: &BrowserPolicy,
-    world: &mut World,
-) -> Option<()> {
+/// Gives every collection input its handle, and every text input its history.
+pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) -> Option<()> {
     for (&input, def) in &plan.inputs {
         if let TypeDef::Reference {
             kind: RefKind::Collection { row_type },
@@ -1012,8 +1028,10 @@ fn validate_target(
         .requires
         .get(&interface)
         .ok_or_else(invalid)?;
-    let assets =
-        crate::http::PlanAssets::from_store(consumer.core.store(), hash).map_err(|_| invalid())?;
+    let assets = consumer
+        .application
+        .assets(consumer.core.store(), hash)
+        .map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
         // A minimum can span several plans. Verify each field against the
@@ -1032,15 +1050,25 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if !provider.interface.outputs.values().any(|out| {
-                out.name.accepts(&field.name)
-                    && out.fields.values().any(|column| {
-                        column.name.accepts(&field.name)
-                            && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                    })
-            }) {
+            if let Some(shape) = reader.field_result(field, &provider) {
+                crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+                continue;
+            }
+            if !reader.copies_field(field, &provider) {
                 return Err(invalid());
             }
+        }
+        for query in expected.queries.values() {
+            if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
+                continue;
+            }
+            let (_, owner) = live
+                .member_owner(peer, instance, &query.name)?
+                .ok_or_else(invalid)?;
+            let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
+            let provider = program.declaration().plan;
+            let binding = reader.member_query(query, &provider).ok_or_else(invalid)?;
+            crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
         for verb in expected.verbs.values() {
             let (_, owner) = live
@@ -1058,15 +1086,27 @@ fn validate_target(
         }
         return Ok(target.hash);
     }
-    let providers = crate::http::PlanAssets::from_store(live.core.store(), target.hash)
+    let providers = live
+        .application
+        .assets(live.core.store(), target.hash)
         .map_err(|_| invalid())?;
     let provider = providers
         .root(target.hash)
         .ok_or_else(invalid)?
         .installed
         .verified();
-    if !accepts(&reader, expected, &provider) {
+    if !reader.accepts_minimum(expected, &provider) {
         return Err(invalid());
+    }
+    for field in expected.outputs.values() {
+        if let Some(shape) = reader.field_result(field, &provider) {
+            crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+        }
+    }
+    for query in expected.queries.values() {
+        if let Some(binding) = reader.member_query(query, &provider) {
+            crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
+        }
     }
     Ok(target.hash)
 }
@@ -1192,6 +1232,17 @@ pub(in crate::directory) fn rebind(
         return Ok(result);
     };
     let relation = RelationId(relation);
+    let Some(column) = plan
+        .relations
+        .get(&relation)
+        .and_then(|r| r.fields.get(&FieldId(field)))
+    else {
+        return Ok(result);
+    };
+    let value = match &binding.source {
+        Source::Value(_) => stored_value(plan, column.ty.ty, &value).ok_or_else(invalid)?,
+        _ => value,
+    };
     let key = RelationKey {
         lineage: plan.header.lineage,
         relation,

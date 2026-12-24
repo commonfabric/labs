@@ -95,7 +95,9 @@ export type Change =
     readonly kind: "Refused";
     readonly event: unknown;
     readonly reason: Reason;
-  };
+  }
+  /** The batch paints the new baseline of a view that the page already showed. */
+  | { readonly kind: "Baseline" };
 
 /** A guest record carries the plan's numeric field order. */
 export type EventValue =
@@ -140,7 +142,8 @@ export type RenderIssue =
 
     /**
      * The first style declaration refused: its text for a template constant,
-     * and for a hole only the name of a supported property.
+     * and for a hole only the name of a supported property. For a drawing, the
+     * name of the attribute, with its limit if the value is too long.
      */
     readonly declaration?: string;
   };

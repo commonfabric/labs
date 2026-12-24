@@ -2,6 +2,10 @@ use std::{cell::RefCell, collections::BTreeSet};
 
 use super::{reasons::*, *};
 
+mod charges;
+mod members;
+mod requests;
+
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
 const INT: TypeId = TypeId(2);
@@ -89,9 +93,7 @@ fn fixture() -> ExecutablePlan {
         TypeDef::Time,
         TypeDef::Number,
         TypeDef::String,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
+        TypeDef::Null,
     ];
     let relation = RelationDef {
         row_type: ROW,
@@ -480,101 +482,6 @@ fn regexp_literals_use_the_same_subset_and_limits_as_oplib() {
             });
         });
     }
-}
-
-#[test]
-fn null_is_confined_to_transient_values() {
-    let mut plan = query_fixture();
-    plan.functions[2]
-        .body
-        .instructions
-        .push(instruction(Some(NULL), Operation::Null));
-    mutation(&plan, StoredNull(NULL), |plan| {
-        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-            unreachable!()
-        };
-        fields.get_mut(&FIELD).unwrap().ty = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.inputs.get_mut(&InputId(0)).unwrap().ty = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries
-            .get_mut(&QUERY)
-            .unwrap()
-            .parameters
-            .push(Parameter {
-                id: ParameterId(0),
-                ty: NULL,
-                source: ParameterSource::Caller,
-            });
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries.get_mut(&QUERY).unwrap().output.row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.interface.outputs.get_mut(&VIEW).unwrap().row_type = NULL;
-    });
-    mutation(&plan, StoredNull(NULL), |plan| {
-        plan.queries.get_mut(&QUERY).unwrap().nodes[1].row_type = NULL;
-    });
-}
-
-#[test]
-fn durable_effect_requests_reject_null_nested_in_records() {
-    let (mut plan, _) = Observation::Effect.fixture(0);
-    let record = TypeId(plan.types.len() as u32);
-    let signature = TypeId(record.0 + 1);
-    plan.types.extend([
-        TypeDef::Record {
-            fields: PlanTable::from([(0, field(UNIT))]),
-        },
-        TypeDef::Signature {
-            parameters: vec![],
-            result: record,
-        },
-    ]);
-    let producer = &mut plan.functions[2];
-    producer.signature = signature;
-    producer.body.instructions = vec![
-        instruction(
-            Some(UNIT),
-            Operation::Constant {
-                constant: ConstantId(2),
-            },
-        ),
-        instruction(
-            Some(record),
-            Operation::RecordNew {
-                fields: vec![RecordEntry {
-                    field: 0,
-                    value: ValueId(0),
-                }],
-            },
-        ),
-    ];
-    producer.body.exit = Exit::Return {
-        value: Some(ValueId(1)),
-    };
-    plan.functions[0].calls.insert(FunctionId(2));
-    plan.functions[0].body.instructions[0] = instruction(
-        Some(record),
-        Operation::Call {
-            function: FunctionId(2),
-            arguments: vec![],
-        },
-    );
-    required_mutation("LANG-96 nested durable request", || {
-        mutation(&plan, StoredNull(NULL), |plan| {
-            plan.types[record.0 as usize] = TypeDef::Record {
-                fields: PlanTable::from([(0, field(NULL))]),
-            };
-            plan.functions[2].body.instructions[0] = instruction(Some(NULL), Operation::Null);
-        });
-    });
 }
 
 #[test]
@@ -1892,6 +1799,102 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
 }
 
 #[test]
+fn a_time_bucket_has_at_least_one_minute() {
+    let read = |plan: &mut ExecutablePlan, seconds| {
+        let bucket = ViewInput::TimeBucket { seconds };
+        plan.views
+            .get_mut(&VIEW)
+            .unwrap()
+            .inputs
+            .insert(bucket.clone());
+        plan.queries.get_mut(&QUERY).unwrap().inputs.insert(bucket);
+    };
+    let bind = |plan: &mut ExecutablePlan, seconds| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: TIME,
+                source: ParameterSource::TimeBucket { seconds },
+            });
+    };
+    let mut plan = query_fixture();
+    read(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidParameter, |plan| bind(plan, 59));
+    bind(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    for seconds in [0, 59] {
+        mutation(&query_fixture(), InvalidParameter, |plan| {
+            read(plan, seconds)
+        });
+    }
+}
+
+#[test]
+fn an_index_takes_keys_that_have_no_order_and_a_window_does_not() {
+    let mut plan = query_fixture();
+    let types = [TypeDef::Principal, TypeDef::Array { element: INT }];
+    let first = plan.types.len() as u32;
+    plan.types.extend(types);
+    let (principal, array) = (TypeId(first), TypeId(first + 1));
+    let columns = [(1, ROW_REF), (2, principal), (3, array)];
+    for (id, ty) in columns {
+        let id = FieldId(id);
+        let ty = field(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(id, ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        (column.ty, column.default) = (ty, None);
+        relation.fields.insert(id, column);
+        let argument = EventArgument::Column { field: id };
+        event_mut(&mut plan).arguments.insert(id, argument);
+    }
+    let keys = |id| {
+        let field = OrderColumn::Field { field: FieldId(id) };
+        [field, OrderColumn::InputOrder, OrderColumn::RowIdentity]
+            .map(|column| OrderKey {
+                column,
+                direction: Direction::Ascending,
+            })
+            .to_vec()
+    };
+    let index = |plan: &mut ExecutablePlan, id| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let index = IndexDef::Ordered { keys: keys(id) };
+        relation.indexes.insert(SearchIndexId(0), index);
+    };
+    for id in [0, 1, 2] {
+        index(&mut plan, id);
+        assert!(verify_plan(&plan).is_ok(), "{id}");
+    }
+    mutation(&plan, QueryOrder, |plan| index(plan, 3));
+    for id in [1, 2, 3] {
+        mutation(&plan, QueryOrder, |plan| {
+            index(plan, 0);
+            let from = QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            };
+            let spec = Window {
+                order: keys(id),
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            };
+            plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator =
+                Operator::Window { from, spec };
+        });
+    }
+}
+
+#[test]
 fn applies_recompute_only_when_declared() {
     let mut plan = query_fixture();
     let array = TypeId(plan.types.len() as u32);
@@ -2028,6 +2031,11 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
     };
     mutation(&plan, EventPrediction, indirect);
+    // A declared query counts, even if the function does not run it.
+    mutation(&plan, EventPrediction, |plan| {
+        let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+        handler.effects.reads.queries.insert(PRESENT);
+    });
     let id = VerbId(1);
     let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
     handler.exported_verb = Some(id);
@@ -2363,6 +2371,76 @@ fn aggregate_values_and_predicates_carry_presence_to_the_view() {
         mutation(&plan, InvalidBinding, |plan| {
             plan.views.get_mut(&VIEW).unwrap().kept = Some(RelationId(2));
         });
+    }
+}
+
+#[test]
+fn a_record_that_groups_rows_has_no_nullable_field() {
+    let mut plan = fixture();
+    let schema = |plan: &ExecutablePlan, ty| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        schema.groups(ty).unwrap()
+    };
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    let nullable = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Union {
+        cases: [(0, null), (1, INT)].into(),
+    });
+    for (ty, groups) in [(INT, true), (null, false), (nullable, false)] {
+        assert_eq!(schema(&plan, ty), groups, "{ty:?}");
+        let record = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Record {
+            fields: [(0, field(INT)), (1, field(ty))].into(),
+        });
+        assert_eq!(schema(&plan, record), groups, "a record with {ty:?}");
+    }
+}
+
+#[test]
+fn an_index_key_can_be_null_and_an_order_cannot() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::Null);
+    let union = |cases: &[(u32, TypeId)]| TypeDef::Union {
+        cases: cases.iter().copied().collect(),
+    };
+    let record = ty(TypeDef::Record {
+        fields: [(0, field(INT))].into(),
+    });
+    let nullable = ty(union(&[(0, null), (1, INT)]));
+    let types = [
+        (INT, true, true),
+        (nullable, true, false),
+        (null, false, false),
+        (ty(union(&[(0, null), (1, record)])), false, false),
+        (ty(union(&[(0, null), (1, nullable)])), false, false),
+        (ty(union(&[(0, null), (1, INT), (2, INT)])), false, false),
+        (ty(union(&[(0, INT), (1, null)])), false, false),
+        (ty(union(&[(0, INT), (1, INT)])), false, false),
+    ];
+    for (key, indexed, ordered) in types {
+        let mut plan = plan.clone();
+        let row = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Row {
+            fields: [(FieldId(0), field(key))].into(),
+        });
+        let budget = schema::Budget::default();
+        let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
+        let keys = [
+            OrderColumn::Field { field: FieldId(0) },
+            OrderColumn::RowIdentity,
+        ]
+        .map(|column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        });
+        let checks = [schema.index_key(row, &keys), schema.order(row, &keys)];
+        assert_eq!(checks.map(|c| c.is_ok()), [indexed, ordered], "{key:?}");
     }
 }
 
@@ -3506,6 +3584,47 @@ fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields
 }
 
 #[test]
+fn an_element_that_can_be_absent_has_an_optional_type() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let maybe = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    for (out_of_range, result, other) in [
+        (OutOfRange::Fault, INT, maybe),
+        (OutOfRange::Absent, maybe, INT),
+    ] {
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(INT), Operation::Constant { constant }),
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(0)],
+                },
+            ),
+            instruction(
+                Some(result),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(0),
+                    out_of_range,
+                },
+            ),
+        ];
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[2].result = Some(other);
+        });
+    }
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
@@ -4073,7 +4192,7 @@ fn collection_field_read_requires_both_relations() {
         target: RELATION,
     };
     let budget = schema::Budget::default();
-    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {
@@ -4314,6 +4433,187 @@ fn rejects_oversized_structured_depth() {
     });
 }
 
+#[test]
+fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
+    let mut plan = query_fixture();
+    let ty = |plan: &mut ExecutablePlan, ty| {
+        plan.types.push(ty);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let fields = PlanTable::from([(0, field(INT)), (1, field(BOOL))]);
+    let record = ty(&mut plan, TypeDef::Record { fields });
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![INT],
+            result: record,
+        },
+    );
+    let mut once = function(signature, vec![INT], FunctionKind::Pure);
+    once.body.instructions = vec![
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(0),
+                right: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(record),
+            Operation::RecordNew {
+                fields: vec![
+                    RecordEntry {
+                        field: 0,
+                        value: ValueId(0),
+                    },
+                    RecordEntry {
+                        field: 1,
+                        value: ValueId(1),
+                    },
+                ],
+            },
+        ),
+    ];
+    once.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let shared = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(once);
+    let parameters = vec![INT, INT, BOOL, ROW];
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: BOOL,
+        },
+    );
+    let mut row = function(signature, parameters, FunctionKind::Pure);
+    row.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let row_function = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(row);
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.evaluation = Evaluation::Recompute;
+    query.nodes[1].operator = Operator::Project {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        sources: vec![],
+        arguments: vec![
+            QueryArgument::Constant { id: ConstantId(0) },
+            QueryArgument::Shared {
+                function: shared,
+                field: 0,
+            },
+            QueryArgument::Shared {
+                function: shared,
+                field: 1,
+            },
+        ],
+        function: row_function,
+        filter: true,
+        first: false,
+    };
+    fn arguments(plan: &mut ExecutablePlan) -> &mut Vec<QueryArgument> {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        let Operator::Project { arguments, .. } = &mut query.nodes[1].operator else {
+            unreachable!()
+        };
+        arguments
+    }
+    // Every shared value comes from the same function.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: row_function,
+            field: 1,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 9,
+        };
+    });
+    // Nothing that varies by position may follow a shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[1] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+        arguments(plan)[2] = QueryArgument::Constant { id: ConstantId(0) };
+    });
+    // The function takes exactly the arguments before the first shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[0] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    // The evaluator takes the values from the function's last instruction.
+    mutation(&plan, FunctionSignature, |plan| {
+        let body = &mut plan.functions[shared.0 as usize].body;
+        let Exit::Return {
+            value: Some(record),
+        } = body.exit
+        else {
+            unreachable!()
+        };
+        let result = body.instructions.last().unwrap().result;
+        body.instructions.push(Instruction {
+            result,
+            operation: Operation::Copy { value: record },
+        });
+        body.exit = Exit::Return {
+            value: Some(ValueId(record.0 + 1)),
+        };
+    });
+    // A function without inputs or results has no last value at all.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan).remove(0);
+        for id in [shared, row_function] {
+            let function = &mut plan.functions[id.0 as usize];
+            function.body.parameters.remove(0);
+            function.body.instructions.clear();
+            function.body.exit = Exit::InvalidValue;
+            let signature = function.signature.0 as usize;
+            let TypeDef::Signature { parameters, .. } = &mut plan.types[signature] else {
+                unreachable!()
+            };
+            parameters.remove(0);
+        }
+    });
+    // An operator without rows has nothing to share between them.
+    mutation(&plan, QueryOperatorType, |plan| {
+        let arguments = arguments(plan).clone();
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.nodes[1].operator = Operator::Window {
+            from: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            spec: Window {
+                order: vec![OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    direction: Direction::Ascending,
+                }],
+                anchor: WindowAnchor::Slice,
+                count: arguments[1].clone(),
+                offset: None,
+                direction: Direction::Ascending,
+            },
+        };
+    });
+}
+
 thread_local! {
     static COVERED_RULES: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
     static COVERED_SPEC_CHECKS: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
@@ -4331,7 +4631,6 @@ const REQUIRED_SPEC_MUTATIONS: &[&str] = &[
     "CORE-50 library regexp operand",
     "CORE-50 regexp dialect",
     "LABEL-45 projected writable input",
-    "LANG-96 nested durable request",
     "LANG-96 nested durable collection",
     "PLAN-13 unsupported profile",
     "PLAN-25 collection field holder",
@@ -4362,8 +4661,6 @@ fn every_rejection_rule_has_a_mutation() {
         installation_recomputes_the_canonical_hash,
         encoding_bounds_and_noncanonical_numbers,
         regexp_literals_use_the_same_subset_and_limits_as_oplib,
-        null_is_confined_to_transient_values,
-        durable_effect_requests_reject_null_nested_in_records,
         durable_schemas_reject_nested_local_collections,
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
@@ -4479,6 +4776,283 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     );
 }
 
+/// A plan whose handler creates an instance of the second plan and writes one
+/// row into its collection.
+fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {
+    let interface = InterfaceId(0);
+    let contract = MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        verbs: Default::default(),
+        queries: Default::default(),
+        allow_skip: false,
+    };
+    let mut remote = fixture();
+    let rows = TypeId(remote.types.len() as u32);
+    remote.types.push(TypeDef::Reference {
+        kind: RefKind::Collection { row_type: ROW },
+    });
+    remote.inputs.insert(
+        InputId(3),
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: rows,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    first_column(&mut remote).storage = StorageClass::Column;
+    remote
+        .interface
+        .provides
+        .insert(interface, contract.clone());
+
+    let mut plan = fixture();
+    plan.interface.requires.insert(interface, contract);
+    let row = TypeId(plan.types.len() as u32);
+    let (list, argument, instance) = (TypeId(row.0 + 1), TypeId(row.0 + 2), TypeId(row.0 + 3));
+    plan.types.extend([
+        TypeDef::Record {
+            fields: PlanTable::from([(FIELD.0, field(INT))]),
+        },
+        TypeDef::Array { element: row },
+        TypeDef::Record {
+            fields: PlanTable::from([(RELATION.0, field(list))]),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        },
+    ]);
+    let site = SubPlanUseId(0);
+    plan.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Plan {
+                hash: executable_hash(&remote).unwrap(),
+            },
+            mode: SubPlanMode::Once,
+            bindings: PlanTable::new(),
+        },
+    );
+    let handler = &mut plan.functions[1];
+    handler.effects.creates_instances.insert(site);
+    handler.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(Some(row), record(FIELD.0, ValueId(1))),
+        instruction(
+            Some(list),
+            Operation::ArrayNew {
+                elements: vec![ValueId(2)],
+            },
+        ),
+        instruction(Some(argument), record(RELATION.0, ValueId(3))),
+        instruction(
+            Some(instance),
+            Operation::InstanceCreate {
+                sub_plan: site,
+                bindings: PlanTable::from([(InputId(3), ValueId(4))]),
+            },
+        ),
+    ];
+    let receive = plan.handlers.get_mut(&RECEIVE).unwrap();
+    receive.effects.creates_instances.insert(site);
+    (plan, remote)
+}
+
+fn record(field: u32, value: ValueId) -> Operation {
+    Operation::RecordNew {
+        fields: vec![RecordEntry { field, value }],
+    }
+}
+
+fn first_column(plan: &mut ExecutablePlan) -> &mut FieldDef {
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap()
+}
+
+// DATA-32. The argument names a collection of the installed plan and gives
+// every column its stored type. A collection that restricts its rows takes
+// none from a creator.
+#[test]
+fn first_rows_match_an_open_collection_of_the_new_instance() {
+    type Change = fn(&mut ExecutablePlan);
+    let check = |change: Change, change_remote: Change| {
+        let (mut plan, mut remote) = creation_with_a_first_row();
+        change(&mut plan);
+        change_remote(&mut remote);
+        let hash = executable_hash(&remote).unwrap();
+        let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+        plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().target = SubPlanTarget::Plan { hash };
+        verify_plan_with_imports(&plan, &[&remote]).map(|_| ())
+    };
+    let same: Change = |_| {};
+    check(same, same).unwrap();
+
+    fn fields(plan: &mut ExecutablePlan, back: usize) -> &mut PlanTable<u32, FieldType> {
+        let index = plan.types.len() - back;
+        let TypeDef::Record { fields } = &mut plan.types[index] else {
+            panic!("expected a record")
+        };
+        fields
+    }
+    /// Renames the only key of a record and the instruction that writes it.
+    fn rename(plan: &mut ExecutablePlan, back: usize, at: usize, to: u32) {
+        let fields = fields(plan, back);
+        let (_, field) = std::mem::take(fields).into_iter().next().unwrap();
+        fields.insert(to, field);
+        let instructions = &mut plan.functions[1].body.instructions;
+        let Operation::RecordNew { fields } = &mut instructions[at].operation else {
+            panic!("expected a record")
+        };
+        fields[0].field = to;
+    }
+    let changes: [(&str, Change, Change, PlanRejection); 13] = [
+        (
+            "an unknown collection",
+            |plan| rename(plan, 2, 3, 7),
+            same,
+            UnknownRelation(RelationId(7)),
+        ),
+        (
+            "two collections",
+            |plan| {
+                let list = fields(plan, 2)[&RELATION.0].clone();
+                let optional = FieldType {
+                    optional: true,
+                    ..list
+                };
+                fields(plan, 2).insert(7, optional);
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an optional list",
+            |plan| fields(plan, 2).get_mut(&RELATION.0).unwrap().optional = true,
+            same,
+            InvalidBinding,
+        ),
+        (
+            "a value in place of the list",
+            |plan| {
+                fields(plan, 2).get_mut(&RELATION.0).unwrap().ty = INT;
+                plan.functions[1].body.instructions[3].operation = record(RELATION.0, ValueId(1));
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "a list of values",
+            |plan| {
+                let list = plan.types.len() - 3;
+                plan.types[list] = TypeDef::Array { element: INT };
+                plan.functions[1].body.instructions[2].operation = Operation::ArrayNew {
+                    elements: vec![ValueId(1)],
+                };
+            },
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an unknown column",
+            |plan| rename(plan, 4, 1, 7),
+            same,
+            InvalidBinding,
+        ),
+        (
+            "an optional column",
+            |plan| fields(plan, 4).get_mut(&FIELD.0).unwrap().optional = true,
+            same,
+            InvalidBinding,
+        ),
+        (
+            "rows of a person",
+            same,
+            |remote| {
+                remote.relations.get_mut(&RELATION).unwrap().scope = Scope::PerUser;
+            },
+            InvalidBinding,
+        ),
+        (
+            "a policy on the rows",
+            same,
+            |remote| {
+                let relation = remote.relations.get_mut(&RELATION).unwrap();
+                relation.policies.declared_floor = Some(POLICY);
+            },
+            InvalidBinding,
+        ),
+        (
+            "a policy on a column",
+            same,
+            |remote| first_column(remote).floor = Some(POLICY),
+            InvalidBinding,
+        ),
+        (
+            "a limit on the writers of a column",
+            same,
+            |remote| first_column(remote).write_ceiling = Some(POLICY),
+            InvalidBinding,
+        ),
+        (
+            "a packed column",
+            same,
+            |remote| first_column(remote).storage = StorageClass::Packed,
+            InvalidBinding,
+        ),
+        (
+            "a column that the row leaves out",
+            same,
+            |remote| {
+                let column = first_column(remote).clone();
+                let relation = remote.relations.get_mut(&RELATION).unwrap();
+                relation.fields.insert(FieldId(1), column);
+                let TypeDef::Row { fields } = &mut remote.types[ROW.0 as usize] else {
+                    panic!("expected a row")
+                };
+                fields.insert(FieldId(1), field(INT));
+            },
+            InvalidBinding,
+        ),
+    ];
+    for (name, change, change_remote, expected) in changes {
+        assert_eq!(
+            check(change, change_remote).unwrap_err(),
+            expected,
+            "{name}"
+        );
+    }
+
+    // Two inputs cannot fill one collection.
+    let (mut plan, mut remote) = creation_with_a_first_row();
+    let input = remote.inputs[&InputId(3)].clone();
+    remote.inputs.insert(InputId(4), input);
+    let hash = executable_hash(&remote).unwrap();
+    let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+    plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().target = SubPlanTarget::Plan { hash };
+    verify_plan_with_imports(&plan, &[&remote]).unwrap();
+    let create = plan.functions[1].body.instructions.last_mut().unwrap();
+    let Operation::InstanceCreate { bindings, .. } = &mut create.operation else {
+        panic!("expected a creation")
+    };
+    bindings.insert(InputId(4), ValueId(4));
+    assert_eq!(
+        verify_plan_with_imports(&plan, &[&remote]).unwrap_err(),
+        InvalidBinding
+    );
+}
+
 #[test]
 fn scalar_distinct_requires_a_key_of_its_output_type() {
     let mut plan = query_fixture();
@@ -4570,7 +5144,11 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
 
 #[test]
 fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         let mut plan = fixture();
         let claim = PolicyAtom {
             kind,
@@ -4602,10 +5180,10 @@ fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot(
         }
         mutation(&plan, InvalidPolicy, |plan| {
             let policy = plan.policies.get_mut(&POLICY).unwrap();
-            if kind == atom_kind::AUTHORED_BY {
-                policy.represented_principal = Some(claim);
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.authorship = Some(claim);
+            } else {
+                policy.represented_principal = Some(claim);
             }
         });
     }
@@ -4746,7 +5324,7 @@ fn only_control_bindings_can_establish_person_input() {
     events.insert("input".into(), event.clone());
     let direct = |plan: &ExecutablePlan| {
         let budget = schema::Budget::default();
-        let inputs = Schema::new(plan, vec![], &budget)
+        let inputs = Schema::new(plan, vec![], &budget, false)
             .unwrap()
             .display_columns()
             .unwrap();
@@ -4844,7 +5422,7 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
         let function = FunctionId(3);
         let check = |plan: &ExecutablePlan| {
             let budget = schema::Budget::default();
-            Schema::new(plan, vec![], &budget)
+            Schema::new(plan, vec![], &budget, false)
                 .unwrap()
                 .display_columns()
         };
@@ -5038,11 +5616,13 @@ fn sinks_match_every_template_use_site() {
     let id = HoleId(0);
     for (name, sink, component, valid) in [
         ("title", SinkClass::Attribute, false, true),
-        ("href", SinkClass::Url, false, true),
+        ("href", SinkClass::Url, false, false),
         ("href", SinkClass::InsideLink, false, false),
         ("href", SinkClass::OutsideLink, false, false),
         ("HREF", SinkClass::Text, false, false),
         ("src", SinkClass::Text, false, false),
+        ("src", SinkClass::Url, false, false),
+        ("src", SinkClass::Url, true, false),
         ("style", SinkClass::Text, false, false),
         ("innerHTML", SinkClass::Text, false, false),
         ("aria-label", SinkClass::Attribute, true, true),
@@ -5131,10 +5711,62 @@ fn sinks_match_every_template_use_site() {
                 events: PlanTable::new(),
             }
         };
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
     plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
     assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
+#[test]
+fn a_file_source_takes_a_stored_file_that_can_be_absent() {
+    let picture = FieldId(1);
+    let hole = HoleId(0);
+    let mut base = query_fixture();
+    let blob = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Blob);
+    let maybe = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Optional { value: blob });
+    for (ty, sink, valid) in [
+        (blob, SinkClass::BlobSource, true),
+        (maybe, SinkClass::BlobSource, true),
+        (STRING, SinkClass::BlobSource, false),
+        (blob, SinkClass::Url, false),
+        // Stored plans have this pair, and a space verifies them again when it
+        // opens. The server refuses such a file when it shows the page.
+        (maybe, SinkClass::Url, true),
+        (STRING, SinkClass::Url, true),
+    ] {
+        let mut plan = base.clone();
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(picture, field(ty));
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut definition = relation.fields[&FIELD].clone();
+        definition.ty = field(ty);
+        definition.default = None;
+        relation.fields.insert(picture, definition);
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        let case = format!("{ty:?} {sink:?}");
+        template.holes.insert(
+            hole,
+            Hole {
+                ty,
+                field: picture,
+                sink,
+            },
+        );
+        template.root = TemplateNode::Element {
+            tag: "img".into(),
+            attributes: [("src".into(), Attribute::Hole { hole })].into(),
+            children: vec![],
+            events: PlanTable::new(),
+        };
+        let result = verify_plan(&plan).map(|_| ());
+        let expected = if valid { Ok(()) } else { Err(InvalidTemplate) };
+        assert_eq!(result, expected, "{case}");
+    }
 }
 
 #[test]
@@ -5406,6 +6038,101 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
     effects.effects.insert(EFFECT);
     plan.handlers.get_mut(&HANDLE).unwrap().effects = effects.clone();
     assert_eq!(editor(&plan), None);
+}
+
+#[test]
+fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let principal = TypeId(plan.types.len() as u32);
+    let argument = TypeId(principal.0 + 1);
+    plan.types.extend([
+        TypeDef::Principal,
+        TypeDef::Row {
+            fields: [(FIELD, field(principal))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    let pick = |name: &str| EventBinding {
+        target: EventBindingTarget::Handler { handler: HANDLE },
+        argument_row_type: argument,
+        arguments: [(FIELD, EventArgument::Payload { name: name.into() })].into(),
+        lookups: vec![],
+        session_reads: Default::default(),
+        prediction: Prediction::ConfirmedOnly,
+    };
+    let finder = |tag: &str, event: &str, binding: EventBinding| TemplateNode::Component {
+        component: tag.into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [(event.into(), binding)].into(),
+    };
+    let root = |plan: &mut ExecutablePlan, node| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = node;
+    };
+    // A finder's pick of a profile is the one principal the viewer chose,
+    // as a principal input's change is.
+    root(
+        &mut plan,
+        finder("cf-person-input", "cf-pick-principal", pick("value")),
+    );
+    verify_plan(&plan).unwrap();
+    let mut input = plan.clone();
+    root(
+        &mut input,
+        finder("cf-principal-input", "cf-change", pick("value")),
+    );
+    verify_plan(&input).unwrap();
+    // It is read from the pick and from nothing else the event could hold,
+    // and no other event of either control carries one.
+    for (tag, event, name) in [
+        ("cf-person-input", "cf-pick-principal", "address"),
+        ("cf-person-input", "cf-pick-address", "value"),
+        ("cf-person-input", "cf-change", "value"),
+        ("cf-principal-input", "cf-pick-principal", "value"),
+        ("cf-people", "cf-pick-principal", "value"),
+    ] {
+        mutation(&plan, InvalidEventBinding, |p| {
+            root(p, finder(tag, event, pick(name)));
+        });
+    }
+    // A finder and a group draw only what the viewer's host answers: neither
+    // holds children of the pattern's, and a principal input holds none.
+    let group = TemplateNode::Component {
+        component: "cf-people".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: Default::default(),
+    };
+    root(
+        &mut plan,
+        TemplateNode::Fragment {
+            children: vec![
+                finder("cf-person-input", "cf-pick-principal", pick("value")),
+                group,
+                finder("cf-principal-input", "cf-change", pick("value")),
+            ],
+        },
+    );
+    for index in 0..3 {
+        mutation(&plan, InvalidTemplate, |p| {
+            let TemplateNode::Fragment { children } =
+                &mut p.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            let TemplateNode::Component { children, .. } = &mut children[index] else {
+                unreachable!()
+            };
+            children.push(TemplateNode::Text {
+                value: "a name the pattern wrote".into(),
+            });
+        });
+    }
 }
 
 #[test]
@@ -5926,7 +6653,7 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
 }
 
 #[test]
-fn templates_accept_only_known_html_components_and_static_geometry() {
+fn templates_accept_only_known_html_components_and_drawings() {
     let mut plan = query_fixture();
     plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
     let element = |name: &str, children| TemplateNode::Element {
@@ -5979,27 +6706,170 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
     }
     let constant = ConstantId(plan.constants.len() as u32);
-    for (points, valid) in [
-        ("0,1 -2.5,3e2", true),
-        ("", false),
-        ("0,1 2", false),
-        ("0,1 2,1e309", false),
-        ("0,1 2,x", false),
+    // The client's test reads the same list.
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../vectors/svg.json")).unwrap();
+    for (name, values) in vectors.as_object().unwrap() {
+        for (valid, text) in ["accepted", "refused"]
+            .iter()
+            .flat_map(|key| values[key].as_array().unwrap().iter().map(|v| (*key, v)))
+        {
+            let text = text.as_str().unwrap();
+            plan.constants.truncate(constant.0 as usize);
+            plan.constants.push(Constant::Value {
+                ty: STRING,
+                value: Literal::String { value: text.into() },
+            });
+            let mut shape = element("polygon", vec![]);
+            let TemplateNode::Element { attributes, .. } = &mut shape else {
+                unreachable!()
+            };
+            attributes.insert(
+                name.as_str().into(),
+                Attribute::Constant { value: constant },
+            );
+            plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![shape]);
+            assert_eq!(
+                verify_plan(&plan).is_ok(),
+                valid == "accepted",
+                "{name}={text:?}"
+            );
+        }
+    }
+    for (name, valid) in [
+        ("aria-hidden", true),
+        ("aria-label", false),
+        ("fill", false),
     ] {
         plan.constants.truncate(constant.0 as usize);
         plan.constants.push(Constant::Value {
-            ty: STRING,
-            value: Literal::String {
-                value: points.into(),
-            },
+            ty: BOOL,
+            value: Literal::Bool { value: true },
         });
-        let mut polygon = element("polygon", vec![]);
-        let TemplateNode::Element { attributes, .. } = &mut polygon else {
+        let mut svg = element("svg", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut svg else {
             unreachable!()
         };
-        attributes.insert("points".into(), Attribute::Constant { value: constant });
-        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
+        attributes.insert(name.into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
+#[test]
+fn drawings_take_checked_holes_regions_and_lists() {
+    const ARM: TemplateId = TemplateId(9001);
+    const NESTED: TemplateId = TemplateId(9002);
+    let element = |name: &str, children| TemplateNode::Element {
+        tag: name.into(),
+        attributes: PlanTable::new(),
+        events: PlanTable::new(),
+        children,
+    };
+    let mut plan = query_fixture();
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let maybe = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    for (id, ty, optional) in [(1, STRING, false), (2, INT, true)] {
+        let ty = FieldType {
+            optional,
+            ..field(ty)
+        };
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(FieldId(id), ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        column.ty = ty;
+        column.default = None;
+        relation.fields.insert(FieldId(id), column);
+    }
+    let hole = HoleId(0);
+    let holes = |field, ty, sink| {
+        let field = FieldId(field);
+        PlanTable::from([(hole, Hole { field, ty, sink })])
+    };
+    let attribute = |name: &str| {
+        let mut shape = element("path", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut shape else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Hole { hole });
+        shape
+    };
+    for (name, sink, valid) in [
+        ("d", SinkClass::Attribute, true),
+        ("fill", SinkClass::Attribute, true),
+        ("aria-label", SinkClass::Attribute, true),
+        ("role", SinkClass::Attribute, false),
+        ("style", SinkClass::Attribute, false),
+        ("href", SinkClass::Attribute, false),
+        ("transform", SinkClass::Attribute, false),
+        ("class", SinkClass::Attribute, false),
+        ("fill", SinkClass::Style, false),
+        ("fill", SinkClass::Text, false),
+        ("fill", SinkClass::Url, false),
+    ] {
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes = holes(1, STRING, sink.clone());
+        template.root = element("svg", vec![attribute(name)]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {sink:?}");
+    }
+
+    // One hole cannot fill both a style and a drawing.
+    let mut styled = element("p", vec![]);
+    let TemplateNode::Element { attributes, .. } = &mut styled else {
+        unreachable!()
+    };
+    attributes.insert("style".into(), Attribute::Hole { hole });
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes(1, STRING, SinkClass::Attribute);
+    for shared in [false, true] {
+        let mut children = vec![styled.clone()];
+        if shared {
+            children.push(element("svg", vec![attribute("fill")]));
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("div", children);
+        assert_eq!(verify_plan(&plan).is_ok(), !shared, "{shared}");
+    }
+
+    // The template of a region is checked as a part of the drawing around it,
+    // also through a region of its own.
+    let holes = holes(2, maybe, SinkClass::Text);
+    plan.templates.get_mut(&TEMPLATE).unwrap().holes = holes.clone();
+    let region = |arm| TemplateNode::Region {
+        selector: hole,
+        arms: Default::default(),
+        default: Some(arm),
+    };
+    let view = plan.templates[&TEMPLATE].view;
+    for (outer, middle, inner, valid) in [
+        ("svg", "g", "path", true),
+        ("div", "p", "b", true),
+        ("svg", "g", "b", false),
+        ("svg", "p", "path", false),
+        ("div", "p", "path", false),
+        ("div", "g", "path", false),
+        ("div", "svg", "path", true),
+    ] {
+        let mut plan = plan.clone();
+        for (id, root) in [
+            (NESTED, element(inner, vec![])),
+            (ARM, element(middle, vec![region(NESTED)])),
+        ] {
+            let holes = holes.clone();
+            plan.templates.insert(id, TemplateDef { view, root, holes });
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element(outer, vec![region(ARM)]);
+        assert_eq!(
+            verify_plan(&plan).is_ok(),
+            valid,
+            "{outer} {middle} {inner}"
+        );
+        // A template that is empty in both places still has one namespace.
+        plan.templates.get_mut(&TEMPLATE).unwrap().root =
+            element("div", vec![element("svg", vec![region(ARM)]), region(ARM)]);
+        assert!(verify_plan(&plan).is_err(), "{outer} {middle} {inner}");
     }
 }
 
@@ -6023,6 +6893,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("a", "href", "https://example.org", false),
         ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
+        ("p", "aria-describedby", "hint", true),
+        ("p", "aria-owns", "x", false),
+        ("p", "ARIA-FlowTo", "x", false),
+        ("p", "aria-activedescendant", "x", false),
+        ("div", "aria-modal", "true", false),
     ] {
         let mut plan = query_fixture();
         let id = ConstantId(plan.constants.len() as u32);
@@ -6038,6 +6913,207 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
             attributes: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+/// Whether a space takes this plan as a new one.
+fn admits_new(plan: &ExecutablePlan) -> bool {
+    verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
+}
+
+/// Replaces the root template with one node whose attributes are string constants.
+fn plan_with_constants(
+    names: &[&str],
+    node: impl FnOnce(PlanTable<Text, Attribute>) -> TemplateNode,
+) -> ExecutablePlan {
+    let mut plan = query_fixture();
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "x".into() },
+    });
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let attributes = names
+        .iter()
+        .map(|name| (Text::from(*name), Attribute::Constant { value }))
+        .collect::<Vec<_>>();
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = node(PlanTable::from_iter(attributes));
+    plan
+}
+
+#[test]
+fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
+    for (tag, name, valid) in [
+        ("button", "popover", false),
+        ("button", "popovertarget", false),
+        ("button", "popoverTargetAction", false),
+        ("button", "command", false),
+        ("button", "commandfor", false),
+        ("button", "interestfor", false),
+        ("button", "formtarget", false),
+        ("button", "autofocus", false),
+        ("div", "popover", false),
+        ("div", "inert", false),
+        ("div", "contenteditable", false),
+        ("div", "accesskey", false),
+        ("div", "nonce", false),
+        ("div", "value", false),
+        ("area", "href", false),
+        ("area", "target", false),
+        ("img", "referrerpolicy", false),
+        ("img", "usemap", false),
+        ("img", "crossorigin", false),
+        ("video", "poster", false),
+        ("video", "autoplay", false),
+        ("source", "src", false),
+        ("input", "src", false),
+        ("img", "src", false),
+        ("audio", "src", false),
+        ("video", "src", false),
+        ("template", "shadowrootmode", false),
+        ("div", "class", true),
+        ("div", "CLASS", true),
+        ("div", "id", true),
+        ("div", "slot", true),
+        ("div", "aria-label", true),
+        ("div", "aria-owns", false),
+        ("div", "data-from", true),
+        ("div", "lang", true),
+        ("input", "dir", true),
+        ("button", "type", true),
+        ("button", "disabled", true),
+        ("input", "placeholder", true),
+        ("select", "name", true),
+        ("textarea", "rows", true),
+        ("progress", "max", true),
+        ("time", "dateTime", true),
+        ("video", "controls", true),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        assert_eq!(admits_new(&plan), valid, "{tag} {name}");
+    }
+}
+
+/// A space verifies its stored plans whenever it opens, so a plan from an
+/// earlier compiler must verify even where a new one is refused.
+#[test]
+fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
+    for (tag, name) in [
+        ("button", "popover"),
+        ("div", "contenteditable"),
+        ("img", "loading"),
+        ("ol", "start"),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidTemplate), "{tag} {name}");
+    }
+
+    let hole = HoleId(0);
+    let source = [(Text::from("src"), Attribute::Hole { hole })];
+    for component in [false, true] {
+        for (file, sink, stored, new) in [
+            (false, SinkClass::Url, true, false),
+            (true, SinkClass::Url, true, false),
+            (true, SinkClass::BlobSource, !component, !component),
+            (false, SinkClass::BlobSource, false, false),
+        ] {
+            let mut plan = plan_with_constants(&[], |_| {
+                let attributes = PlanTable::from_iter(source.clone());
+                if component {
+                    TemplateNode::Component {
+                        component: "cf-avatar".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        properties: attributes,
+                    }
+                } else {
+                    TemplateNode::Element {
+                        tag: "img".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        attributes,
+                    }
+                }
+            });
+            let (field, ty) = if file {
+                optional_file(&mut plan)
+            } else {
+                (FIELD, INT)
+            };
+            let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+            holes.insert(hole, Hole { field, ty, sink });
+            let case = format!("component {component}, file {file}");
+            assert_eq!(verify_plan(&plan).is_ok(), stored, "{case}");
+            assert_eq!(admits_new(&plan), new, "{case}");
+        }
+    }
+}
+
+/// Adds an optional file to the fixture's row, as the Profile page stores its picture.
+fn optional_file(plan: &mut ExecutablePlan) -> (FieldId, TypeId) {
+    let id = FieldId(1);
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(id, field(ty));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let mut definition = relation.fields[&FIELD].clone();
+    definition.ty = field(ty);
+    definition.default = None;
+    relation.fields.insert(id, definition);
+    (id, ty)
+}
+
+#[test]
+fn attribute_holes_on_components_take_only_the_common_attributes() {
+    for (name, valid) in [
+        ("popover", false),
+        ("commandfor", false),
+        ("color", false),
+        ("href", false),
+        ("background", false),
+        ("src", false),
+        ("lang", false),
+        ("aria-owns", false),
+        ("class", true),
+        ("aria-label", true),
+        ("data-from", true),
+    ] {
+        let hole = HoleId(0);
+        let sink = match name {
+            "src" | "href" | "background" => SinkClass::Url,
+            _ => SinkClass::Attribute,
+        };
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: "cf-button".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: [(name.into(), Attribute::Hole { hole })].into(),
+        });
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FIELD,
+                ty: INT,
+                sink,
+            },
+        );
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
 }
 
@@ -6119,6 +7195,40 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
             properties: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+#[test]
+fn concat_takes_an_optional_element_but_no_optional_list() {
+    for (nested, valid) in [(false, true), (true, false)] {
+        let mut plan = fixture();
+        let mut ty = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let value = if nested {
+            ty(TypeDef::Array { element: NUMBER })
+        } else {
+            NUMBER
+        };
+        let optional = ty(TypeDef::Optional { value });
+        let list = ty(TypeDef::Array { element: optional });
+        let body = &mut plan.functions[2].body;
+        let first = (body.parameters.len() + body.instructions.len()) as u32;
+        body.instructions
+            .push(instruction(Some(optional), Operation::OptionalNone));
+        let elements = vec![ValueId(first)];
+        body.instructions
+            .push(instruction(Some(list), Operation::ArrayNew { elements }));
+        body.instructions.push(instruction(
+            Some(list),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::ArrayConcat as u32),
+                arguments: vec![ValueId(first + 1), ValueId(first)],
+                regex: None,
+            },
+        ));
+        assert_eq!(verify_plan(&plan).err(), (!valid).then_some(OperandType));
     }
 }
 
@@ -6418,4 +7528,691 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+#[test]
+fn each_case_of_a_tagged_shape_is_charged_for_the_tag() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let case = TypeId(first);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING))].into(),
+    });
+    plan.types.push(TypeDef::Union {
+        cases: (0..100).map(|id| (id, case)).collect(),
+    });
+    let base = plan.constants.len() as u32;
+    // The limit on the work of one plan is 1,048,576 units.
+    for (length, result) in [(10_000, Ok(())), (100_000, Err(SizeLimit))] {
+        let tag = Text::from("t".repeat(length).as_str());
+        plan.constants.truncate(base as usize);
+        plan.constants.extend([
+            Constant::Json {
+                ty: STRING,
+                shape: JsonShape::Literals {
+                    values: vec![Literal::String { value: "a".into() }],
+                },
+            },
+            Constant::Json {
+                ty: case,
+                shape: JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: tag.clone(),
+                        shape: ConstantId(base),
+                    }],
+                },
+            },
+            Constant::Json {
+                ty: TypeId(first + 1),
+                shape: JsonShape::Tagged {
+                    tag,
+                    cases: vec![ConstantId(base + 1); 100],
+                },
+            },
+        ]);
+        assert_eq!(verify_plan(&plan).map(|_| ()), result);
+    }
+}
+
+#[test]
+fn a_json_shape_describes_exactly_the_type_it_names() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let list = ty(TypeDef::Array { element: STRING });
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(list)), (1, optional(NUMBER))]),
+    });
+    let pair = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING)), (1, field(NUMBER))]),
+    });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, STRING), (1, NUMBER)]),
+    });
+    let case = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING))]),
+    });
+    let tagged = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, case), (1, case)]),
+    });
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    let base = plan.constants.len() as u32;
+    let shape = |offset| ConstantId(base + offset);
+    let named = |name: &str, offset| JsonField {
+        name: name.into(),
+        shape: shape(offset),
+    };
+    let one_field = |offset| JsonShape::Record {
+        fields: vec![named("a", offset)],
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (
+                NUMBER,
+                JsonShape::Literals {
+                    values: vec![Literal::Number {
+                        value: Number::new(1.0),
+                    }],
+                },
+            ),
+            (list, JsonShape::Array { element: shape(0) }),
+            (
+                record,
+                JsonShape::Record {
+                    fields: vec![named("a", 2), named("b", 1)],
+                },
+            ),
+            (
+                pair,
+                JsonShape::Tuple {
+                    elements: vec![shape(0), shape(1)],
+                },
+            ),
+            (
+                either,
+                JsonShape::Union {
+                    cases: vec![shape(0), shape(1)],
+                },
+            ),
+            // Shape 8 names one record twice, so its cases have the same tag.
+            (STRING, tag("x")),
+            (case, one_field(6)),
+            (
+                tagged,
+                JsonShape::Tagged {
+                    tag: "a".into(),
+                    cases: vec![shape(7), shape(7)],
+                },
+            ),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    let text = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "{}".into() },
+    });
+    let call = |op, argument, regex| Operation::Library {
+        op,
+        arguments: vec![ValueId(argument)],
+        regex,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: text }),
+        instruction(
+            Some(record),
+            call(LibraryOpId::JSON_PARSE, 0, Some(shape(3))),
+        ),
+        instruction(
+            Some(STRING),
+            call(LibraryOpId::JSON_STRINGIFY, 1, Some(shape(3))),
+        ),
+    ];
+    let set = |plan: &mut ExecutablePlan, offset, value| {
+        let Constant::Json { shape: target, .. } = &mut plan.constants[shape(offset).0 as usize]
+        else {
+            unreachable!()
+        };
+        *target = value;
+    };
+    for (offset, wrong) in [
+        // The type has another form.
+        (0, JsonShape::Array { element: shape(0) }),
+        (1, JsonShape::Literals { values: vec![] }),
+        (
+            1,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        // A shape can name only an earlier shape of the child's own type.
+        (2, JsonShape::Array { element: shape(1) }),
+        (2, JsonShape::Array { element: shape(2) }),
+        (2, JsonShape::Array { element: text }),
+        (
+            2,
+            JsonShape::Array {
+                element: ConstantId(u32::MAX),
+            },
+        ),
+        // Names are distinct and in order, one for each slot.
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("b", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2)],
+            },
+        ),
+        // An array has no place for an absent element.
+        (
+            3,
+            JsonShape::Tuple {
+                elements: vec![shape(2), shape(1)],
+            },
+        ),
+        (
+            4,
+            JsonShape::Tuple {
+                elements: vec![shape(0)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Union {
+                cases: vec![shape(1), shape(0)],
+            },
+        ),
+        // A union of scalars holds no record, and no other union.
+        (
+            8,
+            JsonShape::Union {
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        // Each case of a tagged union has the tag, with listed texts.
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "b".into(),
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(7)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(0), shape(1)],
+            },
+        ),
+        (7, one_field(0)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| set(plan, offset, wrong));
+    }
+    let types_at = |plan: &mut ExecutablePlan, id: TypeId, def| plan.types[id.0 as usize] = def;
+    for (id, def) in [
+        // The slots and the tags of the type follow the order of the shape.
+        (
+            pair,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (2, field(NUMBER))].into(),
+            },
+        ),
+        (
+            either,
+            TypeDef::Union {
+                cases: [(0, STRING), (2, NUMBER)].into(),
+            },
+        ),
+        (
+            tagged,
+            TypeDef::Union {
+                cases: [(1, case), (2, case)].into(),
+            },
+        ),
+        // The tag is always there.
+        (
+            case,
+            TypeDef::Record {
+                fields: [(0, optional(STRING))].into(),
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| types_at(plan, id, def));
+    }
+    // A principal, a reference or a policy has no JSON form.
+    for def in [
+        TypeDef::Principal,
+        TypeDef::Bytes,
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.types.push(def);
+            plan.constants.push(Constant::Json {
+                ty: TypeId(plan.types.len() as u32 - 1),
+                shape: JsonShape::Scalar,
+            });
+        });
+    }
+    mutation(&plan, InvalidConstant, |plan| {
+        let TypeDef::Record { fields } = &mut plan.types[pair.0 as usize] else {
+            unreachable!()
+        };
+        fields.get_mut(&0).unwrap().requires_integrity = Some(POLICY);
+    });
+    let operation = |plan: &mut ExecutablePlan, index: usize, operation| {
+        plan.functions[2].body.instructions[index].operation = operation;
+    };
+    mutation(&plan, LibraryArity(LibraryOpId::JSON_PARSE), |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, None));
+    });
+    mutation(&plan, InvalidConstant, |plan| {
+        operation(
+            plan,
+            1,
+            call(LibraryOpId::JSON_PARSE, 0, Some(ConstantId(1))),
+        );
+    });
+    mutation(&plan, ResultType, |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(shape(2))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(plan, 2, call(LibraryOpId::JSON_PARSE, 1, Some(shape(0))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(
+            plan,
+            2,
+            call(LibraryOpId::JSON_STRINGIFY, 0, Some(shape(3))),
+        );
+    });
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(NUMBER);
+    });
+    // An absent value has no text.
+    mutation(&plan, OperandType, |plan| {
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Optional { value: record });
+        plan.constants.push(Constant::Json {
+            ty,
+            shape: JsonShape::Optional { value: shape(3) },
+        });
+        let last = ConstantId(plan.constants.len() as u32 - 1);
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(last)));
+        plan.functions[2].body.instructions[1].result = Some(ty);
+        operation(plan, 2, call(LibraryOpId::JSON_STRINGIFY, 1, Some(last)));
+    });
+}
+
+#[test]
+fn decode_reads_an_opaque_value_and_gives_two_records() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let unknown = ty(TypeDef::Opaque);
+    let record = |first, second| TypeDef::Record {
+        fields: [(0, field(first)), (1, field(second))].into(),
+    };
+    let fulfilled = ty(record(STRING, NUMBER));
+    let rejected = ty(record(STRING, STRING));
+    let result = ty(TypeDef::Union {
+        cases: [(0, fulfilled), (1, rejected)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let [scalar, opaque, text] = [0, 1, 2].map(|offset| ConstantId(base + offset));
+    plan.constants.extend([
+        Constant::Json {
+            ty: NUMBER,
+            shape: JsonShape::Scalar,
+        },
+        Constant::Json {
+            ty: unknown,
+            shape: JsonShape::Scalar,
+        },
+        Constant::Value {
+            ty: STRING,
+            value: Literal::String { value: "1".into() },
+        },
+    ]);
+    let call = |op, argument, shape| Operation::Library {
+        op,
+        arguments: vec![ValueId(argument)],
+        regex: Some(shape),
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: text }),
+        instruction(Some(unknown), call(LibraryOpId::JSON_PARSE, 0, opaque)),
+        instruction(Some(result), call(LibraryOpId::JSON_DECODE, 1, scalar)),
+    ];
+    // The operand is a text and not a parsed value.
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[2].body.instructions[2].operation =
+            call(LibraryOpId::JSON_DECODE, 0, scalar);
+    });
+    // It can be asked for whether it is there, without a shape.
+    for (regex, expected) in [(None, None), (Some(scalar), Some(OperandType))] {
+        let mut plan = plan.clone();
+        let asks = Operation::Library {
+            op: LibraryOpId::UNAVAILABLE,
+            arguments: vec![ValueId(1)],
+            regex,
+        };
+        plan.functions[2].body.instructions[2] = instruction(Some(BOOL), asks);
+        match (verify_plan(&plan), expected) {
+            (result, None) => drop(result.expect("the question is valid")),
+            (result, Some(expected)) => assert_rejection(result.unwrap_err(), expected),
+        }
+    }
+    let absent = FieldType {
+        optional: true,
+        ..field(STRING)
+    };
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(NUMBER);
+    });
+    for (id, def) in [
+        (fulfilled, record(STRING, STRING)),
+        (fulfilled, record(NUMBER, NUMBER)),
+        (rejected, record(STRING, NUMBER)),
+        (rejected, record(NUMBER, STRING)),
+        (
+            rejected,
+            TypeDef::Record {
+                fields: [(0, field(STRING))].into(),
+            },
+        ),
+        (
+            rejected,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (1, absent)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, fulfilled), (1, STRING)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, fulfilled)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, rejected), (1, fulfilled)].into(),
+            },
+        ),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            plan.types[id.0 as usize] = def;
+        });
+    }
+    // Nothing compares two unknown values, so a set has none.
+    mutation(&plan, OperandType, |plan| {
+        plan.types.push(TypeDef::Set { element: unknown });
+    });
+    // An unknown value covers every other value, so no choice contains it.
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    for (other, shape) in [
+        (null, JsonShape::Nullable { value: opaque }),
+        (
+            NUMBER,
+            JsonShape::Union {
+                cases: vec![scalar, opaque],
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            let ty = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: [(0, other), (1, unknown)].into(),
+            });
+            plan.constants.push(Constant::Json { ty, shape });
+        });
+    }
+}
+
+#[test]
+fn decimal_operations_state_the_scale_of_their_result() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let mills = ty(TypeDef::Decimal { scale: 3 });
+    let product = ty(TypeDef::Decimal { scale: 5 });
+    let signature = ty(TypeDef::Signature {
+        parameters: vec![cents, mills],
+        result: UNIT,
+    });
+    let arithmetic = |op, scale, rounding| Operation::DecimalArithmetic {
+        op,
+        left: ValueId(0),
+        right: ValueId(1),
+        scale,
+        rounding,
+    };
+    let half = || Some(Rounding::HalfEven);
+    plan.functions.push(Function {
+        body: Block {
+            instructions: vec![
+                instruction(Some(mills), arithmetic(Arithmetic::Add, 3, None)),
+                instruction(Some(product), arithmetic(Arithmetic::Multiply, 5, None)),
+                instruction(Some(cents), arithmetic(Arithmetic::Divide, 2, half())),
+                instruction(Some(cents), Operation::DecimalNegate { value: ValueId(0) }),
+                instruction(
+                    Some(BOOL),
+                    Operation::DecimalCompare {
+                        op: Comparison::Less,
+                        left: ValueId(0),
+                        right: ValueId(4),
+                    },
+                ),
+            ],
+            ..function(signature, vec![cents, mills], FunctionKind::Pure).body
+        },
+        ..function(signature, vec![cents, mills], FunctionKind::Pure)
+    });
+    let last = plan.functions.len() - 1;
+    for (index, scale, wrong) in [
+        (0, cents, arithmetic(Arithmetic::Add, 2, None)),
+        (0, mills, arithmetic(Arithmetic::Add, 3, half())),
+        (1, product, arithmetic(Arithmetic::Multiply, 5, half())),
+        (2, cents, arithmetic(Arithmetic::Divide, 2, None)),
+        (2, cents, arithmetic(Arithmetic::Remainder, 2, None)),
+    ] {
+        mutation(&plan, InvalidNumericOperation, |plan| {
+            plan.functions[last].body.instructions[index] = instruction(Some(scale), wrong);
+        });
+    }
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[last].body.instructions[3].result = Some(mills);
+    });
+}
+
+#[test]
+fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
+    let mut base = fixture();
+    let mut ty = |def| {
+        base.types.push(def);
+        TypeId(base.types.len() as u32 - 1)
+    };
+    let blob = ty(TypeDef::Blob);
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let maybe = ty(TypeDef::Optional { value: NUMBER });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, NUMBER), (1, STRING)]),
+    });
+    let (left, right) = (ValueId(0), ValueId(1));
+    let convert = |loss| Operation::Convert {
+        from: NumericType::Number,
+        to: NumericType::Decimal { scale: 2 },
+        value: left,
+        loss,
+    };
+    let round = || ConversionLoss::Round {
+        rounding: Rounding::HalfEven,
+    };
+    // Puts one operation in a function with two parameters of one type.
+    let plan = |operand, result, operation: &Operation| {
+        let mut plan = base.clone();
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![operand, operand],
+            result: UNIT,
+        });
+        let mut body = function(signature, vec![operand, operand], FunctionKind::Pure);
+        body.body.instructions = vec![instruction(Some(result), operation.clone())];
+        plan.functions.push(body);
+        verify_plan(&plan).map(|_| ())
+    };
+    for (operand, result, operation) in [
+        (BOOL, BOOL, Operation::Not { value: left }),
+        (BOOL, BOOL, Operation::BoolEq { left, right }),
+        (NUMBER, NUMBER, Operation::NumberNegate { value: left }),
+        (
+            NUMBER,
+            NUMBER,
+            Operation::NumberArithmetic {
+                op: Arithmetic::Power,
+                left,
+                right,
+            },
+        ),
+        (
+            NUMBER,
+            BOOL,
+            Operation::NumberCompare {
+                op: Comparison::Less,
+                left,
+                right,
+            },
+        ),
+        (INT, INT, Operation::IntNegate { value: left }),
+        (maybe, BOOL, Operation::OptionalIsSome { value: left }),
+        (either, INT, Operation::UnionTag { value: left }),
+        (blob, STRING, Operation::BlobType { value: left }),
+        (blob, NUMBER, Operation::BlobSize { value: left }),
+        (blob, BOOL, Operation::BlobEq { left, right }),
+        (NUMBER, cents, convert(round())),
+    ] {
+        assert_eq!(plan(operand, result, &operation), Ok(()), "{operation:?}");
+        // No operation reads a time of day or gives one here.
+        for (operand, result) in [(TIME, result), (operand, TIME)] {
+            assert!(
+                matches!(
+                    plan(operand, result, &operation),
+                    Err(OperandType | ResultType)
+                ),
+                "{operation:?}"
+            );
+        }
+    }
+    assert_eq!(
+        plan(NUMBER, cents, &convert(ConversionLoss::Saturate)),
+        Err(InvalidNumericOperation)
+    );
+}
+
+#[test]
+fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::Null);
+    let nullable = ty(TypeDef::Union {
+        cases: [(0, null), (1, STRING)].into(),
+    });
+    let nested = ty(TypeDef::Union {
+        cases: [(0, null), (1, nullable)].into(),
+    });
+    let either = ty(TypeDef::Union {
+        cases: [(0, NUMBER), (1, STRING)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let admits = |offset| JsonShape::Nullable {
+        value: ConstantId(base + offset),
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (nullable, admits(0)),
+            (NUMBER, JsonShape::Scalar),
+            (null, JsonShape::Scalar),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    for (ty, shape) in [
+        // The type holds no null.
+        (STRING, admits(0)),
+        (either, admits(0)),
+        // The other case has another type.
+        (nullable, admits(2)),
+        // A null would have two readings.
+        (nested, admits(1)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.constants.push(Constant::Json { ty, shape })
+        });
+    }
+    mutation(&plan, InvalidConstant, |plan| {
+        let value = Literal::Null;
+        plan.constants.push(Constant::Value { ty: STRING, value })
+    });
+    for (ty, value) in [
+        (null, Literal::Null),
+        (
+            nullable,
+            Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+        ),
+    ] {
+        plan.constants.push(Constant::Value { ty, value });
+    }
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidConstant, |plan| {
+        let value = Literal::Unit;
+        plan.constants.push(Constant::Value { ty: null, value })
+    });
 }

@@ -15,6 +15,7 @@ use super::{Datum, FaultObservation, Limit, PolicyError, Run, RunFault, Value};
 use super::value::{LocalCollection, ScanRows};
 mod collaborative;
 mod collections;
+mod isolation;
 mod operations;
 mod seek;
 use crate::eval::{EvalCounters, Evaluator};
@@ -35,6 +36,8 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
+    /// An operand that is a failed value.
+    Unavailable,
     Policy,
 }
 
@@ -58,6 +61,15 @@ impl From<PolicyError> for Failure {
 }
 
 impl Failure {
+    /// The reason that a view gives where this failure ends an expression.
+    fn reason(&self) -> Option<UnavailableReason> {
+        match &*self.0 {
+            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn policy_unavailable() -> Self {
         RunFault::PolicyUnavailable.into()
@@ -66,6 +78,11 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn read_refused() -> Self {
         RunFault::ReadRefused.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unavailable() -> Self {
+        Self(Box::new(FailureKind::Unavailable))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -145,7 +162,8 @@ impl Slot {
         Self::alias(datum, Rc::new(RefCell::new(local)))
     }
 
-    fn selected(datum: Datum) -> Self {
+    /// Resolves a live alias of a local collection.
+    fn of(datum: Datum) -> Self {
         let mutable = datum.alias.as_ref().and_then(std::rc::Weak::upgrade);
         // A live alias owns its data in the cell. Keeping another strong
         // reference here would force a full copy on the next mutation.
@@ -156,10 +174,8 @@ impl Slot {
     }
 
     fn alias(datum: Datum, cell: Rc<RefCell<LocalCollection>>) -> Self {
-        let mut handle = Datum::new(Value::Undefined, datum.label);
-        handle.selected = datum.selected;
         Self {
-            datum: handle,
+            datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
             scan_item: false,
         }
@@ -167,8 +183,6 @@ impl Slot {
 }
 
 type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
-// Only identity lookups matter. Iteration order never affects evaluation or fuel.
-type FreezeMemo = HashMap<(*const Value, bool), (Rc<Value>, u64)>;
 
 struct Frame<'a> {
     function: FunctionId,
@@ -213,11 +227,13 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Only the first storage walk of an admitted leaf can spend its byte
-/// allowance. Keeping the Rc alive prevents reuse of its address during a run.
+/// What the event still pays for each text and byte value that it carries. Only
+/// the first use that stores or parses one spends it, and `JSON.parse` hands
+/// what is left to the items that it gives as text. Keeping the Rc alive
+/// prevents reuse of its address during a run. Only identity lookups matter.
 #[derive(Default)]
 struct InputFuel {
-    leaves: Vec<(Rc<Value>, u64)>,
+    leaves: HashMap<*const Value, (Rc<Value>, u64)>,
     used: u64,
 }
 
@@ -226,7 +242,6 @@ impl InputFuel {
         let mut input = Self::default();
         if let Some(event) = event {
             input.collect(event);
-            input.leaves.sort_unstable_by_key(|(v, _)| Rc::as_ptr(v));
         }
         input
     }
@@ -246,24 +261,60 @@ impl InputFuel {
                 return;
             }
         };
-        if admitted != 0 {
-            self.leaves.push((
-                value.value.clone(),
-                admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE),
-            ));
+        self.allow(value, admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE));
+    }
+
+    fn allow(&mut self, value: &Datum, amount: u64) {
+        if amount > 0 {
+            let value = value.value.clone();
+            self.leaves.insert(Rc::as_ptr(&value), (value, amount));
         }
     }
 
+    fn allowed(&self, value: &Datum) -> u64 {
+        self.leaves
+            .get(&Rc::as_ptr(&value.value))
+            .map_or(0, |(_, amount)| *amount)
+    }
+
     fn spend(&mut self, value: &Datum, bytes: u64) -> u64 {
-        let Ok(i) = self
-            .leaves
-            .binary_search_by_key(&Rc::as_ptr(&value.value), |(v, _)| Rc::as_ptr(v))
-        else {
+        let Some((_, amount)) = self.leaves.get_mut(&Rc::as_ptr(&value.value)) else {
             return 0;
         };
-        let paid = std::mem::take(&mut self.leaves[i].1).min(bytes);
+        let paid = std::mem::take(amount).min(bytes);
         self.used += paid;
         paid
+    }
+
+    /// The work of reading a text: the walk before the operation, and one unit
+    /// for each UTF-16 code unit.
+    fn reading(value: &Value) -> u64 {
+        let (bytes, units) = match value {
+            Value::Text(text) => (
+                text.index_key().len(),
+                text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
+            ),
+            Value::Opaque(item) => (
+                item.0.len(),
+                std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),
+            ),
+            _ => return 0,
+        };
+        (bytes + units) as u64
+    }
+
+    /// Divides what a parsed text could still pay among the items in `value`
+    /// that are text themselves, so the event also pays for decoding them.
+    fn pass_on(&mut self, mut rest: u64, value: &Datum) {
+        let mut stack = vec![value];
+        while let Some(datum) = stack.pop() {
+            if matches!(*datum.value, Value::Opaque(_)) {
+                let share = rest.min(Self::reading(&datum.value));
+                rest -= share;
+                self.allow(datum, share);
+            }
+            stack.extend(datum.value.children());
+        }
     }
 }
 
@@ -273,6 +324,9 @@ struct Machine<'p, 'e, 'k> {
     // Supplied session inputs carry the actor's evidence for reads. They
     // are not prior committed values that a draft clear must preserve.
     snapshot: &'e super::World,
+    /// What the session sent with the event. `environment` already holds these
+    /// values in its rows.
+    supplied: Option<&'e PlanTable<(crate::RowKey, FieldId), Datum>>,
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     input: InputFuel,
@@ -281,11 +335,7 @@ struct Machine<'p, 'e, 'k> {
     branch: Option<TimedLabel>,
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
-    provenance: FieldProvenance,
     represented_rows: super::RowTable<String>,
-    // A staged field keeps the label of its verified event input across
-    // admission. Two writes may share a value but have different authors.
-    passed_on: PlanTable<(usize, FieldId), TimedLabel>,
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -294,15 +344,27 @@ struct Machine<'p, 'e, 'k> {
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
     legacy_reasons: bool,
+    /// A failed expression leaves the others of the same view available.
+    isolated: bool,
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
+    handed: Option<Handed>,
 }
+
+/// A value for another function's frame, and the rows of a scan.
+type HandedValue = (Datum, Option<ScanRows>);
+
+/// Receives the fields of the record that ends a function. A record would
+/// refuse a long list and drop the evidence of a value from before an exit.
+#[derive(Default, Clone)]
+pub(crate) struct Handed(pub Rc<RefCell<Vec<HandedValue>>>);
 
 #[derive(Default, Clone)]
 pub(crate) struct QueryInputs {
+    pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -372,6 +434,7 @@ pub(crate) fn execute(
         plan: evaluator.plan(),
         environment: &environment,
         snapshot: evaluator.world,
+        supplied: evaluator.session_inputs,
         labels,
         fuel: Fuel::new(budget),
         input: InputFuel::new(handler.and(args.first())),
@@ -382,9 +445,7 @@ pub(crate) fn execute(
         overlay: Default::default(),
         handler,
         handler_inputs: None,
-        provenance: FieldProvenance::default(),
         represented_rows: Default::default(),
-        passed_on: PlanTable::new(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,
@@ -395,7 +456,9 @@ pub(crate) fn execute(
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
+        handed: query.handed,
         legacy_reasons,
+        isolated: evaluator.isolated && handler.is_none(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -421,9 +484,9 @@ pub(crate) fn execute(
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
-                vm.nested_call(function, inputs, evaluator.depth, None, false)?
+                vm.nested_call(function, inputs, evaluator.depth, None)?
             } else {
-                vm.evaluate(function, inputs, evaluator.depth, false)?
+                vm.evaluate(function, inputs, evaluator.depth)?
             };
         let snapshot = vm.freeze(value, 0)?;
         vm.commit()?;
@@ -432,9 +495,18 @@ pub(crate) fn execute(
     let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
+        // Nothing in the function could go on without the failed value.
+        Err(failure) if vm.isolated && failure.reason().is_some() => {
+            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
+            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            let reason = failure.reason().ok_or(crate::Refusal::Refused)?;
+            Ok(Datum::new(Value::Reason(reason), label))
+        }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy => return Err(crate::Refusal::Refused),
+                FailureKind::Policy | FailureKind::Unavailable => {
+                    return Err(crate::Refusal::Refused);
+                }
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
                 }
@@ -472,7 +544,7 @@ pub(crate) fn execute(
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
-        fuel_used: (budget - vm.fuel.remaining()).saturating_add(vm.input.used),
+        fuel_used: budget.saturating_add(vm.input.used) - vm.fuel.remaining(),
         fuel_label,
         bound: reached,
     };
@@ -531,13 +603,23 @@ impl<'p> Machine<'p, '_, '_> {
         Self::accumulate(self.labels, &mut self.operands, label)
     }
 
+    /// The label of a value that the operation computes. A join drops the
+    /// claims about a single value, such as who wrote it (LABEL-108).
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn operation_label(&mut self) -> Step<TimedLabel> {
-        match (&self.branch, &self.operands) {
-            (Some(a), Some(b)) => Self::join(self.labels, a, b),
-            (Some(label), None) | (None, Some(label)) => Ok(label.clone()),
-            (None, None) => Ok(self.labels.public()),
-        }
+        let (a, b) = match (&self.branch, &self.operands) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(label), None) | (None, Some(label)) => (label, label),
+            (None, None) => return Ok(self.labels.public()),
+        };
+        Self::join(self.labels, a, b)
+    }
+
+    /// The label of a value that the operation passes on unchanged. It keeps its
+    /// integrity. What led to it adds only confidentiality (§8.9.2).
+    fn passed(&mut self, value: &TimedLabel) -> Step<TimedLabel> {
+        let observation = self.operation_label()?;
+        Ok(self.labels.observe(value, &observation)?)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -549,7 +631,9 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+        if let Some(branch) = &self.branch {
+            value.label = self.labels.observe(&value.label, branch)?;
+        }
         Ok(value)
     }
 
@@ -565,10 +649,8 @@ impl<'p> Machine<'p, '_, '_> {
             let current = &local.datum;
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
-            datum.label = Self::join(self.labels, &datum.label, &current.label)?;
-            if datum.selected {
-                datum = self.without_authorship(datum)?;
-            }
+            // The handle adds only confidentiality to what it leads to.
+            datum.label = self.labels.observe(&current.label, &datum.label)?;
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -576,7 +658,30 @@ impl<'p> Machine<'p, '_, '_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        self.datum(frame.slot(id)?)
+        let value = self.datum(frame.slot(id)?)?;
+        self.available(value)
+    }
+
+    /// Stops a computation of a view whose input failed (VIEW-80).
+    fn available(&self, value: Datum) -> Step<Datum> {
+        if self.isolated && value.failed() {
+            return Err(Failure::unavailable());
+        }
+        Ok(value)
+    }
+
+    /// Stops at a value of another instance that failed. A view goes on with
+    /// the parts that did not fail. Nothing else runs on a value of which a
+    /// part failed (VIEW-84), since a comparison would answer for that part.
+    fn whole(&mut self, value: &Datum) -> Step<()> {
+        if matches!(*value.value, Value::Reason(_)) {
+            self.available(value.clone())?;
+        } else if self.isolated || !value.has_failure() {
+            return Ok(());
+        }
+        let label = value.joined_label(self.labels)?;
+        self.use_read_label(&label)?;
+        Err(Failure::read_refused())
     }
 
     /// Reads both operands in instruction order before any control observation.
@@ -599,12 +704,14 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
-        let value = if frame.unconditional() {
-            value
-        } else {
-            self.without_authorship(value)?
-        };
-        self.freeze(value, 0)
+        let mutable = value.has_aliases();
+        let value = self.freeze(value, 0)?;
+        // A collection inside this value can have become unavailable since the
+        // value was made.
+        if self.isolated && mutable && value.has_failure() {
+            self.inspect(&value, false)?;
+        }
+        Ok(value)
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -617,7 +724,7 @@ impl<'p> Machine<'p, '_, '_> {
                 Self::join(self.labels, &slot.datum.label, &cell.borrow().datum.label)?;
         }
         self.operand(&slot.datum.label)?;
-        Self::join_into(self.labels, self.branch.as_ref(), &mut slot.datum.label)?;
+        slot.datum = self.with_branch(slot.datum)?;
         Ok(slot)
     }
 
@@ -643,18 +750,24 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Lets an event pay for reading the text that it carries. Returns what the
+    /// text could still pay.
+    fn parses(&mut self, text: &Datum) -> u64 {
+        let allowed = self.input.allowed(text);
+        let paid = self.input.spend(text, InputFuel::reading(&text.value));
+        self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
+        allowed - paid
+    }
+
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
-        let mut stack = vec![(value, 0, false)];
-        while let Some((value, depth, inherited)) = stack.pop() {
-            if inherited {
-                let label = self.labels.without_authorship(&value.label)?;
-                self.operand(&label)?;
-            } else {
-                self.operand(&value.label)?;
-            }
-            let selected = inherited || value.selected;
+        let mut stack = vec![(value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            self.operand(&value.label)?;
             self.branch_on()?;
+            if self.isolated && value.failed() {
+                return Err(Failure::unavailable());
+            }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
                 Value::Bytes(bytes) | Value::Opaque(bytes) => bytes.0.len(),
@@ -675,7 +788,7 @@ impl<'p> Machine<'p, '_, '_> {
                 return Err(Failure::elements());
             }
             for child in value.children() {
-                stack.push((child, depth + 1, selected));
+                stack.push((child, depth + 1));
             }
         }
         Ok(())
@@ -706,6 +819,13 @@ impl<'p> Machine<'p, '_, '_> {
         self.result(value, false).map(Some)
     }
 
+    /// Publishes the result of a library operation. An array is new, so the
+    /// function can change it.
+    fn library_result(&mut self, value: Value) -> Step<Option<Slot>> {
+        let mutable = matches!(value, Value::Array(_));
+        self.result(value, mutable).map(Some)
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn new_slot(&mut self, datum: Datum, mutable: bool) -> Step<Slot> {
         if !mutable {
@@ -717,95 +837,49 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Slot::alias(datum, collection))
     }
 
-    /// A direct projection retains the field's evidence only on an unselected path.
-    fn select_field(&mut self, parent: &Datum, value: &Datum) -> Step<Option<Slot>> {
-        let mut slot = Slot::selected(self.child(parent, value)?);
-        let field = self.datum(&slot)?;
+    /// Gives back a component of an operand, such as a field or an element.
+    fn select(&mut self, value: &Datum) -> Step<Option<Slot>> {
+        let mut slot = Slot::of(value.clone());
+        // What the value's own label says did not lead to the choice.
         let observation = self.operation_label()?;
-        slot.datum.label = self.labels.observe(&field.label, &observation)?;
+        let label = self.datum(&slot)?.label;
+        slot.datum.label = self.labels.observe(&label, &observation)?;
         Ok(Some(slot))
     }
 
-    /// A lookup selects the entire value, including fields projected later.
-    fn select(&mut self, parent: &Datum, value: &Datum) -> Step<Option<Slot>> {
-        let mut slot = Slot::selected(self.child(parent, value)?);
-        self.datum(&slot)?;
-        slot.datum.label = self.operation_label()?;
-        slot.datum = self.without_authorship(slot.datum)?;
-        Ok(Some(slot))
-    }
-
-    /// Resolves aliases and deferred selections together before data leaves
-    /// the run. The depth limit also bounds cycles through local collections.
-    fn freeze(&mut self, value: Datum, depth: usize) -> Step<Datum> {
-        self.freeze_inner(value, depth, &mut FreezeMemo::new())
-    }
-
-    fn freeze_inner(
-        &mut self,
-        mut value: Datum,
-        depth: usize,
-        memo: &mut FreezeMemo,
-    ) -> Step<Datum> {
-        let key = if value.has_aliases() {
-            value = self.datum(&Slot::selected(value))?;
-            self.branch_on()?;
-            self.charge(1)?;
-            None
-        } else if value.pending_selection {
-            Some((Rc::as_ptr(&value.value), value.selected))
-        } else {
+    /// Resolves aliases before data leaves the run. The depth limit also bounds
+    /// cycles through local collections.
+    fn freeze(&mut self, mut value: Datum, depth: usize) -> Step<Datum> {
+        if !value.has_aliases() {
             return Ok(value);
-        };
+        }
+        value = self.datum(&Slot::of(value))?;
+        self.branch_on()?;
+        self.charge(1)?;
+        // A failed instruction leaves a reason in place of a collection.
+        if matches!(*value.value, Value::Reason(_)) {
+            return Ok(Datum::new((*value.value).clone(), value.label));
+        }
         if depth >= MAX_DEPTH {
             return Err(Failure::value_depth());
         }
-        // Immutable children keep their shape. Each occurrence retains its
-        // own label and query cursor, even when the payload is shared.
-        if let Some(key) = key
-            && let Some((snapshot, fuel)) = memo.get(&key)
+        self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
+    }
+
+    /// Keeps a value's label and a scan's rows for another function's frame.
+    fn hand_over(&mut self, slot: &Slot) -> Step<HandedValue> {
+        if let Some(cell) = &slot.mutable
+            && let local = cell.borrow()
+            && let Some(rows) = &local.rows
         {
-            self.charge(*fuel)?;
-            value.value = snapshot.clone();
-            value.pending_selection = false;
-            return Ok(value);
+            self.observe_scan(slot, &local)?;
+            let mut value = slot.datum.clone();
+            value.replace_data(&Datum::new(Value::Array(Vec::new()), self.labels.public()));
+            value.label = Self::join(self.labels, &value.label, &local.datum.label)?;
+            return Ok((value, Some(rows.clone())));
         }
-        // Each occurrence pays for the entire subtree, including nested memo hits.
-        let before = self.fuel.remaining();
-        let selected = value.selected;
-        let snapshot = self.map_children(value, |vm, child| {
-            let child = vm.inherit_selection(selected, child)?;
-            vm.freeze_inner(child, depth + 1, memo)
-        })?;
-        if let Some(key) = key {
-            let fuel = before.saturating_sub(self.fuel.remaining());
-            memo.insert(key, (snapshot.value.clone(), fuel));
-        }
-        Ok(snapshot)
-    }
-
-    /// Selection belongs to this path. Other aliases still see the same data.
-    fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
-        self.strip_authorship(&mut value)?;
-        Ok(value)
-    }
-
-    fn strip_authorship(&mut self, value: &mut Datum) -> Step<()> {
-        value.strip_authorship(self.labels)?;
-        Ok(())
-    }
-
-    /// Carries the parent's selection across one edge of a shared value.
-    fn child(&mut self, parent: &Datum, child: &Datum) -> Step<Datum> {
-        self.inherit_selection(parent.selected, child.clone())
-    }
-
-    fn inherit_selection(&mut self, selected: bool, value: Datum) -> Step<Datum> {
-        if selected {
-            self.without_authorship(value)
-        } else {
-            Ok(value)
-        }
+        let value = self.datum(slot)?;
+        Ok((self.freeze(value, 0)?, None))
     }
 
     fn map_children(
@@ -850,7 +924,6 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
-        snapshot.selected = value.selected;
         if matches!(*value.value, Value::Record(_)) {
             self.copy_position(&value.value, &snapshot.value);
         }
@@ -887,9 +960,7 @@ impl<'p> Machine<'p, '_, '_> {
         while let Some(value) = pending.pop() {
             self.charge(1)?;
             inputs.push(value.label.clone());
-            for child in value.children() {
-                pending.push(self.child(&value, child)?);
-            }
+            pending.extend(value.children().cloned());
         }
         Ok(inputs)
     }
@@ -902,7 +973,6 @@ impl<'p> Machine<'p, '_, '_> {
         args: Vec<Slot>,
         calls: usize,
         dependencies: Option<TimedLabel>,
-        caller_control_dependent: bool,
     ) -> Step<Datum> {
         let transform = if let Some(identity) = self.verified_operation(function)?
             && self.plan.functions[function.0 as usize].effects == EffectSummary::default()
@@ -915,15 +985,15 @@ impl<'p> Machine<'p, '_, '_> {
         } else {
             None
         };
-        let mut result = self.evaluate(function, args, calls, caller_control_dependent)?;
+        let mut result = self.evaluate(function, args, calls)?;
         if let Some(label) = dependencies {
             self.operand(&label)?;
-            result.label = self.operation_label()?;
+            result.label = self.passed(&result.label)?;
         }
         if let Some((identity, inputs)) = transform {
             result.label = self.labels.transformed(&result.label, &inputs, &identity)?;
             // The computation cannot authorize caller control flow or its work observation.
-            Self::join_into(self.labels, self.branch.as_ref(), &mut result.label)?;
+            result = self.with_branch(result)?;
         }
         if let Some(bound) = self.environment.result_bound(function, self.labels)
             && result.label == bound
@@ -934,13 +1004,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(result)
     }
 
-    fn evaluate(
-        &mut self,
-        function: FunctionId,
-        args: Vec<Slot>,
-        calls: usize,
-        caller_control_dependent: bool,
-    ) -> Step<Datum> {
+    fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
         if calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }
@@ -952,8 +1016,8 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(def.locals.len().saturating_mul(32))?;
         self.charge(2)?;
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
-        let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
-        root.control_dependent = caller_control_dependent;
+        let root = Frame::new(function, &def.body, locals, vec![], args)?;
+        let handed = self.handed.take();
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
@@ -964,6 +1028,37 @@ impl<'p> Machine<'p, '_, '_> {
         } else {
             None
         };
+        loop {
+            let step = self.run(
+                function,
+                &mut stack,
+                calls,
+                handed.as_ref(),
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut prefix,
+            );
+            match step {
+                Err(failure) if self.isolated && calls == self.environment.depth => {
+                    self.isolate(&mut stack, failure)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        prefix = None;
+                    }
+                }
+                step => return step,
+            }
+        }
+    }
+
+    /// Runs until the function returns or an instruction fails.
+    fn run<'a>(
+        &mut self,
+        function: FunctionId,
+        stack: &mut Vec<Frame<'a>>,
+        calls: usize,
+        handed: Option<&Handed>,
+        #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
+    ) -> Step<Datum> {
         loop {
             self.operands = None;
             self.charge(1)?;
@@ -1001,22 +1096,7 @@ impl<'p> Machine<'p, '_, '_> {
                     _ => None,
                 };
                 if let Some((arm, body, inputs)) = nested {
-                    // A captured immutable string crosses the arm unchanged.
-                    // Selection of the arm's result still joins control flow.
-                    let args = try_map(inputs, |&id| {
-                        let mut slot = top.slot(id)?.clone();
-                        if !matches!(instruction.operation, Operation::Loop { .. })
-                            && slot.mutable.is_none()
-                            && matches!(&*slot.datum.value, Value::Text(_))
-                            && let Some(branch) = self.branch.clone()
-                        {
-                            self.operand(&slot.datum.label)?;
-                            slot.datum.label = self.labels.observe(&slot.datum.label, &branch)?;
-                            Ok(slot)
-                        } else {
-                            self.transfer(slot)
-                        }
-                    })?;
+                    let args = self.branch_arguments(top, inputs)?;
                     if matches!(instruction.operation, Operation::Loop { .. }) {
                         self.charge(1)?;
                     }
@@ -1034,20 +1114,38 @@ impl<'p> Machine<'p, '_, '_> {
                     stack.push(child);
                     continue;
                 }
+                if let (Some(handed), Operation::RecordNew { fields }) =
+                    (handed, &instruction.operation)
+                    && top.path.is_empty()
+                    && top.next == top.block.instructions.len()
+                {
+                    self.charge(fields.len() as u64)?;
+                    // The copies replace the values this function allocated.
+                    self.allocated = 0;
+                    *handed.0.borrow_mut() =
+                        try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
+                    return Ok(Datum::new(Value::Undefined, self.operation_label()?));
+                }
                 let output = if let Operation::Call {
                     function: callee,
                     arguments,
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    let result = self.nested_call(
+                    for (index, input) in inputs.iter().enumerate() {
+                        if let Err(failure) = self.available(input.datum.clone())
+                            && !self.guards(*callee, index)?
+                        {
+                            return Err(failure);
+                        }
+                    }
+                    let dependencies = self.operands.clone();
+                    Some(Slot::of(self.nested_call(
                         *callee,
                         inputs,
                         calls + 1,
-                        self.operands.clone(),
-                        !top.unconditional(),
-                    )?;
-                    Some(Slot::selected(result))
+                        dependencies,
+                    )?))
                 } else if let Operation::ReasonOf { input } = instruction.operation {
                     let root = stack.first().ok_or_else(Failure::invalid_plan)?;
                     let output = self.reason_of(root, input, calls)?;
@@ -1062,6 +1160,8 @@ impl<'p> Machine<'p, '_, '_> {
                 self.publish(top, output)?;
                 continue;
             }
+            // A failure from here on belongs to the block and not to an instruction.
+            top.next = top.block.instructions.len() + 1;
             let exit = &top.block.exit;
             let target = match exit {
                 Exit::BranchIf { condition, yes, no } => {
@@ -1101,12 +1201,6 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     Exit::Return { value } | Exit::Yield { value } => {
                         let mut args = self.branch_arguments(top, value.as_slice())?;
-                        if matches!(exit, Exit::Return { .. })
-                            && !top.unconditional()
-                            && let Some(slot) = args.first_mut()
-                        {
-                            slot.datum = self.without_authorship(slot.datum.clone())?;
-                        }
                         (
                             if matches!(exit, Exit::Return { .. }) {
                                 0
@@ -1140,23 +1234,17 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
-    /// Strip selection-dependent evidence before any consumer can use the
-    /// result. A mutable slot holds a handle until its contents are read.
+    /// Adds the result to the frame's slots.
     fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
         let instruction = &frame.block.instructions[frame.next - 1];
         if instruction.operation.merges_values() && frame.unconditional() {
             frame.control_dependent = instruction.operation.may_exit_function();
         }
         if instruction.result.is_some() {
-            let mut slot = match output {
+            let slot = match output {
                 Some(slot) => slot,
                 None => self.result(Value::Undefined, false)?,
             };
-            if instruction.operation.merges_values()
-                || (!frame.unconditional() && slot.mutable.is_none())
-            {
-                slot.datum = self.without_authorship(slot.datum)?;
-            }
             frame.slots.push(slot);
         }
         Ok(())
@@ -1183,6 +1271,7 @@ impl<'p> Machine<'p, '_, '_> {
         let evaluator = Evaluator {
             world: &world,
             depth,
+            isolated: self.isolated,
             ..*self.environment
         };
         let mut counters = EvalCounters {
@@ -1198,12 +1287,16 @@ impl<'p> Machine<'p, '_, '_> {
             &mut counters,
         );
         self.charge(counters.fuel_used)?;
-        if let Some(trace) = counters.observations {
+        if let Some(trace) = counters.observations.take() {
             self.overlay.reads.extend_reads(trace);
         }
-        if let Some(label) = counters.query_fault_label {
+        if let Some(label) = counters.query_fault_label.take() {
             self.operand(&label)?;
             self.branch_on()?;
+        }
+        // A refused read and a source that is not there yet stop the view.
+        if self.isolated && counters.take_failure().is_some() {
+            return Err(Failure::unavailable());
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

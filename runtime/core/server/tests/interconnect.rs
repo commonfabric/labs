@@ -28,7 +28,8 @@ use std::{
 use commonfabric_core_abi::{
     Core,
     describe::{Describe, Described},
-    session::{ClientKind, Open, Refused},
+    resolve::{Resolve, Resolved, ResolvedMessage},
+    session::{ClientKind, Closing, Control, CoreSupport, Open, Refused},
 };
 use commonfabric_core_exec::{
     Datum, Value as ExecValue,
@@ -38,7 +39,10 @@ use commonfabric_core_exec::{
         space_review_signing_bytes,
     },
 };
-use commonfabric_core_identity::{Delegation, Kind, MlDsa65Did, Scope, SigningKey};
+use commonfabric_core_identity::{
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, ReadDelegation, ReadsFor, Role as Ceiling,
+    Scope, SigningKey, Target as Revoked,
+};
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{ExecutablePlan, executable_hash},
@@ -51,10 +55,14 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
-        MAX_HOST_FRAME, SessionBinding, SpaceControl, StreamOpenHeader, WireError, WriteGuard,
-        WritePermit,
+        MAX_HOST_FRAME, SessionBinding, SessionDelegation, SpaceControl, StreamOpenHeader,
+        WireError, WriteGuard, WritePermit,
     },
-    lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
+    lifecycle::{
+        Features, SessionConfig, Sessions,
+        chain::{Policy, Revocations, verify_routed_open},
+        open_bytes,
+    },
     protocol::*,
 };
 use commonfabric_core_store::{
@@ -301,6 +309,27 @@ impl Host {
         authority: Option<String>,
         creators: &[u8],
     ) -> Self {
+        let config = SessionConfig {
+            authority,
+            ..Default::default()
+        };
+        Self::serve_with_config(
+            dir,
+            require_session_binding,
+            creator_limit,
+            config,
+            creators,
+        )
+        .await
+    }
+
+    async fn serve_with_config(
+        dir: tempfile::TempDir,
+        require_session_binding: bool,
+        creator_limit: usize,
+        sessions: SessionConfig,
+        creators: &[u8],
+    ) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -323,15 +352,9 @@ impl Host {
         .require_session_binding(require_session_binding);
         let addr = endpoint.local_addr().unwrap();
         let spaces = endpoint.spaces();
-        let auth = Auth::new(
-            key(99),
-            SessionConfig {
-                authority,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .with_interconnect(endpoint);
+        let auth = Auth::new(key(99), sessions)
+            .unwrap()
+            .with_interconnect(endpoint);
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = listener.local_addr().unwrap();
@@ -402,9 +425,15 @@ impl Host {
     }
 
     async fn stop(self) {
+        self.leave().await;
+    }
+
+    /// Stops the host and returns what it served.
+    async fn leave(self) -> tempfile::TempDir {
         drop(self.sessions);
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
+        self.dir
     }
 
     /// A router's client configuration: TLS 1.3, `cf-crrt/1`, AES-256-GCM
@@ -624,6 +653,7 @@ fn subscription((space, instance): Target, view: u32) -> Vec<u8> {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap()
@@ -1423,6 +1453,7 @@ async fn only_a_space_the_gate_refuses_is_evicted() {
     let mut route = Route::open(&connection, 1, 10, 1).await;
     let target = (id(10), created(&mut route, 10).await);
     commit(&mut route, target, 1, grant(3)).await;
+    #[cfg(target_os = "linux")]
     let data = &host.own_files(10)[1];
     #[cfg(target_os = "linux")]
     let open = open_files(data);
@@ -1595,6 +1626,233 @@ async fn a_mounted_space_keeps_its_files_under_its_own_root_wherever_it_moves() 
     for path in host.own_files(11) {
         assert!(path.exists(), "{path:?}");
     }
+    host.stop().await;
+}
+
+/// A routed session on space `n` that principal `signer` opens under `link`,
+/// with the proof a router passes on.
+async fn delegated(
+    host: &Host,
+    connection: &quinn::Connection,
+    signer: u8,
+    link: &Delegation,
+    n: u8,
+) -> Route {
+    let (signer, router, nonce) = (key(signer), key(98).did().to_string(), [0x61; 16]);
+    let authority = host.http.to_string();
+    let anchor =
+        commonfabric_core_identity::session_anchor(&router, &nonce, &nonce, signer.public_key());
+    let opened = signer
+        .try_sign_cose(&open_bytes(&nonce, &router, &authority))
+        .unwrap();
+    let principal = match link.kind {
+        Kind::ActsFor => &link.delegate,
+        Kind::Represents => &link.issuer,
+    };
+    let header = StreamOpenHeader {
+        session_id: link.id,
+        principal: PrincipalId(principal.digest()),
+        space: space(n),
+        target_epoch: 1,
+        binding: Some(SessionBinding {
+            slot: 1,
+            anchor,
+            render_validity_ms: 60_000,
+            public_key: Box::new(*signer.public_key()),
+        }),
+        extensions: BTreeMap::new(),
+    }
+    .with_binding_proof(
+        SessionBinding::encode_open_proof(&router, &authority, &nonce, &nonce, &opened).unwrap(),
+    )
+    .with_delegation(&interconnect::SessionDelegation {
+        chain: vec![link.encode().unwrap()],
+        scope: None,
+        reads_for: None,
+    })
+    .unwrap();
+    let (mut send, recv) = connection.open_bi().await.unwrap();
+    send.write_all(&header.encode()).await.unwrap();
+    Route { send, recv }
+}
+
+/// Whether the session is open and reads `view` of `target`.
+async fn reads(route: &mut Route, target: Target, view: u32) -> bool {
+    let request = subscription(target, view);
+    if interconnect::write_frame(&mut route.send, &request)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    match interconnect::read_frame(&mut route.recv, MAX_HOST_FRAME).await {
+        Ok(Some(frame)) => matches!(
+            HostMsg::decode(&frame),
+            Ok(HostMsg::Crab(message))
+                if matches!(ServerMessage::decode(&message), Ok(ServerMessage::First(_)))
+        ),
+        _ => false,
+    }
+}
+
+/// How the files of a home return to a host that evicted it.
+#[derive(Clone, Copy, PartialEq)]
+enum Return {
+    /// The host unmounts the home and mounts it again.
+    Remounted,
+    /// The home stays mounted, and the host mounts it at the same root.
+    SameRoot,
+    /// The host keeps the home under its own root, and nothing mounts it.
+    OwnRoot,
+    /// As `OwnRoot`, while the host is stopped.
+    WhileStopped,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_home_brings_the_revocations_that_another_host_recorded() {
+    move_home(Return::Remounted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_mounted_again_at_the_same_root_brings_its_revocations() {
+    move_home(Return::SameRoot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_returns_under_the_root_of_its_host_brings_its_revocations() {
+    move_home(Return::OwnRoot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_returns_while_its_host_is_stopped_brings_its_revocations() {
+    move_home(Return::WhileStopped).await;
+}
+
+/// T-IDENT-6. The home of principal 1 moves to another host, which records the
+/// revocation of an agent's link, and back to the first.
+async fn move_home(how: Return) {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_identity::{Revocation, Target as Revoked};
+
+    let mut host = Host::start().await;
+    host.serving().await;
+    let mounts = tempfile::tempdir().unwrap();
+    let (first, second) = (mounts.path().join("first"), mounts.path().join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let home = space(1);
+    let mounted = matches!(how, Return::Remounted | Return::SameRoot);
+    if mounted {
+        let mount = host.spaces.mount_space(home.as_str(), first.clone());
+        mount.await.unwrap();
+    }
+    for n in [1, 10] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    let (mut _endpoint, mut connection) = host.router().await;
+    let mut owner = Route::open(&connection, 1, 1, 1).await;
+    let at_home = (id(1), created(&mut owner, 1).await);
+    let mut other = Route::open(&connection, 1, 10, 1).await;
+    let elsewhere = (id(10), created(&mut other, 10).await);
+
+    let start = now() / 1000 * 1000;
+    let issue = |delegate, kind| {
+        let (delegate, server) = (key(delegate).did().clone(), key(98).did().clone());
+        let end = Some(start + 30 * 86_400_000);
+        Delegation::issue(
+            &key(1),
+            delegate,
+            Some(server),
+            kind,
+            Scope::ALL,
+            start,
+            end,
+        )
+        .unwrap()
+    };
+    let (agent, device) = (issue(4, Kind::ActsFor), issue(5, Kind::Represents));
+    let mut agents = delegated(&host, &connection, 4, &agent, 10).await;
+    let mut devices = delegated(&host, &connection, 5, &device, 10).await;
+    assert!(reads(&mut agents, elsewhere, 3).await);
+    assert!(reads(&mut devices, elsewhere, 3).await);
+
+    host.gate.seal(home.as_str());
+    host.spaces.evict_space(home.as_str()).await.unwrap();
+    if how == Return::Remounted {
+        host.spaces.unmount_space(home.as_str()).await.unwrap();
+    }
+    let own_root = host.dir.path().join("directory");
+    if mounted {
+        replace_with(&first, &second);
+    } else {
+        copy_into(&own_root, &second, &host.own_files(1));
+    }
+    let next = Host::start().await;
+    next.serving().await;
+    next.spaces
+        .mount_space(home.as_str(), second.clone())
+        .await
+        .unwrap();
+    next.gate.open(home.as_str(), 2);
+    let (_next_endpoint, next_connection) = next.router().await;
+    let mut moved = Route::open(&next_connection, 1, 1, 2).await;
+    let proof = Revocation::sign(&key(1), key(1).did().clone(), Revoked::Id(agent.id)).unwrap();
+    let revoke = EventMessage {
+        handler: SpaceVerbId::RevokeDelegation as u32,
+        arguments: arguments(&BTreeMap::from([(
+            1,
+            StoreValue::Bytes(proof.encode().unwrap()),
+        )]))
+        .unwrap(),
+        ..event(at_home, 2, grant(11), None)
+    };
+    let frame = invoke(&mut moved, &revoke).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    next.gate.seal(home.as_str());
+    next.spaces.evict_space(home.as_str()).await.unwrap();
+    next.stop().await;
+
+    if mounted {
+        replace_with(&second, &first);
+        let mount = host.spaces.mount_space(home.as_str(), first.clone());
+        mount.await.unwrap();
+        // The agent sends nothing. The host ends its session by itself.
+        let ended = timeout(socket::LIMIT, async {
+            while let Some(HostMsg::Crab(_)) = agents.next().await {}
+        });
+        assert!(ended.await.is_ok(), "The agent's session stays open");
+    } else {
+        let data = host.own_files(1)[1].clone();
+        let bring_back = || {
+            fs::remove_dir_all(&data).unwrap();
+            copy(&second, &own_root);
+        };
+        if how == Return::WhileStopped {
+            let dir = host.leave().await;
+            bring_back();
+            host = Host::serve(dir).await;
+            host.serving().await;
+            host.gate.open(space(10).as_str(), 1);
+            (_endpoint, connection) = host.router().await;
+        } else {
+            bring_back();
+        }
+    }
+    host.gate.open(home.as_str(), 3);
+    let used = reads(&mut agents, elsewhere, 4).await;
+    let mut again = delegated(&host, &connection, 4, &agent, 10).await;
+    let admitted = reads(&mut again, elsewhere, 3).await;
+    assert_eq!((used, admitted), (false, false));
+    // The home's other delegation holds, in the open session and in a new one.
+    if how != Return::WhileStopped {
+        assert!(reads(&mut devices, elsewhere, 4).await);
+    }
+    let mut devices = delegated(&host, &connection, 5, &device, 10).await;
+    assert!(reads(&mut devices, elsewhere, 3).await);
     host.stop().await;
 }
 
@@ -2088,16 +2346,31 @@ async fn a_seal_during_a_streams_opening_refuses_it_while_idle() {
 
 /// Uploads one byte to space `n`, returning the HTTP status.
 async fn upload(host: &Host, token: [u8; 32], n: u8) -> u16 {
+    post(host, token, n, "upload", "image/png", "x").await
+}
+
+/// Asks for a file at a place in space `n` that holds none, returning the HTTP
+/// status.
+async fn fetch(host: &Host, token: [u8; 32], n: u8) -> u16 {
+    let space = socket::hex(&id(n));
+    let at = serde_json::json!({
+        "space": space, "instance": space, "row": space, "view": 1, "column": 1, "path": [],
+    });
+    post(host, token, n, "fetch", "application/json", &at.to_string()).await
+}
+
+async fn post(host: &Host, token: [u8; 32], n: u8, path: &str, kind: &str, body: &str) -> u16 {
     let mut stream = TcpStream::connect(host.http).await.unwrap();
-    let head = format!(
-        "POST /api/upload HTTP/1.1\r\nHost: {}\r\nContent-Length: 1\r\n\
+    let request = format!(
+        "POST /api/{path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\
          Authorization: Bearer {}\r\nX-CF-Space: {}\r\n\
-         Content-Type: image/png\r\nConnection: close\r\n\r\nx",
+         Content-Type: {kind}\r\nConnection: close\r\n\r\n{body}",
         host.http,
+        body.len(),
         socket::hex(&token),
         socket::hex(&id(n)),
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
     let mut reply = vec![];
     stream.read_to_end(&mut reply).await.unwrap();
     std::str::from_utf8(&reply[9..12]).unwrap().parse().unwrap()
@@ -2124,6 +2397,7 @@ async fn the_gate_refuses_spaces_to_the_session_socket_and_uploads() {
     let target = (id(10), created(&mut local, 10).await);
     commit(&mut local, target, 1, grant(3)).await;
     assert_eq!(upload(&host, token, 10).await, 200);
+    assert_eq!(fetch(&host, token, 10).await, 404);
     let write = signed(&mut local, target, 2, grant(4)).await;
     timeout(socket::LIMIT, host.gate.drained(space.as_str()))
         .await
@@ -2158,6 +2432,7 @@ async fn the_gate_refuses_spaces_to_the_session_socket_and_uploads() {
             );
         }
         assert_eq!(upload(&host, token, 10).await, 503);
+        assert_eq!(fetch(&host, token, 10).await, 503);
         assert_eq!(host.gate.in_flight(space.as_str()), 0);
         assert_eq!(versions(), before);
     }
@@ -2294,6 +2569,7 @@ fn a_router_attributes_streams_only_to_a_principal_acting_as_itself() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3427,6 +3703,35 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
     host.stop().await;
 }
 
+/// The binding of a session that `signer` opened at `auth` through the router
+/// whose key is 98, and the proof that the router forwards with it.
+fn make_opn1_binding(signer: &SigningKey, auth: &str) -> (SessionBinding, Vec<u8>) {
+    let router_did = key(98).did().to_string();
+    let challenge_nonce = [0x61u8; 16];
+    let client_nonce = [0x62u8; 16];
+    let binding = SessionBinding {
+        slot: 1,
+        anchor: commonfabric_core_identity::session_anchor(
+            &router_did,
+            &challenge_nonce,
+            &client_nonce,
+            signer.public_key(),
+        ),
+        render_validity_ms: 60_000,
+        public_key: Box::new(*signer.public_key()),
+    };
+    let statement = open_bytes(&challenge_nonce, &router_did, auth);
+    let proof = SessionBinding::encode_open_proof(
+        &router_did,
+        auth,
+        &challenge_nonce,
+        &client_nonce,
+        &signer.try_sign_cose(&statement).unwrap(),
+    )
+    .unwrap();
+    (binding, proof)
+}
+
 /// Full routed interconnect integration test for browser shell delegated
 /// sessions (`EXTENSION_DELEGATION`: `Represents` persona->device chain +
 /// `reads_for` grant) and `ClientKind::Engine` (`EXTENSION_CLIENT_KIND`),
@@ -3434,11 +3739,7 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
 /// extensions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routed_browser_shell_delegated_engine_session_and_rejections() {
-    use commonfabric_core_abi::session::CoreSupport;
-    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role as Ceiling};
-    use commonfabric_core_server::interconnect::{
-        EXTENSION_CLIENT_KIND, EXTENSION_DELEGATION, SessionDelegation,
-    };
+    use commonfabric_core_server::interconnect::{EXTENSION_CLIENT_KIND, EXTENSION_DELEGATION};
     use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 
     let host = Host::serve_with_creators(
@@ -3466,35 +3767,6 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     host.gate.open(space(sp_seed).as_str(), 1);
 
     let (_endpoint, connection) = host.router().await;
-
-    let router_did = key(98).did().to_string();
-    let make_opn1_binding = |signer: &SigningKey, auth: &str| {
-        let challenge_nonce = [0x61u8; 16];
-        let client_nonce = [0x62u8; 16];
-        let anchor = commonfabric_core_identity::session_anchor(
-            &router_did,
-            &challenge_nonce,
-            &client_nonce,
-            signer.public_key(),
-        );
-        let binding = SessionBinding {
-            slot: 1,
-            anchor,
-            render_validity_ms: 60_000,
-            public_key: Box::new(*signer.public_key()),
-        };
-        let statement = open_bytes(&challenge_nonce, &router_did, auth);
-        let detached = &signer.try_sign_cose(&statement).unwrap();
-        let proof = SessionBinding::encode_open_proof(
-            &router_did,
-            auth,
-            &challenge_nonce,
-            &client_nonce,
-            detached,
-        )
-        .unwrap();
-        (binding, proof)
-    };
 
     // Establish Home spaces for Person (1) and Persona (2) so the host's
     // local revocation index is authoritative for both issuers.
@@ -3552,6 +3824,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     let rep = Delegation::issue(
         &persona_key,
         device_key.did().clone(),
+        Some(key(98).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now_ms.saturating_sub(1_000),
@@ -3563,6 +3836,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     let reads_for = ReadDelegation::issue(
         &person_key,
         persona_key.did().clone(),
+        Some(key(98).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -3878,6 +4152,7 @@ export const Page = pattern((_s:PatternState<{}>)=>({
     let expired_rep = Delegation::issue(
         &persona_key,
         device_key.did().clone(),
+        Some(key(98).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now_ms.saturating_sub(10_000),
@@ -3988,4 +4263,610 @@ export const Page = pattern((_s:PatternState<{}>)=>({
     }
 
     host.stop().await;
+}
+
+/// Revocation records that a test can add to and make unavailable.
+#[derive(Default)]
+struct Records {
+    targets: std::sync::Mutex<Vec<(MlDsa65Did, Revoked)>>,
+    unavailable: AtomicBool,
+}
+
+impl Revocations for Records {
+    fn revoked(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return None;
+        }
+        let revoked = [Revoked::Id(id), Revoked::Delegate(delegate.clone())];
+        let targets = self.targets.lock().unwrap();
+        Some(
+            targets
+                .iter()
+                .any(|(by, target)| by == issuer && revoked.contains(target)),
+        )
+    }
+
+    fn record(&self, issuer: &MlDsa65Did, target: &Revoked) -> HostResult<()> {
+        let record = (issuer.clone(), target.clone());
+        self.targets.lock().unwrap().push(record);
+        Ok(())
+    }
+}
+
+/// A host whose revocations a test controls, and what a router sends it for
+/// device 3, which represents persona 2 and reads for person 1.
+struct Delegated {
+    host: Host,
+    records: Arc<Records>,
+    link: Delegation,
+    grant: ReadDelegation,
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+}
+
+impl Delegated {
+    const AUTHORITY: &str = "router.example.com:443";
+
+    async fn start() -> Self {
+        let records = Arc::new(Records::default());
+        let config = SessionConfig {
+            authority: Some(Self::AUTHORITY.to_owned()),
+            delegations: Some(Policy {
+                represents_ms: 3_600_000,
+                acts_for_ms: 3_600_000,
+                reads_for_ms: 3_600_000,
+                revocations: records.clone(),
+            }),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::serve_with_config(dir, true, 4, config, &[2]).await;
+        host.serving().await;
+        host.gate.open(space(10).as_str(), 1);
+        let (_endpoint, connection) = host.router().await;
+        let start = now() - 1_000;
+        let server = key(98).did().clone();
+        let link = Delegation::issue(
+            &key(2),
+            key(3).did().clone(),
+            Some(server.clone()),
+            Kind::Represents,
+            Scope::ALL,
+            start,
+            Some(start + 3_600_000),
+        )
+        .unwrap();
+        let grant = ReadDelegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(server),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![key(1).did().clone()]),
+                role: Ceiling::Reader,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+                further: false,
+            },
+            start,
+            Some(start + 3_600_000),
+        )
+        .unwrap();
+        Self {
+            host,
+            records,
+            link,
+            grant,
+            _endpoint,
+            connection,
+        }
+    }
+
+    /// Opens a stream of the device's session for space 10.
+    async fn open(&self, kind: &ClientKind) -> Route {
+        let (binding, proof) = make_opn1_binding(&key(3), Self::AUTHORITY);
+        let header = StreamOpenHeader {
+            session_id: [30; 16],
+            principal: PrincipalId(id(2)),
+            space: space(10),
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(proof)
+        .with_client_kind(kind)
+        .with_delegation(&SessionDelegation {
+            chain: vec![self.link.encode().unwrap()],
+            scope: None,
+            reads_for: Some(self.grant.encode().unwrap()),
+        })
+        .unwrap();
+        let (mut send, recv) = self.connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        Route { send, recv }
+    }
+
+    /// Opens a stream that the host has answered, so its session is live.
+    async fn live(&self) -> Route {
+        let mut route = self.open(&ClientKind::Row).await;
+        let reply = route.exchange(create(10)).await;
+        assert!(Created::decode(&reply).is_some(), "{reply:?}");
+        route
+    }
+}
+
+/// Asserts that the stream's one remaining frame is `closing(authority)`.
+async fn assert_authority_lost(route: &mut Route, case: &str) {
+    assert_eq!(
+        Control::decode(&route.crab().await),
+        Some(Control::Closing {
+            reason: Closing::Authority,
+            retry_after_ms: None,
+        }),
+        "{case}"
+    );
+    assert_eq!(route.next().await, None, "{case}");
+}
+
+/// Asserts that the host resets the stream without a frame.
+async fn assert_reset(route: &mut Route, case: &str) {
+    let error = interconnect::read_frame(&mut route.recv, MAX_HOST_FRAME)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "{case}: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_on_record_ends_routed_streams_with_closing_authority() {
+    type Record = fn(&Delegated) -> (MlDsa65Did, Revoked);
+    let cases: [(&str, Record); 3] = [
+        ("the delegation", |d| {
+            (d.link.issuer.clone(), Revoked::Id(d.link.id))
+        }),
+        ("the delegate's key", |d| {
+            (
+                d.link.issuer.clone(),
+                Revoked::Delegate(d.link.delegate.clone()),
+            )
+        }),
+        ("the read grant", |d| {
+            (d.grant.issuer.clone(), Revoked::Id(d.grant.id))
+        }),
+    ];
+    for (case, revoked) in cases {
+        let delegated = Delegated::start().await;
+        let mut live = delegated.live().await;
+
+        let (issuer, target) = revoked(&delegated);
+        delegated.records.record(&issuer, &target).unwrap();
+        delegated.host.sessions.refresh_authority();
+        assert_authority_lost(&mut live, case).await;
+
+        let mut refused = delegated.open(&ClientKind::Row).await;
+        assert_authority_lost(&mut refused, case).await;
+        delegated.host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_refusal_gives_way_only_to_a_revocation_on_record() {
+    let delegated = Delegated::start().await;
+    let gate = &delegated.host.gate;
+    let space = space(10);
+    let sealed = GateRefusal::GateClosed { current: Some(1) };
+
+    let mut live = delegated.live().await;
+    gate.seal(space.as_str());
+    assert_eq!(live.refused().await, sealed);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+
+    gate.open(space.as_str(), 1);
+    let mut live = delegated.live().await;
+    let id = Revoked::Id(delegated.link.id);
+    delegated
+        .records
+        .record(&delegated.link.issuer, &id)
+        .unwrap();
+    // The session's authority is not checked again, so the gate ends it.
+    gate.seal(space.as_str());
+    assert_authority_lost(&mut live, "open stream").await;
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_authority_lost(&mut refused, "new stream").await;
+
+    delegated.records.unavailable.store(true, Ordering::SeqCst);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+    delegated.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_revocation_records_leave_a_routed_session_free_to_return() {
+    let delegated = Delegated::start().await;
+    let mut live = delegated.live().await;
+
+    delegated.records.unavailable.store(true, Ordering::SeqCst);
+    delegated.host.sessions.refresh_authority();
+    assert_eq!(live.next().await, None);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_reset(&mut refused, "unavailable records").await;
+
+    delegated.records.unavailable.store(false, Ordering::SeqCst);
+    drop(delegated.live().await);
+    delegated.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_session_that_ends_for_another_reason_gets_no_closing() {
+    let delegated = Delegated::start().await;
+    // The host runs no engine client of this format.
+    let unsupported = ClientKind::Engine(CoreSupport {
+        formats: vec![2],
+        profiles: vec![],
+    });
+    let mut refused = delegated.open(&unsupported).await;
+    assert_reset(&mut refused, "unsupported engine").await;
+
+    let mut live = delegated.live().await;
+    delegated.host.sessions.set_features(Features {
+        requires: vec!["unknown".into()],
+        ..Default::default()
+    });
+    assert_eq!(live.next().await, None);
+    delegated.host.stop().await;
+}
+
+/// Creates space `n` whose root is an instance of `source`. Returns the
+/// stream it used, the space's own instance and the root.
+async fn installed(connection: &quinn::Connection, n: u8, source: &str) -> (Route, Target, Target) {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+    };
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_ir::plan::LineageId;
+
+    let lineage = LineageId([n; 32]);
+    let mut route = Route::open(connection, 1, n, 1).await;
+    let mut genesis = Create::decode(&create(n)).unwrap();
+    genesis.genesis.root = Some(lineage);
+    genesis.genesis.sign(&key(n)).unwrap();
+    let reply = route.exchange(genesis.encode().unwrap()).await;
+    let Some(Created {
+        result: CreateResult::Created { space_instance, .. },
+        ..
+    }) = Created::decode(&reply)
+    else {
+        panic!("Create refused")
+    };
+    let target = (id(n), space_instance);
+
+    let lineage_text = lineage.0.iter().map(|b| format!("{b:02x}")).collect();
+    let save = SourceMessage::SavePattern {
+        request_id: 2,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(
+                PlanLock::new(lineage_text)
+                    .unwrap()
+                    .to_json()
+                    .unwrap()
+                    .into_bytes(),
+            ),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::First),
+        ..Default::default()
+    })
+    .unwrap();
+    let saved = SourceMessage::decode(&route.exchange(save).await);
+    assert!(
+        matches!(
+            saved,
+            Some(SourceMessage::SavePatternResult {
+                result: SaveResult::Accepted { .. },
+                ..
+            })
+        ),
+        "{saved:?}"
+    );
+
+    let arguments = commonfabric_core_abi::space::arguments(
+        &[
+            (1, call::Value::Bytes(lineage.0.to_vec())),
+            (2, call::Value::Record(Default::default())),
+            (3, call::Value::Bool(true)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut route,
+        &EventMessage {
+            space: target.0.to_vec(),
+            instance: target.1.to_vec(),
+            handler: SpaceVerbId::Instantiate as u32,
+            client_event_id: vec![79; 32],
+            plan: None,
+            created_at_ms: now() as f64,
+            arguments,
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        },
+    )
+    .await;
+    let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
+        panic!("expected committed instance: {frame:?}");
+    };
+    let root = (target.0, allocations.as_slice().try_into().unwrap());
+    (route, target, root)
+}
+
+/// A person's Home in space 10, whose `addProfile` takes a reference to the
+/// profile in space 11, as the browser shell's last step in creating one does.
+struct ProfileSpaces {
+    host: Host,
+    home: Target,
+    profile: Target,
+}
+
+/// One of a router's client sessions, as its streams' headers state it.
+#[derive(Clone, Copy)]
+struct ClientSession<'a> {
+    router: &'a quinn::Connection,
+    session_id: [u8; 16],
+    principal: u8,
+}
+
+impl ClientSession<'_> {
+    async fn open(self, (space_id, _): Target) -> Route {
+        let header = StreamOpenHeader {
+            session_id: self.session_id,
+            principal: PrincipalId(id(self.principal)),
+            space: MlDsa65Did::from_digest(space_id),
+            target_epoch: 1,
+            binding: None,
+            extensions: Default::default(),
+        };
+        let (mut send, recv) = self.router.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        Route { send, recv }
+    }
+}
+
+impl ProfileSpaces {
+    const HOME: &'static str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Profile = {name:string};
+type State = {profiles:Default<{target:InstanceRef<Profile>}[], []>};
+const addProfile = handler<{target:InstanceRef<Profile>}, State>(
+    ({target},s)=>{s.profiles.push({target});});
+export const Home = pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), count:s.profiles.length
+}));
+"#;
+    const PROFILE: &'static str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>({name:s.name}));
+"#;
+
+    /// Installs both spaces over `router`, and lets principal 2 read the
+    /// profile.
+    async fn install(host: Host, router: &quinn::Connection) -> Self {
+        for n in [10, 11] {
+            host.gate.open(space(n).as_str(), 1);
+        }
+        let (_, _, home) = installed(router, 10, Self::HOME).await;
+        let (mut route, space, profile) = installed(router, 11, Self::PROFILE).await;
+        commit(&mut route, space, 3, grant(2)).await;
+        Self {
+            host,
+            home,
+            profile,
+        }
+    }
+
+    /// Looks the profile up on `route`, which must find it.
+    async fn look_up(&self, route: &mut Route) {
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            self.host.http,
+            did(&self.profile.0),
+            self.profile
+                .1
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let request = Resolve {
+            request_id: 5,
+            address,
+        };
+        let reply = route.exchange(request.encode().unwrap()).await;
+        let result = ResolvedMessage::decode(&reply).unwrap().result;
+        assert!(matches!(result, Resolved::Found { .. }), "{result:?}");
+    }
+
+    /// Sends Home the profile's reference on `route` as client event `n`.
+    async fn add_profile(&self, route: &mut Route, n: u8) -> Outcome {
+        use commonfabric_core_protocol::{
+            argument::{Argument, encode_arguments},
+            describe::Type,
+        };
+        let describe = Describe {
+            request_id: 3,
+            space: self.home.0,
+            instance: self.home.1,
+        };
+        let home = Described::decode(&route.exchange(describe.encode().unwrap()).await).unwrap();
+        let verb = home
+            .exports
+            .iter()
+            .find(|e| e.name == "addProfile")
+            .unwrap();
+        let Some(Type::Record(fields)) = &verb.event else {
+            panic!("{verb:?}")
+        };
+        let target = Argument::ExternalInstance {
+            space: self.profile.0,
+            instance: self.profile.1,
+        };
+        let event = EventMessage {
+            space: self.home.0.to_vec(),
+            instance: self.home.1.to_vec(),
+            handler: verb.id,
+            client_event_id: vec![n; 32],
+            plan: Some(home.plan_hash.0),
+            created_at_ms: now() as f64,
+            arguments: encode_arguments(&[(fields[0].id, target)].into()).unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        };
+        invoke(route, &event).await.outcomes.remove(0).kind
+    }
+}
+
+fn assert_not_found(outcome: &Outcome, case: &str) {
+    assert!(
+        matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{case}: {outcome:?}"
+    );
+}
+
+/// A router splits one client session into a stream for each space, so a
+/// reference the client received from one space reaches another space on a
+/// different stream. The host accepts it there from that session alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_crosses_only_between_streams_of_one_routed_session() {
+    let host = Host::start().await;
+    let (_endpoint, router) = host.router().await;
+    // The routers' certificates name them alike, as a fleet's may.
+    let (_other_endpoint, other_router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+
+    let client = ClientSession {
+        router: &router,
+        session_id: [50; 16],
+        principal: 1,
+    };
+    let mut profile = client.open(spaces.profile).await;
+    let mut home = client.open(spaces.home).await;
+    // Nothing has sent this session the profile yet.
+    assert_not_found(&spaces.add_profile(&mut home, 1).await, "before the lookup");
+    spaces.look_up(&mut profile).await;
+
+    for (n, case, other) in [
+        (
+            2,
+            "another session of the same person",
+            ClientSession {
+                session_id: [51; 16],
+                ..client
+            },
+        ),
+        (
+            3,
+            "the same session identifier from another router",
+            ClientSession {
+                router: &other_router,
+                ..client
+            },
+        ),
+    ] {
+        let mut home = other.open(spaces.home).await;
+        assert_not_found(&spaces.add_profile(&mut home, n).await, case);
+    }
+
+    // Another person's stream found the profile under the same identifier.
+    let shared_id = [52; 16];
+    let mut theirs = ClientSession {
+        session_id: shared_id,
+        principal: 2,
+        ..client
+    }
+    .open(spaces.profile)
+    .await;
+    spaces.look_up(&mut theirs).await;
+    let mut ours = ClientSession {
+        session_id: shared_id,
+        ..client
+    }
+    .open(spaces.home)
+    .await;
+    assert_not_found(
+        &spaces.add_profile(&mut ours, 4).await,
+        "another person's session",
+    );
+
+    // A zero identifier names no session, so its streams share nothing.
+    let unnamed = ClientSession {
+        session_id: [0; 16],
+        ..client
+    };
+    let mut unnamed_profile = unnamed.open(spaces.profile).await;
+    spaces.look_up(&mut unnamed_profile).await;
+    let mut unnamed_home = unnamed.open(spaces.home).await;
+    assert_not_found(
+        &spaces.add_profile(&mut unnamed_home, 5).await,
+        "a zero session identifier",
+    );
+
+    let added = spaces.add_profile(&mut home, 6).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    spaces.host.stop().await;
+}
+
+/// A session's references last while it has a stream open, and a later
+/// session that reuses its identifier starts with none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_sessions_references_end_with_its_last_stream() {
+    let host = Host::start().await;
+    // Streams then hold receivers of the gate's `silent` channel, which
+    // closes once the host has dropped every session.
+    host.gate.muted.store(true, Ordering::SeqCst);
+    let (_endpoint, router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+    let client = ClientSession {
+        router: &router,
+        session_id: [60; 16],
+        principal: 1,
+    };
+
+    let mut home = client.open(spaces.home).await;
+    let mut profile = client.open(spaces.profile).await;
+    spaces.look_up(&mut profile).await;
+    drop(profile);
+    let added = spaces.add_profile(&mut home, 1).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+
+    drop(home);
+    timeout(socket::LIMIT, spaces.host.gate.silent.closed())
+        .await
+        .unwrap();
+    let mut home = client.open(spaces.home).await;
+    assert_not_found(
+        &spaces.add_profile(&mut home, 2).await,
+        "a reused session identifier",
+    );
+    spaces.host.stop().await;
 }

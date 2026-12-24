@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -47,10 +47,11 @@ fn build_server() -> PathBuf {
     build.args([
         "build",
         "--locked",
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
+        "--bin",
+        "commonfabric-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
@@ -181,8 +182,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Recovery logs each space that it cannot open before the server listens.
+        // Before the server listens, it logs each space that it cannot open
+        // and each release of its own patterns that it cannot read.
         while line.starts_with("Damaged space ")
+            || line.starts_with("Proposals release ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -508,6 +511,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
     assert_eq!(replay["plan_hash"], saved["plan_hash"]);
     assert_eq!(replay["receipt"]["position"], saved["receipt"]["position"]);
     assert_eq!(replay["diagnostics"], json!([]));
+}
+
+#[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
 }
 
 #[test]
@@ -867,6 +895,62 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
 }
 
 #[test]
+fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let agent = did(2);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ]);
+    let link = Delegation::decode(&fs::read(s.dir.path().join("agent.link")).unwrap()).unwrap();
+    assert_eq!(link.kind, Kind::ActsFor);
+    assert_eq!(link.expires, Some(link.not_before + 30 * 86_400_000));
+    let read = ["members", home, "--delegation", "agent.link"];
+    s.run(2, &read, 0);
+    s.ok(&["delegation", "revoke", home, &hex::encode(link.id)]);
+    let refused = s.command(2, &read).output().unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
+fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
+    let s = Server::start();
+    let agent = did(2);
+    let authority = s.origin.strip_prefix("ws://").unwrap();
+    let home = &format!("cf://{authority}/{}", did(1));
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ];
+    // The home does not exist yet.
+    s.run(1, &issue, 11);
+    assert!(!s.dir.path().join("agent.link").exists());
+    assert_eq!(s.ok(&["create", "--home"])["address"], **home);
+    let end = (now() + 40 * 86_400_000).to_string();
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
+    let message = refused["message"].as_str().unwrap();
+    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!s.dir.path().join("agent.link").exists());
+    s.ok(&issue);
+    s.run(2, &["members", home, "--delegation", "agent.link"], 0);
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -1115,8 +1199,12 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
+    let changes = format!("{space}/~space/changes");
+    assert_eq!(s.ok(&["read", &changes, "--count", "1"])["more"], true);
+    assert_eq!(s.ok(&["read", &changes])["more"], false);
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["more"], false);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
         listed["edits"]
             .as_array()
@@ -1593,7 +1681,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let view = s.ok(&["follows", space]);
     assert_eq!(field(&view, "17"), "staged");
     let staged_difference = field(&view, "19");
@@ -1660,7 +1751,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
     origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
     assert!(field(&observe("current"), "22").is_null());
     drop(origin);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -1693,7 +1787,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         "--hold-ms",
         "3600000",
     ]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"waiting":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
     s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -1819,7 +1916,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"suspended":1})
+    );
     assert!(
         s.ok(&["follows", space])["edits"]
             .as_array()
@@ -1831,6 +1931,193 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     s._process.0.wait().unwrap();
     check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
+}
+
+/// Answers every request and reports its path.
+fn http_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (seen, paths) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+            }
+            reader.read_exact(&mut [0; 3]).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            reader.get_mut().write_all(answer).unwrap();
+            let path = head.split(' ').nth(1).unwrap().to_owned();
+            if seen.send(path).is_err() {
+                return;
+            }
+        }
+    });
+    (address, paths)
+}
+
+/// The operator binds a sink to the only `fetch` of a pattern, and a
+/// replacement map pairs it with the one of the next pattern (FOLLOW-58). A
+/// later release of the next pattern has another `fetch` in front, which nobody
+/// bound to a sink.
+#[test]
+fn a_paired_sink_stays_with_its_call_in_a_later_release() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::{
+        binding::Store,
+        labels::{Grant, LabelStore},
+    };
+
+    let post = |to: &str| {
+        format!(
+            r#"if (to === "{to}") {{ fetch({{method: "POST", url: "/{to}", body: "one", sink: "delivery"}}); }}"#
+        )
+    };
+    let letter = |calls: &str| {
+        format!(
+            r#"import {{fetch, handler, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
+type State = {{sent: Default<string, "">}};
+const send = handler<{{to: string}}, State>(({{to}}, s) => {{ s.sent = to; {calls} }});
+export const Letter = pattern((s: PatternState<State>) => ({{send: send(s), sent: s.sent}}));"#
+        )
+    };
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let write = |s: &Server, name: &str, text: &str| {
+        fs::write(s.dir.path().join(name), text).unwrap();
+    };
+    write(&s, "letter.tsx", &letter(&post("save")));
+    let install = || {
+        let address = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+        let saved = s.ok(&["save", &address, "letter.tsx", "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap().to_owned();
+        s.ok(&["publish", &address, &lineage, "--audience", "everyone"]);
+        (address, saved, lineage)
+    };
+    let (source, saved, lineage) = install();
+    let (next, other, replacement) = install();
+    assert_ne!(lineage, replacement);
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    s.ok(&[
+        "follow",
+        &space,
+        &lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, &lineage]);
+    let effect = |plan: &Value| {
+        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
+        let active = lock["relations"]["active"].as_object().unwrap().clone();
+        let mut calls = active.into_iter().filter(|(k, _)| k.contains("/fetch"));
+        let (_, id) = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        id
+    };
+    let map = json!({"publisher":did(1),"number":1,"sinks":[[effect(&saved),effect(&other)]]});
+    s.ok(&[
+        "deprecate",
+        &source,
+        &lineage,
+        "--note",
+        "use successor",
+        "--replacement-source",
+        &next,
+        "--replacement-lineage",
+        &replacement,
+        "--replacement-map",
+        &map.to_string(),
+    ]);
+    s.ok(&["wake-followers", &source, &lineage]);
+    let app = s.ok(&["instantiate", &space, &replacement])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The operator binds the sink for the deprecated pattern only.
+    let mut s = s;
+    let host = s.origin.replace("ws://", "cf://");
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let (sink, grant) = ([8; 32], [9; 32]);
+    let (address, requests) = http_sink();
+    let origin = format!("http://{address}");
+    let config = s.dir.path().join("config.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["sinks"] = json!([{
+        "space": space.rsplit('/').next().unwrap(), "url": format!("{origin}/"),
+        "credential_file": s.dir.path().join("http.json"),
+        "sink_id": hex::encode(sink), "connector": {"http":{"methods":["POST"]}},
+        "timeout_ms": 30_000, "max_response_bytes": 4096, "idempotent": true,
+        "bindings": [{
+            "plan_hash": saved["plan_hash"], "effect": effect(&saved), "name": "delivery",
+            "site": hex::encode([10; 32]), "grant": hex::encode(grant), "lifetime_ms": 60_000
+        }]
+    }]);
+    fs::write(&config, settings.to_string()).unwrap();
+    let credential = json!({"origin":origin, "bearer":"token"}).to_string();
+    write(&s, "http.json", &credential);
+    let mut store = Store::open(s.database(&space)).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label::default())?;
+            tx.record_grant(Grant {
+                id: grant,
+                resource: sink,
+                kind: "send".into(),
+                grantee: Atom::User(did(1)),
+                deadline: None,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let (next, app) = (local(&next), local(&app));
+
+    let send = |to: &str| {
+        let description = s.ok(&["describe", &app]);
+        let exports = description["exports"].as_array().unwrap();
+        let verb = exports.iter().find(|e| e["name"] == "send").unwrap();
+        let name = verb["event"]["record"][0]["name"].as_str().unwrap();
+        let event = json!({name:to}).to_string();
+        let output = s
+            .command(1, &["call", &format!("{app}/send"), &event])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["status"].clone()
+    };
+    let sent = || requests.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(send("save"), "committed");
+    assert_eq!(sent().unwrap(), "/save");
+
+    write(&s, "letter.tsx", &letter(&(post("audit") + &post("save"))));
+    write(&s, "lock", other["lock"].as_str().unwrap());
+    let later = s.ok(&[
+        "save",
+        &next,
+        "letter.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    s.ok(&["publish", &next, &replacement, "--base", "1"]);
+    s.ok(&["wake-followers", &next, &replacement]);
+    assert_eq!(s.ok(&["describe", &app])["plan_hash"], later["plan_hash"]);
+    assert_eq!(send("audit"), "refused");
+    assert_eq!(send("save"), "committed");
+    assert_eq!(sent().unwrap(), "/save");
 }
 
 #[test]
@@ -2038,7 +2325,10 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     }
     let s = Server::launch(s.dir, 9);
     let space = local(&s, &space);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -2134,7 +2424,10 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         field(&s.ok(&["follows", space]), "14"),
         hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
     );
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
@@ -2773,6 +3066,78 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
 }
 
 #[test]
+fn named_batches_round_trip_and_keep_the_numeric_form_for_scripts() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Status = "open" | "closed";
+type Item = {title:string; status:Status};
+type State = {items:Default<Item[],[]>};
+const publish = handler<{rows:Item[]},State>(({rows},s)=>{
+  for(const item of rows) s.items.push({title:item.title,status:item.status});
+});
+export const Store=pattern((s:PatternState<State>)=>{
+    const rows=s.items.map(item=>({status:item.status,title:item.title}));
+    return {publish:publish(s),rows};
+});"#;
+    let (_, app, _) = install_newest(&s, source);
+    let publish = format!("{app}/publish");
+    let rows = format!("{app}/rows");
+    let missing = format!("{app}/missing");
+    for named in [false, true] {
+        let mut invalid = vec!["follow", &rows, "--count", "0"];
+        let mut unknown = vec!["follow", &missing];
+        if named {
+            invalid.push("--named");
+            unknown.push("--named");
+        }
+        s.run(1, &invalid, 2);
+        s.run(1, &unknown, 11);
+    }
+    let batch = json!({"rows":[{"title":"First","status":"open"}]});
+    assert_eq!(call(&s, &publish, batch.clone())["status"], "committed");
+    let fields = |named: bool| {
+        let mut args = vec!["read", &rows];
+        if named {
+            args.push("--named");
+        }
+        let result = s.ok(&args);
+        result["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    let first = fields(true);
+    assert_eq!(first, batch);
+    let numeric = fields(false);
+    assert_eq!(
+        numeric.as_object().unwrap().values().next().unwrap(),
+        &json!([{"0":1,"1":"First"}])
+    );
+    assert_eq!(call(&s, &publish, first)["status"], "committed");
+    assert_eq!(
+        call(&s, &publish, json!({"rows":[{"0":"closed","1":"Second"}]}))["status"],
+        "committed"
+    );
+    for invalid in [
+        json!({"title":"X","status":"open","0":"closed"}),
+        json!({"title":"X","status":"open","other":1}),
+        json!({"title":"X","status":"unknown"}),
+    ] {
+        let args = json!({"rows":[invalid]}).to_string();
+        assert_eq!(s.run(1, &["call", &publish, &args], 2)["status"], "usage");
+    }
+    assert_eq!(
+        fields(true)["rows"],
+        json!([
+            {"title":"First","status":"open"},{"title":"First","status":"open"},{"title":"Second","status":"closed"}
+        ])
+    );
+}
+
+#[test]
 fn special_numbers_survive_a_call_and_read_after_restart() {
     let s = Server::start();
     let source = NEWEST.replace(
@@ -2876,6 +3241,514 @@ fn session_follows_parameterized_search_through_a_write() {
     assert_eq!(committed["id"], 5);
     assert_eq!(committed["reply"]["status"], "committed", "{committed}");
     assert!(!process.0.wait().unwrap().success());
+}
+
+/// A `cf session` process, with its input as a value so that a test can close it.
+struct Session {
+    process: Process,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl Session {
+    fn start(s: &Server, origin: &str, flags: &[&str]) -> Self {
+        let mut process = Process(
+            s.command(1, &[&["session"], flags].concat())
+                .env("CF_SERVER", origin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            stdin: process.0.stdin.take(),
+            lines: BufReader::new(process.0.stdout.take().unwrap()).lines(),
+            process,
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn receive(&mut self) -> Value {
+        serde_json::from_str(&self.lines.next().unwrap().unwrap()).unwrap()
+    }
+
+    /// Sends one request and returns its reply, with no other work in flight.
+    fn ask(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert!(line.get("failed").is_none(), "{line}");
+        line["reply"].clone()
+    }
+
+    fn fail(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert_eq!(line["failed"], true, "{line}");
+        line["reply"].clone()
+    }
+
+    fn close(mut self) {
+        self.stdin.take();
+        assert!(self.process.0.wait().unwrap().success());
+    }
+}
+
+/// Forwards connections to a server, and refuses or cuts them on request.
+struct Relay {
+    origin: String,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Drops what clients send, so that a request is never delivered.
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Receives a message for each piece that was dropped.
+    discarded: std::sync::mpsc::Receiver<()>,
+    streams: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Relay {
+    /// A server that admits this relay's address as a development origin.
+    fn start() -> (Server, Self) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = Server::deployed(9, json!({}));
+        let path = dir.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["dev_origins"] = json!([format!("http://{}", listener.local_addr().unwrap())]);
+        fs::write(path, config.to_string()).unwrap();
+        let s = Server::launch(dir, 9);
+        let (report, discarded) = std::sync::mpsc::channel();
+        let relay = Self {
+            discarded,
+            origin: format!("ws://{}", listener.local_addr().unwrap()),
+            open: Default::default(),
+            discarding: Default::default(),
+            streams: Default::default(),
+        };
+        let target = s.origin.trim_start_matches("ws://").to_owned();
+        let (open, streams) = (relay.open.clone(), relay.streams.clone());
+        let discarding = relay.discarding.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let mut kept = streams.lock().unwrap();
+                if !open.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let server = std::net::TcpStream::connect(&target).unwrap();
+                for (from, to, sent) in [(&client, &server, true), (&server, &client, false)] {
+                    let (discarding, report) = (discarding.clone(), report.clone());
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let mut bytes = [0; 8192];
+                        while let Ok(n @ 1..) = from.read(&mut bytes) {
+                            let dropped =
+                                sent && discarding.load(std::sync::atomic::Ordering::SeqCst);
+                            if dropped {
+                                let _ = report.send(());
+                            } else if to.write_all(&bytes[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+                kept.extend([client, server]);
+            }
+        });
+        (s, relay)
+    }
+
+    fn admit(&self, open: bool) {
+        self.open.store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn discard(&self, discarding: bool) {
+        self.discarding
+            .store(discarding, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn cut(&self) {
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The same address, reached through this relay.
+    fn through(&self, s: &Server, address: &str) -> String {
+        address.replace(
+            s.origin.trim_start_matches("ws://"),
+            self.origin.trim_start_matches("ws://"),
+        )
+    }
+}
+
+#[test]
+fn a_session_installs_inspects_and_recovers_events_without_another_command() {
+    let s = Server::start();
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let event = |n: u8| hex::encode([n; 32]);
+
+    let bundle = session.ask(json!({"id":1,"op":"bundle","entry":s.dir.path().join("main.tsx")}));
+    assert_eq!(bundle["status"], "bundled", "{bundle}");
+    let created = session.ask(json!({"id":2,"op":"create","event":event(2)}));
+    assert_eq!(created["status"], "committed", "{created}");
+    let space = &created["address"];
+    let mut save = json!({
+        "id":3,"op":"save","space":space,"entry":bundle["entry"],"modules":bundle["modules"],
+        "check":true
+    });
+    let checked = session.ask(save.clone());
+    assert_eq!(checked["status"], "checked", "{checked}");
+    save["id"] = json!(4);
+    save["check"] = json!(false);
+    save["event"] = json!(event(4));
+    let saved = session.ask(save.clone());
+    assert_eq!(saved["status"], "committed", "{saved}");
+    let lineage = &saved["lineage"];
+
+    // An event ID in use is refused before anything is sent.
+    save["id"] = json!(5);
+    let used = session.fail(save);
+    assert_eq!(
+        (&used["journal"], &used["journaled"], &used["event"]),
+        (&json!("used"), &json!(true), &json!(event(4)))
+    );
+
+    let installed = session.ask(json!({"id":6,"op":"lineage","space":space,"lineage":lineage}));
+    assert_eq!(
+        installed,
+        json!({"status":"installed","plan_hash":saved["plan_hash"],"revision":1})
+    );
+    let absent = session.ask(json!({"id":7,"op":"lineage","space":space,"lineage":event(9)}));
+    assert_eq!(absent["status"], "not-installed");
+    let source =
+        session.ask(json!({"id":8,"op":"source","space":space,"plan_hash":saved["plan_hash"]}));
+    assert_eq!(source["modules"], bundle["modules"]);
+
+    // Only an instance of the lineage that a space was created with can be its root.
+    let rooted = session.ask(json!({"id":9,"op":"create","root":lineage,"event":event(9)}));
+    let home = rooted["address"].as_str().unwrap();
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&["save", home, "main.tsx", "--first", "--lock", "lock"]);
+    let instance = s.ok(&["instantiate", home, lineage.as_str().unwrap()])["instance"].clone();
+    let designated = session.ask(json!({
+        "id":10,"op":"set_root","space":home,"instance":instance,"event":event(8)
+    }));
+    assert_eq!(designated["status"], "committed", "{designated}");
+    let described = session.ask(json!({"id":11,"op":"describe","address":instance}));
+    assert_eq!(described["status"], "described");
+    let root = session.ask(json!({"id":12,"op":"resolve","address":format!("{home}/~root")}));
+    assert_eq!(root["address"], instance);
+
+    let count = format!("{}/count", instance.as_str().unwrap());
+    let plain = session.ask(json!({"id":13,"op":"read","address":count}));
+    let labeled =
+        session.ask(json!({"id":14,"op":"read","address":count,"labeled":true,"compact":true}));
+    assert!(plain["projection"].is_string() && labeled.get("projection").is_none());
+    let update = |reply: &Value| {
+        reply["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["op"] == "update")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(update(&plain)["fields"], update(&labeled)["fields"]);
+    assert!(update(&labeled)["field_labels"].is_object());
+    assert!(update(&plain).get("field_labels").is_none());
+    let both =
+        session.fail(json!({"id":15,"op":"read","address":count,"labeled":true,"named":true}));
+    assert_eq!(both["status"], "usage");
+
+    let replayed = session.ask(json!({"id":16,"op":"replay","event":event(4)}));
+    assert_eq!(replayed["revision"], 1, "{replayed}");
+    let kept = session.ask(json!({"id":17,"op":"retire","event":event(4)}));
+    assert_eq!(kept["status"], "committed", "{kept}");
+    assert_eq!(
+        session.ask(json!({"id":18,"op":"pending"})),
+        json!({"status":"journal","entries":[]})
+    );
+    let cleared = session.ask(json!({"id":19,"op":"clear","event":event(4)}));
+    assert_eq!(cleared["status"], "cleared");
+    let unknown = session.fail(json!({"id":20,"op":"probe","event":event(4)}));
+    assert_eq!(unknown["journal"], "unknown", "{unknown}");
+    session.close();
+}
+
+#[test]
+fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge() {
+    let (s, relay) = Relay::start();
+    relay.admit(true);
+    let created = s.ok(&["create"]);
+    let space = relay.through(&s, created["address"].as_str().unwrap());
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    let connected = session.ask(json!({"id":1,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
+    relay.discard(true);
+    let event = hex::encode([2; 32]);
+    session.send(json!({
+        "id":2,"op":"save","space":space,"entry":"main.tsx","event":event,
+        "modules":{"main.tsx":MAIN.replace("./api", "@commonfabric/pattern-language")}
+    }));
+    let entry = s.dir.path().join(format!("journal/{event}.entry"));
+    while !entry.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    relay.cut();
+    let lost = session.receive();
+    assert_eq!(lost["failed"], true, "{lost}");
+    assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    let connected = session.fail(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["status"], "unreachable", "{connected}");
+    session.close();
+
+    relay.discard(false);
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    let pending = session.fail(json!({"id":1,"op":"clear","event":event}));
+    assert_eq!(pending["journal"], "pending", "{pending}");
+    for (id, confirmed, status) in [(2, false, "not-recorded"), (20, true, "retired")] {
+        session.send(json!({"id":id,"op":"retire","event":event}));
+        let asked = session.receive();
+        assert_eq!(asked["question"]["kind"], "retire", "{asked}");
+        assert_eq!(asked["question"]["terms"]["event"], event.as_str());
+        assert!(entry.exists());
+        // Another request cannot send the event while its fate is undecided.
+        let replay = session.fail(json!({"id":id + 10,"op":"replay","event":event}));
+        assert_eq!(replay["journal"], "used", "{replay}");
+        let challenge = &asked["question"]["challenge"];
+        let answer = json!({"id":id,"op":"answer","challenge":challenge,"confirmed":confirmed});
+        session.send(answer);
+        assert_eq!(session.receive()["reply"]["status"], status);
+        assert_eq!(entry.exists(), !confirmed);
+    }
+    session.close();
+}
+
+#[test]
+fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
+    let (s, relay) = Relay::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append_item(&s, &app, "one");
+    let count = format!("{}/count", relay.through(&s, &app));
+    let space = relay.through(&s, &space);
+    let mut session = Session::start(&s, &relay.origin, &["--recover"]);
+    assert_eq!(
+        session.receive(),
+        json!({"id":0,"reply":{"status":"ready"}})
+    );
+
+    // Nothing can be sent yet, so a write is known not to have arrived.
+    let read = session.fail(json!({"id":1,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    let root = json!({
+        "id":2,"op":"set_root","space":space,"instance":app.rsplit(':').next(),
+        "event":"51".repeat(32)
+    });
+    let write = session.fail(root.clone());
+    assert_eq!(write["journaled"], false, "{write}");
+
+    relay.admit(true);
+    let connected = session.ask(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
+
+    // A follow that loses its connection before its first window is reopened
+    // without a request from the host.
+    relay.discard(true);
+    session.send(json!({"id":4,"op":"follow","address":count}));
+    relay
+        .discarded
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    relay.discard(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    let first = &line["reply"];
+    assert_eq!(first["status"], "first", "{first}");
+
+    // The connection comes back at once.
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    assert_eq!(line["reply"]["error"]["status"], "unreachable", "{line}");
+    let again = session.receive();
+    assert_eq!(again["reply"]["edits"], first["edits"], "{again}");
+
+    // The connection stays away until the host asks for something.
+    relay.admit(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let read = session.fail(json!({"id":5,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    relay.admit(true);
+    session.send(json!({"id":6,"op":"read","address":count}));
+    let mut lines = [session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(6)));
+    for line in &lines {
+        assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
+    }
+    session.close();
+}
+
+/// While the host reads nothing, output fills the pipe and the session stops.
+/// Every follow must still reach the newest state once the host reads again.
+#[test]
+fn follows_catch_up_after_the_host_stops_reading() {
+    const WRITES: u64 = 150;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut follower = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(follower.receive()["reply"]["status"], "ready");
+    for id in 1..=3 {
+        follower.send(json!({"id":id,"op":"follow","address":count,"labeled":true}));
+        assert_eq!(follower.receive()["reply"]["status"], "first");
+    }
+    let mut writer = Session::start(&s, &s.origin, &[]);
+    for id in 1..=WRITES {
+        let reply = writer.ask(json!({
+            "id":id,"op":"call","address":format!("{app}/add"),"args":{"title":"row"},
+            "event":format!("{id:064x}")
+        }));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    writer.close();
+    let newest = |line: &Value| {
+        line["reply"]["edits"].as_array().is_some_and(|edits| {
+            edits.iter().any(|edit| {
+                edit["fields"].as_object().is_some_and(|fields| {
+                    fields.values().any(|value| *value == json!(WRITES as f64))
+                })
+            })
+        })
+    };
+    // Read on another thread, so that a follow that stops fails the test.
+    let Session {
+        mut process,
+        stdin,
+        lines,
+    } = follower;
+    let (sender, deliveries) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = sender.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+    let mut behind = std::collections::BTreeSet::from([1, 2, 3]);
+    while !behind.is_empty() {
+        let line = deliveries
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{behind:?} never reached the newest state"));
+        assert!(line.get("failed").is_none(), "{line}");
+        if newest(&line) {
+            behind.remove(&line["id"].as_u64().unwrap());
+        }
+    }
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
+}
+
+#[test]
+fn recovery_requires_a_pinned_deployment() {
+    let s = Server::start();
+    let output = s
+        .command(1, &["session", "--recover"])
+        .env_remove("CF_DEPLOYMENT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let grant = format!("{}/grant", created["space_instance"].as_str().unwrap());
+    let subject = did(2)
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let args = json!({"subject":hex::encode(subject.digest()),"role":1});
+    let call = |id: u64, op: &str| {
+        json!({
+            "id":id,"op":op,"address":grant,"args":args,"surface":"native",
+            "event":hex::encode([id as u8; 32])
+        })
+    };
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let refused = session.fail(call(1, "call_reviewed"));
+    assert_eq!(refused["status"], "usage", "{refused}");
+    session.close();
+
+    let mut session = Session::start(&s, &s.origin, &["--relay-review"]);
+    let plain = session.fail(call(2, "call"));
+    assert_eq!(plain["class"], "evidence", "{plain}");
+    assert_eq!(plain["journaled"], false, "{plain}");
+    let mut decide = |id: u64, answer: &dyn Fn(&Value) -> Value| {
+        session.send(call(id, "call_reviewed"));
+        let asked = session.receive();
+        assert_eq!(asked["id"], id, "{asked}");
+        assert_eq!(asked["question"]["kind"], "review", "{asked}");
+        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        session.send(answer(&asked["question"]["challenge"]));
+        session.receive()["reply"]["status"].clone()
+    };
+    let wrong = "00".repeat(16);
+    for (id, answer) in [
+        (
+            3,
+            json!({"id":3,"op":"answer","challenge":wrong,"confirmed":true}),
+        ),
+        (4, json!({"id":4,"op":"answer","confirmed":true})),
+    ] {
+        assert_ne!(decide(id, &|_| answer.clone()), "committed");
+    }
+    assert_ne!(
+        decide(5, &|challenge| json!({
+            "id":5,"op":"answer","challenge":challenge,"confirmed":"true"
+        })),
+        "committed"
+    );
+    let status = decide(
+        6,
+        &|challenge| json!({"id":6,"op":"answer","challenge":challenge,"confirmed":true}),
+    );
+    assert_eq!(status, "committed");
+
+    // Closed input declines a question that is still open.
+    session.send(call(7, "call_reviewed"));
+    let asked = session.receive();
+    assert_eq!(asked["question"]["kind"], "review");
+    session.stdin.take();
+    let declined = session.receive();
+    assert_eq!(declined["id"], 7);
+    assert_ne!(declined["reply"]["status"], "committed", "{declined}");
+    session.close();
 }
 
 /// A literal search, an authored offset, and a second instance exercise
@@ -3485,10 +4358,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
+        // The log is written in frames of a page and its 24-byte header, and
+        // each commit writes the 32-byte record of how far the log is synced.
         // The first commit after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
         (
             count("rows_read"),
             count("pages_read"),
@@ -3863,7 +4737,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let file = |body: &str, rest: &str| {
         invoke(
             "file",
-            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+            json!({"rows":[{"author":"Ada","body":body,"continuation":[rest],"title":"Lunch"}]}),
         )
     };
     let first = file("Hello", " world");
@@ -3872,6 +4746,15 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let two = second["minted"][0].as_str().unwrap();
     let activity = format!("{app}/activity");
     let page = s.ok(&["read", &activity, "--count", "1"]);
+    let named = s.ok(&["read", &activity, "--count", "1", "--named"]);
+    assert_eq!(named["projection"], page["projection"]);
+    assert!(
+        named["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["fields"]["title"] == "Lunch")
+    );
     let cursor = two.rsplit_once(':').unwrap().1;
     let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
     for (window, expected) in [(page, two), (next, one)] {
@@ -4140,59 +5023,310 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bundled_home_without_a_publication_stays_owner_managed() {
-    use commonfabric_core_server::{
-        auth::Auth,
-        compile::{CompileConfig, CompileMode},
-        directory::CreationPolicy,
-        http::serve_directory,
-    };
+/// T-EFFECT-18. A Home that no longer follows the deployment stays on the
+/// release it has. The rules of the proposals hold there as well.
+#[test]
+fn an_earlier_release_of_the_proposals_keeps_their_rules() {
+    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let lineage = &lock.lineage;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    assert_ne!(source, PROPOSALS_SOURCE);
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    fs::write(s.dir.path().join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    let earlier = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    s.ok(&["unfollow", base, lineage]);
+    assert_ne!(earlier["plan_hash"], hex::encode(PROPOSALS.hash().0));
 
-    let dir = tempfile::tempdir().unwrap();
-    let public = dir.path().join("public");
-    fs::create_dir(&public).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("ws://{}", listener.local_addr().unwrap());
-    let (stop, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve_directory(
-        listener,
-        public,
-        Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
-        dir.path().join("spaces"),
-        CreationPolicy {
-            creators: [(did(1), 1)].into(),
-            ..Default::default()
-        },
-        CompileConfig {
-            mode: CompileMode::InProcess,
-            ..Default::default()
-        },
-        async {
-            let _ = done.await;
-        },
-    ));
-    let call = |args: &[&str]| {
-        let result = Command::new(env!("CARGO_BIN_EXE_cf"))
-            .current_dir(dir.path())
+    let host = s.origin.replace("ws://", "cf://");
+    let deployment = s.database(&catalog);
+    drop(s._process);
+    let mut dir = s.dir;
+    // At startup the server publishes its own plan as the next release. The
+    // Home has its own copy of the earlier plan, so it still runs after the
+    // deployment has lost the lock, and then the plan. The server then refuses
+    // every verb.
+    for (n, damage) in [
+        "",
+        "UPDATE plans SET has_files=0 WHERE hash=?",
+        "DELETE FROM plans WHERE hash=?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !damage.is_empty() {
+            let db = rusqlite::Connection::open(&deployment).unwrap();
+            let plan = hex::decode(earlier["plan_hash"].as_str().unwrap()).unwrap();
+            assert_eq!(db.execute(damage, [plan]).unwrap(), 1);
+        }
+        let s = Server::launch(dir, 9);
+        let local = |a: &Value| {
+            a.as_str()
+                .unwrap()
+                .replace(&host, &s.origin.replace("ws://", "cf://"))
+        };
+        let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
+        let description = s.ok(&["describe", &inbox]);
+        assert_eq!(description["plan_hash"], earlier["plan_hash"]);
+        for export in description["exports"].as_array().unwrap() {
+            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decides = n == 0 && decision.contains(&export["name"]);
+            assert_eq!(export["needs_person"], decides, "{n}");
+        }
+
+        let (expires, link) = ((now() + 50_000).to_string(), format!("link-{n}"));
+        s.ok(&[
+            "delegation",
+            "issue",
+            &base,
+            &did(2),
+            "--acts-for",
+            "--expires",
+            &expires,
+            "--out",
+            &link,
+        ]);
+        let agent = |verb: &str, args: Value, code| {
+            let verb = format!("{inbox}/{verb}");
+            let args = args.to_string();
+            s.run(2, &["call", &verb, &args, "--delegation", &link], code)
+        };
+        let offer = |delegate: u8| {
+            json!({
+                "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
+                "summary":"Order", "delegate":did(delegate)
+            })
+        };
+        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        if n == 0 {
+            assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
+        } else {
+            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+        }
+        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
+        let (class, code) = if n == 0 {
+            ("evidence", 27)
+        } else {
+            ("policy", 4)
+        };
+        let refused = s.run(1, &["call", approve[0], approve[1]], code);
+        assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
+/// A server in this process, for tests that need what a separate one hides.
+struct Local {
+    dir: TempDir,
+    origin: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl Local {
+    async fn start(creators: impl IntoIterator<Item = u8>) -> Self {
+        use commonfabric_core_server::{
+            auth::Auth,
+            compile::{CompileConfig, CompileMode},
+            directory::CreationPolicy,
+            http::serve_directory,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        fs::create_dir(&public).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
+            dir.path().join("spaces"),
+            CreationPolicy {
+                creators: creators.into_iter().map(|seed| (did(seed), 1)).collect(),
+                ..Default::default()
+            },
+            CompileConfig {
+                mode: CompileMode::InProcess,
+                ..Default::default()
+            },
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            dir,
+            origin,
+            stop,
+            task,
+        }
+    }
+
+    fn run(&self, seed: u8, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_cf"))
+            .current_dir(self.dir.path())
             .env_remove("CF_KEY_FILE")
-            .env("CF_SEED", hex::encode([1; 32]))
-            .env("CF_SERVER", &origin)
+            .env("CF_SEED", hex::encode([seed; 32]))
+            .env("CF_SERVER", &self.origin)
             .env("CF_DEPLOYMENT", did(9))
-            .env("CF_JOURNAL", dir.path().join("journal"))
+            .env("CF_JOURNAL", self.dir.path().join("journal"))
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn ok(&self, seed: u8, args: &[&str]) -> Value {
+        let result = self.run(seed, args);
         assert!(result.status.success(), "{result:?}");
-        serde_json::from_slice::<Value>(&result.stdout).unwrap()
-    };
-    let home = call(&["home", "create"]);
+        serde_json::from_slice(&result.stdout).unwrap()
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_home_without_a_publication_stays_owner_managed() {
+    let s = Local::start([1]).await;
+    let home = s.ok(1, &["home", "create"]);
     assert_eq!(home["status"], "committed");
     let base = home["address"].as_str().unwrap();
-    assert_eq!(call(&["follows", base])["edits"], json!([]));
-    assert_eq!(call(&["home", "setup"])["instance"], home["instance"]);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    assert_eq!(s.ok(1, &["follows", base])["edits"], json!([]));
+    assert_eq!(s.ok(1, &["home", "setup"])["instance"], home["instance"]);
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_setup_accepts_what_the_servers_compiler_makes_of_the_same_source() {
+    use commonfabric_core_compiler::{CompileResponse, LockMode, compile_in_process};
+    use commonfabric_core_ir::plan::{Constant, ExecutablePlan, Literal};
+    use commonfabric_core_server::{
+        directory::system::{PROPOSALS, PROPOSALS_SOURCE},
+        source::other_compiler,
+    };
+
+    fn reword(from: &'static str, to: &'static str) -> impl Fn(&mut ExecutablePlan) {
+        move |plan| {
+            let before = plan.clone();
+            for constant in &mut plan.constants {
+                if let Constant::Value {
+                    value: Literal::String { value },
+                    ..
+                } = constant
+                    && *value == from.into()
+                {
+                    *value = to.into();
+                }
+            }
+            assert_ne!(*plan, before);
+        }
+    }
+
+    let source = r#"import {pattern,type Default,type PatternState,type Principal} from "@commonfabric/pattern-language";
+export const Home=pattern((s:PatternState<{owner:Principal;title:Default<string,"">}>)=>({title:s.title,greeting:"hello"}));"#;
+    let plan = match compile_in_process(&commonfabric_core_compiler::CompileRequest {
+        entry: "home.tsx".into(),
+        modules: [("home.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+        edits: Default::default(),
+    }) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        other => panic!("{other:?}"),
+    };
+    let lineage = plan.updated_lock.lineage.as_str();
+    let proposals = PROPOSALS.compiled.updated_lock.lineage.as_str();
+
+    let s = Local::start([1, 2, 3, 4]).await;
+    let write = |name: &str, text: &str| fs::write(s.dir.path().join(name), text).unwrap();
+    let lock = plan.updated_lock.to_json().unwrap();
+    write("home.tsx", source);
+    other_compiler::select(lineage, "other", reword("hello", "good day"));
+    other_compiler::select(proposals, "other", reword("pending", "waiting"));
+    let setup = ["home", "create", "home.tsx", "--lock", "home.lock"];
+    let installed = |seed: u8, home: &Value| {
+        let base = home["address"].as_str().unwrap();
+        let root = s.ok(seed, &["resolve", &format!("{base}/~root")]);
+        assert_eq!(root["target"]["lineage"], lineage);
+        assert_eq!(root["address"], home["instance"]);
+        assert_ne!(root["target"]["plan_hash"], hex::encode(plan.plan_hash));
+        assert!(home["proposals"].is_string());
+    };
+
+    // A first setup, and a second one that finds the finished home.
+    let home = s.ok(1, &setup);
+    assert_eq!(home["status"], "committed");
+    installed(1, &home);
+    assert_eq!(
+        fs::read_to_string(s.dir.path().join("home.lock")).unwrap(),
+        lock
+    );
+    let again = s.ok(1, &setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
+
+    // A setup that stopped after it had saved the root.
+    let save = |seed: u8, entry: &str, lock: &str| {
+        let home = s.ok(seed, &["create", "--home", "--root", lineage]);
+        let base = home["address"].as_str().unwrap();
+        let args = ["save", base, entry, "--first", "--lock", lock];
+        assert_eq!(s.ok(seed, &args)["status"], "committed");
+    };
+    save(2, "home.tsx", "home.lock");
+    installed(2, &s.ok(2, &setup));
+
+    // Other source under the same identities is still refused.
+    let refused = |seed: u8, message: &str| {
+        let result = s.run(seed, &setup);
+        assert!(!result.status.success());
+        let text = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+        assert!(text.contains(message), "{text}");
+    };
+    fs::create_dir(s.dir.path().join("changed")).unwrap();
+    write(
+        "changed/home.tsx",
+        &source.replace("s.title,", "s.title+\"!\","),
+    );
+    write("changed/home.lock", &lock);
+    save(3, "changed/home.tsx", "changed/home.lock");
+    refused(3, "Installed root differs from the local source");
+
+    write(
+        "changed/main.tsx",
+        &PROPOSALS_SOURCE.replace("Agent proposals", "Proposals"),
+    );
+    write(
+        "changed/main.lock",
+        &PROPOSALS.compiled.updated_lock.to_json().unwrap(),
+    );
+    save(4, "changed/main.tsx", "changed/main.lock");
+    refused(
+        4,
+        "Installed proposals pattern differs from the bundled source",
+    );
+
+    other_compiler::clear(lineage);
+    other_compiler::clear(proposals);
+    s.stop().await;
 }
 
 #[test]
@@ -4596,7 +5730,10 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
     let s = Server::launch(s.dir, 9);
     let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
     let space = local(space);
-    s.ok(&["wake-followers", &local(source), lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
     s.ok(&[
         "apply",

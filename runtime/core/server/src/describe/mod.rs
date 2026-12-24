@@ -3,7 +3,7 @@
 mod delivery;
 
 mod space;
-use crate::resolve::SessionIds;
+use crate::{plans::verified::Declared, resolve::SessionIds};
 use commonfabric_core_abi::describe::{
     Callable, Describe, Described, Export, ExportKind, Field, Type,
 };
@@ -33,12 +33,80 @@ fn label(expr: &LabelExpr) -> String {
     }
 }
 
+/// A delegated description shares one frame. Count the length prefix and
+/// UTF-16 units the protocol writes for each repeated name.
+pub(crate) struct Names {
+    remaining: usize,
+    records: bool,
+    expanded: bool,
+    retry: bool,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self {
+            remaining: commonfabric_core_protocol::MAX_FRAME_BYTES,
+            records: true,
+            expanded: false,
+            retry: false,
+        }
+    }
+}
+
+impl Names {
+    pub(crate) fn numeric() -> Self {
+        Self {
+            records: false,
+            ..Default::default()
+        }
+    }
+
+    fn take(&mut self, text: &Text) -> Option<String> {
+        self.expanded = true;
+        let value = bounded_name(text, &mut self.remaining);
+        // An unavailable delegate can otherwise look like the end of the path.
+        self.retry |= value.is_none();
+        value
+    }
+
+    // Rebuild uniformly using numeric record fields if expanding names
+    // would lose a previously encodable interface. Keep enum literals.
+    fn project<T>(mut build: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
+        let mut names = Self::default();
+        let result = build(&mut names);
+        if names.retry || (names.expanded && result.is_none()) {
+            return build(&mut Self::numeric());
+        }
+        result
+    }
+}
+
+fn bounded_name(text: &Text, remaining: &mut usize) -> Option<String> {
+    let units = text.to_utf16();
+    let bytes = size_of::<u32>() + size_of_val(units.as_slice());
+    *remaining = remaining.checked_sub(bytes)?;
+    String::from_utf16(&units).ok()
+}
+
 struct Schema<'a> {
     plan: &'a ExecutablePlan,
     remaining: usize,
+    // Enum cases are mandatory, even with numeric record fields. Bound
+    // each plan separately because wrappers can shadow entire exports.
+    enum_bytes: usize,
+    names: &'a mut Names,
 }
 
-impl Schema<'_> {
+impl<'a> Schema<'a> {
+    fn new(plan: &'a ExecutablePlan, names: &'a mut Names) -> Self {
+        Self {
+            plan,
+            remaining: 65536,
+            enum_bytes: commonfabric_core_protocol::MAX_FRAME_BYTES,
+            names,
+        }
+    }
+
     fn field(&mut self, id: u32, ty: &FieldType, depth: usize) -> Option<Field> {
         Some(Field {
             id,
@@ -67,7 +135,15 @@ impl Schema<'_> {
             TypeDef::Record { fields } => Type::Record(
                 fields
                     .iter()
-                    .map(|(i, f)| self.field(*i, f, next))
+                    .map(|(i, f)| {
+                        let mut field = self.field(*i, f, next)?;
+                        if self.names.records
+                            && let Some(names) = self.plan.interface.record_names.get(&id)
+                        {
+                            field.name = self.names.take(names.get(*i as usize)?)?;
+                        }
+                        Some(field)
+                    })
                     .collect::<Option<_>>()?,
             ),
             TypeDef::Union { cases } => Type::Union(
@@ -88,9 +164,10 @@ impl Schema<'_> {
                 cases
                     .iter()
                     .map(|(&id, n)| {
+                        self.remaining = self.remaining.checked_sub(1)?;
                         Some(Field {
                             id,
-                            name: name(n)?,
+                            name: bounded_name(n, &mut self.enum_bytes)?,
                             optional: false,
                             label: "dynamic".into(),
                             ty: Type::Scalar("unit".into()),
@@ -149,7 +226,7 @@ impl Schema<'_> {
                     ty: self.ty(*value, next + 1)?,
                 },
             ]))),
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             scalar => Type::Scalar(format!("{scalar:?}").to_ascii_lowercase()),
         })
     }
@@ -233,12 +310,29 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
     result
 }
 
-/// Merges the public declarations of authenticated providers. Mask names from
-/// the plan before filtering by role so a withheld verb still shadows its peer.
-pub(crate) fn describe_path(
+/// Build and finish the complete description under one name budget.
+/// Finishing includes any frame overhead beyond the field names.
+pub(crate) fn describe_path<T>(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
-    mut describe: impl FnMut(&Describe) -> Option<(std::sync::Arc<ExecutablePlan>, Described)>,
+    mut describe: impl FnMut(&Describe, &mut Names) -> Option<(Declared, Described)>,
+    mut finish: impl FnMut(Described) -> Option<T>,
+) -> Option<T> {
+    Names::project(|names| {
+        let description = assemble(store, request, |m| describe(m, names))?;
+        if names.retry {
+            return None;
+        }
+        finish(description)
+    })
+}
+
+/// Merges the public declarations of authenticated providers. Mask names from
+/// the plan before filtering by role so a withheld verb still shadows its peer.
+fn assemble(
+    store: &commonfabric_core_store::binding::Store,
+    request: &Describe,
+    mut describe: impl FnMut(&Describe) -> Option<(Declared, Described)>,
 ) -> Option<Described> {
     use commonfabric_core_abi::describe::ExportOrigin;
     let mut current = request.clone();
@@ -306,11 +400,9 @@ pub(crate) fn describe_plan(
     hash: PlanHash,
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
+    names: &mut Names,
 ) -> Option<Described> {
-    let mut schema = Schema {
-        plan,
-        remaining: 65536,
-    };
+    let mut schema = Schema::new(plan, names);
     let caller = |schema: &mut Schema, parameters: &[Parameter]| {
         parameters
             .iter()
@@ -574,6 +666,7 @@ pub(crate) fn describe_plan(
         request_id: request.request_id,
         lineage: plan.header.lineage,
         plan_hash: hash,
+        system: false,
         exports,
     })
 }
@@ -750,4 +843,37 @@ pub(crate) fn descriptions(description: &mut Described, text: &str) {
             export.description = Some(body.into());
         }
     }
+}
+
+#[test]
+fn repeated_names_share_the_wire_limit_and_fall_back_together() {
+    let word = Text::from("ab");
+    let mut attempts = 0;
+    let result = Names::project(|names| {
+        attempts += 1;
+        names.remaining = 15;
+        if names.records {
+            let first = names.take(&word)?;
+            assert_eq!(names.remaining, 7);
+            return Some([first, names.take(&word)?]);
+        }
+        Some(["0".to_owned(), "1".to_owned()])
+    });
+    assert_eq!(result.unwrap(), ["0", "1"]);
+    assert_eq!(attempts, 2);
+    let result = Names::project(|names| {
+        names.expanded = names.records;
+        // The names fit but the completed frame does not.
+        (!names.records).then_some(42)
+    });
+    assert_eq!(result, Some(42));
+    let bad = Text::from_utf16(&[0xd800]);
+    let result = Names::project(|names| {
+        if names.records {
+            let _ = names.take(&bad);
+        }
+        Some(names.records)
+    });
+    assert_eq!(result, Some(false));
+    assert_eq!(Names::project(|_| None::<()>), None);
 }
