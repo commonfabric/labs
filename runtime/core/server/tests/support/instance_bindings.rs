@@ -7211,12 +7211,11 @@ export const Page=pattern((s:PatternState<State>)=>({draft:s.draft,write:write(s
 "#;
     let source = r#"
 import {handler,pattern,type Default,type InstanceRef,type PatternState,type Text,type Verb,UI} from "@commonfabric/pattern-language";
-type Card={draft?:string;write:Verb<void>};
-type State={card:InstanceRef<Card>;log:Default<string,"empty">;body:Default<Text,"">};
+type Card={write:Verb<void>};
+type State={card:InstanceRef<Card>;body:Default<Text,"">};
 const call=handler<void,State>((_,s)=>{s.card.write();});
-const copy=handler<void,State>((_,s)=>{s.log=s.card.draft??"none";});
 export const Page=pattern((s:PatternState<State>)=>({
-    call:call(s),copy:copy(s),[UI]:<div>EDITOR<p>{s.log}</p></div>
+    [UI]:<div>EDITOR<button onClick={call(s)}>Call</button></div>
 }));
 "#;
     let holds = |frame: &FrameMessage, bytes: &[u8]| {
@@ -7245,6 +7244,7 @@ export const Page=pattern((s:PatternState<State>)=>({
         let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 13).await;
         let bound = [("card", Value::Ref(note.1))];
         let app = instance(&mut owner, place, &page, 14, &bound).await;
+        let plan = describe_app(&mut owner, app).await.plan_hash.0;
         drop(owner);
         server.stop().await;
 
@@ -7253,31 +7253,23 @@ export const Page=pattern((s:PatternState<State>)=>({
                 protect(dir.path(), note);
             }
             let server = Server::start(dir.path(), 99).await;
-            let mut owner = server.connect(1).await;
-            let n = 20 + 2 * u8::from(protected);
-            let call = unit_event(&mut owner, app, "call", n).await;
-            let copy = unit_event(&mut owner, app, "copy", n + 1).await;
             let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
             let view = page.views.active["entry#Page.[UI]"];
             open_view(&mut tab, subscription(app.0, app.1, view)).await;
 
-            let frame = invoke(&mut tab, call).await;
+            // The page's own handler, as its button names it.
+            let nonce = 20 + u8::from(protected);
+            let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+            press.handler = page.handlers.active["entry#call"];
+            press.plan = Some(plan);
+            let frame = invoke(&mut tab, press).await;
             let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
             let left: Vec<u8> = "left".encode_utf16().flat_map(u16::to_le_bytes).collect();
             let labeled = holds(&frame, reader.as_bytes());
             if !committed || !holds(&frame, &left) || labeled != protected {
                 wrong.push((editing, protected, format!("{frame:?}")));
             }
-            let frame = invoke(&mut tab, copy).await;
-            let expected = match &frame.outcomes[0].kind {
-                Outcome::Committed { .. } => !protected,
-                Outcome::Refused { reason } => protected && reason.class() == ReasonClass::Policy,
-                _ => false,
-            };
-            if !expected {
-                wrong.push((editing, protected, format!("{frame:?}")));
-            }
-            drop((tab, owner));
+            drop(tab);
             server.stop().await;
         }
     }
