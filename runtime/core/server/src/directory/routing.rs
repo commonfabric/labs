@@ -5282,7 +5282,9 @@ impl Live {
         else {
             return Ok(None);
         };
-        let Some((plan, source)) = self.core.compiled_version(lineage, base)? else {
+        // Without a readable source the save is judged by the installed plan
+        // alone, and is not refused for the damage.
+        let Ok(Some((plan, source))) = self.core.compiled_version(lineage, base) else {
             return Ok(None);
         };
         // Only a plan of another compiler is worth decoding here.

@@ -6488,7 +6488,7 @@ struct Notes {
     /// The batch that made the instance.
     position: u64,
     lock: commonfabric_core_compiler::PlanLock,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 const NOTES: &str = r#"
@@ -6542,7 +6542,7 @@ impl Notes {
             app: target,
             position: 0,
             lock: PlanLock::new(hex::encode([lineage; 32])).unwrap(),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -6761,6 +6761,52 @@ async fn a_save_by_an_older_compiler_keeps_the_labels_of_a_newer_one() {
             && message.contains("because a newer compiler made that plan"),
         "{message}"
     );
+    notes.server.stop().await;
+}
+
+/// The server cannot compile a source that it cannot read. A save on a branch
+/// does not need that source, and is then judged by the installed plan.
+#[tokio::test]
+async fn a_damaged_source_record_does_not_stop_a_save_on_a_branch() {
+    let mut notes = Notes::install_version(89, "0.0.0", |_| {}).await;
+    let base = one(notes.position.to_le_bytes());
+    let fork = event(notes.target, 3, SpaceVerbId::Branch, base, None);
+    let Value::Bytes(branch) = result(&invoke(&mut notes.owner, fork).await).clone() else {
+        panic!()
+    };
+    notes.server.stop().await;
+    let database =
+        sharded_path(&notes.dir.path().join("directory/data"), notes.target.0).join("space.sqlite");
+    let damaged = rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "UPDATE plans SET bundle_hash = zeroblob(32) WHERE bundle_hash IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    assert_ne!(damaged, 0);
+    notes.server = Server::start(notes.dir.path(), 99).await;
+    notes.owner = notes.server.connect(1).await;
+
+    let on_branch = |n| {
+        let mut options = options(n, Condition::ExpectedRevision(1));
+        options.branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
+        options
+    };
+    let loosened = NOTES.replace(PUBLIC_NOTE.0, PUBLIC_NOTE.1);
+    let (refused, _) = notes.save(&loosened, on_branch(4)).await;
+    let SaveResult::Rejected { diagnostics } = refused else {
+        panic!("{refused:?}")
+    };
+    let message = &diagnostics[0].message;
+    assert!(
+        message.starts_with("LoosenedConfidentiality(")
+            && message.contains("because that plan is not known to come from its source"),
+        "{message}"
+    );
+    let edited = format!("{NOTES}// edited\n");
+    let (saved, _) = notes.save(&edited, on_branch(5)).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     notes.server.stop().await;
 }
 
