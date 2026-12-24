@@ -3145,6 +3145,8 @@ impl Shared {
         mut pending: Vec<PendingRule>,
         peer: Option<Arc<Peer>>,
     ) {
+        #[cfg(test)]
+        eprintln!("DBG wave of {}: pending {:?} targets {} ranks {}", crate::auth::redacted_space(&home), pending.iter().map(|p| p.id).collect::<Vec<_>>(), rule_targets.len(), ranks.len());
         if self.fenced(home) {
             for item in &pending {
                 waves.stall(item.id, peer.as_ref(), false);
