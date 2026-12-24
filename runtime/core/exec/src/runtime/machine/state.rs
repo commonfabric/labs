@@ -850,6 +850,22 @@ impl Machine<'_, '_, '_> {
             .collect())
     }
 
+    /// What a stored value keeps of the claims that it arrived with: the authors
+    /// that a firing passes on, and the mark of a text that a person entered.
+    fn passed_on(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
+        let mut kept = self.passed_authorship(value)?;
+        if matches!(*value.value, Value::Text(_)) {
+            kept.extend(
+                Self::resolve(self.labels, &value.label)?
+                    .integrity()
+                    .iter()
+                    .find(|atom| crate::runtime::is_direct_event(atom))
+                    .cloned(),
+            );
+        }
+        Ok(kept)
+    }
+
     fn add_evidence(&mut self, datum: &mut Datum, mut evidence: Vec<IntegrityAtom>) -> Step<()> {
         if evidence.is_empty() {
             return Ok(());
@@ -1225,128 +1241,10 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    // Marks text that the event's sender supplied and this write copies. The
-    // event leaf, its authenticated supplier and the SSA producer must all
-    // agree. Equal text and policy attestations cannot establish a copy.
-    fn direct_author(
-        &mut self,
-        frame: &Frame<'_>,
-        field: FieldId,
-        value: &Datum,
-        branched: bool,
-    ) -> Step<Option<IntegrityAtom>> {
-        if self.environment.origin != EventOrigin::Session
-            || branched
-            || !matches!(*value.value, Value::Text(_))
-        {
-            return Ok(None);
-        }
-        let Some(handler) = self.handler else {
-            return Ok(None);
-        };
-        let Some((source, input)) = self.copied_input(frame, field, value)? else {
-            return Ok(None);
-        };
-        if input.label != frame.slot(ValueId(0))?.datum.label
-            || !self.environment.plan.person_input(handler, source)
-        {
-            return Ok(None);
-        }
-        let label = Self::resolve(self.labels, &input.label)?;
-        let [
-            IntegrityAtom::AuthoredBy {
-                sender,
-                message_id: None,
-            },
-        ] = label.integrity()
-        else {
-            return Ok(None);
-        };
-        Ok((sender.starts_with("did:")
-            && self
-                .environment
-                .session
-                .is_reader(&Text::from(sender.as_str())))
-        .then(|| crate::runtime::direct_event(sender.clone())))
-    }
-
-    /// Follows only a direct event projection in the entry block, optionally
-    /// through the literal supplied to `RowCreate`. Returns the event field
-    /// and its input when the write stores that same value.
-    fn copied_input(
-        &mut self,
-        frame: &Frame<'_>,
-        field: FieldId,
-        value: &Datum,
-    ) -> Step<Option<(FieldId, Datum)>> {
-        if !self.in_unconditional_entry(frame) {
-            return Ok(None);
-        }
-        let body = frame.block;
-        let prefix = &body.instructions[..frame.next - 1];
-        self.charge(prefix.len() as u64)?;
-        let producer = |id: ValueId| {
-            let index = (id.0 as usize).checked_sub(body.parameters.len())?;
-            prefix
-                .iter()
-                .filter(|i| i.result.is_some())
-                .nth(index)
-                .map(|i| &i.operation)
-        };
-        let slot = match body.instructions[frame.next - 1].operation {
-            Operation::FieldSet { value, .. } | Operation::RowSet { value, .. } => value,
-            Operation::RowCreate { record, .. } => {
-                let Some(Operation::RecordNew { fields }) = producer(record) else {
-                    return Ok(None);
-                };
-                let Some(entry) = fields.iter().find(|v| v.field == field.0) else {
-                    return Ok(None);
-                };
-                entry.value
-            }
-            _ => return Ok(None),
-        };
-        let Some(Operation::RowGet {
-            row: ValueId(0),
-            field: source,
-        }) = producer(slot)
-        else {
-            return Ok(None);
-        };
-        Ok(Self::event_field(frame, *source, value)?.map(|input| (*source, input)))
-    }
-
-    /// Only the handler's entry block before a possible early exit can
-    /// establish an unconditional copy from the event.
-    fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
-        frame.unconditional()
-            && self
-                .handler
-                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
-    }
-
-    /// Returns the event's own field when `value` is the one it supplied.
-    fn event_field(frame: &Frame<'_>, source: FieldId, value: &Datum) -> Step<Option<Datum>> {
-        let Value::Record(fields) = &*frame.slot(ValueId(0))?.datum.value else {
-            return Ok(None);
-        };
-        Ok(fields
-            .get(&source.0)
-            .filter(|input| Rc::ptr_eq(&input.value, &value.value))
-            .cloned())
-    }
-
-    // Admission observes the whole batch. Preserve the local copy marker and
-    // the value's authors across that join. Policy claims must pass through attest().
+    // Admission observes the whole batch. Preserve what the value passes on
+    // across that join. Policy claims must pass through attest().
     fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
-        let mut kept = self.passed_authorship(value)?;
-        kept.extend(
-            Self::resolve(self.labels, &value.label)?
-                .integrity()
-                .iter()
-                .find(|a| crate::runtime::is_direct_event(a))
-                .cloned(),
-        );
+        let kept = self.passed_on(value)?;
         Self::join_into(self.labels, observation, &mut value.label)?;
         self.add_evidence(value, kept)
     }
@@ -1475,7 +1373,6 @@ impl Machine<'_, '_, '_> {
         link: &Datum,
         value: Datum,
     ) -> Step<()> {
-        let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
         let mut value = self.prepare_write(value)?;
         let stored = self.overlay.reads.stored;
         let mut row = self.existence(key, link)?.clone();
@@ -1495,8 +1392,7 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        let mut kept = self.passed_authorship(&value)?;
-        kept.extend(marker);
+        let kept = self.passed_on(&value)?;
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
         self.attest(key, field, &mut value, false, None)?;
@@ -1530,7 +1426,6 @@ impl Machine<'_, '_, '_> {
         record: Datum,
     ) -> Step<Value> {
         // Preparing the write itself observes the payload for storage checks.
-        let branched = self.branch.is_some();
         let record = self.prepare_write(record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(Failure::invalid_value());
@@ -1579,9 +1474,7 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
-            let marker = self.direct_author(frame, *field, &value, branched)?;
-            let mut kept = self.passed_authorship(&value)?;
-            kept.extend(marker);
+            let kept = self.passed_on(&value)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             self.add_evidence(&mut value, kept)?;
             self.attest(&key, *field, &mut value, true, None)?;

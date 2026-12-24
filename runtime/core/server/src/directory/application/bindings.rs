@@ -2788,7 +2788,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 "{s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}",
             ),
         ] {
-            check_link_copy(write, destination, false, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::CONTROL, LinkOutcome::Direct);
         }
     }
 
@@ -2797,7 +2797,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.bookmark=e.value;",
             r#"<span>{s.flag ? "Open" : "Closed"}</span><a href={s.bookmark}>Bookmark</a>"#,
-            false,
+            LinkSource::CONTROL,
             LinkOutcome::Direct,
         );
     }
@@ -2814,20 +2814,48 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
             ),
         ] {
-            check_link_copy(write, destination, false, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::CONTROL, LinkOutcome::Direct);
+        }
+    }
+
+    /// The mark belongs to the call and not to the verb: a control of the page
+    /// filled in the text, or a caller supplied it.
+    #[test]
+    fn t_label_42_a_press_on_an_exported_verb_marks_its_text_and_a_call_does_not() {
+        let link = "<a href={s.bookmark}>Bookmark</a>";
+        for (exported, from_view, outcome) in [
+            (true, true, LinkOutcome::Direct),
+            (true, false, LinkOutcome::Withheld),
+            (false, false, LinkOutcome::Withheld),
+        ] {
+            let source = LinkSource {
+                exported,
+                from_view,
+            };
+            check_link_copy("s.bookmark=e.value;", link, source, outcome);
         }
     }
 
     #[test]
-    fn t_label_42_exported_control_and_early_return_are_withheld() {
+    fn t_label_42_a_typed_text_keeps_its_mark_until_code_computes_another() {
         let link = "<a href={s.bookmark}>Bookmark</a>";
-        check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Withheld);
-        check_link_copy(
+        for write in [
             "if(s.flag) return; s.bookmark=e.value;",
-            link,
-            false,
-            LinkOutcome::Withheld,
-        );
+            r#"const url=e.value.trim(); if(url!=="") s.bookmark=e.value;"#,
+            r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
+            r#"for(const url of ["https://example.org/first",e.value]) s.bookmark=url;"#,
+            "s.bookmark=either(s.flag,s.composed,e.value);",
+        ] {
+            check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Direct);
+        }
+        for write in [
+            "s.bookmark=e.value.trim();",
+            r#"s.bookmark=e.value+"";"#,
+            "s.bookmark=`${e.value}`;",
+            r#"s.bookmark=either(s.flag,s.composed,e.value.replace("a","b"));"#,
+        ] {
+            check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Withheld);
+        }
     }
 
     #[test]
@@ -2835,13 +2863,13 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
-            false,
+            LinkSource::CONTROL,
             LinkOutcome::NoWriter,
         );
         check_link_copy(
             "s.required=e.value;",
             "<a href={s.required}>Required</a>",
-            false,
+            LinkSource::CONTROL,
             LinkOutcome::MissingIntegrity,
         );
     }
@@ -2853,7 +2881,21 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         MissingIntegrity,
     }
 
-    fn check_link_copy(write: &str, destination: &str, exported: bool, outcome: LinkOutcome) {
+    /// How the event reached the handler that stores the address.
+    #[derive(Clone, Copy)]
+    struct LinkSource {
+        exported: bool,
+        from_view: bool,
+    }
+
+    impl LinkSource {
+        const CONTROL: Self = Self {
+            exported: false,
+            from_view: true,
+        };
+    }
+
+    fn check_link_copy(write: &str, destination: &str, by: LinkSource, outcome: LinkOutcome) {
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
         use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
         let source = r#"
@@ -2866,6 +2908,7 @@ type State = {
  required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
  bookmarks:Default<{url:string;label:string}[],[]>;
 };
+const either=(first:boolean,a:string,b:string):string=>first?a:b;
 const save=handler<{value:string},State>((e,s)=>{
  WRITE
  s.composed="https://x.test/"+s.secret;
@@ -2888,7 +2931,7 @@ export const Links=pattern((s:PatternState<State>)=>({
 "#
         .replace("WRITE", write)
         .replace("DESTINATION", destination)
-        .replace("EXPORT", if exported { "save:save(s)," } else { "" });
+        .replace("EXPORT", if by.exported { "save:save(s)," } else { "" });
         let (plan, lock) = compile_links(&source);
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let identity = SpaceIdentity::new(&[7; 32]);
@@ -2926,7 +2969,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             params: vec![],
             window: Default::default(),
         };
-        assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
+        assert!(verified.person_input(handler, FieldId(0)));
         for channel in ["person", "engine", "connector", "model", "forwarded"] {
             let mut world = client::materialize(
                 &policy,
@@ -2941,6 +2984,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             );
             if channel == "person" {
                 eval.origin = commonfabric_core_exec::eval::EventOrigin::Session;
+                eval.from_view = by.from_view;
             }
             let source = if matches!(channel, "person" | "engine" | "forwarded") {
                 event::authored(PrincipalId([1; 32]))
@@ -3024,13 +3068,15 @@ export const Links=pattern((s:PatternState<State>)=>({
                 }
             }
             actual.sort();
-            // Code composed or chose the last three.
+            // Code composed the last two. It chose `selected` between a typed
+            // address and its own.
+            let selected = channel == "person" && by.from_view;
             let mut expected = vec![
                 "https://example.org/".to_owned(),
                 "mailto:team@example.org".to_owned(),
                 "tel:+15550123".to_owned(),
                 if released { url.clone() } else { String::new() },
-                String::new(),
+                if selected { url.clone() } else { String::new() },
                 String::new(),
                 String::new(),
             ];
@@ -3047,7 +3093,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 request.clone(),
                 image,
             );
-            assert_eq!(contains(&bytes, &url), released, "{channel}");
+            assert_eq!(contains(&bytes, &url), released || selected, "{channel}");
             assert!(!contains(&bytes, "https://x.test/secret"));
             assert!(contains(&bytes, "mailto:team@example.org"));
             assert!(contains(&bytes, "tel:+15550123"));

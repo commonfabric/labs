@@ -2915,7 +2915,7 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
-        let delegate = if let Input::Verb(peer, _, _, origin) = input {
+        let delegate = if let Input::Verb(peer, m, _, origin) = input {
             let delegate = match origin {
                 Origin::Live(_) => peer.provenance().map(|p| p.delegate),
                 Origin::Replay { delegate, .. } => delegate,
@@ -2924,6 +2924,11 @@ impl Execution<'_> {
                 EventOrigin::Delegate
             } else {
                 EventOrigin::Session
+            };
+            evaluator.from_view = match origin {
+                Origin::Live(_) => !peer.verified.calls_export(m),
+                // A branch does not record how the event selected the verb.
+                Origin::Replay { .. } => plan.handlers[&handler].exported_verb.is_none(),
             };
             delegate
         } else {

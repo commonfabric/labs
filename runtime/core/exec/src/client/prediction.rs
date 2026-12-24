@@ -425,6 +425,7 @@ impl Pending {
             &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // Replay the session inputs the server received, even after another edit.
         evaluator.session_inputs = Some(&self.session_values);
         let Ok(mut run) =

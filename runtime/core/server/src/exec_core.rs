@@ -1460,6 +1460,8 @@ impl BrowserBindings {
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
+            // This host does not learn how the event selected an exported verb.
+            evaluator.from_view = definition.exported_verb.is_none();
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
