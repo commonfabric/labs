@@ -516,8 +516,18 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             // Each expression that uses a value that failed or can still
-            // arrive leaves a gap by itself. A value that is refused stops the
-            // query, and so does a wish that nothing answers.
+            // arrive leaves a gap by itself, and so does one that uses a wish
+            // whose offer is unavailable. Another value that is refused stops
+            // the query, and so does a required wish that nothing answers.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(input) = self.isolated_wish(query, parameter, &value) {
+                // If the view cannot be computed after all, this is why.
+                self.counts.refused_wish = Some(input);
+                let reason = value.gap().unwrap_or(UnavailableReason::Error);
+                let value = Datum::new(Value::Reason(reason), value.label);
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
             let gap = self.evaluator.isolated && value.gap().is_some();
             if matches!(*value.value, Value::Reason(_))
                 && !gap
@@ -614,6 +624,28 @@ impl Read<'_, '_> {
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
+    }
+
+    /// The wish in `parameter` if the view goes on without it. A query that
+    /// guards the wish receives its reason instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn isolated_wish(
+        &self,
+        query: &QueryDef,
+        parameter: &Parameter,
+        value: &Datum,
+    ) -> Option<InputId> {
+        let ParameterSource::Input { input } = parameter.source else {
+            return None;
+        };
+        let evaluator = self.evaluator;
+        let isolated = evaluator.isolated
+            && matches!(*value.value, Value::Reason(_))
+            && evaluator.plan.inputs[&input].wish.is_some()
+            && !evaluator.world.inputs.contains_key(&input)
+            && !query.guards.iter().any(|g| g.parameter == parameter.id)
+            && (evaluator.optional_wish(input) || !evaluator.unmatched(input));
+        isolated.then_some(input)
     }
 
     /// The complete world bounds every per-space scan. Each merge has
@@ -3312,6 +3344,10 @@ impl Evaluator<'_> {
         self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input } if self.goes_without(input) => {
+                Some(Datum::new(Value::Undefined, labels.public()))
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)

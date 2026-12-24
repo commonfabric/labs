@@ -130,10 +130,7 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
         plan: fixed(field(row, "2")?)?,
         revision: row["3"].as_u64().ok_or("Missing revision")?,
         lock: fixed(field(row, "7")?)?,
-        subplans: hashes
-            .chunks_exact(32)
-            .map(|h| h.try_into().unwrap())
-            .collect(),
+        subplans: hashes.as_chunks::<32>().0.to_vec(),
         bundle: if options.offer_source {
             Some(fixed(field(row, "5")?)?)
         } else {

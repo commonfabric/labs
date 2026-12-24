@@ -1,6 +1,6 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{PlanHash, SubscribeMessage, ViewId};
+use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -124,6 +124,21 @@ fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
     )
 }
 
+/// Reports a wish for another type than the one on offer (VIEW-79). The page
+/// shows only a gap. The line has the input's number and not the wished name,
+/// because not everyone who reads the log may read the pattern's source.
+pub(super) fn misfit(plan: PlanHash, input: InputId) {
+    eprintln!("{}", misfit_line(plan, input));
+}
+
+fn misfit_line(plan: PlanHash, input: InputId) -> String {
+    let hash = crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Wish unavailable plan={hash} input={} reason=shape",
+        input.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +162,10 @@ mod tests {
         assert_eq!(
             unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
             "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
+        );
+        assert_eq!(
+            misfit_line(PlanHash([0xab; 32]), InputId(3)),
+            "Wish unavailable plan=abababababab input=3 reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

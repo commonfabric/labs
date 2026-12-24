@@ -909,7 +909,7 @@ impl Frame {
             labels,
         )?;
         let slot = (projected.occurrence, interface, Some(field));
-        let value = Some(&projected.datum).filter(|_| readable);
+        let value = readable.then_some(&projected.datum);
         let status = unavailable(value, &labels.public(), labels)?;
         self.world.member_unavailable.insert(slot, status);
         if readable {

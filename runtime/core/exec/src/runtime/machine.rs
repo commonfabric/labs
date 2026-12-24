@@ -3,7 +3,7 @@
 use crate::try_map;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::content_hash, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
@@ -355,6 +355,9 @@ struct Machine<'p, 'e, 'k> {
     ingress: u64,
     ordinals: PlanTable<SiteId, u64>,
     occurrence_ordinal: u64,
+    /// The place of the instruction that runs, if it creates a row or calls a
+    /// function that does (CLIENT-46).
+    place: Option<[u8; 32]>,
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
     legacy_reasons: bool,
@@ -463,6 +466,9 @@ pub(crate) fn execute(
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,
+        // The place in one plan says nothing about another. The event names the
+        // handler, so the places of two handlers are never compared.
+        place: handler.map(|_| evaluator.plan.hash().0),
         allocated: 0,
         collections: Vec::new(),
         trace_reads: query.trace_reads,
@@ -563,6 +569,27 @@ pub(crate) fn execute(
         bound: reached,
     };
     Ok((run, shared))
+}
+
+/// Names the instruction at which the frames of a function stand, given the
+/// name of its call. Each pass of a loop reaches the same instructions, so what
+/// a loop creates has no name.
+fn place(caller: [u8; 32], stack: &[Frame<'_>]) -> Option<[u8; 32]> {
+    let (_, outer) = stack.split_last()?;
+    let in_loop = outer.iter().any(|frame| {
+        let instruction = &frame.block.instructions[frame.next - 1];
+        matches!(instruction.operation, Operation::Loop { .. })
+    });
+    if in_loop {
+        return None;
+    }
+    let mut way = caller.to_vec();
+    for frame in stack {
+        // The path tells the arms of one instruction apart.
+        way.extend(frame.path.last().unwrap_or(&0).to_le_bytes());
+        way.extend((frame.next as u32).to_le_bytes());
+    }
+    Some(content_hash(&way))
 }
 
 impl<'p> Machine<'p, '_, '_> {
@@ -1095,6 +1122,7 @@ impl<'p> Machine<'p, '_, '_> {
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
         let root = Frame::new(function, &def.body, locals, vec![], args)?;
         let handed = self.handed.take();
+        let caller = self.place.take();
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
@@ -1110,6 +1138,7 @@ impl<'p> Machine<'p, '_, '_> {
                 function,
                 &mut stack,
                 calls,
+                caller,
                 handed.as_ref(),
                 #[cfg(not(target_arch = "wasm32"))]
                 &mut prefix,
@@ -1133,6 +1162,7 @@ impl<'p> Machine<'p, '_, '_> {
         function: FunctionId,
         stack: &mut Vec<Frame<'a>>,
         calls: usize,
+        caller: Option<[u8; 32]>,
         handed: Option<&Handed>,
         #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
     ) -> Step<Datum> {
@@ -1203,6 +1233,19 @@ impl<'p> Machine<'p, '_, '_> {
                         try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
                     return Ok(Datum::new(Value::Undefined, self.operation_label()?));
                 }
+                if let Some(caller) = caller
+                    && match &instruction.operation {
+                        Operation::RowCreate { .. } => true,
+                        Operation::Call { function, .. } => {
+                            let callee = &self.plan.functions[function.0 as usize];
+                            !callee.effects.creates.is_empty()
+                        }
+                        _ => false,
+                    }
+                {
+                    self.place = place(caller, stack);
+                }
+                let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
                 let output = if let Operation::Call {
                     function: callee,
                     arguments,

@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::space_instance::{PrivatePlan, SpaceInstance};
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
-use commonfabric_core_verify::{InstalledPlan, PlanSchema};
+use commonfabric_core_verify::{PlanSchema, StoredPlan};
 
 pub(crate) fn broken_binding(
     store: &Store,
@@ -233,7 +234,7 @@ fn check_bindings<'a>(
                     if !load_plan(store, home, &view, hash, None, &mut plans)? {
                         return Ok(false);
                     }
-                    stored = plans[&hash].verified();
+                    stored = plans[&hash].schema();
                     &stored
                 };
                 if !handle_identity_fits(schema, &edge) {
@@ -241,17 +242,17 @@ fn check_bindings<'a>(
                 }
             }
             let installed;
-            let other = if let Some((hash, bytes)) = peer {
+            let other: &PlanSchema<'_> = if let Some((hash, bytes)) = peer {
                 if !load_plan(store, home, &view, hash, bytes, &mut plans)? {
                     return Ok(false);
                 }
-                installed = plans[&hash].verified();
+                installed = plans[&hash].schema();
                 &installed
             } else {
                 new
             };
-            let reader = if edge.consumer_moves { new } else { other };
-            let provider = if edge.provider_moves { new } else { other };
+            let reader: &PlanSchema<'_> = if edge.consumer_moves { new } else { other };
+            let provider: &PlanSchema<'_> = if edge.provider_moves { new } else { other };
             if handle {
                 let bound: &PlanSchema<'_> = if edge.provider_moves { old } else { provider };
                 if !edge.binding.fields.is_empty() || edge.binding.allow_skip {
@@ -286,11 +287,11 @@ fn check_bindings<'a>(
                             return Ok(false);
                         }
                         chain.push(hash);
-                        delegate = delegates[&hash].verified().interface.delegate;
+                        delegate = delegates[&hash].schema().interface.delegate;
                         owner = next;
                     }
                 }
-                let inherited = chain.iter().map(|h| delegates[h].verified()).collect::<Vec<_>>();
+                let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
                 return Ok(handle_fits(reader, provider, bound, &edge, &inherited));
             }
             if edge.consumer_moves
@@ -337,16 +338,25 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
             let Some((a, b)) = old.relations.get(&id).zip(new.relations.get(&id)) else {
                 return false;
             };
+            // The rows of a list stay in the partitions of its old scope.
+            if a.scope != b.scope {
+                return false;
+            }
             std::iter::once(&link.field)
                 .chain(edge.binding.fields.values())
                 .all(|&f| {
-                    let id = FieldId(f);
+                    let field = FieldId(f);
+                    let scope = own_scope(new, id, field);
                     a.fields
-                        .get(&id)
-                        .zip(b.fields.get(&id))
+                        .get(&field)
+                        .zip(b.fields.get(&field))
                         .is_some_and(|(x, y)| {
                             x.storage == y.storage && field_fits(old, &x.ty, new, &y.ty)
                         })
+                        // A link gives every reader one value, so it cannot follow a
+                        // field that gets a value for each of them. A link to a field
+                        // that already had them does not stop other updates.
+                        && (scope.is_none() || scope == own_scope(old, id, field))
                 })
         }
         Source::Query { query_id, .. } => {
@@ -369,15 +379,17 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
     }
 }
 
-// Load the requested executable and its named imports. A linked child can
-// retain an older plan even when both endpoints share a lineage.
+// Load the declarations of the requested executable and its named imports. A
+// linked child can retain an older plan even when both endpoints share a
+// lineage. The other end of a binding can be a plan that this build refuses
+// to run, and its declarations still bind this upgrade.
 fn load_plan(
     store: &Store,
     home: &binding::Snapshot<'_>,
     view: &View<'_>,
     root: PlanHash,
     private: Option<PrivatePlan<'_>>,
-    plans: &mut BTreeMap<PlanHash, InstalledPlan>,
+    plans: &mut BTreeMap<PlanHash, StoredPlan>,
 ) -> binding::Result<bool> {
     if plans.contains_key(&root) {
         return Ok(true);
@@ -385,12 +397,17 @@ fn load_plan(
     if let Some(private) = private
         && !private.imports.is_empty()
     {
-        let imports = private.checked_imports()?;
-        let Ok(plan) = InstalledPlan::install_with_imports(
-            private.root,
-            root,
-            &imports.iter().collect::<Vec<_>>(),
-        ) else {
+        let mut imports = Vec::with_capacity(private.imports.len());
+        for import in private.imports {
+            let hash = PlanHash(content_hash(&import.value));
+            let checked = imports.iter().collect::<Vec<_>>();
+            let Ok(plan) = StoredPlan::read(&import.value, hash, &checked) else {
+                return Ok(false);
+            };
+            imports.push(plan);
+        }
+        let imports = imports.iter().collect::<Vec<_>>();
+        let Ok(plan) = StoredPlan::read(private.root, root, &imports) else {
             return Ok(false);
         };
         plans.insert(root, plan);
@@ -403,7 +420,7 @@ fn load_plan(
         }
         if let Some(bytes) = pending {
             let imports = plans.values().collect::<Vec<_>>();
-            let Ok(plan) = InstalledPlan::install_with_imports(&bytes, hash, &imports) else {
+            let Ok(plan) = StoredPlan::read(&bytes, hash, &imports) else {
                 return Ok(false);
             };
             plans.insert(hash, plan);
@@ -436,6 +453,12 @@ fn load_plan(
     Ok(true)
 }
 
+/// Returns the scope of a field that has another one than its row.
+fn own_scope(plan: &PlanSchema<'_>, relation: RelationId, field: FieldId) -> Option<Scope> {
+    let column = FieldUse { relation, field };
+    plan.interface.field_scopes.get(&column).copied()
+}
+
 fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
     a.optional == b.optional && old.accepts_export(a.ty, new, b.ty)
 }
@@ -455,8 +478,8 @@ fn referenced_row(ty: &TypeDef) -> Option<(TypeId, Option<FieldId>, bool)> {
 // A consumer can change an unused column's declaration. Only the provider
 // establishes the type of the value when the consumer starts using it again.
 fn reference_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     edge: &RetainedBinding,
     link: &commonfabric_core_store::instances::Link,
 ) -> bool {
@@ -574,11 +597,11 @@ fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool
 }
 
 fn handle_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
     edge: &RetainedBinding,
-    inherited: &[VerifiedPlan<'_>],
+    inherited: &[PlanSchema<'_>],
 ) -> bool {
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
@@ -626,12 +649,16 @@ fn handle_fits(
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
                 && expected.fields.len() == actual.fields.len()
-                && expected.fields.iter().all(|(id, field)| {
-                    actual.fields.get(id).is_some_and(|column| {
-                        field.storage == column.storage
-                            && accepts_field(reader, &field.ty, provider, &column.ty)
-                            && accepts_field(provider, &column.ty, reader, &field.ty)
-                    })
+                && expected.fields.iter().all(|(&field, declared)| {
+                    // The child reads the field in the scope of its own plan. A
+                    // child whose plan already differs does not stop other updates.
+                    let scope = own_scope(provider, *id, field);
+                    actual.fields.get(&field).is_some_and(|column| {
+                        declared.storage == column.storage
+                            && accepts_field(reader, &declared.ty, provider, &column.ty)
+                            && accepts_field(provider, &column.ty, reader, &declared.ty)
+                    }) && (scope == own_scope(reader, *id, field)
+                        || scope == own_scope(bound, *id, field))
                 });
         }
         (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
@@ -675,8 +702,8 @@ fn handle_fits(
 }
 
 fn minimum_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
     minimum: &MinimumInterface,
 ) -> bool {
@@ -833,7 +860,7 @@ fn minimum_fits(
     contract.accepts(provider)
 }
 
-fn verb_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, v: &VerbSource) -> bool {
+fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool {
     let id = HandlerId(v.handler);
     let Some((a, b)) = old.handlers.get(&id).zip(new.handlers.get(&id)) else {
         return false;
