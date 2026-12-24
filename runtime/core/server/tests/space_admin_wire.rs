@@ -2428,8 +2428,7 @@ export const Page = pattern((s: PatternState<State>) => ({
                 limited = socket;
             }
             for name in ["sign", "need"] {
-                let mut call = unit_event(&mut owner, app, name, nonce).await;
-                call.handler = lock.handlers.active[&format!("entry#{name}")];
+                let call = unit_event(&mut owner, app, name, nonce).await;
                 nonce += 1;
                 let reply = invoke(&mut limited, call).await;
                 if name == "need" {
