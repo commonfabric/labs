@@ -3068,6 +3068,158 @@ mod recovery {
         Ok(())
     }
 
+    /// The engine panics while it takes in the first of three responses. The
+    /// others are stored without another event of the space, whether or not
+    /// somebody waited for the space at that moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_goes_on_after_an_engine_panic() -> HostResult<()> {
+        for used in [false, true] {
+            panics_in_a_delivery(used).await?;
+        }
+        Ok(())
+    }
+
+    async fn panics_in_a_delivery(used: bool) -> HostResult<()> {
+        use super::super::routing::tests::{connect, create_space, fork_form};
+        use crate::connectors::{Connector, Delivery, Registry, Reply};
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_store::events::pending_internal;
+
+        /// A space looks for unfinished work only on a server with a service.
+        struct Service;
+        impl Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                [1; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                unreachable!()
+            }
+        }
+        let source = r#"
+            import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+            export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Page</p>}));
+        "#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let compiled = match compile_in_process(&request) {
+            CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } => compiled,
+            response => panic!("{response:?}"),
+        };
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let mut services = Registry::default();
+        let spec = SinkSpec {
+            sink_id: Service.sink_id(),
+            ceiling: vec![],
+            integrity: vec![],
+            response_confidentiality: vec![],
+            repeatable: false,
+            idempotent: true,
+            max_retries: 0,
+            max_response_bytes: 4096,
+        };
+        services.register(spec, Service, vec![])?;
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(services))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        // An engine opens only for a space with a pattern.
+        let live = turn.slot.live.as_mut().unwrap();
+        fork_form(live, peer.session, request, compiled)?;
+        queue_responses(&mut turn, shared, &peer, instance, 3)?;
+        turn.slot.update(|mut live| {
+            let store = live.core.into_store()?;
+            let root = store.read(|s| s.root_instance())?;
+            let (actor, limits) = (peer.session.principal, peer.limits.clone());
+            let (mut engine, store) =
+                Engine::open(store, shared, root, actor, limits, live.generation, None)?;
+            // The engine expects its queue and panics without it.
+            engine.paused = None;
+            live.engine = Some(engine);
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            Ok(live)
+        })?;
+        let caller = used.then(|| shared.lease(id));
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Engine turn failed"), "{lines:?}");
+
+        let mut turn = shared.turn(id).await.unwrap();
+        drop(caller);
+        assert!(turn.slot.delivering.is_none());
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.core.store().read(pending_internal)?.len(), 0);
+        Ok(())
+    }
+
+    /// Leaves `count` responses that the space has not stored yet.
+    fn queue_responses(
+        turn: &mut super::super::create::Turn,
+        shared: &Shared,
+        peer: &Peer,
+        instance: [u8; 32],
+        count: usize,
+    ) -> HostResult<()> {
+        use crate::connectors::OutboxDispatcher;
+        use commonfabric_core_store::events::pending_internal;
+
+        turn.slot.wake(shared, turn.id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let root = Instance {
+                id: commonfabric_core_ir::identity::Id::from_bytes(instance),
+                lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                plan: PlanHash([0; 32]),
+                owner: None,
+            };
+            for _ in 0..count {
+                store = suspend_connector(store, peer.session.principal, root, None)?.0;
+            }
+            // No connector is registered, so this records a response for each.
+            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+            let long = std::time::Duration::from_secs(60);
+            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let store = dispatcher.into_store();
+            assert_eq!(store.read(pending_internal)?.len(), count);
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.pending = true;
+            Ok(live)
+        })
+    }
+
     /// Delivers `responses` and sends `requests`, which get no answer. Returns how
     /// many responses are left and how many requests were sent each time that a
     /// waiting event gets the space, until the delivery has nothing left to do.
@@ -3130,9 +3282,8 @@ mod recovery {
             super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
         let (id, instance) = create_space(&directory, &peer)?;
         let shared = &directory.shared;
-        let principal = peer.session.principal;
         let mut turn = shared.turn(id).await.unwrap();
-        turn.slot.wake(shared, id)?;
+        queue_responses(&mut turn, shared, &peer, instance, responses)?;
         turn.slot.update(|mut live| {
             let mut store = live.core.into_store()?;
             let root = Instance {
@@ -3141,15 +3292,7 @@ mod recovery {
                 plan: PlanHash([0; 32]),
                 owner: None,
             };
-            for _ in 0..responses {
-                store = suspend_connector(store, principal, root, None)?.0;
-            }
-            // This one has no connector, so it records a response for each.
-            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
-            let long = std::time::Duration::from_secs(60);
-            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
-            let mut store = dispatcher.into_store();
-            assert_eq!(store.read(pending_internal)?.len(), responses);
+            let principal = peer.session.principal;
             let user = commonfabric_core_kernel::Atom::User(crate::auth::did(&principal.0));
             LabelStore::open(&store)?.write(&mut store, |tx| {
                 tx.record_grant(Grant {
@@ -3165,7 +3308,6 @@ mod recovery {
             }
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
             shared.policy.configure(&mut live.core);
-            live.application.pending = true;
             Ok(live)
         })?;
         shared.deliver(turn);

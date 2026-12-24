@@ -49,6 +49,7 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
+pub(in crate::directory) use issues::Notice;
 pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
