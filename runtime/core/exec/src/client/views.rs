@@ -1125,7 +1125,7 @@ pub(super) fn restore_delta(
             });
         }
         if !output.rows.is_empty() || !outputs.contains_key(&key) {
-            outputs.insert(key, output);
+            outputs.insert(key, Ok(output));
         }
     }
     Ok(outputs)
@@ -2341,12 +2341,12 @@ mod tests {
         let next =
             restore_delta(&plan, &staged, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        for (i, row) in next[&query].rows.iter().enumerate() {
-            let expected = &fresh[&query].rows[i];
+        for (i, row) in next[&query].as_ref().unwrap().rows.iter().enumerate() {
+            let expected = &fresh[&query].as_ref().unwrap().rows[i];
             assert_eq!(row.id, expected.id);
             assert_eq!(row.record, expected.record);
             assert!(matches!(*row.order, QueryOrder::Ordinal(n) if n == i as u64));
-            let prior = &old[&query].rows[(i + 49) % 50];
+            let prior = &old[&query].as_ref().unwrap().rows[(i + 49) % 50];
             assert_eq!(
                 Rc::ptr_eq(&row.record.value, &prior.record.value),
                 !matches!(i, 3 | 8)
@@ -2383,8 +2383,14 @@ mod tests {
         let next =
             restore_delta(&plan, &after, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        assert_ne!(next[&query].rows[0].record, old[&query].rows[0].record);
-        assert_eq!(next[&query].rows[0].record, fresh[&query].rows[0].record);
+        assert_ne!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            old[&query].as_ref().unwrap().rows[0].record
+        );
+        assert_eq!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            fresh[&query].as_ref().unwrap().rows[0].record
+        );
     }
 
     #[test]

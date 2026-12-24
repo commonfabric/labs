@@ -759,7 +759,7 @@ mod tests {
                 fixture::VIEW,
                 &[],
                 previous,
-                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _| Ok(Ok(rows.clone())),
                 &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
             )
             .unwrap();
