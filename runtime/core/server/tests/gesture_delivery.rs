@@ -1734,16 +1734,16 @@ export const Poll"#;
     };
     let row = |saved: &str, mark: &str| (saved.to_owned(), mark.to_owned());
     assert_eq!(shown(&app, 1), row("Nothing saved", "No mark"));
-    for (viewer, button) in [(0, "Save"), (0, "Mark")] {
-        let result = app.fire(viewer, click(button)).await;
+    for (button, own) in [("Save", "No mark"), ("Mark", "Marked")] {
+        let result = app.fire(0, click(button)).await;
         assert!(
             matches!(result.outcome, Some(Outcome::Committed { .. })),
             "{:?}",
             result.outcome
         );
+        assert_eq!(shown(&app, 0), row("Shared", own));
+        assert_eq!(shown(&app, 1), row("Shared", "No mark"));
     }
-    assert_eq!(shown(&app, 0), row("Shared", "Marked"));
-    assert_eq!(shown(&app, 1), row("Shared", "No mark"));
     app.reload(1).await;
     assert_eq!(shown(&app, 1), row("Shared", "No mark"));
     app.shutdown().await;

@@ -146,7 +146,8 @@ struct ProviderRead<'a> {
 }
 
 impl ProviderRead<'_> {
-    // Missing and denied inputs both withhold the provider's support rows.
+    // A missing shared row and a denied input both withhold the provider's
+    // support rows.
     fn inputs(
         &self,
         hash: PlanHash,
