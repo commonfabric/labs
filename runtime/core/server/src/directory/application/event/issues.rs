@@ -460,14 +460,11 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() {
-            // Any later evaluation can also send an event that waits for a space.
+        if retry.is_none() && busy.is_empty() {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
                 restore::release_creator_issues(self.core.store().path(), holder)?;
             }
-        }
-        if retry.is_none() && busy.is_empty() {
             // A newer projection may have withdrawn a deferred candidate.
             let mut remaining = self.core.store().queued_issues(cause.id)?;
             if unrun && remaining.is_empty() {
@@ -1046,6 +1043,8 @@ impl Live {
                             && self.waits(remote, &busy)
                         {
                             self.application.reserved()?.release(&entry);
+                            let store = self.core.store();
+                            restore::unpin_issue(store.path(), remote.cause, target)?;
                             *used -= 1;
                             break;
                         }

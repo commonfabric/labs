@@ -135,7 +135,8 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    pub application: super::application::Worker,
+    /// In a box, because each step of an evaluation moves this value.
+    pub application: Box<super::application::Worker>,
 
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
@@ -180,7 +181,7 @@ impl Live {
     ) -> Self {
         Self {
             core,
-            application,
+            application: Box::new(application),
 
             reader: std::cell::RefCell::new(reader),
             instance,

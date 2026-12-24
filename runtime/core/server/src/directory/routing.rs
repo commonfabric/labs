@@ -14773,10 +14773,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Nothing,
         /// Another person changes the board that the rules watch.
         Change,
-        /// The board is free. The handler of a rule reads another space.
+        /// The board is free. The handler of the `once` call reads another space.
+        /// That of the `agent` call loads all rows of its instance, so it needs
+        /// that space too.
         HandlerReads,
         /// As above. The space of the rules is sealed for a while.
         HandlerReadsAndSeal,
+        /// As above. Another person changes the board while the space of the rules
+        /// is sealed.
+        HandlerReadsThenChange,
         /// The board is sealed for a while.
         BoardSeal,
         /// The space of the rules also refers to a space, which leaves the server.
@@ -14856,9 +14861,9 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let links = [
             Some(("connect", &board)),
             match case {
-                Meanwhile::HandlerReads | Meanwhile::HandlerReadsAndSeal => {
-                    Some(("append", &other))
-                }
+                Meanwhile::HandlerReads
+                | Meanwhile::HandlerReadsAndSeal
+                | Meanwhile::HandlerReadsThenChange => Some(("append", &other)),
                 Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
                 Meanwhile::Nothing | Meanwhile::Change | Meanwhile::BoardSeal => None,
             },
@@ -14919,7 +14924,9 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let before = runs()?;
         match case {
             Meanwhile::Change => wave = change(&mut turn, 8, &first)?,
-            Meanwhile::HandlerReadsAndSeal => gate.table.seal(&crate::auth::did(&watcher.id)),
+            Meanwhile::HandlerReadsAndSeal | Meanwhile::HandlerReadsThenChange => {
+                gate.table.seal(&crate::auth::did(&watcher.id));
+            }
             Meanwhile::BoardSeal => gate.table.seal(&crate::auth::did(&board.id)),
             Meanwhile::Departure | Meanwhile::Seal => {
                 let name = crate::auth::did(&other.id);
@@ -14933,8 +14940,16 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         }
         drop(turn);
         wave.cancelled().await;
+        if case == Meanwhile::HandlerReadsThenChange {
+            // The board has a turn to give only once the wave has ended.
+            let mut turn = shared.turn(board.id).await.unwrap();
+            turn.slot.wake(shared, board.id)?;
+            let wave = change(&mut turn, 8, &first)?;
+            drop(turn);
+            wave.cancelled().await;
+        }
         let sealed = match case {
-            Meanwhile::HandlerReadsAndSeal => Some(&watcher),
+            Meanwhile::HandlerReadsAndSeal | Meanwhile::HandlerReadsThenChange => Some(&watcher),
             Meanwhile::BoardSeal => Some(&board),
             _ => None,
         };
@@ -14956,14 +14971,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let limit = std::time::Duration::from_secs(60);
         let runs = tokio::time::timeout(limit, rules_over_occupied_space(case)).await??;
         let last = match case {
-            Meanwhile::Change => "first",
+            Meanwhile::Change | Meanwhile::HandlerReadsThenChange => "first",
             _ => "second",
         };
-        let asked = match case {
-            Meanwhile::HandlerReads | Meanwhile::HandlerReadsAndSeal => vec![last],
-            _ => vec![],
-        };
-        assert_eq!(runs, [[vec![], asked], [vec!["first"], vec![last]]]);
+        assert_eq!(runs, [[vec![], vec![]], [vec!["first"], vec![last]]]);
         Ok(())
     }
 
@@ -14981,6 +14992,12 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     async fn an_agent_that_waited_works_for_the_person_who_made_the_last_change() -> HostResult<()>
     {
         check_occupied_space(Meanwhile::Change).await
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_event_waited_works_for_the_person_who_made_the_last_change()
+    -> HostResult<()> {
+        check_occupied_space(Meanwhile::HandlerReadsThenChange).await
     }
 
     #[tokio::test]
@@ -17453,7 +17470,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         let mut live = Live {
             journal_gap_gen: 0,
             core,
-            application,
+            application: Box::new(application),
             reader: reader.into(),
             instance: [6; 32],
             generation: 1,
