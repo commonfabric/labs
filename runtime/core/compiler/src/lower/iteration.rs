@@ -254,8 +254,7 @@ impl<'a> Lower<'a, '_> {
         });
         // The source parameter can expose an uncaptured array of scalars
         // to writes that a later callback invocation reads.
-        let replay = captures
-            || statement
+        let feeds = captures
             || fold_start.is_some()
             || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
@@ -264,7 +263,7 @@ impl<'a> Lower<'a, '_> {
         let (mut inner, reads, update) = self.settle(
             entry,
             inner,
-            replay,
+            feeds,
             statement,
             &mut carried,
             |this, body, carried| {
@@ -345,14 +344,15 @@ impl<'a> Lower<'a, '_> {
 
     /// Lowers one pass over a loop again until its result adds nothing to the
     /// facts it started with. A later pass can read a different receiver,
-    /// scalar or nested value before the next assignment. `carried` is the
-    /// accumulator of a reducer. A pass of a `statement` runs only because the
-    /// passes before it did not leave the loop, so it depends on what they read.
+    /// scalar or nested value before the next assignment, if the loop `feeds`
+    /// what one pass leaves to the next. `carried` is the accumulator of a
+    /// reducer. A pass of a `statement` runs only because the passes before it
+    /// did not leave the loop, so it depends on what they read.
     fn settle(
         &mut self,
         f: &Frame,
         mut inner: Frame,
-        replay: bool,
+        feeds: bool,
         statement: bool,
         carried: &mut Option<Value>,
         mut step: impl FnMut(&mut Self, &mut Frame, Option<&Value>) -> Result<(Trace, Option<Value>)>,
@@ -364,6 +364,7 @@ impl<'a> Lower<'a, '_> {
         // present at every guard in the body. Seeding just that part of
         // the join preserves each guard's difference with its arms. Derive
         // all other influences and allocation identities afresh.
+        let replay = feeds || statement;
         let nested = self.loop_assignments.is_some();
         let key = (inner.id, inner.path.clone());
         if replay
@@ -386,6 +387,7 @@ impl<'a> Lower<'a, '_> {
         let start = replay.then(|| (self.plan.clone(), self.applications.clone()));
         let sinks = self.sinks.len();
         let notices = self.notices.len();
+        let returns = self.early_returns.len();
         let mut grew = false;
         let result = loop {
             self.graph.budget.charge(
@@ -401,19 +403,38 @@ impl<'a> Lower<'a, '_> {
             let Some((entry, applications)) = start.as_ref().filter(|_| !body.ended()) else {
                 break (body, reads, update);
             };
-            let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
-            if statement {
-                let entries = inner.earlier.len();
-                self.graph
-                    .budget
-                    .charge(&f.file, flow::TRACE_ENTRY_WORK * body.branch.len())?;
-                let new = body.branch.difference(&inner.branch).cloned();
-                inner.earlier.extend(new);
-                changed |= inner.earlier.len() != entries;
-            }
+            let mut changed = inner.merge_bindings(&body, self.graph.budget)? && feeds;
             if let (Some(acc), Some(next)) = (&mut *carried, &update) {
                 self.graph.budget.charge(&f.file, next.fact_work())?;
                 changed |= acc.merge(next);
+            }
+            if statement {
+                self.graph
+                    .budget
+                    .charge(&f.file, flow::TRACE_ENTRY_WORK * body.branch.len())?;
+                let new = body.branch.difference(&inner.branch);
+                let new: Trace = new
+                    .filter(|read| !inner.earlier.contains(*read))
+                    .cloned()
+                    .collect();
+                if !new.is_empty() && !changed {
+                    // The next pass would add these reads to its writes and to
+                    // what its function returns. A value that a helper returned
+                    // can go anywhere in the pass.
+                    let returned = &self.early_returns[returns..];
+                    changed = returned.iter().any(|&id| id != inner.id);
+                    if !changed {
+                        if !returned.is_empty() {
+                            body.return_trace.extend(new.iter().cloned());
+                        }
+                        self.follow_passes(sinks, &new)?;
+                    }
+                }
+                if !new.is_empty() {
+                    let work = flow::TRACE_ENTRY_WORK * inner.earlier.len();
+                    self.graph.budget.charge(&f.file, work)?;
+                    Rc::make_mut(&mut inner.earlier).extend(new);
+                }
             }
             if !changed {
                 if nested
@@ -449,11 +470,34 @@ impl<'a> Lower<'a, '_> {
             self.dates.retain(|_, date| kept(date.function));
             self.sinks.truncate(sinks);
             self.notices.truncate(notices);
+            self.early_returns.truncate(returns);
         };
         if !nested {
             self.loop_assignments = None;
         }
         Ok(result)
+    }
+
+    /// Adds what the earlier passes of a loop read to each write of a pass. The
+    /// writes are those recorded since there were `start` sinks. No output or
+    /// list is among those sinks: a pattern shows what its body returns at the
+    /// end, and a loop statement in the body cannot return.
+    fn follow_passes(&mut self, start: usize, reads: &Trace) -> Result<()> {
+        let mut pass = self.sinks.split_off(start);
+        for sink in pass.iter_mut().filter(|sink| sink.write) {
+            let budget = &mut *self.graph.budget;
+            let entries = sink.earlier.len() + reads.len();
+            budget.charge(&sink.at.file, flow::TRACE_ENTRY_WORK * entries)?;
+            Rc::make_mut(&mut sink.earlier).extend(reads.iter().cloned());
+            let control = flow::control(&sink.branch, &sink.earlier, &sink.at.file, budget)?;
+            let branch = LabelTarget::SinkBranch {
+                site: sink.site.clone(),
+            };
+            let label = self.read_label(&control);
+            self.plan.labels.insert(branch, label);
+        }
+        self.sinks.append(&mut pass);
+        Ok(())
     }
 
     /// Leaves the loop of the frame `f` unless `test` is true.
@@ -684,8 +728,11 @@ impl<'a> Lower<'a, '_> {
         // The caller of a pure callback uses only the value. It exists only
         // where the statements before it let the callback return.
         if let Some(entry) = entry {
-            let decided = f.branch.difference(&entry).cloned().collect();
-            value.trace = flow::control(&value.trace, &decided, &f.file, self.graph.budget)?;
+            let decided: Trace = f.branch.difference(&entry).cloned().collect();
+            if !decided.is_empty() {
+                value.trace =
+                    flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
+            }
         }
         Ok(value)
     }
@@ -2461,7 +2508,7 @@ impl<'a> Lower<'a, '_> {
                     inner.inline_callback = true;
                     if let Some(key) = key {
                         let signature = this.graph.checked(&inner.file, arg.span())?.clone();
-                        let helper = this.helper_frame(inner, &key, arg.span())?;
+                        let helper = this.helper_frame(inner, &key, arg.span(), &signature)?;
                         let bindings = params
                             .into_iter()
                             .take(body.params.items.len())

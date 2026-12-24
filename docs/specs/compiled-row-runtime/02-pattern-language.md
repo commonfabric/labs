@@ -535,15 +535,20 @@ ends.
   helper functions. The loops are `for ... of` over an array or a
   collection, `for (init; test; update)` with each part optional, `while`,
   and `do ... while`. `break` and `continue` act on the innermost loop, and
-  `break` in a `switch` leaves the `switch`. A helper function, and a
-  function that a pattern function calls, has the same statements. What runs
-  after a `break`, a `continue`, a `return`, or the test of a loop depends on
-  the values that decided it (LANG-80). This covers the rest of the pass, the
-  passes after it, and the statements after the loop. The last statement of a
-  function with a result is a `return`, or a `switch` whose every case returns
-  a value. Before the last statement of a helper function, `return` with a
-  value can stand in an `if` and in a loop, but not in a `switch`. A handler
-  returns a value only in its last statement.
+  `break` in a `switch` leaves the `switch`. The parts `init` and `update`
+  of a `for` can hold several steps with a comma between them. An
+  assignment, `i++` included, is a statement and not a value, so
+  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  each case in the order they are written, and `default` runs where none is
+  equal. Cases without statements share those of the next case, and every
+  other case but the last ends with `break`, `continue`, `return`, or
+  `throw`. A helper function, and a function that a pattern function calls,
+  has the same statements. A function that declares a result needs a
+  `return` only where its end can be reached, as in TypeScript. What runs
+  after a `break`, a `continue`, a `return`, the test of a loop, or a
+  `switch` depends on the values that decided it (LANG-80). This covers the
+  rest of the pass, the passes after it, and the statements after the loop.
+  A handler returns a value only in its last statement.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -1608,6 +1613,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `T extends X` holds when the argument is assignable to `X`. Callback
   parameters receive their expected types from the other arguments before
   the compiler infers the callback's result. No plan holds a generic function.
+  Each call runs the body with its own type arguments, also beside a call with
+  different ones.
 - **LANG-106.** A type is narrowed, from a test to the end of the branch the
   test guards, by these forms and no others: a comparison with `undefined` or
   `null` by `===` or `!==`; a comparison by `===` or `!==` of a literal with a
@@ -1719,8 +1726,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   Capturing a variable that is assigned after the closure is created is a
   compile error.
 - **LANG-72.** A choice among behaviors at run time is written as a tagged
-  union and a `switch` on its tag. The compiler checks the `switch` is
-  exhaustive.
+  union and a `switch` on its tag. The compiler checks that the `switch` is
+  exhaustive: its cases name every variant, or it has a `default`. The same
+  holds for a `switch` on any other type with a known list of values, such
+  as a literal union or a `boolean`. A `switch` on a string or a number
+  needs no `default`.
 - **LANG-73.** The effects of a function are inferred through the helpers it
   calls: which fields it reads and writes, what it creates, which effects it
   enqueues, and whether it reads the context. An author declares none of

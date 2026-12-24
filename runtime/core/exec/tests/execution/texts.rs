@@ -122,10 +122,9 @@ fn a_text_that_grows_beyond_the_limit_ends_the_event() {
              s.written = `${{t.length}}`;"
         ));
         let run = app.load_as_reference("", 1_000_000);
-        match fits {
-            true => assert!(run.fault.is_none(), "{grow} {doublings}: {:?}", run.fault),
-            false => assert_eq!(run.fault, Some(RunFault::Range), "{grow} {doublings}"),
-        }
+        let fault = run.result.err().map(|refused| refused.fault);
+        let expected = (!fits).then_some(RunFault::Range);
+        assert_eq!(fault, expected, "{grow} {doublings}");
     }
 }
 
