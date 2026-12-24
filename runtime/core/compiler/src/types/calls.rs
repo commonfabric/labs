@@ -1876,10 +1876,10 @@ impl<'a> Checker<'a, '_> {
         s: Span,
     ) -> Result<Ty> {
         self.at(&k.0, |c| {
-            if let Some(uses) = c.instantiations.get(k) {
+            if let Some(Generic { uses, .. }) = c.facts.generic.get(k) {
                 c.budget.charge(&c.file, uses.len())?;
-                if let Some((_, t)) = uses.iter().find(|(a, _)| a == &types) {
-                    return Ok(t.clone());
+                if let Some(known) = uses.iter().find(|use_| use_.arguments == types) {
+                    return Ok(known.signature.clone());
                 }
             }
             c.budget.charge(&c.file, c.values.len() + c.params.len())?;
@@ -1887,6 +1887,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
+            let selected = c.facts.take(&k.0, f.span);
             let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
@@ -1901,10 +1902,8 @@ impl<'a> Checker<'a, '_> {
                 }
                 true
             });
-            c.instantiations
-                .entry(k.clone())
-                .or_default()
-                .push((types, ty.clone()));
+            let work = c.facts.record(k, f.span, selected, types, ty.clone());
+            c.budget.charge(&c.file, work)?;
             Ok(ty)
         })
     }
