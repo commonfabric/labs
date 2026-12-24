@@ -630,3 +630,35 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
 }
+
+/// The page names each card and has a place for its view.
+const VIEWLESS: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+type State = {cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const Plain = pattern((s:PatternState<{name:string}>)=>({title:s.name}));
+const Drawn = pattern((s:PatternState<{name:string}>)=>({title:s.name,[UI]:<b>{s.name}</b>}));
+const add = handler<{name:string},State>(({name},s)=>{
+    if (name==="plain") { const card:InstanceRef<Shown> = Plain({name}); s.cards.push({card}); }
+    else { const card:InstanceRef<Shown> = Drawn({name}); s.cards.push({card}); }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),[UI]:<ul>{s.cards.map(c=><li>{c.card.title}{c.card}</li>)}</ul>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_names_a_created_instance_that_has_no_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, VIEWLESS, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    for (n, name) in [(30, "plain"), (31, "drawn")] {
+        let name = Argument::Text(name.into());
+        call(&mut owner, app, "add", n, vec![("name", name)]).await;
+    }
+    let (_, render) = Tab::open(&server, "the page", app, &lock).await;
+    let texts = ["plain", "drawn", "This item is not available."];
+    assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
+}

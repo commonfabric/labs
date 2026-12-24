@@ -470,12 +470,13 @@ export const Board = pattern((state: PatternState<State>) => ({
 }));
 ```
 
-The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page, except for shared editors and
-`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+The instance can use any pattern that exports the declared fields. Its controls
+work as on its own page, except for shared editors and `PerSession` fields
+([their limits](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, the reader has no access to it, or its view fails,
-its place shows "This item is not available." and the rest of the page stays.
+If the instance was removed, its pattern has no `[UI]`, the reader has no access
+to it, or its view fails, its place shows "This item is not available." and the
+rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 

@@ -1298,9 +1298,44 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 .into();
+            } else if let Some(reason) = self.unfit(a, b)? {
+                message = reason;
             }
             Err(self.error(s, &message))
         }
+    }
+    /// Names a field for which an instance or a pattern does not fit the
+    /// interface that `b` asks for.
+    fn unfit(&mut self, a: &Ty, b: &Ty) -> Result<Option<String>> {
+        let b = match b {
+            T::Optional(b) => &**b,
+            b => b,
+        };
+        let ((T::Instance(given), T::Instance(asked))
+        | (T::Pattern(_, given), T::Pattern(_, asked))) = (a, b)
+        else {
+            return Ok(None);
+        };
+        for (name, field) in asked.fields().into_iter().flatten() {
+            let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
+                if matches!(field.ty, T::Optional(_)) {
+                    continue;
+                }
+                return Ok(Some(format!(
+                    "The pattern gives no `{name}`, and this interface asks for it. Return it \
+                     from the pattern, or make it optional in the interface."
+                )));
+            };
+            if !self.assignable(&found.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's `{name}` does not have the type that this interface asks \
+                     for: {} is not assignable to {}.",
+                    found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
