@@ -196,11 +196,11 @@ fn child_compiler(config: &CompileConfig) -> HostResult<SubprocessCompiler> {
     Ok(child.cpu_seconds(config.cpu_seconds))
 }
 
-/// Names the program of this process for as long as the process runs.
+/// Names the program of this process, whose file is at `path`.
 ///
-/// A rollout replaces the file at `path` before it restarts the server. On
-/// Linux the kernel names the program itself, so a compile runs in the server's
-/// own release until the restart (SERVER-51).
+/// A build or an installation can replace or remove that file while the server
+/// runs. On Linux the kernel names the program itself, so a compile still runs
+/// the server's own build (SERVER-51). Elsewhere it fails or runs the new file.
 fn running_program(path: PathBuf) -> PathBuf {
     if cfg!(target_os = "linux") {
         "/proc/self/exe".into()

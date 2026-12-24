@@ -4485,15 +4485,16 @@ fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
     assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
 }
 
-/// A rollout replaces the file of a program that still runs.
+/// A build can replace the file of a server that still runs.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replaced() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, deployment) = unified_deployment();
     let built = Path::new(env!("CARGO_BIN_EXE_cf"));
-    // A link needs the file system of the build, and no file that is open for
-    // writing while another test starts a process.
+    // A link and not a copy: a process that another test starts while the copy is
+    // written would hold it open for writing, and Linux would refuse to run it. A
+    // link has to be on the file system of the build.
     let release = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
     let program = release.path().join("cf");
     fs::hard_link(built, &program).unwrap();
