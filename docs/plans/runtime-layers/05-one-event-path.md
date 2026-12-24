@@ -149,10 +149,10 @@ role `sender` can call no verb, because `permits` in `session/chain.rs` asks for
 the right to write. It asks for the role of the verb instead.
 
 The rows that an event of the creator writes because of a visitor's event count
-for nobody today (SHARE-25). A change of its own counts them for the person
-whose event led to them, against the same limits as that person's own rows: 64
-rows and 256 KiB for each person, 1,024 rows and 2 MiB for all people of a space
-who may only send. An event of the creator that would exceed one is refused with
+for nobody today (SHARE-25). A later pull request, separate from change 1,
+counts them for the person whose event led to them, against the same limits as
+that person's own rows: 64 rows and 256 KiB for each person, 1,024 rows and
+2 MiB for all people of a space who may only send. An event of the creator that would exceed one is refused with
 `budget`.
 
 *Tests,* `engine_verb_routing.rs`: a reader unfolds a list whose handler reads a

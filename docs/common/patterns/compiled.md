@@ -1516,10 +1516,11 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
-The call runs as the creator of the instance, whoever changed the row, also if
-that person may only send events to the space. It reads what the creator may
-read, and its result has the readers of what it read. It is not a gesture of the
-creator, so it cannot call a verb that needs one.
+Anybody who may change the row can make the call due, also a person who may only
+send events to the space. The call always runs as the creator of the instance.
+It reads what the creator may read, and its result has the readers of what it
+read. It is not a gesture of the creator, so it cannot call a verb that needs
+one.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the
