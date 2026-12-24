@@ -1353,7 +1353,8 @@ async fn install_instance(
 }
 
 /// Creates the space `number` for the person `owner` and installs an instance
-/// in it. The space with the owner's own number is that person's home.
+/// in it. The space with the owner's own number is that person's home. In the
+/// other spaces of the first person, the second one can write.
 async fn install_instance_of(
     server: &Server,
     owner: u8,
@@ -1368,20 +1369,19 @@ async fn install_instance_of(
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
-    let other = if owner == 1 { 2 } else { 1 };
-    let home = number == owner;
+    let shared = owner == 1 && number != 1;
     let lineage = LineageId([42; 32]);
     let mut space = genesis(number, owner, 7);
     let mut owner = server.connect(owner).await;
     space.genesis.root = rooted.then_some(lineage);
     space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
-    if !home {
+    if shared {
         commit(
             &mut owner,
             target,
             3,
-            SpaceVerb::Grant(person(other), Role::Writer),
+            SpaceVerb::Grant(person(2), Role::Writer),
         )
         .await;
     }
