@@ -204,8 +204,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 
    An act of an agent also keeps the request that its run carries out, so the
    count of steps (VIEW-70) goes on from there and does not start again. Agents
-   that start each other then stop at the limit. A waiting event keeps the
-   request and the count beside what this change stores.
+   that start each other then stop at the limit. This is an exception that
+   VIEW-70 and VIEW-90 have to state with the code: the answer of a model or a
+   service still starts the count again, and what an agent does or records does
+   not. A waiting event keeps the request and the count beside what this change
+   stores.
 
    Before change 1 of plan 1, these reasons read `unavailable`, and `policy` for
    a person without access. The stored `open` is no credential, because its

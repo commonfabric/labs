@@ -71,8 +71,9 @@ Order: shows kind and count
 the prepared cards in a collection of the type
 `AllowListingSkip<Confidential<Card[], User>>`. `Confidential` makes the person
 for whom the agent stored a card its only reader, and `AllowListingSkip` lets a
-list leave out the cards that its viewer may not read. The runtime chooses the
-key of a card. So the other members do not see that a card exists, and its
+list leave out the cards that its viewer may not read. The page lists them with
+`listWithSkip`, which change 3 of plan 13 makes unnecessary. The runtime chooses
+the key of a card. So the other members do not see that a card exists, and its
 values keep the limits of what the agent read. The field that receives the order
 is declared with `ReleasedByAction` (plan 3), so they get the values only by the
 press, or by a statement of the agent for a command. Before events carry labels,
