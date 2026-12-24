@@ -628,9 +628,10 @@ impl LunchPollSubject for ReferenceSubject {
         drop(self.store.take());
         self.journal_bound = match fs::read(self.dir.path().join("ingress.journal")) {
             Ok(journal) => journal
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
                 .last()
-                .map_or(0, |bound| u64::from_le_bytes(bound.try_into().unwrap())),
+                .map_or(0, |bound| u64::from_le_bytes(*bound)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(backend(error)),
         };
