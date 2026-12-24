@@ -14759,6 +14759,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         /// As above. Another person changes the board while the space of the rules
         /// is sealed.
         HandlerReadsThenChange,
+        /// Both handlers of the `once` calls read the board too.
+        HandlersReadBoard,
         /// The board is sealed for a while.
         BoardSeal,
         /// As above, and the board is free. Only the handler of the `once` call
@@ -14796,7 +14798,7 @@ const append=handler<{board:Board},State>(({board},s)=>{s.list.push({to:board});
 const keep=handler<{board:Board},State>(({board},s)=>{s.own.push({to:board});});
 const note=handler<{n:number},State>((_,s)=>{
  const to=s.list.at(0)?.to??s.own.at(0)?.to;
- return to===undefined||to.n===0;
+ return to===undefined||to.n>=0;
 });
 export const Watcher=pattern((s:PatternState<State>)=>{
  const {board}=s;
@@ -14804,6 +14806,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
  const changed=board!==undefined&&board.n>0;
  return {connect:connect(s),refer:refer(s),append:append(s),keep:keep(s),send,
  noted:once(send,changed?{n:1}:undefined,"changed").pending,
+ again:once(send,changed?{n:2}:undefined,"changed").pending,
  asked:agent<string>(changed?{prompt:"Look",key:"changed"}:undefined).pending};
 });"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -14835,6 +14838,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             let mut store = Store::open(file(space))?;
             let person = Subject::Principal(second.session.principal);
             store.set_member(person, Some(Role::Writer))?;
+            // The rules may send what everybody can read.
+            if space.id != watcher.id {
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+            }
             store.park()?;
         }
         let mut turn = shared.turn(watcher.id).await.unwrap();
@@ -14846,6 +14853,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                 | Meanwhile::HandlerReadsAndSeal
                 | Meanwhile::HandlerReadsThenChange => Some(("append", &other)),
                 Meanwhile::CreatorReadsAndBoardSeal => Some(("keep", &other)),
+                Meanwhile::HandlersReadBoard => Some(("append", &board)),
                 Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
                 Meanwhile::Nothing | Meanwhile::Change | Meanwhile::BoardSeal => None,
             },
@@ -14864,11 +14872,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         shared.catalog.replace_views(watcher.id, &watches)?;
         let markers = [false, true].map(|agent| {
             let personal = commonfabric_core_exec::firing::personal;
-            let mut rules = watcher.plan.rules.iter();
-            let (rule, _) = rules
-                .find(|(_, rule)| personal(&rule.principal) == agent)
-                .unwrap();
-            watcher.key(rule.0)
+            let rules = watcher.plan.rules.iter();
+            let rules = rules.filter(|(_, rule)| personal(&rule.principal) == agent);
+            rules
+                .map(|(rule, _)| watcher.key(rule.0))
+                .collect::<Vec<_>>()
         });
         let people = [(&first, "first"), (&second, "second")]
             .map(|(peer, name)| (Value::Bytes(peer.session.principal.0.to_vec()), name));
@@ -14876,8 +14884,12 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let runs = || -> HostResult<Runs> {
             let read = ParkedRead::open(file(&watcher))?;
             let mut runs = Runs::default();
-            for (agent, (runs, marker)) in runs.iter_mut().zip(markers).enumerate() {
-                for row in read.snapshot().scan_relation(marker)? {
+            for (agent, (runs, markers)) in runs.iter_mut().zip(&markers).enumerate() {
+                let mut rows = Vec::new();
+                for marker in markers {
+                    rows.extend(read.snapshot().scan_relation(*marker)?);
+                }
+                for row in rows {
                     // The handler of an agent makes a request, and the other
                     // one returns what it has read.
                     let ran = match (&row.fields[&5], &row.fields[&11]) {
@@ -14928,7 +14940,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                     gate.set_location(&name, crate::interconnect::SpaceLocation::Elsewhere);
                 }
             }
-            Meanwhile::Nothing | Meanwhile::HandlerReads => (),
+            Meanwhile::Nothing | Meanwhile::HandlerReads | Meanwhile::HandlersReadBoard => (),
         }
         drop(turn);
         wave.cancelled().await;
@@ -14987,7 +14999,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Meanwhile::CreatorReadsAndBoardSeal => vec!["second"],
             _ => vec![],
         };
-        assert_eq!(runs, [[vec![], before], [vec!["first"], vec![last]]]);
+        assert_eq!(runs, [[vec![], before], [vec!["first"; 2], vec![last]]]);
         Ok(())
     }
 
@@ -14999,6 +15011,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() -> HostResult<()> {
         check_occupied_space(Meanwhile::HandlerReads).await
+    }
+
+    #[tokio::test]
+    async fn two_rules_run_whose_handlers_read_the_space_that_has_changed() -> HostResult<()> {
+        check_occupied_space(Meanwhile::HandlersReadBoard).await
     }
 
     #[tokio::test]
