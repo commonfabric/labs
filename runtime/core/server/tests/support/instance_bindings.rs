@@ -906,6 +906,51 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// A wish stores nothing, so a handler can write the state beside it.
+#[tokio::test]
+async fn a_handler_writes_state_beside_a_required_wish() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
+    designate(&mut owner, root).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {name:Wish<string,"space","title">, seen:Default<string,"nothing">};
+const note = handler<{},Pick<State,"seen">>((_,s)=>{ s.seen = "noted"; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#;
+    let page = pattern(&mut owner, target, source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    invoke_unit(&mut owner, app, "note", 6).await;
+    shows(open(&server, 1, app, &page).await, "noted");
+    server.stop().await;
+}
+
+/// The same for two fields of a person that have no default.
+#[tokio::test]
+async fn a_handler_writes_one_of_two_fields_that_a_person_has_not_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,pattern,type PatternState,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {mine:PerUser<string>, other:PerUser<string>};
+const note = handler<{},Pick<State,"mine">>((_,s)=>{ s.mine = "noted"; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{"open"}</p> }));
+"#;
+    let page = pattern(&mut owner, target, source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    let call = unit_event(&mut owner, app, "note", 6).await;
+    let reply = invoke(&mut owner, call).await;
+    eprintln!("{:?}", reply.outcomes);
+    shows(open(&server, 1, app, &page).await, "open");
+    server.stop().await;
+}
+
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
     let page = pattern(owner, target, DIRECT, 30).await;
     let app = instance(
