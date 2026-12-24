@@ -28,7 +28,7 @@ mod slots;
 pub use slots::BrowserBatch;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
-pub use prediction::{AllocationCause, Target};
+pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
 pub use image::{
@@ -370,9 +370,18 @@ struct Pending {
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
-    allocations: PlanTable<Id, (SiteId, u64)>,
+    allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
+}
+
+impl Pending {
+    /// Whether the event names a row for which an answer lists no identifier.
+    fn unresolved(&self, completed: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) -> bool {
+        self.causes
+            .iter()
+            .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
+    }
 }
 
 /// How the host enters the core with a gesture.
@@ -998,6 +1007,7 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
+                    let unresolved = self.pending[index].unresolved(&completed, &rekeys);
                     let mut mapped = PlanMap::new();
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
@@ -1013,7 +1023,9 @@ impl BrowserCore {
                     // Resolve provisional references in recovered session
                     // edits against the same allocation map as predictions.
                     let event = &self.pending[index];
-                    let replay = if let Some(handler) = event.confirmed_mixed
+                    let replay = if unresolved {
+                        None
+                    } else if let Some(handler) = event.confirmed_mixed
                         && event.edits.is_empty()
                     {
                         self.committed_session(index, handler).ok()
@@ -1025,8 +1037,8 @@ impl BrowserCore {
                         .map_or(&self.pending[index].allocations, |run| {
                             &run.observations.allocations
                         });
-                    for (&id, site) in allocations {
-                        if let Some(&new) = mapped.get(site) {
+                    for (&id, made) in allocations {
+                        if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             rekeys.insert(id, new);
                         }
                     }
@@ -1036,7 +1048,11 @@ impl BrowserCore {
                         .get(&settlement.id)
                         .filter(|result| result.plan == event.plan)
                     {
-                        let mut edits = replay.unwrap_or_else(|| event.edits.clone());
+                        let mut edits = match replay {
+                            Some(edits) => edits,
+                            None if unresolved => vec![],
+                            None => event.edits.clone(),
+                        };
                         self.replace_session(index, result, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
                     } else if let Some(edits) = replay {
@@ -1045,8 +1061,9 @@ impl BrowserCore {
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
                         for (&id, origin) in &dependent.causes {
+                            let made = &origin.creation;
                             if origin.event == settlement.id
-                                && let Some(&new) = mapped.get(&(origin.site, origin.ordinal))
+                                && let Some(&new) = mapped.get(&(made.site, made.ordinal))
                             {
                                 rekeys.insert(id, new);
                             }
@@ -1075,12 +1092,16 @@ impl BrowserCore {
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
+            if entry.unresolved(&completed, &rekeys) {
+                // The server alone knows the place in which it created a row.
+                // Its answer decides whether the event counts (CLIENT-46).
+                entry.handler = None;
+                entry.confirmed_mixed = None;
+                entry.edits.clear();
+                entry.allocations.clear();
+            }
             if rejected.contains(&entry.id)
                 || entry.dependencies.iter().any(|id| rejected.contains(id))
-                || entry
-                    .causes
-                    .iter()
-                    .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
             {
                 rejected.insert(entry.id);
             } else if completed.contains(&entry.id) {

@@ -326,6 +326,9 @@ declares one only where the author asks.
   therefore has the budget of VIEW-30, a stated multiple of the window. A
   walk that spends it stops, and the engine builds a grouped derived
   relation with each group's first row and an index in the window's order.
+  The build reads the head of each group. It reads a whole group only where
+  the group's first row compares equal to another group's and the window
+  reaches one of the two.
   A demand retains at most four windows' worth of groups, up to 1,024 groups
   and one MiB of key and class buffers. The engine maintains the index as
   group winners change. If a build or update exceeds either limit, the
@@ -1155,9 +1158,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   principal, and each person's partition holds one value. A person whose role
   is revoked after their write and before the firing causes a refusal that is
   recorded and no write. A row added through a session with an `acts-for` link
-  gives a user-scope event that records the delegate and is refused a verb the
-  delegation does not cover. A firing carries no evidence of a gesture, and a
-  verb that requires it refuses the event. A user-scope issue sends nothing for
+  gives a user-scope event that records the delegate. The event is admitted
+  also if the delegation covers only the verb that added the row (IDENT-14). A
+  firing carries no evidence of a gesture, and a verb that requires it refuses
+  the event. A user-scope issue sends nothing for
   a person who has neither written nor read. It sends one event for a person on
   their first read, as that person, and none on their second read or on another
   person's read or write. Each person's marker is in that person's partition.
@@ -1197,10 +1201,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   spends its budget and the derived relation is built, for rows of three
   classes of which the viewer reads two, and for two groups whose first
   rows compare equal in the order, where the group whose value occurs
-  first in the relation holds the later of the two rows. After a commit
-  that gives a group a new first row, the next read holds it. The window
-  by a key is exported with no `map`, and a row client reads it by a
-  window as rows of the collection's type (PLAN-102).
+  first in the relation holds the later of the two rows. The step from one
+  group to the next is one seek that sorts nothing, also where each group
+  holds one row, and no read passes all entries of the large group. After a
+  commit that gives a group a new first row, the next read holds it. A first
+  row that moves to another group is the first row there, and after its
+  deletion each group shows its next one. During 400 random commits, with four
+  ranks and with forty, each read gives the rows that a recomputation gives.
+  The window by a key is exported with no `map`, and a row
+  client reads it by a window as rows of the collection's type (PLAN-102).
 - **T-VIEW-28. Unified incremental views and provisional deltas.** A space
   holds 10,000 rows of a plan that binds a `Home` wish, renders an inside
   link and an outside link, holds a `BlobRef`, reads `myRole`, and declares
