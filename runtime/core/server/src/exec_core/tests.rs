@@ -1015,7 +1015,7 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
             value: encode_executable(import).unwrap(),
             label: 0,
         }];
-        let private = PrivatePlan {
+        let private = commonfabric_core_exec::space_instance::PrivatePlan {
             root: &bytes,
             imports: &imports,
         };
