@@ -1019,6 +1019,19 @@ pub(crate) fn record_fault(
     Ok(())
 }
 
+/// Why a person may not send an event that needs `required` at least. A control
+/// for the owner names the owner, so that nobody asks for a role that would not
+/// be enough.
+fn missing_role(
+    person: Option<Role>,
+    required: Role,
+    plan: &ExecutablePlan,
+    handler: u32,
+) -> ReasonClass {
+    let owner = plan.interface.owner_handlers.contains(&HandlerId(handler));
+    ReasonClass::missing_role(person, if owner { Role::Owner } else { required })
+}
+
 fn refused(class: ReasonClass) -> Disposition {
     Disposition::Refused {
         reason: Reason::new(class),
@@ -1137,7 +1150,7 @@ impl BrowserBindings {
         let required = if refresh { Role::Reader } else { Role::Writer };
         let person = role(actor.principal, &self.roots.roles);
         if person.is_none_or(|r| r < required) {
-            return decline(ReasonClass::missing_role(person, required));
+            return decline(missing_role(person, required, plan, request.target.handler));
         }
         if request.rule.is_none()
             && !refresh
@@ -3186,15 +3199,6 @@ impl Bindings for BrowserBindings {
         let supplied = self.supplied.clone();
         let roles = self.roots.roles.clone();
         Box::new(move |actor, message| {
-            let required = if is_refresh(message) {
-                Role::Reader
-            } else {
-                Role::Writer
-            };
-            let person = role(actor.principal, &roles);
-            if person.is_none_or(|r| r < required) {
-                return Err(ReasonClass::missing_role(person, required));
-            }
             let &lineage = targets
                 .get(message.instance.as_slice())
                 .ok_or(ReasonClass::NotFound)?;
@@ -3203,8 +3207,18 @@ impl Bindings for BrowserBindings {
                 .installed_plans()
                 .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)
                 .ok_or(ReasonClass::NotFound)?;
-            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
+            let required = if is_refresh(message) {
+                Role::Reader
+            } else {
+                Role::Writer
+            };
+            let person = role(actor.principal, &roles);
+            if person.is_none_or(|r| r < required) {
+                let plan = verified.executable();
+                return Err(missing_role(person, required, plan, message.handler));
+            }
+            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let supplier = supplied
                 .read()
                 .map_err(|_| ReasonClass::Unavailable)?

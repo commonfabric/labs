@@ -2945,11 +2945,11 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "add", None),
             (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
-            (3, "add", Some(ReasonClass::NotFound)),
-            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "add", Some(ReasonClass::Role(Role::Writer))),
+            (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
