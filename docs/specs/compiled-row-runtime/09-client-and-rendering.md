@@ -269,7 +269,7 @@ that a reader can skip
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
-| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
+| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20), or that the server cannot run the plan of an instance the session may see (LIFE-98) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
 | `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
@@ -382,7 +382,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   after the stated time.
 - **CLIENT-88.** A shell that is given a space's address and nothing
   more shows the view of `~root` (ADDR-9, READ-2), which designates
-  nothing where the space has no root. The shell draws no profile, no
+  nothing where the space has no root. Where the instance it opens is
+  unavailable (LIFE-98), the shell says so and that its data has not changed,
+  and offers no other root. The shell draws no profile, no
   chooser, and no list of what a home offers. Each of those is a view
   of a pattern, shown where a pattern's view places it.
 
