@@ -1225,11 +1225,20 @@ impl Waves {
 
 type Ranks = Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>>;
 
+/// Adds the spaces of the `pending` rules that the dependency graph no longer
+/// leads to.
+fn reach(pending: &[PendingRule], ranks: &mut Ranks, targets: &mut BTreeSet<SpaceId>) {
+    for item in pending {
+        targets.insert(item.consumer);
+        if !ranks.iter().any(|g| g.contains_key(&item.consumer)) {
+            ranks.push([(item.consumer, [item.cut.source].into())].into());
+        }
+    }
+}
+
 pub(super) struct EnginePublication {
     directory: Arc<Shared>,
     peer: Arc<Peer>,
-    ranks: Ranks,
-    targets: BTreeSet<SpaceId>,
 }
 
 impl EnginePublication {
@@ -1239,18 +1248,21 @@ impl EnginePublication {
         id: SpaceId,
     ) -> HostResult<()> {
         let directory = self.directory;
+        // A rule can have read this space for the first time after the intent
+        // was stored and before the commit.
+        let (mut ranks, mut targets) = directory.delivery_graph(id, true)?;
+        let consumers = directory.rule_consumers(&ranks)?;
         // Queue order and reservation order must agree across overlapping waves.
         let mut waves = directory.waves.lock().unwrap();
         if let Some(cut) = super::restore::transfer_engine_intent(store, id, &directory.catalog)? {
+            let writer = RuleWriter::new(self.peer.session.principal, Some(&self.peer));
+            let position = (cut.generation, cut.position);
+            directory
+                .catalog
+                .queue_rules(id, position, &writer, &consumers)?;
             let pending = directory.catalog.pending_rules(Some(cut))?;
-            directory.start_wave(
-                &mut waves,
-                id,
-                self.ranks,
-                self.targets,
-                pending,
-                Some(self.peer),
-            );
+            reach(&pending, &mut ranks, &mut targets);
+            directory.start_wave(&mut waves, id, ranks, targets, pending, Some(self.peer));
             directory
                 .published
                 .lock()
@@ -2766,7 +2778,7 @@ impl Shared {
         if self.catalog.rule_wakes(id, true)?.is_empty() {
             return Ok(None);
         }
-        let (ranks, targets) = self.delivery_graph(id, true)?;
+        let (ranks, _) = self.delivery_graph(id, true)?;
         let consumers = self.rule_consumers(&ranks)?;
         if consumers.is_empty() {
             return Ok(None);
@@ -2779,8 +2791,6 @@ impl Shared {
         Ok(Some(EnginePublication {
             directory: self.clone(),
             peer: peer.clone(),
-            ranks,
-            targets,
         }))
     }
 
@@ -2944,13 +2954,27 @@ impl Shared {
         if pending.is_empty() {
             return Ok(());
         }
-        // A live subscription can disappear before its durable cause is drained.
-        for item in &pending {
-            targets.insert(item.consumer);
-            if !ranks.iter().any(|g| g.contains_key(&item.consumer)) {
-                ranks.push([(item.consumer, [cut.source].into())].into());
-            }
+        reach(&pending, &mut ranks, &mut targets);
+        self.start_wave(&mut waves, cut.source, ranks, targets, pending, peer);
+        Ok(())
+    }
+
+    /// Runs the rules of `consumer` that wait for `cut`, in a wave without the
+    /// other spaces that read its source.
+    pub(super) fn resume_consumer(
+        self: &Arc<Self>,
+        cut: RuleCut,
+        consumer: SpaceId,
+        peer: Option<Arc<Peer>>,
+    ) -> HostResult<()> {
+        let mut waves = self.waves.lock().unwrap();
+        let mut pending = self.catalog.pending_rules(Some(cut))?;
+        pending.retain(|item| item.consumer == consumer);
+        if pending.is_empty() {
+            return Ok(());
         }
+        let (mut ranks, mut targets) = (Ranks::new(), BTreeSet::new());
+        reach(&pending, &mut ranks, &mut targets);
         self.start_wave(&mut waves, cut.source, ranks, targets, pending, peer);
         Ok(())
     }
@@ -3359,6 +3383,8 @@ impl Shared {
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
         let _use = self.authority.read().expect("authority turn");
         live.application.writer = peer.map(Arc::downgrade).unwrap_or_default();
+        // The events can change what rules in further spaces read.
+        live.application.response_writer = Some(writer.clone());
         let (mut live, retry, busy) = live.fire_space_issues(
             &turn.cause,
             peer.map(|peer| &**peer),
@@ -3367,6 +3393,7 @@ impl Shared {
             &self.policy,
         )?;
         live.application.writer = Weak::new();
+        live.application.response_writer = None;
         if let Some(at) = retry
             && busy.is_empty()
         {

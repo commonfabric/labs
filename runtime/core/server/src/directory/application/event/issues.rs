@@ -224,6 +224,27 @@ impl Live {
         self.drain_issue_scan(None, peer, settings)
     }
 
+    /// Takes up the deadlines of the scans that wait for an allowance. Returns
+    /// whether other scans wait, which run when the directory opens the space.
+    pub(in crate::directory) fn restore_scans(&mut self) -> HostResult<bool> {
+        let mut waiting = false;
+        for entry in self.reader.borrow_mut().read(pending_internal)? {
+            if !matches!(entry.event.target().handler, ISSUE_SCAN | RESTRICTED_SCAN) {
+                continue;
+            }
+            let ingress = entry.event.ingress();
+            if let Some(scan) = self.core.store().deferred_scan(ingress)? {
+                let scan: DeferredScan = rmp_serde::from_slice(&scan)?;
+                self.application
+                    .issue_deadlines
+                    .insert(ingress, scan.deadline);
+            } else {
+                waiting = true;
+            }
+        }
+        Ok(waiting)
+    }
+
     pub(in crate::directory) fn drain_issue_scan(
         mut self,
         retry: Option<u64>,
@@ -275,7 +296,7 @@ impl Live {
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
             let mut scan = LocalScan {
                 batch,
-                writer: cause.clone().unwrap_or_else(|| match ended {
+                writer: cause.unwrap_or_else(|| match ended {
                     true => RuleWriter::ended(actor),
                     false => writer.clone(),
                 }),
@@ -333,7 +354,7 @@ impl Live {
                         self.core.store().path(),
                         ingress,
                         &DeferredScan {
-                            writer,
+                            writer: scan.writer.clone(),
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
@@ -350,13 +371,12 @@ impl Live {
                     }
                 }
                 if fired {
-                    if retry.is_some() {
-                        self.application.response_writer = cause;
-                    }
+                    // What the events changed can evaluate rules in other
+                    // spaces, also after the session has ended.
+                    let writer = Some(scan.writer);
+                    let outer = std::mem::replace(&mut self.application.response_writer, writer);
                     self.publish_response(target.instance)?;
-                    if retry.is_some() {
-                        self.application.response_writer = None;
-                    }
+                    self.application.response_writer = outer;
                 }
                 if deferred.is_some() {
                     continue;
@@ -426,6 +446,7 @@ impl Live {
         let mut unrun = !current;
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
+        let mut unknown = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -434,6 +455,8 @@ impl Live {
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
             let Some(installed) = installed else {
+                // Another version of the server can accept the plan.
+                unknown.insert(*id.as_bytes());
                 continue;
             };
             watching.extend(sources::watching(id, &installed.plan));
@@ -468,7 +491,7 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        self.forget_sources(&watching)?;
+        self.forget_sources(&watching, &unknown)?;
         if retry.is_none() && busy.is_empty() {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
@@ -804,8 +827,10 @@ impl Live {
                     let mut added = BTreeSet::new();
                     if let Some((projected, sent)) = &rows {
                         let person = sources::by_person(plan, rule, &projected.policy);
+                        let open = read.is_disjoint(&self.application.remote.borrow().closed);
                         let whole = full
                             && busy.is_empty()
+                            && open
                             && sent.is_ok()
                             && self.may_read_all(actor, &read);
                         let key = (instance, id, person.then_some(actor));

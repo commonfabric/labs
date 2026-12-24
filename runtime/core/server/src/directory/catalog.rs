@@ -1073,6 +1073,16 @@ impl Catalog {
             .exists(params![source, consumer])?)
     }
 
+    /// The spaces with a rule whose trigger query reads `source`.
+    pub(super) fn rule_readers(&self, source: SpaceId) -> HostResult<BTreeSet<SpaceId>> {
+        let db = self.db();
+        let mut stmt =
+            db.prepare_cached("SELECT consumer FROM dep_edges WHERE source_space=? AND kind=1")?;
+        Ok(stmt
+            .query_map([source], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn parked_wakes(&self, source: SpaceId) -> HostResult<Vec<SpaceId>> {
         self.rule_wakes(source, false)
     }

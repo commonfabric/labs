@@ -171,16 +171,18 @@ impl Live {
                 writer,
                 &[space].into(),
             )?;
-            directory.resume_cut(cut, self.application.writer.upgrade())?;
+            directory.resume_consumer(cut, space, self.application.writer.upgrade())?;
         }
         Ok(())
     }
 
-    /// Forgets what the rules read that no plan in this space has any more.
-    /// Such a record causes at most one evaluation of the space.
+    /// Forgets what the rules read that no plan in this space has any more. The
+    /// plans of the instances in `unknown` could not be read. A record that is
+    /// left causes at most one evaluation of the space.
     pub(super) fn forget_sources(
         &mut self,
         watching: &BTreeSet<([u8; 32], RuleId)>,
+        unknown: &BTreeSet<[u8; 32]>,
     ) -> HostResult<()> {
         let Some(directory) = self.application.directory.upgrade() else {
             return Ok(());
@@ -188,7 +190,9 @@ impl Live {
         let space = self.core.space_id();
         let recorded = recorded(&mut self.application.rule_sources, &directory, space)?;
         let gone = recorded.keys().copied();
-        let gone = gone.filter(|&(instance, rule, _)| !watching.contains(&(instance, rule)));
+        let gone = gone.filter(|(instance, rule, _)| {
+            !unknown.contains(instance) && !watching.contains(&(*instance, *rule))
+        });
         let gone = gone.map(|rule| (rule, BTreeSet::new()));
         let gone = RuleSources::from_iter(gone);
         if !gone.is_empty() {

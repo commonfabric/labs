@@ -1451,9 +1451,20 @@ fn reconcile(
     let recovered = SpaceSlot::new(read_registration(root, id)?);
     match recovered.record {
         Registration::Active { owner, .. } if owner == active.owner => {
-            if let Some(live) = recovered.open(root, policy, id, effects)? {
+            if let Some(mut live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
-                let live = live.drain_issues(None, policy)?.0;
+                // The server can have stopped after the last commit and before
+                // the catalog had the rules in other spaces that it evaluates.
+                // The session that made the commit has ended.
+                let head = live.core.store().read(|s| s.image_positions())?;
+                catalog.queue_rules(
+                    id,
+                    (head.generation, head.space_position),
+                    &super::routing::RuleWriter::ended(PrincipalId(owner)),
+                    &catalog.rule_readers(id)?,
+                )?;
+                // A scan can read other spaces, which only an open directory has.
+                let scans = live.restore_scans()?;
                 if !live.core.store().list_follows()?.is_empty() {
                     catalog.replace_follows(id, &super::follow::index(&live)?)?;
                     checkpoint(root, id, live.core.store())?;
@@ -1470,7 +1481,7 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
-                let pending = live.application.undelivered();
+                let pending = scans || live.application.undelivered();
                 let dirty = live.park()?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
@@ -1830,7 +1841,7 @@ impl SpaceSlot {
             } else {
                 directory.catch_up(id)?;
             }
-            if let Some(live) = self.reopen(directory, id)? {
+            if let Some(mut live) = self.reopen(directory, id)? {
                 directory.failed_effects.lock().unwrap().remove(&id);
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
@@ -1843,8 +1854,15 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
-                let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
+                // The rules can read other spaces, so the space needs the
+                // directory first.
+                if live.restore_scans()? {
+                    live = live.drain_issues(None, &directory.policy)?.0;
+                    live = live.advance_image(&directory.policy)?;
+                    let shared = directory.weak.upgrade().ok_or("Directory stopped")?;
+                    shared.finish_sources(&mut live)?;
+                }
                 directory.following.watch(&mut live)?;
                 // The deliveries wait for the turn that opened the space.
                 if let Some(shared) = directory.weak.upgrade() {
@@ -2688,6 +2706,7 @@ impl Shared {
             for (id, ingress, deadline) in deadlines {
                 shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
+            shared.resume_stalled()?;
         }
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {

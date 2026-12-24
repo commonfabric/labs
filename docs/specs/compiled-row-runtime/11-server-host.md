@@ -388,10 +388,17 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   the trigger query last, including the spaces that an instance in between
   reads. They stay when no page is open, and after the server restarts. A
   rule has no edges before its first evaluation. If a source space commits
-  between the read and the edge, or is in use during the evaluation, the host
-  records that commit as a cause of the rule. An evaluation that could not
-  read every source adds edges and removes none. An edge to the Home that a
-  wish reads is not recorded yet.
+  between the read and the edge, the host records that commit as a cause of
+  the rule. If a source space is in use during the evaluation, the host
+  records its last commit as a cause for the person whose act is evaluated,
+  and VIEW-95 applies to it as to a change of that space. An evaluation that
+  could not read every source adds edges and removes none. If the server
+  stops without closing a space, the host evaluates the rules that read the
+  space once more after the restart, because the last commit can lack its
+  causes. No session caused that evaluation, so it sends only events that run
+  as the creator of an instance. An edge to the Home that a wish reads is not
+  recorded yet. A space that returns from another server has no edges for its
+  rules until something in it changes.
   When `source_space` is on another server, the directory maintains a
   server-level `RuleWatch` registration without keeping the parked consumer
   space open in memory
