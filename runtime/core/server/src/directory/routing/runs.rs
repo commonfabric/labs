@@ -81,6 +81,14 @@ impl Attempt {
         Self { key, taken }
     }
 
+    /// An attempt that has evaluated the rules for `causes`.
+    #[cfg(test)]
+    pub(super) fn after(key: Key, causes: Vec<PendingRule>) -> Self {
+        let attempt = Self::new(key);
+        attempt.taken.lock().unwrap().causes = causes;
+        attempt
+    }
+
     pub(super) fn source(&self) -> SpaceId {
         self.key.1
     }
@@ -425,6 +433,11 @@ impl Shared {
             Ok(queued) => queued,
             Err(error) => {
                 crate::auth::log_error("Cannot settle rules", error);
+                // Their events can be sent already. After a fence they run when the
+                // spaces open again.
+                if !self.fenced(consumer) && !self.fenced(source) {
+                    waves.owned.extend(causes.iter().map(|cause| cause.id));
+                }
                 self.keep_queued(consumer);
                 waves.runs.waiting.remove(&key);
                 return Settled::Ended;

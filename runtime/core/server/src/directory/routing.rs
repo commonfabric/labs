@@ -17189,10 +17189,23 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
         db.execute_batch("ALTER TABLE rule_queue RENAME TO away")?;
         let [watcher, board] = [[1; 32], [2; 32]];
-        let attempt = runs::Attempt::new((watcher, board));
+        let cause = PendingRule {
+            id: 7,
+            consumer: watcher,
+            cut: RuleCut {
+                source: board,
+                generation: 0,
+                position: 1,
+            },
+            writer: RuleWriter::new(PrincipalId([1; 32]), None),
+            depth: 0,
+        };
+        let attempt = runs::Attempt::after((watcher, board), vec![cause]);
         let settled = shared.settle_run(&attempt, Refreshed::Done);
         assert!(matches!(settled, runs::Settled::Ended));
         assert!(shared.failed_effects.lock().unwrap().contains(&watcher));
+        // Opening a space again does not evaluate the rules for it once more.
+        assert!(shared.waves.lock().unwrap().owned.contains(&7));
         Ok(())
     }
 
