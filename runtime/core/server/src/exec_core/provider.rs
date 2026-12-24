@@ -2,6 +2,10 @@
 //! same snapshot as their parent query.
 
 use super::*;
+use crate::{
+    directory::application::{inputs, passed_on},
+    resolve::Passed,
+};
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, VerifiedPlan,
     across::transfer,
@@ -15,6 +19,32 @@ use std::rc::Rc;
 
 type MemberText<'a> =
     dyn FnMut(Member, InterfaceId, ExportFieldId, &mut LabelDictionary) -> Option<Datum> + 'a;
+
+/// The instances that declare the members of one contract.
+#[derive(Default)]
+struct Owners<'a> {
+    /// Each instance, the label of the path to it, and its members.
+    found: BTreeMap<[u8; 32], Owner<'a>>,
+    /// The fields that no instance supplies to this reader, each with the label
+    /// of the path that should lead to it.
+    missing: Vec<(ExportFieldId, Label)>,
+}
+
+type Owner<'a> = (
+    &'a commonfabric_core_store::instances::InstanceSource,
+    Label,
+    composition::MemberSelection,
+);
+
+/// What one person can reach through the references of an image.
+struct Reach<'a> {
+    visible: &'a dyn Fn(Id) -> bool,
+    /// Whether the existence of an instance has a label of its own. Every
+    /// member of a wrapper asks this for the same instances.
+    protected: Box<dyn Fn(Id) -> HostResult<bool> + 'a>,
+    reader: crate::resolve::PathReader<'a>,
+    labels: &'a LabelStore,
+}
 
 pub(crate) struct Provider<'a> {
     plan: &'a ExecutablePlan,
@@ -708,12 +738,15 @@ impl BrowserBindings {
 
     /// Collection rows can carry instance handles without a declared input
     /// edge. Bind the local role only for live instances visible to this reader.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
+        classes: &LabelStore,
+        source: columns::Source,
         visible: impl Fn(Id) -> bool,
     ) -> HostResult<()> {
         let Some(live) = &self.directory_instances else {
@@ -746,10 +779,10 @@ impl BrowserBindings {
             }
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
-            world.instance_roles.insert(
-                id,
-                (reader.principal.as_str().into(), role, labels.public()),
-            );
+            let existence = instance_existence(source, classes, id, labels)?;
+            world
+                .instance_roles
+                .insert(id, (reader.principal.as_str().into(), role, existence));
         }
         Ok(())
     }
@@ -863,88 +896,124 @@ impl BrowserBindings {
 
     /// Resolve a declared field against the authenticated input edges of
     /// this image. A lookup never changes the principal or the reader handle.
-    /// It ends at an instance that passes on a protected one, because the
-    /// field would reveal that this one exists.
+    /// An input that the reader may not read ends it. The label of the inputs
+    /// that led to the provider belongs to everything that is read from it.
     fn field_provider<'a>(
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
         token: &str,
-        source: columns::Source,
-        visible: &dyn Fn(Id) -> bool,
-    ) -> HostResult<Option<&'a commonfabric_core_store::instances::InstanceSource>> {
-        let mut path = crate::resolve::ExportPath::default();
-        loop {
+        reach: &Reach,
+    ) -> HostResult<Passed<&'a commonfabric_core_store::instances::InstanceSource>> {
+        let mut path = crate::resolve::ExportPath::new(&reach.reader);
+        let owner = loop {
             let id = Id::from_bytes(edge.instance);
             if !self
                 .directory_instances
                 .as_ref()
                 .is_some_and(|live| live.contains(&id))
-                || !self.installations.contains_key(&edge.instance)
-                || !visible(id)
+                || !(reach.visible)(id)
             {
-                return Ok(None);
+                break None;
             }
-            let Some(program) = self.programs.get(&PlanHash(edge.provider)) else {
-                return Ok(None);
+            let (Some(state), Some(program)) = (
+                self.installations.get(&edge.instance),
+                self.programs.get(&PlanHash(edge.provider)),
+            ) else {
+                break None;
             };
             let owner = program.declaration();
             let Some(input) = owner.plan.interface.delegate else {
-                return Ok(Some(edge));
+                break Some(edge);
             };
             if crate::resolve::lock::owns_member(
                 &owner.plan,
                 std::slice::from_ref(owner.lock),
                 token,
             )? {
-                return Ok(Some(edge));
+                break Some(edge);
             }
             if !path.visit(edge.instance) {
-                return Ok(None);
+                break None;
             }
-            let Some(next) = self
-                .instance_inputs(edge.instance)
-                .find(|e| e.input == input.0 && e.consumer == edge.provider && e.label == 0)
-            else {
-                return Ok(None);
+            let column = state.inputs.get(&input);
+            let Some(policies) = inputs::policies(&owner.plan, column) else {
+                break None;
             };
-            if protected(source, Id::from_bytes(next.instance))? {
-                return Ok(None);
+            let unassigned = Default::default();
+            let directory = state.selection.directory.as_ref();
+            let roles = directory.map_or(&unassigned, |directory| &directory.roles);
+            let next = self
+                .instance_inputs(edge.instance)
+                .find(|e| e.input == input.0 && e.consumer == edge.provider);
+            let class = next.map_or(0, |next| next.label);
+            if !path.enter(&policies, roles, class, reach.labels) {
+                break None;
             }
-            edge = next;
+            match next {
+                Some(next) if !(reach.protected)(Id::from_bytes(next.instance))? => edge = next,
+                _ => break None,
+            }
+        };
+        Ok(path.ends(owner))
+    }
+
+    fn reach<'a, 'store: 'a>(
+        &'a self,
+        actor: ActingSession,
+        time: u64,
+        labels: &'a LabelStore,
+        source: columns::Source<'a, 'store>,
+        visible: &'a dyn Fn(Id) -> bool,
+    ) -> Reach<'a> {
+        let known = std::cell::RefCell::new(BTreeMap::new());
+        let protected = move |id: Id| {
+            if let Some(&known) = known.borrow().get(&id) {
+                return Ok(known);
+            }
+            let class = existence_class(source, id)?;
+            known.borrow_mut().insert(id, class != 0);
+            Ok(class != 0)
+        };
+        let admits = move |label: &Label, labels: &LabelStore| {
+            FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                crate::describe::clearance_at(actor.principal, labels, time).allows(&shape)
+                    && self
+                        .roots
+                        .check_shapes(actor, labels, std::iter::once(Some(&shape)))
+                        .is_ok()
+            })
+        };
+        Reach {
+            visible,
+            protected: Box::new(protected),
+            reader: crate::resolve::PathReader {
+                name: subject(actor.principal),
+                admits: Box::new(admits),
+            },
+            labels,
         }
     }
 
     /// Groups the members of a contract by the instance that declares each of
-    /// them. Also returns the fields that no instance supplies to this reader.
-    #[allow(clippy::type_complexity)]
+    /// them.
     fn member_owners<'a>(
         &'a self,
         edge: &'a commonfabric_core_store::instances::InstanceSource,
         contract: &MinimumInterface,
         consumer: &ExecutablePlan,
-        source: columns::Source,
-        visible: &dyn Fn(Id) -> bool,
-    ) -> HostResult<(
-        BTreeMap<
-            [u8; 32],
-            (
-                &'a commonfabric_core_store::instances::InstanceSource,
-                composition::MemberSelection,
-            ),
-        >,
-        Vec<ExportFieldId>,
-    )> {
-        let mut owners = BTreeMap::new();
-        let mut missing = Vec::new();
+        reach: &Reach,
+    ) -> HostResult<Owners<'a>> {
+        let mut owners = Owners::default();
         for (&field, required) in &contract.outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
-            let Some(owner) = self.field_provider(edge, &name, source, visible)? else {
-                missing.push(field);
+            let passed = self.field_provider(edge, &name, reach)?;
+            let Some(owner) = passed.owner else {
+                owners.missing.push((field, passed.label));
                 continue;
             };
-            let (_, members) = owners
-                .entry(owner.instance)
-                .or_insert_with(|| (owner, composition::MemberSelection::default()));
+            let found = owners.found.entry(owner.instance);
+            let (_, _, members) =
+                found.or_insert_with(|| (owner, passed.label, Default::default()));
             members.fields.insert(field);
         }
         for (&query, required) in &contract.queries {
@@ -955,14 +1024,15 @@ impl BrowserBindings {
                 continue;
             }
             let name = String::from_utf16(&required.name.current.to_utf16())?;
-            if let Some(owner) = self.field_provider(edge, &name, source, visible)? {
-                let (_, members) = owners
-                    .entry(owner.instance)
-                    .or_insert_with(|| (owner, composition::MemberSelection::default()));
+            let passed = self.field_provider(edge, &name, reach)?;
+            if let Some(owner) = passed.owner {
+                let found = owners.found.entry(owner.instance);
+                let (_, _, members) =
+                    found.or_insert_with(|| (owner, passed.label, Default::default()));
                 members.queries.insert(query);
             }
         }
-        Ok((owners, missing))
+        Ok(owners)
     }
 
     /// Projects a provider under its own policies, with the instances that it
@@ -1127,6 +1197,7 @@ impl BrowserBindings {
         let (parent, worlds) = projection.split();
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let reach = self.reach(actor, policy.time, labels, source, visible);
         for edge in self.instance_inputs(policy.instance) {
             let reader = self
                 .programs
@@ -1156,11 +1227,14 @@ impl BrowserBindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return Err("Mismatched instance binding".into());
             };
-            let mark = parent
-                .world
-                .stored_label(key, *field, &mut parent.dictionary)?
-                .ok_or("Unlabeled input")?;
-            // The readers of the instance's space, once they are known.
+            let mark = checked(
+                parent
+                    .world
+                    .stored_label(key, *field, &mut parent.dictionary),
+            )?
+            .ok_or("Unlabeled input")?;
+            // The readers of the instance's space or the label of its existence,
+            // once they are known.
             let mut audience = parent.dictionary.public();
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));
@@ -1260,37 +1334,40 @@ impl BrowserBindings {
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field| {
+            let unavailable_field = |parent: &mut world::Projection, field, path| {
                 let slot = (id, interface, Some(field));
+                let audience = passed_on(&mut parent.dictionary, &audience, path)?;
                 parent.world.member_values.remove(&slot);
                 parent.world.member_unavailable.insert(
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience.clone()),
+                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience),
                 );
+                HostResult::Ok(())
             };
             if delegated {
                 parent.world.member_queries.remove(&(id, interface));
-                let view = self
-                    .field_provider(edge, "[UI]", source, visible)?
+                let passed = self.field_provider(edge, "[UI]", &reach)?;
+                let view = passed
+                    .owner
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
                     .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
-                composition::Frame::project_view(&mut parent.world, id, interface, &audience, view);
-                let (owners, missing) =
-                    self.member_owners(edge, contract, &consumer, source, visible)?;
-                for field in missing {
-                    unavailable_field(parent, field);
+                let known = passed_on(&mut parent.dictionary, &audience, passed.label)?;
+                composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
+                let owners = self.member_owners(edge, contract, &consumer, &reach)?;
+                for (field, path) in owners.missing {
+                    unavailable_field(parent, field, path)?;
                 }
-                for (instance, (owner, members)) in owners {
-                    sources.insert(instance, (owner, Some(members)));
+                for (instance, (owner, path, members)) in owners.found {
+                    sources.insert(instance, (owner, path, Some(members)));
                 }
             } else {
-                sources.insert(edge.instance, (edge, None));
+                sources.insert(edge.instance, (edge, Label::default(), None));
             }
-            for (edge, selected) in sources.into_values() {
+            for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
                         for &field in &members.fields {
-                            unavailable_field(parent, field);
+                            unavailable_field(parent, field, path.clone())?;
                         }
                     } else {
                         crate::directory::application::unavailable_instance(
@@ -1302,6 +1379,7 @@ impl BrowserBindings {
                             UnavailableReason::Refused,
                         );
                     }
+                    HostResult::Ok(())
                 };
                 let provider_id = Id::from_bytes(edge.instance);
                 let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
@@ -1311,7 +1389,7 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
-                    unavailable(parent);
+                    unavailable(parent)?;
                     continue;
                 };
                 let plan = provider.declaration().plan;
@@ -1331,7 +1409,7 @@ impl BrowserBindings {
                     read,
                 )?
                 else {
-                    unavailable(parent);
+                    unavailable(parent)?;
                     continue;
                 };
                 let site = composition::ReferenceSite {
@@ -1339,6 +1417,7 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
+                    path,
                     role,
                 };
                 // A query may run after this projection returns. Its dictionary
@@ -1377,6 +1456,15 @@ impl BrowserBindings {
     }
 }
 
+/// The class of an instance's existence, 0 if everyone may know of the instance.
+fn existence_class(source: columns::Source, id: Id) -> HostResult<u32> {
+    let class = match source {
+        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
+        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
+    };
+    Ok(class.unwrap_or(0))
+}
+
 /// The label of an instance's existence. The values of the instance carry it,
 /// because a handle whose label does not tell of the instance can name it too.
 fn instance_existence(
@@ -1385,11 +1473,8 @@ fn instance_existence(
     id: Id,
     labels: &mut LabelDictionary,
 ) -> HostResult<TimedLabel> {
-    let class = match source {
-        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
-        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
-    };
-    Ok(labels.intern(portable_class(classes, class.unwrap_or(0))?)?)
+    let class = existence_class(source, id)?;
+    Ok(labels.intern(portable_class(classes, class)?)?)
 }
 
 /// The contracts that a reader has for each instance.
@@ -1442,15 +1527,6 @@ fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool
         && plan.relations[&relation].scope == Scope::PerSpace
         && plan.interface.field_scopes.is_empty()
         && !collaborative::enabled(plan)
-}
-
-/// Whether the existence of an instance has a label of its own.
-fn protected(source: columns::Source, id: Id) -> HostResult<bool> {
-    let class = match source {
-        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
-        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
-    };
-    Ok(class.is_some_and(|class| class != 0))
 }
 
 impl projection::Read<'_> {
@@ -1617,6 +1693,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         let program = |hash: &PlanHash| host.programs.get(hash).or_else(|| programs.get(hash));
         let source = columns::Source::Store(read.store);
         let existence = instance_existence(source, read.labels, id, labels)?;
+        let reach = host.reach(read.actor, read.policy.time, read.labels, source, &visible);
         let edge = commonfabric_core_store::instances::InstanceSource {
             instance,
             provider: hash.0,
@@ -1628,20 +1705,20 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         let plan = program(&hash).ok_or("Missing provider")?.declaration().plan;
         let mut missing = Vec::new();
         let owners = if plan.interface.delegate.is_some() {
-            let (owners, absent) = host.member_owners(&edge, contract, reader, source, &visible)?;
-            missing = absent;
-            owners.into_values().collect()
+            let owners = host.member_owners(&edge, contract, reader, &reach)?;
+            missing = owners.missing;
+            owners.found.into_values().collect()
         } else if reader.accepts_slot(interface, &plan) {
             let members = composition::MemberSelection {
                 fields: contract.outputs.keys().copied().collect(),
                 queries: contract.queries.keys().copied().collect(),
             };
-            vec![(&edge, members)]
+            vec![(&edge, Label::default(), members)]
         } else {
             return Err("Mismatched instance".into());
         };
         world.member_queries.remove(&(id, interface));
-        for (owner, members) in owners {
+        for (owner, path, members) in owners {
             let provider = program(&PlanHash(owner.provider)).ok_or("Missing provider")?;
             let declaration = provider.declaration();
             let projected = host.provider_frame(
@@ -1660,7 +1737,12 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 Some(read),
             )?;
             let Some((frame, mut guard, role)) = projected else {
-                missing.extend(members.fields);
+                missing.extend(
+                    members
+                        .fields
+                        .into_iter()
+                        .map(|field| (field, path.clone())),
+                );
                 continue;
             };
             let site = composition::ReferenceSite {
@@ -1668,6 +1750,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 interface,
                 selected: Some(members),
                 audience: existence.clone(),
+                path,
                 role,
             };
             // A member query can run after this projection returns and needs
@@ -1686,27 +1769,32 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 || provider.query_plan(None),
                 read.identity,
                 labels,
-                Some((dictionary, existence.clone())),
+                Some(dictionary),
                 world,
                 session,
             )?;
         }
-        for field in missing {
+        for (field, path) in missing {
             let slot = (id, interface, Some(field));
+            let known = passed_on(labels, &existence, path)?;
             world.member_values.remove(&slot);
             world.member_unavailable.insert(
                 slot,
-                Datum::new(commonfabric_core_exec::Value::Bool(true), existence.clone()),
+                Datum::new(commonfabric_core_exec::Value::Bool(true), known),
             );
         }
-        let shown = if plan.interface.delegate.is_some() {
-            host.field_provider(&edge, "[UI]", source, &visible)?
-                .and_then(|owner| program(&PlanHash(owner.provider)))
-                .map(|p| crate::http::web_view(&p.declaration().plan).is_some())
+        let (known, shown) = if plan.interface.delegate.is_some() {
+            let passed = host.field_provider(&edge, "[UI]", &reach)?;
+            let owner = passed
+                .owner
+                .and_then(|owner| program(&PlanHash(owner.provider)));
+            let shown = owner.map(|p| crate::http::web_view(&p.declaration().plan).is_some());
+            (passed_on(labels, &existence, passed.label)?, shown)
         } else {
-            Some(crate::http::web_view(&plan).is_some())
+            let shown = crate::http::web_view(&plan).is_some();
+            (existence, Some(shown))
         };
-        composition::Frame::project_view(world, id, interface, &existence, shown);
+        composition::Frame::project_view(world, id, interface, &known, shown);
         Ok(true)
     }
 }

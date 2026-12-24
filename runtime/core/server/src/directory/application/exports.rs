@@ -14,7 +14,7 @@ use crate::{
     interconnect::GateRefusal,
 };
 use commonfabric_core_exec::client::views::Field;
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{Label, join_confidentiality};
 use std::{collections::BTreeSet, sync::Weak};
 
 type SpaceId = [u8; 32];
@@ -32,7 +32,8 @@ pub(crate) struct SourceRead<'a> {
 pub(crate) struct Exports {
     /// The plan that declares the exports in `fields`.
     pub plan: PlanHash,
-    /// Who may read the space the exports come from.
+    /// Who may read the space the exports come from, and the inputs through
+    /// which the instance passes them on.
     pub audience: Label,
     pub fields: BTreeMap<String, Field>,
     pub missing: BTreeMap<String, Missing>,
@@ -242,13 +243,15 @@ impl SourceRead<'_> {
     pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.application, self.path);
-        let audience = views::members_label(self.live);
+        let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
         let mut missing = BTreeMap::new();
-        let (owner, installed) = self.declaring(instance, names, &mut missing)?;
+        let (owner, installed, path) = self.declaring(instance, names, &mut missing)?;
+        audience.confidentiality =
+            join_confidentiality(&audience.confidentiality, &path.confidentiality);
         let projected = self.project(owner, &installed, &audience, names, &mut missing);
         self.live
             .application
@@ -321,41 +324,49 @@ impl SourceRead<'_> {
 
     /// Finds the instance and plan that declare the first of `names` that any
     /// plan does. A delegating instance inherits exports from others, and one
-    /// read covers one plan.
+    /// read covers one plan. The label is the one of the inputs that lead there,
+    /// and of those that should lead to a missing export.
     fn declaring(
         &self,
         instance: [u8; 32],
         names: &BTreeSet<String>,
         missing: &mut BTreeMap<String, Missing>,
-    ) -> Option<([u8; 32], InstancePlan)> {
+    ) -> Option<([u8; 32], InstancePlan, Label)> {
         let visible = |plan: &InstancePlan| plan.existence == Default::default();
         let installed = self
             .live
             .instance_plan(self.peer, instance, None)
             .filter(visible)?;
         if installed.plan.interface.delegate.is_none() {
-            return Some((instance, installed));
+            return Some((instance, installed, Label::default()));
         }
         let mut declaring: Option<([u8; 32], InstancePlan)> = None;
+        let mut label = Label::default();
+        let mut join = |path: &Label| {
+            label.confidentiality =
+                join_confidentiality(&label.confidentiality, &path.confidentiality);
+        };
         for name in names {
-            let owner = self
-                .live
-                .member_owner(self.peer, instance, &export_name(name))
-                .ok()
-                .flatten()
-                .filter(|(_, plan)| visible(plan));
-            match (&declaring, owner) {
+            let name_of = export_name(name);
+            let passed = self.live.member_owner(self.peer, instance, &name_of).ok();
+            let (owner, path) = passed.map(|p| (p.owner, p.label)).unwrap_or_default();
+            match (&declaring, owner.filter(|(_, plan)| visible(plan))) {
                 (_, None) => {
+                    join(&path);
                     missing.insert(name.clone(), Missing::Unavailable);
                 }
-                (None, Some(owner)) => declaring = Some(owner),
+                (None, Some(owner)) => {
+                    join(&path);
+                    declaring = Some(owner);
+                }
                 (Some((first, _)), Some((owner, _))) if *first == owner => (),
                 (Some(_), Some(_)) => {
                     missing.insert(name.clone(), Missing::Separate);
                 }
             }
         }
-        Some(declaring.unwrap_or((instance, installed)))
+        let (owner, plan) = declaring.unwrap_or((instance, installed));
+        Some((owner, plan, label))
     }
 
     /// Evaluates the exports with the peer's session, as a consumer in this

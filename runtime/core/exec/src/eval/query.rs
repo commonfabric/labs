@@ -1434,6 +1434,7 @@ impl Read<'_, '_> {
                     .space_members(
                         self.evaluator.session,
                         target.as_ref().map(|d| d.value.as_ref()),
+                        self.labels,
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;

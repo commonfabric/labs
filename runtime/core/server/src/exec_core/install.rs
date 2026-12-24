@@ -290,7 +290,7 @@ pub(crate) fn installed(
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.
-fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
+pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
     let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
         PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
     };
