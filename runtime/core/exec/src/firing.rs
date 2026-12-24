@@ -385,9 +385,12 @@ pub fn returned(
     let ty = member(plan, output, 2)?;
     let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
     let handler = &plan.handlers[&definition.handler];
-    // A call that names no type for its result reads `true` once its event ran.
-    // That says nothing about what the handler returned.
-    let is_bool = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Bool);
+    // The result of a call that names no type is a boolean. It reads `true` when
+    // the handler returns something else, and says nothing about that value.
+    let is_bool = |ty: TypeId| match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => matches!(plan.types[value.0 as usize], TypeDef::Bool),
+        ref ty => matches!(ty, TypeDef::Bool),
+    };
     let (result, label) = if is_bool(ty) && !is_bool(handler.result) {
         (Stored::Bool(true), labels.public())
     } else {
