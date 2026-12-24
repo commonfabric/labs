@@ -1114,11 +1114,11 @@ async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
     let space = start(dir.path());
     let owner = principal(1);
     let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
-    // Each entity's extra field, and the values that a new row gives it.
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
     let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
         let source = format!(
             r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
-interface Body {{ text: string; {body} }}
+interface Body {{ {body} }}
 interface Post {{ body?: Body; root?: Post; {post} }}
 interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
 const add = handler<{{text: string}}, State>(({{text}}, s) => {{
@@ -1137,26 +1137,27 @@ export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length
         request.encode().unwrap()
     };
     let first = service
-        .save(owner, &frame(["", ""], ["", ""], None))
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
         .await
         .unwrap();
 
     // `Post` refers to `Body` and to itself. A new field without a value is
     // refused in either, as it is in an entity that nothing refers to.
     for (body, post) in [
-        (["posted: number;", "posted: 1"], ["", ""]),
-        (["", ""], ["pinned: boolean;", "pinned: true"]),
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
     ] {
         let refused = service
             .save(owner, &frame(body, post, Some(first.lock.clone())))
             .await;
         assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
     }
+    // Both take an optional one, and a required field can become optional.
     let both = service
         .save(
             owner,
             &frame(
-                ["posted?: number;", "posted: 1"],
+                ["text?: string; posted?: number;", "posted: 1"],
                 ["pinned?: boolean;", "pinned: true"],
                 Some(first.lock.clone()),
             ),

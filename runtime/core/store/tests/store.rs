@@ -1563,6 +1563,43 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
 }
 
 #[test]
+fn a_required_field_becomes_optional_and_keeps_its_stored_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("becomes-optional")).unwrap();
+    let optional = plan();
+    let mut required = optional.clone();
+    required
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(2))
+        .unwrap()
+        .ty
+        .optional = false;
+    store.install_plan(&required).unwrap();
+    let original = row(1, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+
+    store.install_plan(&optional).unwrap();
+    let mut without = row(2, GRANTED);
+    without.fields.remove(&2);
+    store.write(|tx| tx.upsert(RELATION, &without)).unwrap();
+    for expected in [original, without] {
+        let stored = store.read(|r| r.get(RELATION, &expected.id)).unwrap();
+        assert_eq!(stored, Some(expected));
+    }
+
+    // A row can lack the value now, so the field does not become required again.
+    assert!(matches!(
+        store.install_plan(&required),
+        Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration"
+        ))
+    ));
+}
+
+#[test]
 fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
     use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number, PolicyId};
 

@@ -189,6 +189,14 @@ impl Field {
         self.shape == other.shape && self.collaborative == other.collaborative
     }
 
+    /// Reports whether this field can hold every value of `earlier`. An
+    /// optional field holds what a required one did.
+    pub(crate) fn extends(&self, earlier: &Self) -> bool {
+        self.shape.ty == earlier.shape.ty
+            && (self.shape.optional || !earlier.shape.optional)
+            && self.collaborative == earlier.collaborative
+    }
+
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         self.shape.ty.accepts(value)
     }

@@ -2582,12 +2582,13 @@ fn migrate(
 }
 
 /// A stored field keeps its type and path until a migration function maps it.
+/// It can become optional without one.
 fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
+            .map_or(!retirement, |next| !next.extends(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",

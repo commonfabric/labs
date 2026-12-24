@@ -428,6 +428,64 @@ fn a_row_that_refers_to_its_own_relation_takes_a_new_field() {
 }
 
 #[test]
+fn a_field_becomes_optional_where_a_stored_reference_names_its_row() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let [required, optional] =
+        [field(BOOL), optional(BOOL)].map(|ty| linked(&[(F, field(INT)), (G, ty)], &[], TO_ROW));
+    let report = compare(&required, &optional, &lock, &lock).unwrap();
+    assert!(report.changes.is_empty(), "{report:?}");
+}
+
+/// Another pattern can supply the instance or the list that such a field holds.
+#[test]
+fn what_another_stored_reference_names_has_to_be_as_before() {
+    let shown = InterfaceId(0);
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let instance = [TypeDef::Reference {
+        kind: RefKind::Instance { interface: shown },
+    }];
+    let list = [
+        TypeDef::Row {
+            fields: [(F, field(TO_ROW))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ADDED },
+        },
+    ];
+    for (added, link) in [(&instance[..], ADDED), (&list[..], TypeId(7))] {
+        let holder = |rows: &[(FieldId, FieldType)]| {
+            let mut p = linked(rows, added, link);
+            p.interface.requires.insert(
+                shown,
+                MinimumInterface {
+                    inputs: Default::default(),
+                    outputs: [(
+                        ExportFieldId(0),
+                        ContractField {
+                            name: name("shown"),
+                            ty: field(TO_ROW),
+                        },
+                    )]
+                    .into(),
+                    queries: Default::default(),
+                    verbs: Default::default(),
+                    allow_skip: false,
+                },
+            );
+            p
+        };
+        let a = holder(&[(F, field(INT))]);
+        let b = holder(&[(F, field(INT)), (G, optional(BOOL))]);
+        assert!(compare(&a, &a, &links(&[]), &links(&[])).is_ok());
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK))),
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
 fn a_change_that_the_rows_refuse_is_refused_beside_a_reference_to_them() {
     let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
     let a = linked(&[(F, field(INT)), (G, optional(BOOL))], &[], TO_ROW);
@@ -457,9 +515,7 @@ fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
     assert_eq!(compare(&to(TO_ROW), &to(TO_LINKS), &lock, &lock), refused);
     assert_eq!(compare(&to(TO_LINKS), &to(TO_ROW), &lock, &lock), refused);
 
-    // One row type of two relations without fields does not say whose row a
-    // reference names. A reference to it fits only while both have one type
-    // before and after.
+    // Rows without fields are alike, but each belongs to its own relation.
     let twins = |first: &[(FieldId, FieldType)], second: TypeId| {
         let mut p = linked(
             &[(F, field(INT))],
@@ -488,6 +544,18 @@ fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
         own[1],
         (14, LockScope::Fields(RelationId(12)), Some("h")),
     ]);
+    let apart = twins(&[], TypeId(7));
+    let mut turned = apart.clone();
+    turned.types[8] = TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: TypeId(7),
+        },
+    };
+    assert!(compare(&apart, &apart, &before, &before).is_ok());
+    assert_eq!(compare(&apart, &turned, &before, &before), refused);
+
+    // A row type that both relations have does not say whose row a reference
+    // names. A reference to it fits only while both have it.
     let same = twins(&[], ADDED);
     assert!(compare(&same, &same, &before, &before).is_ok());
     let split = twins(&[(FieldId(14), optional(BOOL))], TypeId(7));

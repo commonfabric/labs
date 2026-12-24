@@ -1,5 +1,7 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
+use std::collections::BTreeMap;
+
 use super::{reasons::*, schema::scan_work, *};
 
 impl<'a> Schema<'a> {
@@ -148,16 +150,16 @@ fn compatible(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let (mut seen, kept) = (TypePairs::new(), TypePairs::new());
-    compatible_unless(&mut seen, &kept, budget, plan, local, imported, remote)
+    let mut seen = TypePairs::new();
+    compatible_unless(&mut seen, None, budget, plan, local, imported, remote)
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all. References
-/// to the two row types of a pair in `kept` match whatever the rows hold.
+/// compares are added there, also when it does not accept them all. With
+/// `owners`, a reference to a stored row fits by the relation of that row.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
-    kept: &TypePairs,
+    owners: Option<&RowOwners>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: TypeId,
@@ -189,7 +191,7 @@ pub(super) fn compatible_unless(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(kept, budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(owners, budget, plan, local, imported, remote, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -197,7 +199,7 @@ pub(super) fn compatible_unless(
 }
 
 fn shape(
-    kept: &TypePairs,
+    owners: Option<&RowOwners>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
@@ -244,7 +246,10 @@ fn shape(
             return Ok(fields(l, r, pairs));
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(kept, budget, plan, l, imported, r, pairs);
+            return match owners {
+                Some(owners) => stored_reference(owners, budget, plan, l, imported, r, pairs),
+                None => reference(budget, plan, l, imported, r, pairs),
+            };
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -275,8 +280,44 @@ fn fields<K: Ord>(
     true
 }
 
+/// Compares two references that a stored field can hold.
+///
+/// A reference designates a row (DATA-10) and holds nothing of it, so it stays
+/// good while it names rows of the same relations. What may change in those
+/// rows is decided where their relation is compared.
+fn stored_reference(
+    owners: &RowOwners,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> Check<bool> {
+    if let (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r }) = (local, remote)
+        && let Some(same) = owners.same(*l, *r)
+    {
+        return Ok(same);
+    }
+    // It names its owner by a reference to that row.
+    if let RefKind::PerRowRef { .. } = local {
+        return reference(budget, plan, local, imported, remote, pairs);
+    }
+    // Another pattern can supply what any other reference names, and its types
+    // are not compared in this upgrade. So they have to be as before.
+    let (mut named, mut seen) = (Vec::new(), TypePairs::new());
+    if !reference(budget, plan, local, imported, remote, &mut named)? {
+        return Ok(false);
+    }
+    for (l, r) in named {
+        if !compatible_unless(&mut seen, None, budget, plan, l, imported, r)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn reference(
-    kept: &TypePairs,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &RefKind,
@@ -285,8 +326,6 @@ fn reference(
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> Check<bool> {
     match (local, remote) {
-        (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
-            if kept.get(&(*l, *r)).is_some() => {}
         (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
         | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
         | (RefKind::Output { row_type: l }, RefKind::Output { row_type: r })
@@ -804,49 +843,55 @@ impl PlanSchema<'_> {
     }
 }
 
-/// Compares the types of stored fields between two versions of one pattern.
+/// The relations that each row type of two versions of one pattern belongs to.
 ///
-/// A stored reference designates a row (DATA-10) and holds nothing of it, so it
-/// stays good while its relation's rows have the type that the new field refers to.
-/// What may change in those rows is decided where their relation is compared.
+/// A relation keeps its number through a change of its name or its fields
+/// (LIFE-2). Only relations without fields can share a row type.
+pub(super) struct RowOwners {
+    old: BTreeMap<TypeId, Vec<RelationId>>,
+    new: BTreeMap<TypeId, Vec<RelationId>>,
+}
+
+impl RowOwners {
+    /// Reports whether both row types belong to the same relations. There is
+    /// no answer if neither belongs to one. The store compares a column of
+    /// references in the same way.
+    fn same(&self, before: TypeId, after: TypeId) -> Option<bool> {
+        match (self.old.get(&before), self.new.get(&after)) {
+            (None, None) => None,
+            (before, after) => Some(before == after),
+        }
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
 pub(crate) struct StoredTypes<'a> {
     old: &'a PlanSchema<'a>,
     new: &'a PlanSchema<'a>,
-    /// Each old row type with the new one that the same relations have.
-    kept: TypePairs,
+    owners: RowOwners,
 }
 
 impl<'a> StoredTypes<'a> {
-    /// A relation keeps its number through a change of its name or its fields
-    /// (LIFE-2). So an old row type and a new one belong together if the same
-    /// relations have them. Relations without fields can share a type, and if
-    /// others share it now, it no longer says whose row a reference names.
     pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
-        let relations = |schema: &PlanSchema<'_>| {
-            let mut owners = std::collections::BTreeMap::<TypeId, Vec<RelationId>>::new();
+        let owners = |schema: &PlanSchema<'_>| {
+            let mut owners = BTreeMap::<TypeId, Vec<RelationId>>::new();
             for (id, relation) in &schema.plan.relations {
                 owners.entry(relation.row_type).or_default().push(*id);
             }
             owners
         };
-        let after: std::collections::BTreeMap<_, _> = relations(new)
-            .into_iter()
-            .map(|(row, owners)| (owners, row))
-            .collect();
-        let mut kept = TypePairs::new();
-        for (before, owners) in relations(old) {
-            if let Some(after) = after.get(&owners) {
-                kept.insert((before, *after), true);
-            }
-        }
-        Self { old, new, kept }
+        let owners = RowOwners {
+            old: owners(old),
+            new: owners(new),
+        };
+        Self { old, new, owners }
     }
 
     /// Checks that a value stored in a field of type `before` can be read as `after`.
     pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
         compatible_unless(
             &mut TypePairs::new(),
-            &self.kept,
+            Some(&self.owners),
             &schema::Budget::default(),
             self.old.plan,
             before,
