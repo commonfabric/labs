@@ -124,7 +124,7 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/compiler/src/types/jsx.rs") {
       source = source.replace('"profiles".into(),', '"".into(),');
     }
-    if (path === "runtime/core/exec/src/client/views.rs") {
+    if (path === "runtime/core/verify/src/plan/viewer.rs") {
       source = source.replace('b"highlights" | b"profiles"', 'b"highlights"');
     }
     // Retirement reads the home space's lists that SPACE-24 names.

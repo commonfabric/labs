@@ -5,7 +5,7 @@ use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -63,17 +63,10 @@ fn exported_review_ignores_a_colliding_handler_number() {
     plan.handlers.insert(HandlerId(7), handler.clone());
     handler.exported_verb = Some(VerbId(7));
     plan.handlers.insert(HandlerId(8), handler);
-    let installed = super::views::InstancePlan {
-        plan: plan.into(),
-        hash: PlanHash([1; 32]),
-        existence: Default::default(),
-        ui: None,
-        branch: None,
-        lock: None,
-    };
+    let hash = PlanHash([1; 32]);
     let policy = super::CreationPolicy {
         reviewed_actions: vec![Surface {
-            plan: hex(&installed.hash.0),
+            plan: hex(&hash.0),
             kind: SurfaceKind::Verb,
             verb: 7,
             template: hex(&[2; 32]),
@@ -83,8 +76,8 @@ fn exported_review_ignores_a_colliding_handler_number() {
         }],
         ..Default::default()
     };
-    assert!(!policy.requires_review(&installed, HandlerId(7)));
-    assert!(policy.requires_review(&installed, HandlerId(8)));
+    assert!(!policy.requires_review(hash, &plan, HandlerId(7)));
+    assert!(policy.requires_review(hash, &plan, HandlerId(8)));
 }
 
 #[test]
@@ -193,16 +186,16 @@ impl super::CreationPolicy {
     /// Both wire identities of an exported handler share its deployment policy.
     pub(super) fn requires_review(
         &self,
-        installed: &super::views::InstancePlan,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
         handler: HandlerId,
     ) -> bool {
-        installed.plan.interface.reviewed_writers.contains(&handler)
-            || installed
-                .plan
+        plan.interface.reviewed_writers.contains(&handler)
+            || plan
                 .handlers
                 .get(&handler)
                 .and_then(|h| h.exported_verb)
-                .is_some_and(|verb| self.reviews(installed.hash, verb))
+                .is_some_and(|verb| self.reviews(hash, verb))
     }
 
     /// Whether an exported verb needs a gesture for a deployment surface.
