@@ -14,6 +14,7 @@ import {
   readEnvelope,
 } from "./binary.ts";
 import { readEditor, writeEditor } from "./collaborative.ts";
+import { limits } from "./limits.ts";
 import type {
   ClientMessage,
   EventMessage,
@@ -28,7 +29,7 @@ import type {
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
-import { limits, readResponse, writeResponse } from "./outcome.ts";
+import { readResponse, writeResponse } from "./outcome.ts";
 import {
   branchField,
   lockModes,

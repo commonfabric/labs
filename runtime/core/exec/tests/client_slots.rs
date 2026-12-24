@@ -127,6 +127,143 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }
 
+/// A relation of the page in `endless_child` that no view reads.
+const UNREAD: commonfabric_core_ir::plan::RelationId = commonfabric_core_ir::plan::RelationId(1);
+
+/// Returns a page with one child, whose view never stops computing.
+fn endless_child() -> First {
+    use commonfabric_core_ir::plan::*;
+    use fixture::{HANDLER, INT, KEY, REL, instruction};
+
+    let mut child = fixture::fixture();
+    child.header.lineage = LineageId([7; 32]);
+    // The row behind this input is the one that the grouping function reads.
+    let input = InputId(0);
+    child.inputs.insert(
+        input,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: Some(ConstantId(0)),
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let relation = child.relations.get_mut(&REL).unwrap();
+    relation.fields.get_mut(&KEY).unwrap().default = Some(ConstantId(0));
+    child.functions[0].body.instructions.push(instruction(
+        None,
+        Operation::Loop {
+            initial: vec![],
+            body: Box::new(Block {
+                parameters: vec![],
+                result: None,
+                instructions: vec![],
+                exit: Exit::Branch {
+                    target: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![],
+                    },
+                },
+            }),
+        },
+    ));
+    let hash = executable_hash(&child).unwrap();
+    let mut parent = fixture::fixture();
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
+    let mut unread = parent.relations[&REL].clone();
+    let row_type = parent.types[unread.row_type.0 as usize].clone();
+    unread.row_type = TypeId(parent.types.len() as u32);
+    parent.types.push(row_type);
+    parent.relations.insert(UNREAD, unread);
+    let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    root.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let mut first = fixture::baseline(&parent);
+    let field = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    first.policy.children.insert(hash, [(input, field)].into());
+    first.plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&child).unwrap(),
+    });
+    first
+}
+
+#[test]
+fn a_page_with_too_many_plans_names_that_limit_once() {
+    use commonfabric_core_exec::Refusal;
+    use commonfabric_core_ir::plan::{LineageId, encode_executable, executable_hash};
+
+    let mut plan = fixture::fixture();
+    let mut first = fixture::baseline(&plan);
+    for lineage in 2..34 {
+        plan.header.lineage = LineageId([lineage; 32]);
+        first.plans.push(PlanBytes {
+            hash: executable_hash(&plan).unwrap(),
+            bytes: encode_executable(&plan).unwrap(),
+        });
+    }
+    let mut core = BrowserCore::default();
+    assert_eq!(core.first(first.clone()), Err(Refusal::Limit));
+    assert_eq!(core.take_limit(), Some(("plans", 32)));
+    assert_eq!(core.take_limit(), None);
+    first.plans.pop();
+    core.first(first).unwrap();
+    assert_eq!(core.take_limit(), None);
+}
+
+#[test]
+fn a_page_names_the_fuel_limit_that_a_child_reached() {
+    use commonfabric_core_exec::Refusal;
+
+    let mut core = BrowserCore::default();
+    core.first(endless_child()).unwrap();
+    assert_eq!(core.tick_composed(0.).err(), Some(Refusal::Limit));
+    assert_eq!(core.take_limit(), Some(("fuel", 1_048_576)));
+}
+
+#[test]
+fn a_page_with_a_hidden_row_names_no_fuel_limit() {
+    use commonfabric_core_exec::Refusal;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    let mut first = endless_child();
+    let mut hidden = fixture::confirmed(2, 1);
+    hidden.relation = UNREAD;
+    hidden.row.labels.existence = 1;
+    first.rows.push(hidden);
+    let mut core = BrowserCore::default();
+    core.install_label(
+        1,
+        Label {
+            confidentiality: vec![vec![Atom::User("author".into())]],
+            ..Label::default()
+        },
+    )
+    .unwrap();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(0.).err(), Some(Refusal::Limit));
+    assert_eq!(core.take_limit(), None);
+}
+
 #[test]
 fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
     use commonfabric_core_exec::Datum;
