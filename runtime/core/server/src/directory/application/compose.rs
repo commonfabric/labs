@@ -838,7 +838,12 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = peer.read_role(&address.space, |person| head.roles.role(person))?;
+                let role = |person| head.roles.role(person);
+                let role = if peer.shares(&source.audience, host.session.clearance()) {
+                    peer.read_role(&address.space, role)
+                } else {
+                    role(peer.session.principal).map(|role| role.min(peer.verified.cap()))
+                }?;
                 if !role.can_read() {
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
@@ -1232,7 +1237,8 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.read_access(self)?;
+        let readers = super::super::views::members_label(self);
+        let role = peer.access_for(self, &readers, session.clearance())?;
         if !role.can_read() {
             if peer.verified.live(now()).is_ok() {
                 world
@@ -1241,7 +1247,6 @@ impl Live {
             }
             return None;
         }
-        let readers = super::super::views::members_label(self);
         if readers.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
@@ -1339,7 +1344,11 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.read_access(live)?;
+        let readers = external.map(|_| super::super::views::members_label(live));
+        let role = match &readers {
+            Some(readers) => peer.access_for(live, readers, host.session.clearance()),
+            None => peer.read_access(live),
+        }?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
@@ -1350,8 +1359,7 @@ impl Live {
         }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let mut audience = if external.is_some() {
-            let readers = super::super::views::members_label(live);
+        let mut audience = if let Some(readers) = readers {
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
             }

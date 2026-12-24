@@ -351,6 +351,38 @@ impl Peer {
         own.max(person.filter(|role| role.can_read()).map(|_| Role::Reader))
     }
 
+    /// The role with which a page with this clearance reads another space, whose
+    /// readers have the label `audience`.
+    pub(super) fn access_for(
+        &self,
+        live: &Live,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> Option<Role> {
+        if self.shares(audience, page) {
+            self.read_access(live)
+        } else {
+            self.access(live)
+        }
+    }
+
+    /// Whether a page with this clearance shows what the readers of another space
+    /// share, whose label is `audience`. A session that reads the space for a person
+    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
+    /// bound holds them. For any other page it reads the space as its own profile.
+    pub(super) fn shares(
+        &self,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> bool {
+        use commonfabric_core_kernel::{Atom, FactoredLabel};
+        let own = Atom::User(crate::auth::did(&self.session.principal.0));
+        let clauses = &audience.confidentiality;
+        clauses.iter().all(|readers| readers.contains(&own))
+            || self.verified.admits_read_label(audience)
+                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
+    }
+
     pub(super) fn authenticated(&self) -> bool {
         self.registry.principal(&self.token)
             == Some(PrincipalId(self.verified.principal().digest()))

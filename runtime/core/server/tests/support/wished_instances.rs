@@ -715,42 +715,69 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
 }
 
 /// What a page outside a person's home shows of a card in the home and of one in
-/// another space: to the person, to another reader of the page, and to that reader's
-/// session that reads the home for the person, without and with a bound.
+/// another space. The card has its place on every page, and "unavailable" stands there
+/// if the session may not read it or the page may not show it.
 #[tokio::test]
 async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
     let kept = cards.cards[0].0;
     let other = cards.shared(12, "Grace", &card("c9"), None).await.0;
     cards.find(other).await;
+    // Because of the lookup, a session that reads the home for its owner may show the
+    // owner's values on this page.
+    let beside = SINGLE
+        .replace("card?:", "first?:Wish<InstanceRef<Card>,\"home\",\"c0\">;card?:")
+        .replace("type InstanceRef}", "type InstanceRef,type Wish}")
+        .replace(
+            "</ol>",
+            "<li>{s.first===undefined ? \"nothing\" : isUnavailable(s.first.title) ? \"unavailable\" : s.first.title}</li></ol>",
+        );
     let pages = [
         ("no card", 13, SHELF.into(), None),
         ("a card of the home", 14, SHELF.into(), Some(kept)),
         ("one card of the home", 15, SINGLE.into(), Some(kept)),
-        ("a card of a space", 16, SHELF.into(), Some(other)),
-        ("one card of a space", 17, SINGLE.into(), Some(other)),
-        ("a lookup", 18, card("c0"), None),
+        ("the same beside a lookup", 16, beside, Some(kept)),
+        ("a card of a space", 17, SHELF.into(), Some(other)),
+        ("one card of a space", 18, SINGLE.into(), Some(other)),
+        ("a lookup", 19, card("c0"), None),
     ];
-    let grant = observations::read_grant(1, false);
-    let bounded = observations::read_grant(1, true);
     let mut seen = vec![];
     for (name, number, source, card) in pages {
         let page = cards.shared(number, "Ada", &source, card).await;
-        let viewers = [(1, None), (2, None), (2, Some(&grant)), (2, Some(&bounded))];
-        let mut texts = vec![];
-        for (viewer, grant) in viewers {
-            texts.push(cards.look(&page, viewer, grant.map(Vec::as_slice)).await);
+        let mut texts = vec![
+            cards.look(&page, 1, None).await,
+            cards.look(&page, 2, None).await,
+        ];
+        for spaces in [&[1][..], &[1, number]] {
+            for bounded in [false, true] {
+                let grant = observations::read_grant_for(spaces, bounded);
+                texts.push(cards.look(&page, 2, Some(&grant)).await);
+            }
         }
         seen.push(format!("{name}: {}", texts.join(" | ")));
     }
+    // The owner of the home, another reader of the page, and that reader's sessions
+    // that read for the owner: in the home, there with a bound that names nobody, in
+    // the home and on the page, and there with this bound.
+    //
+    // The home keeps the card of the lookup in its own space, and a page of another
+    // space has no address for it yet (SIDE-224). No rule asks for this.
     let expected = [
-        "no card: Ada | Ada | Ada | Ada",
-        "a card of the home: Ada, Grace | Ada, unavailable | Ada, Grace | Ada, unavailable",
-        "one card of the home: Ada, Grace | Ada, unavailable | Ada, Grace | Ada, unavailable",
-        "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace",
-        "one card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace",
-        "a lookup: Ada, Grace, nothing, no note | Ada, nothing, nothing, no note \
-         | Ada, Grace, nothing, no note | Ada, unavailable, unavailable, no note",
+        "no card: Ada | Ada | Ada | Ada | Ada | Ada",
+        "a card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
+         | Ada, unavailable | Ada, Grace | Ada, unavailable",
+        "one card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
+         | Ada, unavailable | Ada, Grace | Ada, unavailable",
+        "the same beside a lookup: Ada, Grace, unavailable | Ada, unavailable, nothing \
+         | Ada, Grace, unavailable | Ada, unavailable, unavailable \
+         | Ada, Grace, unavailable | Ada, unavailable, unavailable",
+        "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
+         | Ada, Grace | Ada, Grace",
+        "one card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
+         | Ada, Grace | Ada, Grace",
+        "a lookup: Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
+         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note \
+         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note",
     ];
     assert_eq!(seen, expected);
 }

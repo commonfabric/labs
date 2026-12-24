@@ -183,7 +183,7 @@ impl ExportImage {
             world.project_sender(handle, &viewer, labels).ok()?;
             return None;
         }
-        if !self.visible() {
+        if !self.visible() || !peer.shares(&self.audience, session.clearance()) {
             return None;
         }
         let audience = labels.intern(self.audience.clone()).ok()?;
