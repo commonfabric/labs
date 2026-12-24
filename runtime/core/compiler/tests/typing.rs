@@ -1310,7 +1310,7 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
             None,
         ),
         (
-            "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
+            "const r = decode<unknown[]>(x); if (r.status === 'rejected') return r.reason; const first = r.value[0]; return first === undefined ? 'none' : JSON.stringify(first)",
             None,
         ),
         (
@@ -1454,7 +1454,7 @@ fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
         ),
         (
             "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { return 2; } else if (c.kind === 'b') { c = { kind: 'a', x: 1 }; } out += ^c.y.length;",
-            "narrow the receiver",
+            "unknown field y",
         ),
     ] {
         let marked = source(body);

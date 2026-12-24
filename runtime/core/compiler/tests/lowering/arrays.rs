@@ -51,6 +51,8 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const a = ns.slice(), b = ns.slice(); a.forEach((x) => { a.push(x); b.pop(); }); s.nums = b;",
         r#"const e = os[0]; if (e) s.text = { ...e, v: 3, k: "x" }.k;"#,
         "for (const e of os.slice()) s.size += Object.keys(e).length;",
+        "const [a, b = a] = [ns.length, 2]; s.size = a + b;",
+        "const [a, [b, c]] = [t, [1, true]]; s.text = c ? a : `${b}`;",
         "const g: number[][] = JSON.parse(t); g.push(ns); const f = (g[0] ?? []).slice(); f.push(1); s.nums = f;",
     ] {
         accepted(&source(body));
