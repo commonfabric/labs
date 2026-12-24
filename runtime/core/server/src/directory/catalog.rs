@@ -883,6 +883,25 @@ fn mark_backed(db: &Connection) -> HostResult<()> {
     Ok(())
 }
 
+/// Records `cut` as the last cut of `source` for which the rules of `consumer`
+/// were queued.
+fn record_cut(
+    db: &Connection,
+    consumer: SpaceId,
+    source: SpaceId,
+    (generation, position): (u64, u64),
+) -> HostResult<()> {
+    db.execute(
+        "INSERT INTO rule_cuts(consumer,source,generation,position) VALUES(?,?,?,?)
+         ON CONFLICT(consumer,source) DO UPDATE
+         SET generation=excluded.generation,position=excluded.position
+         WHERE (excluded.generation,excluded.position)
+             >(rule_cuts.generation,rule_cuts.position)",
+        params![consumer, source, generation, position],
+    )?;
+    Ok(())
+}
+
 // Keep subscriptions and release follows independent. Removing a follow
 // cannot remove a projection of the same source or turn it into a rule.
 fn rebuild_edges(db: &Connection, id: SpaceId) -> HostResult<()> {
@@ -1065,15 +1084,7 @@ impl Catalog {
                  ON CONFLICT(consumer,source,generation,position) DO NOTHING",
                 params![target, source, cut.0, cut.1, bytes, depth],
             )?;
-            // The last cut of the source for which the rules were queued.
-            tx.execute(
-                "INSERT INTO rule_cuts(consumer,source,generation,position) VALUES(?,?,?,?)
-                 ON CONFLICT(consumer,source) DO UPDATE
-                 SET generation=excluded.generation,position=excluded.position
-                 WHERE (excluded.generation,excluded.position)
-                     >(rule_cuts.generation,rule_cuts.position)",
-                params![target, source, cut.0, cut.1],
-            )?;
+            record_cut(&tx, *target, source, cut)?;
         }
         // The intent survives a failed queue insertion. Keep the first
         // writer even if another notification retries the same cut.
@@ -1084,28 +1095,36 @@ impl Catalog {
     /// Queues the rules of `consumer` for the change `cut` because of a later act
     /// in `consumer` itself. If they already wait for that change, they now run
     /// for this act, which is the last one that the rows contain. The caller has
-    /// the turn of `consumer`.
+    /// the turn of `consumer`. Returns the ID of the queued change.
     pub(super) fn queue_later(
         &self,
         consumer: SpaceId,
         cut: RuleCut,
-        chain @ (writer, depth): (&super::routing::RuleWriter, u32),
-    ) -> HostResult<()> {
-        let change = (cut.generation, cut.position);
-        self.queue_chain(cut.source, change, chain, &[consumer].into())?;
-        self.db().execute(
-            "UPDATE rule_queue SET writer=?,depth=min(depth,?)
-             WHERE consumer=? AND source=? AND generation=? AND position=?",
+        (writer, depth): (&super::routing::RuleWriter, u32),
+    ) -> HostResult<i64> {
+        let mut db = self.db();
+        // Earlier changes whose insertion failed come first.
+        Self::enqueue_intents(&mut db, Some(cut.source))?;
+        let tx = db.transaction()?;
+        let id = tx.query_row(
+            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
+             VALUES(?,?,?,?,?,?)
+             ON CONFLICT(consumer,source,generation,position) DO UPDATE
+             SET writer=excluded.writer,depth=min(depth,excluded.depth)
+             RETURNING id",
             params![
-                rmp_serde::to_vec(writer)?,
-                depth,
                 consumer,
                 cut.source,
                 cut.generation,
-                cut.position
+                cut.position,
+                rmp_serde::to_vec(writer)?,
+                depth
             ],
+            |row| row.get(0),
         )?;
-        Ok(())
+        record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Whether a later change of the same source also waits to run the rules of

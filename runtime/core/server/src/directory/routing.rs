@@ -17349,8 +17349,27 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let dir = tempfile::tempdir()?;
         let (directory, gate) = open_gated(dir.path())?;
         let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
-        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let board = BOARD
+            .replace("type Default}", "type Default,type PerUser}")
+            .replace(
+                "n:Default<number,0>",
+                "n:Default<number,0>; own:PerUser<Default<number,0>>",
+            )
+            .replace(
+                "export const",
+                "const note=handler<void,State>((_,s)=>{s.own+=1;});\nexport const",
+            )
+            .replace("add:add(s)", "add:add(s),note:note(s)");
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, &board, |_| {}).await?;
         let shared = &directory.shared;
+        // The changes that a person makes for themself do not count for a rule.
+        let mut turn = shared.turn(board.id).await.unwrap();
+        for n in [3, 4] {
+            board.act(shared, &mut turn, (n, &peer), "note", None)?;
+        }
+        drop(turn);
+        let read = shared.heads.get(board.id).unwrap().root.positions().clone();
+        assert!(read.batch > read.space_position + 1);
         let mut turn = shared.turn(watcher.id).await.unwrap();
         turn.slot.wake(shared, watcher.id)?;
         let file = super::super::sharded_path(&dir.path().join("data"), board.id);
@@ -17387,6 +17406,17 @@ export const Relay=pattern((s:PatternState<State>)=>{
         if then != AfterChange::Nothing {
             shared.rules_rest(watcher.id).await;
             assert_eq!(watcher.sent(dir.path())?, 0);
+            // The server still has the head of a space whose files are open.
+            let evicted = then == AfterChange::Evicted;
+            let last = read.space_position + 1;
+            let queued = shared.catalog.pending_rules(None)?;
+            let cuts = queued.iter().map(|rule| rule.cut.position);
+            assert!(cuts.eq([last - u64::from(evicted)]));
+            // Without it, a restart finds the change later.
+            let unseen = shared
+                .catalog
+                .unqueued_rules(board.id, (read.generation, last))?;
+            assert_eq!(unseen.contains(&watcher.id), evicted);
             if then == AfterChange::Evicted {
                 std::fs::rename(aside, file)?;
             }
@@ -17409,11 +17439,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
-    /// An event waits for its allowance, and the board is sealed meanwhile. The
-    /// retry evaluates the rule that reads the board too. That rule does not wait
-    /// for the board, and runs when it changes.
-    #[tokio::test]
-    async fn a_rule_does_not_wait_for_a_sealed_space_that_did_not_change() -> HostResult<()> {
+    /// An event waits for its allowance, and the board is sealed before the retry
+    /// ends. The retry evaluates the rule that reads the board too, and cannot read
+    /// it. If the board `changes`, that is because its writer has the turn, and the
+    /// catalog has no edge for the rule, as when an older server held the event.
+    async fn retry_beside_a_sealed_board(changes: bool) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17457,7 +17487,22 @@ export const Relay=pattern((s:PatternState<State>)=>{
         watcher.act(shared, &mut turn, (2, &peer), "add", None)?;
         assert_eq!(sent()?, 1);
         let did = crate::auth::did(&board.id);
-        gate.table.seal(&did);
+        let mut writing = None;
+        if changes {
+            let recorded = shared.catalog.rule_sources(watcher.id)?.into_keys();
+            let none = recorded.map(|rule| (rule, BTreeSet::new())).collect();
+            shared.catalog.replace_rule_sources(watcher.id, &none)?;
+            let mut writer = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut writer, (3, &peer), "add", None)?;
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+            writing = Some(writer);
+            let (gate, did) = (gate.clone(), did.clone());
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.rule_sources = None;
+            live.application.after_rule_read = Some(Box::new(move || gate.table.seal(&did)));
+        } else {
+            gate.table.seal(&did);
+        }
         turn.slot.update(|mut live| {
             let held = &live.application.issue_deadlines;
             let (&ingress, &at) = held.first_key_value().unwrap();
@@ -17466,15 +17511,101 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 .drain_issue_scan(Some(ingress), None, &shared.policy)?
                 .0)
         })?;
-        drop(turn);
+        drop((turn, writing));
+        shared.rules_rest(watcher.id).await;
         assert_eq!(sent()?, 2);
-        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        let waiting = shared.catalog.pending_rules(None)?;
+        assert_eq!(waiting.len(), usize::from(changes));
         gate.table.open(&did, 2);
-        let mut turn = shared.turn(board.id).await.unwrap();
-        board.act(shared, &mut turn, (3, &peer), "add", None)?;
-        drop(turn);
+        if !changes {
+            let mut turn = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut turn, (3, &peer), "add", None)?;
+        }
         rules_have_run(shared).await?;
         assert_eq!(sent()?, 3);
+        Ok(())
+    }
+
+    /// The rule does not wait for the board, and runs when it changes.
+    #[tokio::test]
+    async fn a_rule_does_not_wait_for_a_sealed_space_that_did_not_change() -> HostResult<()> {
+        retry_beside_a_sealed_board(false).await
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_of_a_space_that_it_could_not_read() -> HostResult<()> {
+        retry_beside_a_sealed_board(true).await
+    }
+
+    /// An attempt ends, and the queue cannot be read. Its changes stay there. An
+    /// effect of a later event waits until the space is opened again.
+    #[tokio::test]
+    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let watcher = [1; 32];
+        let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+        db.execute_batch("ALTER TABLE rule_queue RENAME TO away")?;
+        let cause = |id: i64| PendingRule {
+            id,
+            consumer: watcher,
+            cut: RuleCut {
+                source: board.id,
+                generation: 0,
+                position: id as u64,
+            },
+            writer: RuleWriter::new(PrincipalId([1; 32]), None),
+            depth: 0,
+        };
+        let key = (watcher, board.id);
+        let attempt = runs::Attempt::after(key, vec![cause(7), cause(8)], Some(8));
+        let settled = shared.settle_run(&attempt, Refreshed::Done);
+        assert!(matches!(settled, runs::Settled::Ended));
+        assert!(shared.failed_effects.lock().unwrap().remove(&watcher));
+        // Opening a space again evaluates the rules only for the change whose
+        // event waits for its allowance.
+        assert!(shared.waves.lock().unwrap().owned.iter().eq([&7]));
+
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        turn.slot.fence(&std::fmt::Error);
+        drop(turn);
+        let attempt = runs::Attempt::after(key, vec![cause(9)], None);
+        let settled = shared.settle_run(&attempt, Refreshed::Done);
+        assert!(matches!(settled, runs::Settled::Ended));
+        // The rules run for it when the board is open again.
+        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher));
+        let waves = shared.waves.lock().unwrap();
+        assert!(waves.stalled.contains_key(&9) && !waves.owned.contains(&9));
+        Ok(())
+    }
+
+    /// The rules have failed for a change. A later act in their space has to read
+    /// it, and finds the other space in use.
+    #[tokio::test]
+    async fn a_later_act_runs_the_rules_that_failed_for_a_change() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let [watcher, board] = [[1; 32], [2; 32]];
+        let cut = RuleCut {
+            source: board,
+            generation: 0,
+            position: 1,
+        };
+        let writer = RuleWriter::new(PrincipalId([1; 32]), None);
+        let failed = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
+        shared.waves.lock().unwrap().owned.insert(failed);
+        let queued = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
+        assert_eq!(queued, failed);
+        shared.watch_run(watcher, (queued, cut), None);
+        assert!(!shared.waves.lock().unwrap().owned.contains(&queued));
         Ok(())
     }
 
