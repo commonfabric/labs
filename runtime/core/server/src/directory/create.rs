@@ -896,7 +896,7 @@ pub(crate) struct Shared {
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
-    pub(super) awaiting_source: tokio::sync::Notify,
+    pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -1255,7 +1255,7 @@ impl Directory {
             #[cfg(test)]
             awaiting_projection: Default::default(),
             #[cfg(test)]
-            awaiting_source: Default::default(),
+            awaited_sources: Default::default(),
             #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]

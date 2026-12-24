@@ -829,16 +829,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   for the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
   once that space is free. If the changed space has by then a later change that
-  asks for the same evaluation, the earlier one no longer sends an event that has
-  the principal of a person. It is as if the later change had come before the
-  evaluation began: the next evaluation that somebody who may write causes sends
-  what is due, for that person (VIEW-90). An event of a person that the budget
-  still holds back (VIEW-69) is refused then. While the changed space is sealed
-  for a move, the rule waits too. If that space leaves the server, the next
-  evaluation with another cause sends what is due. Any other space that is
-  sealed, or that has left the server, is unavailable to the rule, which runs
-  without it: a trigger query that reads that space sends nothing yet, and the
-  event of a handler that reads it fails and is not sent again.
+  asks for the same evaluation, the earlier one no longer sends an event that
+  has the principal of a person. It is as if the later change had come before
+  the evaluation began: the next evaluation that somebody who may write causes
+  sends what is due, for that person (VIEW-90). An event of a person that the
+  budget still holds back (VIEW-69) is refused then. A rule that still has to
+  read the changed space waits too while that space is sealed for a move. If
+  that space leaves the server, the next evaluation with another cause sends
+  what is due. Any other space that is sealed, or that has left the server, is
+  unavailable to the rule, which runs without it: a trigger query that reads
+  that space sends nothing yet, and the event of a handler that reads it fails
+  and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
@@ -1056,8 +1057,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   changed the source by then, an `agent` call runs for that person alone. A
   space that leaves the server, or is sealed for a move, while the rule waits
   does not stop the rule. If the source itself is sealed meanwhile, the rule
-  fires once it is open again, and the request of another rule of that instance
-  that has already fired is delivered before that.
+  fires once it is open again.
 - **T-VIEW-16. Counts are real.** The counts a read reports equal those of
   instrumentation at the store's binding. A read after a wake counts every
   row it decoded.
