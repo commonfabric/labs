@@ -6370,7 +6370,7 @@ export const Page = pattern((s:PatternState<{title:string;items:Default<{name:st
 /// instance is in another space, and whether the page has a text editor.
 const REACHES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
 
-// LABEL-40. Two fields can name one instance. What the public one shows does
+// LABEL-32. Two fields can name one instance. What the public one shows does
 // not depend on the private one. A person who may not read the private field
 // would otherwise learn from a missing value what that field names.
 #[tokio::test]
@@ -6436,7 +6436,7 @@ async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
     server.stop().await;
 }
 
-// LABEL-40. A page gets each field of a bound instance as an input of its own.
+// LABEL-32. A page gets each field of a bound instance as an input of its own.
 // The field keeps the label of the input that names the instance.
 #[tokio::test]
 async fn a_private_input_keeps_the_fields_of_its_instance_private() {
