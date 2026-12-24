@@ -463,7 +463,7 @@ fn t_store_9_a_next_page_reads_only_its_own_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut plan = plan();
     let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
-    // One row in ten lacks the number, one in ten the string, and every row
+    // One row in ten lacks the number, one in ten the text, and every row
     // lacks the last field.
     for (id, ty) in [(80, 0), (81, 4), (82, 0)] {
         let def = field(ty, StorageClass::Column);
@@ -508,7 +508,9 @@ fn t_store_9_a_next_page_reads_only_its_own_rows() {
                         row.fields.insert(80, Value::number((number % 200) as f64));
                     }
                     if number % 10 != 1 {
-                        let text = format!("{:03}", number % 150);
+                        // The index holds only the start of a long text.
+                        let length = if number % 4 == 0 { 200 } else { 1 };
+                        let text = format!("{:03}", number % 150).repeat(length);
                         row.fields.insert(81, Value::text(&text.as_str().into()));
                     }
                     for index in &indexes {
@@ -521,12 +523,15 @@ fn t_store_9_a_next_page_reads_only_its_own_rows() {
             .unwrap();
     }
     let mut reader = store.reader().unwrap();
-    for (index, order) in indexes.iter().zip(&orders) {
+    let both = [false, true];
+    let reads = indexes.iter().zip(&orders);
+    for ((index, order), reverse) in reads.flat_map(|read| both.map(|reverse| (read, reverse))) {
         let mut page = |limit, after: Option<&Cursor>| {
             reader.read(|_| Ok(())).unwrap();
             reader.take_work();
             let window = Window {
                 limit,
+                reverse,
                 ..window(Index::Declared(index.0))
             };
             let rows = reader
@@ -544,22 +549,17 @@ fn t_store_9_a_next_page_reads_only_its_own_rows() {
             let (mut found, mut after, _) = page(size, None);
             while let Some(cursor) = after {
                 let (ids, last, work) = page(size, Some(&cursor));
-                let place = format!("{order:?}, {size} rows after {}", found.len());
+                let place = format!("{order:?}, {reverse}, {size} rows after {}", found.len());
                 assert_eq!(work.read_sorts, 0, "{place}: {work:?}");
-                assert!(
-                    work.rows_read < 2 * u64::from(size) + 8,
-                    "{place}: {work:?}"
-                );
-                // An order with a text key reads one value of each key at a
-                // time, so it takes seeks in proportion to the values.
-                assert!(
-                    work.read_steps < 1_000 + 150 * u64::from(size),
-                    "{place}: {work:?}"
-                );
+                // An order with a text key takes a seek of its own for each
+                // different value of its keys, and each counts as a row read.
+                let size = u64::from(size);
+                assert!(work.rows_read < 4 * size + 8, "{place}: {work:?}");
+                assert!(work.read_steps < 1_000 + 250 * size, "{place}: {work:?}");
                 found.extend(ids);
                 after = last;
             }
-            assert_eq!(found, all, "{order:?}");
+            assert_eq!(found, all, "{order:?}, {reverse}");
         }
     }
 }

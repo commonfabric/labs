@@ -573,7 +573,7 @@ impl Schema {
         }
         for (name, access) in &self.indexes {
             for reversed in [false, true] {
-                let order = self.order(access, reversed, 0, false);
+                let order = self.order(access, reversed, 0);
                 let index = physical_index(table, name, reversed);
                 indexes.push(format!(
                     "CREATE INDEX {index} ON {table} (v_{name}, {order})"
@@ -583,24 +583,31 @@ impl Schema {
         indexes
     }
 
-    /// The order of the keys after `prefix`. `present` says that the query
-    /// excludes rows without a value for the first of them.
-    pub(crate) fn order(
+    pub(crate) fn order(&self, access: &Access, reversed: bool, prefix: usize) -> String {
+        self.order_terms(access, reversed, prefix, false)
+    }
+
+    /// The order for a query that excludes rows without a value for the first
+    /// key after `prefix`. SQLite recognizes a fixed column in ORDER BY but not
+    /// a fixed expression, so to name the test for a value here would make it
+    /// read and sort every remaining row.
+    pub(crate) fn order_present(&self, access: &Access, reversed: bool, prefix: usize) -> String {
+        self.order_terms(access, reversed, prefix, true)
+    }
+
+    fn order_terms(
         &self,
         access: &Access,
         reversed: bool,
         prefix: usize,
-        present: bool,
+        first_present: bool,
     ) -> String {
         let mut order = Vec::new();
         // SQLite can scan the index in suffix order once these terms are fixed.
-        // It recognizes a fixed column in ORDER BY but not a fixed expression.
-        // To name the test for a value again would sort every remaining row.
         for (position, &(column, descending)) in access.keys[prefix..].iter().enumerate() {
             let (name, key, _) = self.column(column);
-            if matches!(column, Column::Field(_) | Column::Occurrence)
-                && !(present && position == 0)
-            {
+            let present = first_present && position == 0;
+            if !present && matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
             }
             let direction = if descending ^ reversed { "DESC" } else { "ASC" };

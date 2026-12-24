@@ -295,7 +295,7 @@ impl Snapshot<'_> {
         } else {
             query.live(now)
         };
-        let order = schema.order(access, window.reverse, window.prefix.len(), false);
+        let order = schema.order(access, window.reverse, window.prefix.len());
         self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
@@ -581,7 +581,7 @@ impl Snapshot<'_> {
             blobs: BlobCache::default(),
             rows: Vec::new(),
         };
-        read.seek(&query, window.prefix.len(), false)?;
+        read.seek(&query, window.prefix.len())?;
         let table = schema.table(relation);
         read.rows
             .into_iter()
@@ -657,7 +657,7 @@ pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<
             } else {
                 format!("v_{name}, owner")
             };
-            let order = schema.order(access, reverse, usize::from(by_owner), false);
+            let order = schema.order(access, reverse, usize::from(by_owner));
             indexes.push(format!(
                 "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} ({prefix}, {order}) WHERE part=0"
             ));
@@ -716,7 +716,7 @@ pub(super) fn uncovered_windows(
         let name = index_name(Index::Declared(id.0));
         let base = physical_index(&table, &name, false);
         let access = &schema.indexes[&name];
-        let order = schema.order(access, false, 0, false);
+        let order = schema.order(access, false, 0);
         let visibility = format!("v_{name}");
         for scoped in [false, true] {
             let physical = if scoped {
@@ -853,15 +853,27 @@ impl WindowRead<'_> {
     }
 
     /// Reads the rows of `query` in the order of the keys from `position` on.
-    /// `present` says that it excludes rows without a value for the first one.
-    fn seek(&mut self, query: &Seek, position: usize, present: bool) -> Result<()> {
+    fn seek(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, false)
+    }
+
+    /// The same for a query that excludes rows without a value for the key at
+    /// `position`.
+    fn seek_present(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, true)
+    }
+
+    fn seek_keys(&mut self, query: &Seek, position: usize, first_present: bool) -> Result<()> {
         if !self.access.keys[position..]
             .iter()
             .any(|&(column, _)| self.external(column))
         {
-            let order = self
-                .schema
-                .order(self.access, self.reverse, position, present);
+            let order = if first_present {
+                self.schema
+                    .order_present(self.access, self.reverse, position)
+            } else {
+                self.schema.order(self.access, self.reverse, position)
+            };
             self.rows.extend(select_rows(
                 self.db,
                 &query.select(&self.columns, &order),
@@ -873,7 +885,7 @@ impl WindowRead<'_> {
 
         let (column, descending) = self.access.keys[position];
         let (name, key, _) = self.schema.column(column);
-        let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+        let nullable = !first_present && matches!(column, Column::Field(_) | Column::Occurrence);
         let present = if nullable {
             query
                 .clone()
@@ -912,7 +924,6 @@ impl WindowRead<'_> {
                             .clone()
                             .constrain(&format!("{key} = ?"), [Sql::Blob(value)]),
                         position + 1,
-                        false,
                     )?;
                     if self.remaining() == 0 {
                         break;
@@ -933,7 +944,6 @@ impl WindowRead<'_> {
                         .clone()
                         .constrain(&format!("{key} = ?"), [blob(&value)]),
                     position + 1,
-                    false,
                 )?;
                 next = present
                     .clone()
@@ -950,7 +960,7 @@ impl WindowRead<'_> {
                 .query(&absent.select("1", ""), absent.params(1), |_| Ok(()))?
                 .is_empty()
             {
-                self.seek(&absent, position + 1, false)?;
+                self.seek(&absent, position + 1)?;
             }
         }
         Ok(())
@@ -1947,7 +1957,7 @@ impl Snapshot<'_> {
         if let Some(cursor) = after {
             read.resume(relation, &window, cursor, scope)?;
         } else {
-            read.seek(&query, window.prefix.len(), false)?;
+            read.seek(&query, window.prefix.len())?;
         }
         let table = schema.table(relation);
         let mut result = Vec::new();
@@ -2023,7 +2033,6 @@ impl WindowRead<'_> {
                 self.seek(
                     &seek.constrain("id > ?", [Sql::Blob(cursor.id.to_vec())]),
                     pos,
-                    false,
                 )?;
                 continue;
             };
@@ -2064,7 +2073,6 @@ impl WindowRead<'_> {
                                     .clone()
                                     .constrain(&format!("{key} = ?"), [blob(&physical)]),
                                 pos + 1,
-                                false,
                             )?;
                             if self.remaining() == 0 {
                                 return Ok(());
@@ -2080,12 +2088,11 @@ impl WindowRead<'_> {
             } else {
                 present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
             };
-            self.seek(&rest, pos, true)?;
+            self.seek_present(&rest, pos)?;
             if nullable && self.remaining() > 0 {
                 self.seek(
                     &seek.constrain(&format!("({name} IS NULL) = 1 AND {key} IS NULL"), []),
                     pos + 1,
-                    false,
                 )?;
             }
         }
@@ -2274,7 +2281,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                let order = schema.order(access, reverse, 1, false);
+                let order = schema.order(access, reverse, 1);
                 let sql = query.select(&schema.value_columns().join(", "), &order);
                 let details = db
                     .query(

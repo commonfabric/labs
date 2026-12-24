@@ -1169,10 +1169,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rows compare equal in the order, where the group whose value occurs
   first in the relation holds the later of the two rows. The step from one
   group to the next is one seek that sorts nothing, also where each group
-  holds one row and where rows lack the group's key. After a commit
-  that gives a group a new first row, the next read holds it. The window
-  by a key is exported with no `map`, and a row client reads it by a
-  window as rows of the collection's type (PLAN-102).
+  holds one row. After a commit that gives a group a new first row, the
+  next read holds it. The window by a key is exported with no `map`, and a
+  row client reads it by a window as rows of the collection's type
+  (PLAN-102).
 - **T-VIEW-28. Unified incremental views and provisional deltas.** A space
   holds 10,000 rows of a plan that binds a `Home` wish, renders an inside
   link and an outside link, holds a `BlobRef`, reads `myRole`, and declares

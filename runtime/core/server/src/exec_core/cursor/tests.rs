@@ -547,12 +547,18 @@ fn ordered_fixture() -> (Store, RelationKey, LabelStore) {
     install_ordered(Store::open_in_memory().unwrap())
 }
 
-fn install_ordered(mut store: Store) -> (Store, RelationKey, LabelStore) {
+fn install_ordered(store: Store) -> (Store, RelationKey, LabelStore) {
+    install_grouped(store, false)
+}
+
+/// `optional` says that a row may lack the key.
+fn install_grouped(mut store: Store, optional: bool) -> (Store, RelationKey, LabelStore) {
     let mut plan = fixture();
     plan.types[INT.0 as usize] = TypeDef::Number;
     plan.types[ROW.0 as usize] = plan.types[GROUP.0 as usize].clone();
     let def = plan.relations.get_mut(&REL).unwrap();
     def.fields.insert(COUNT, def.fields[&KEY].clone());
+    def.fields.get_mut(&KEY).unwrap().ty.optional = optional;
     let mut keys = commonfabric_core_verify::sorted_window_key(COUNT, Direction::Descending);
     def.indexes
         .insert(SearchIndexId(2), IndexDef::Ordered { keys: keys.clone() });
@@ -820,7 +826,7 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
                 }
                 w.upsert(key, &row)?;
             }
-            // This class has rows of the owner, but none with the requested key.
+            // This class has one row of the owner, without the requested key.
             let mut row = ordered_row(&indexes, 201, 201.);
             row.fields.insert(KEY.0, Value::number(2.));
             row.labels.existence = both;
@@ -1089,10 +1095,11 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
 }
 
 /// Walks the groups of 2,000 rows from key to key, where `group` names the
-/// key of each row, and checks that no step sorts.
+/// key of each row, and checks that no step sorts. A query that groups by an
+/// optional field does not read this way, but the store can.
 fn check_group_walk(group: impl Fn(u64) -> Option<u64>) {
     use commonfabric_core_store::binding::groups::{Groups, Range};
-    let (mut store, key, _) = ordered_fixture();
+    let (mut store, key, _) = install_grouped(Store::open_in_memory().unwrap(), true);
     let indexes = store.indexes(key).unwrap();
     let mut expected = BTreeMap::<u64, u64>::new();
     for first in (1..=2_000).step_by(250) {
