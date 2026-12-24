@@ -956,8 +956,8 @@ impl Live {
         let expires = gesture_time_ms
             .checked_add(peer.verified.validity as i64)
             .ok_or(invalid)?;
-        // The device signed `expires`, so this bounds how old the act may be.
-        // Admission bounds how far its time may lie ahead (CALL-6).
+        // The device signed the time of the gesture. This bounds how old that
+        // may be, and admission how far ahead it may lie (CALL-6).
         if time > expires {
             return Err(invalid.into());
         }
