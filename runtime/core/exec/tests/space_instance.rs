@@ -578,26 +578,21 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
                 },
                 A,
             ),
-            signed(
-                Review {
-                    gesture_time_ms: 99,
-                    ..valid
-                },
-                A,
-            ),
-            signed(
-                Review {
-                    gesture_time_ms: 111,
-                    ..valid
-                },
-                A,
-            ),
             signed(valid, B),
             surface,
             time,
         ];
         cases.push((verb, evidence, invalid));
-        outstanding.push((verb, signed(valid, A)));
+        // The claim lives from 100 to 120 on the server's clock. A device's
+        // clock can be behind it or ahead.
+        for gesture_time_ms in [40, 110, 180] {
+            let valid = Review {
+                surface: surface_kind,
+                gesture_time_ms,
+                ..review(&mut s, A, verb, digest)
+            };
+            outstanding.push((verb, signed(valid, A)));
+        }
     }
     let check = |s: &mut SpaceInstance| {
         for (verb, evidence, invalid) in &cases {
