@@ -1,8 +1,5 @@
 //! Delivers verified member calls inside the originating event’s overlay.
 
-#[path = "outbox.rs"]
-mod outbox;
-
 use super::*;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
