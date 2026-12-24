@@ -2422,8 +2422,9 @@ export const Page = pattern((s: PatternState<State>) => ({
                 let view = lock.views.active["entry#Page.[UI]"];
                 let page = (id(10).to_vec(), instance.clone());
                 let (socket, first) =
-                    socket::subscription(limited.inner, page.0, page.1, false, view).await;
-                assert!(contains_value(&first.rows, text("hidden")), "{case}");
+                    socket::subscription(limited, page.0, page.1, false, view).await;
+                let hidden = Value::text(&"hidden".into());
+                assert!(contains_value(&first.rows, hidden), "{case}");
                 limited = socket;
             }
             for name in ["sign", "need"] {
