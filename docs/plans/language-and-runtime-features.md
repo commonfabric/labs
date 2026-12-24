@@ -52,21 +52,23 @@ the same pull request.
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
+   no rule sets the due time, and the wake fires nothing. An event of `once` can
+   depend on `time` (LANG-47), but the end of a period does not send the event.
+   Add one time per row, written
+   `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.
    A wake works in a space with nothing in memory (STORE-60). It does not need
    the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   event that waits for its allowance (VIEW-69). A wake that was missed while
+   the server was down fires once. A firing by the clock is an event of the
+   rule's principal (VIEW-63). The time and the event stay live, so a run sends
+   what the data says at its time. It has the authority of the person who last
+   changed the time or the event, checked again when it fires. A change behind a
+   reference in the event is not a change of the event, so the documentation for
+   authors says how to limit who can change such a field. A repeating run has
+   the authority of the person who created the instance. Write these rules into
+   the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the last person who changed the time or the event, a
@@ -90,13 +92,13 @@ the same pull request.
 
 ## Model calls and lookups
 
-5. [ ] **Model calls over rows.** Accept `generateObject` and `generateText`
-   inside `.map`, with fields of stored rows in the prompt, and accept the
-   response as the event of `once`. EFFECT-28 defines the first and
-   [LANG-65](../specs/compiled-row-runtime/02-pattern-language.md) the second.
-   For the third, EFFECT-19 names a rule as a consumer of a request, and
-   LANG-136 defines the event. One commit enqueues the requests of all rows that
-   lack a response. The response keeps the label of the rows it was made from.
+5. [x] **Model calls over rows.** `generateObject` and `generateText` can stand
+   inside a `.map` over stored rows, with fields of the row in the prompt
+   (EFFECT-28, LANG-150), and the response can be the event of `once`
+   (EFFECT-19, LANG-136). One commit enqueues the requests of the rows that lack
+   a response, up to the call site's rate, and the next interval sends more
+   (EFFECT-29). A request and its response have the label of their row
+   (LABEL-119).
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
@@ -165,10 +167,11 @@ bytes from outside keep the label they arrived with.
     faults on the first value that does not match. `decode` checks one item at a
     time and gives its value, or the reason that it does not match
     ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
-12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
-    make or convert one. Add the standard conversions to and from base64 and
-    hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
-    limit.
+12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
+    hexadecimal and UTF-8 text, and `sha256`
+    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
+    bytes in its row, and `BlobRef` is the type for a large file.
 13. [x] **A response with its status and headers.** An author's `fetch` gives
     the status, the text and the headers of the response, following the standard
     `Response` where it fits. The sink's binding lists the headers it may
@@ -176,12 +179,15 @@ bytes from outside keep the label they arrived with.
     headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
@@ -406,16 +412,23 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
-- **Held events after a failed retry.** The server tries an event of `once` that
-  the rate limit held again after the interval (VIEW-69). If the whole trigger
-  query fails in that retry, the event stays held and is never sent, also when
-  the query succeeds later. The pattern shows the call as pending. The operator
-  sees "Rule did not run for a writer" in the log, and the store's
-  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
-  lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed (VIEW-110). Release the event
-  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
-  second case, and count the events that stay held.
+- **Held events after a failed retry.** The server tries an event that the rate
+  limit held again after the interval (VIEW-69). If the whole trigger query
+  fails in that retry, an event that runs as a person stays held and is never
+  sent, also when the query succeeds later. So does an event of `once` that was
+  held for a change in another space, where that space is removed before the
+  retry. The pattern shows the call as pending. The operator sees "Rule did not
+  run for a writer" in the log, and the store's `issue_sources` table keeps a
+  row that no entry of `deferred_issue_scans` lists. An event held for a change
+  in another space is refused when a retry does not find it, also when only its
+  row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
+  one row of a list, change VIEW-110 for the second case, and count the events
+  that stay held.
+- **Tool calls of a dialog.** An answer to a request reaches an author's code
+  only through a view or a rule, so what it causes runs as the creator of the
+  instance, or as a person with `PerUser` (VIEW-90). A tool of `llmDialog` that
+  is a verb gets an event, and one that is a view is read. Both have to follow
+  the same rule once the server runs dialogs. Today only tests run them.
 
 ## Not in this plan
 

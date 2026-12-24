@@ -1318,7 +1318,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
-            .and_then(|value| self.narrow_null(f, e, value))
+            .and_then(|value| self.narrow(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
@@ -1380,6 +1380,12 @@ impl<'a> Lower<'a, '_> {
                         trace,
                     ))
                 }
+                Binding::ContextField(name) if f.pure && name == "time" => Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "LANG-47",
+                    TIME,
+                )),
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
                         .context
@@ -2525,6 +2531,10 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Bytes => Err(f.fail(
+                "bytes cannot be compared directly. Compare their text, as in \
+                 a.toHex() === b.toHex()",
+            )),
             TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
@@ -2878,9 +2888,10 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A state capture supplies every slot. Keep only the slots used
-        // by the helper so callers inherit its actual input scopes.
-        if inner.pure && !inner.slots.is_empty() {
+        // A capture supplies every slot of the state, or every value of the
+        // context. Keep only what the helper uses, so that a caller depends on
+        // its actual inputs.
+        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         } else if !inner.pure
             && let Some(ids) = self.compact_state(&mut inner)?
@@ -3756,7 +3767,13 @@ impl<'a> Lower<'a, '_> {
                     (id, column.ty.clone(), column.default)
                 })
             }
-            Columns::First(ty) => self.first_rows[&ty].columns.get(name).cloned(),
+            Columns::First(ty) => {
+                let column = self.first_rows[&ty].columns.get(name).cloned();
+                column.map(|(id, column, default)| {
+                    let default = default.map(|default| self.constant(column.ty, default));
+                    (id, column, default)
+                })
+            }
         };
         let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;

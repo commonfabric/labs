@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty, UNKNOWN},
+    types::{Field, Fields, Key, TIME, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::{
@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;
@@ -28,9 +29,11 @@ mod issue;
 mod iteration;
 mod json;
 mod null;
+mod period;
 mod query;
 mod removal;
 mod schema;
+mod temporal;
 mod view;
 use crate::LinkedPlan;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
@@ -45,6 +48,8 @@ struct PendingUse {
     target: String,
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
+    /// Where the pattern is written as an element of a view.
+    element: Option<(String, Span)>,
 }
 
 /// Function IDs and block paths identify the same loop on each replay
@@ -69,6 +74,8 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
@@ -85,6 +92,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -92,6 +101,7 @@ struct Lower<'a, 'b> {
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
+    request_inputs: Set<ViewInput>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
@@ -241,6 +251,29 @@ pub(crate) fn build(
     if patterns.is_empty() {
         return Ok(None);
     }
+    for pattern in patterns.values() {
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
+                return Err(graph.error(
+                    file,
+                    body.params.span,
+                    "PLAN-14",
+                    format!(
+                        "No instance can supply `{member}`, because it mixes record types. Declare \
+                         one record type with a field that names the kind and optional fields for \
+                         the rest, or one list or query for each record type."
+                    ),
+                ));
+            }
+        }
+    }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
         let root = &patterns[&selected];
@@ -295,6 +328,7 @@ pub(crate) fn build(
         }
     }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -399,6 +433,7 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
@@ -415,6 +450,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,
@@ -423,6 +459,7 @@ pub(crate) fn build(
             extra_arms: None,
             projection: None,
             request_parameters: vec![],
+            request_inputs: Set::new(),
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
@@ -626,7 +663,21 @@ pub(crate) fn build(
     for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
-            let hash = installed[&child.target].verified().hash();
+            let target = installed[&child.target].verified();
+            if let Some((file, span)) = &child.element
+                && target
+                    .rules
+                    .keys()
+                    .any(|&rule| target.reply(rule).is_some())
+            {
+                return Err(graph.error(
+                    file,
+                    *span,
+                    "LANG-65",
+                    "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
+                ));
+            }
+            let hash = target.hash();
             targets.insert(child.target);
             plan.sub_plans.insert(
                 id,

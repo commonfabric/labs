@@ -57,9 +57,8 @@ impl<'a> Checker<'a, '_> {
         match id.name.as_str() {
             "undefined" => Ok(T::Undefined),
             "NaN" | "Infinity" => Ok(T::Number),
-            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt" => {
-                Ok(T::Builtin(id.name.to_string()))
-            }
+            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt"
+            | "Uint8Array" | "Temporal" => Ok(T::Builtin(id.name.to_string())),
             n => Err(self.bad(s, &format!("unresolved name {n}"))),
         }
     }
@@ -495,7 +494,7 @@ impl<'a> Checker<'a, '_> {
     /// Checks the condition that decides whether a loop goes on. Only a `break`
     /// ends a loop whose condition is `true`.
     fn test_round(&mut self, test: &'a Expression<'a>) -> Result<()> {
-        self.expr(test, None)?;
+        self.condition(test)?;
         if matches!(test.without_parentheses(), Expression::BooleanLiteral(b) if b.value) {
             return Ok(());
         }
@@ -510,6 +509,14 @@ impl<'a> Checker<'a, '_> {
         match d {
             VariableDeclaration(v) => {
                 if v.declare {
+                    // The compiler's own module names its operations so.
+                    if let ([d], crate::frontend::DATES) = (&v.declarations[..], self.file.as_str())
+                        && let Some(id) = d.id.get_binding_identifier()
+                    {
+                        let builtin = T::Builtin(id.name.to_string());
+                        self.values.insert(self.key(id)?, builtin);
+                        return Ok(());
+                    }
                     return Err(self.bad(v.span, "ambient declaration"));
                 }
                 for d in &v.declarations {
@@ -711,7 +718,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 IfStatement(i) => {
                     let reads = c.session_reads;
-                    c.expr(&i.test, None)?;
+                    c.condition(&i.test)?;
                     let guard = c.session_guard;
                     c.session_guard |= reads != c.session_reads;
                     let original = c.flow.facts.clone();

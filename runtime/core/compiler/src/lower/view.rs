@@ -2150,20 +2150,29 @@ impl<'a> Lower<'a, '_> {
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
         {
-            for (name, definition, source, input) in [
+            let mut context = vec![
                 (
-                    "viewer",
+                    "viewer".to_owned(),
                     TypeDef::Principal,
                     ParameterSource::Viewer,
                     ViewInput::Viewer,
                 ),
                 (
-                    "utcDay",
+                    "utcDay".to_owned(),
                     TypeDef::Date,
                     ParameterSource::CurrentDate,
                     ViewInput::CurrentDate,
                 ),
-            ] {
+            ];
+            context.extend(self.periods()?.into_iter().map(|seconds| {
+                (
+                    period::name(seconds),
+                    TypeDef::Time,
+                    ParameterSource::TimeBucket { seconds },
+                    ViewInput::TimeBucket { seconds },
+                )
+            }));
+            for (name, definition, source, input) in context {
                 let ty = self.ty(definition);
                 let v = f.param(ty);
                 parameters.push(Parameter {
@@ -2172,7 +2181,7 @@ impl<'a> Lower<'a, '_> {
                     ty,
                 });
                 inputs.insert(input);
-                f.context.insert(name.into(), v);
+                f.context.insert(name, v);
             }
         }
         // Allocate caller arguments before the body emits instructions. Each
@@ -2457,14 +2466,7 @@ impl<'a> Lower<'a, '_> {
             if !presentation
                 && pipeline.is_none()
                 && collection_output
-                && !self
-                    .graph
-                    .facts
-                    .issue_attributes
-                    .keys()
-                    .any(|(module, start)| {
-                        module == file && (e.span().start..e.span().end).contains(start)
-                    })
+                && !self.contains_request(&f, e)
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -2585,6 +2587,7 @@ impl<'a> Lower<'a, '_> {
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
+                    let path = schema::output_path(Some(&self.lock), &path, role);
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
                 if field.attributes.iter().any(|(role, _)| {
@@ -3075,6 +3078,9 @@ fn compact_with_caller(
                 ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
                 ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
                 ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                ParameterSource::TimeBucket { seconds } => {
+                    inputs.remove(&ViewInput::TimeBucket { seconds })
+                }
                 _ => false,
             };
             false
@@ -3695,6 +3701,14 @@ fn block_operands(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        Request {
+            arguments, owner, ..
+        } => {
+            arguments.iter_mut().for_each(&mut visit);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
         Issue {
             event, key, owner, ..
         } => {

@@ -1026,7 +1026,7 @@ pub(crate) fn prefix(
 
 /// The relations a projection scans for a request that names `named`. A
 /// projection joins the responses of demand rules, so it needs what their
-/// queries read. A rule that runs as its writer has its own projection.
+/// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,

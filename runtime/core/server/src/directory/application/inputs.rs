@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::{exec_core, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::initial_occurrence;
-use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
+use commonfabric_core_exec::space_instance::{
+    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
@@ -395,7 +396,7 @@ impl Inputs {
                         if column.ty.requires_integrity.is_some() {
                             return Err(invalid());
                         }
-                        if let Some(stored) = fields.get(&id.0) {
+                        if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
                                 kind: RefKind::Instance { interface },
                             } = plan.types[column.ty.ty.0 as usize]
@@ -406,6 +407,9 @@ impl Inputs {
                                 validate_handle(live, peer, hash, plan, interface, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
+                            } else {
+                                *stored =
+                                    stored_value(plan, column.ty.ty, stored).ok_or_else(invalid)?;
                             }
                         } else if let Some(c) = column.default {
                             let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
@@ -1012,20 +1016,11 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if let Some(shape) = reader.array_result(field, &provider) {
+            if let Some(shape) = reader.field_result(field, &provider) {
                 crate::exec_core::diagnostics::query_cost(&provider, shape.view);
                 continue;
             }
-            if reader.array_type(field).is_some()
-                || !provider.interface.outputs.iter().any(|(view, out)| {
-                    !provider.interface.sequences.contains(view)
-                        && out.name.accepts(&field.name)
-                        && out.fields.values().any(|column| {
-                            column.name.accepts(&field.name)
-                                && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                        })
-                })
-            {
+            if !reader.copies_field(field, &provider) {
                 return Err(invalid());
             }
         }
@@ -1068,7 +1063,7 @@ fn validate_target(
         return Err(invalid());
     }
     for field in expected.outputs.values() {
-        if let Some(shape) = reader.array_result(field, &provider) {
+        if let Some(shape) = reader.field_result(field, &provider) {
             crate::exec_core::diagnostics::query_cost(&provider, shape.view);
         }
     }
@@ -1201,6 +1196,17 @@ pub(in crate::directory) fn rebind(
         return Ok(result);
     };
     let relation = RelationId(relation);
+    let Some(column) = plan
+        .relations
+        .get(&relation)
+        .and_then(|r| r.fields.get(&FieldId(field)))
+    else {
+        return Ok(result);
+    };
+    let value = match &binding.source {
+        Source::Value(_) => stored_value(plan, column.ty.ty, &value).ok_or_else(invalid)?,
+        _ => value,
+    };
     let key = RelationKey {
         lineage: plan.header.lineage,
         relation,

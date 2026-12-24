@@ -259,10 +259,10 @@ Uint8Array.toString	fixture.tsx	1	44	unsupported member toString for Bytes
 Uint8Array.valueOf	fixture.tsx	1	44	unsupported member valueOf for Bytes
 Uint8Array.values	fixture.tsx	1	44	unsupported member values for Bytes
 Uint8Array.with	fixture.tsx	1	44	unsupported member with for Bytes
-Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.from	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.of	fixture.tsx	1	30	unresolved name Uint8Array
-Uint8ArrayConstructor.prototype	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	51	unsupported member BYTES_PER_ELEMENT for Binding
+Uint8ArrayConstructor.from	fixture.tsx	1	51	unsupported member from for Binding
+Uint8ArrayConstructor.of	fixture.tsx	1	51	unsupported member of for Binding
+Uint8ArrayConstructor.prototype	fixture.tsx	1	51	unsupported member prototype for Binding
 Date.[Symbol.toPrimitive]	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
 Date.getDay	fixture.tsx	1	23	unsupported type Date; write a concrete type

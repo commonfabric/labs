@@ -51,6 +51,7 @@ pub(super) fn scalar(value: &Value) -> ScalarValue {
 fn encode(data: Data) -> Value {
     match data {
         Data::Null => Value::Null,
+        Data::Bytes(_) => panic!("no fixture holds bytes"),
         UNDEFINED => undefined(),
         Data::Scalar(ScalarValue::Bool(value)) => json!(value),
         Data::Scalar(ScalarValue::Number(bits)) => number_out(f64::from_bits(bits)),
@@ -217,6 +218,41 @@ fn local_operations_match_reference_vectors() {
         }
     }
     assert_eq!(count, 150);
+}
+
+#[test]
+fn time_zones_match_reference_vectors() {
+    use crate::profile::{BootstrapLibraryOp as Op, operation};
+    let mut count = 0;
+    for case in cases(include_str!("../../vectors/time-zone.json")) {
+        let id = match case["operation"].as_str().unwrap() {
+            "name" => Op::TimeZoneName,
+            "offset" => Op::TimeZoneOffset,
+            "instant" => Op::TimeZoneInstant,
+            other => panic!("unknown operation {other}"),
+        };
+        let args: Vec<_> = case["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect();
+        let run = |fuel| {
+            operation(id as u32)
+                .unwrap()
+                .run(args.clone(), None, &mut Fuel::new(fuel))
+        };
+        assert_eq!(run(500), Err(Error::Fault(Fault::Fuel)));
+        assert_eq!(
+            outcome(run(20_000)),
+            case["output"],
+            "{} {}",
+            case["operation"],
+            case["inputs"]
+        );
+        count += 1;
+    }
+    assert_eq!(count, 68);
 }
 
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]

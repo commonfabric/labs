@@ -62,7 +62,8 @@ pub struct Pattern {
     pub expired_person: bool,
     pub profile: &'static str,
     pub window: u32,
-    pub authored: bool,
+    /// The person the prompt's label names as its author, if any.
+    pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
     pub progress: bool,
@@ -82,7 +83,7 @@ impl Pattern {
             expired_person: false,
             profile: "main",
             window: 100,
-            authored: true,
+            author: Some(1),
             response: None,
             trigger: None,
             progress: false,
@@ -93,7 +94,7 @@ impl Pattern {
         }
     }
 
-    // A claimed stock request with a confidential key and public command.
+    // A claimed stock request with a confidential key and a public prompt.
     // Supply the trigger only on the certified fields to exercise the
     // worker independently of the connector's prompt serialization.
     pub fn private_key() -> Self {
@@ -145,7 +146,7 @@ impl Pattern {
         )
         .unwrap();
         let queue = json!({
-            "profile":self.profile,"surface":"worker","lease_ms":lease,"progress_ms":1500,
+            "profile":self.profile,"lease_ms":lease,"progress_ms":1500,
             "fabric":{"target":target.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],
                     "deployment":did(99),"journal":path.join("journal")}});
         let mut queues = vec![queue.clone()];
@@ -165,7 +166,7 @@ impl Pattern {
             other["fabric"]["delegation"] = json!([path.join("expired")]);
             queues.push(other);
         }
-        world.configure(&json!({"surfaces":{"worker":[did(1)]},"requests":queues}));
+        world.configure(&json!({"requests":queues}));
         let child = world
             .command("serve")
             .args(["--requests", "--stdio"])
@@ -235,7 +236,7 @@ impl Pattern {
             fields.insert(9, Data::Bool(true));
         }
         if self.trigger.is_some() {
-            let command = Label {
+            let authored = Label {
                 integrity: vec![IntegrityAtom::AuthoredBy {
                     sender: did(self.requester),
                     message_id: None,
@@ -251,7 +252,7 @@ impl Pattern {
                 (6, text("")),
                 (7, Data::Bool(false)),
                 (8, text(PROMPT)),
-                (9, text(&json!([[PROMPT, command]]).to_string())),
+                (9, text(&json!([[PROMPT, authored]]).to_string())),
                 (10, text("")),
                 (11, text(&self.id())),
                 (12, principal(self.requester)),
@@ -295,15 +296,17 @@ impl Pattern {
             } else if let Some(response) = &self.response
                 && i == labels - 2 - usize::from(self.progress)
             {
-                w.u32(if self.authored { 2 } else { 1 }).unwrap();
+                w.u32(if self.author.is_some() { 2 } else { 1 }).unwrap();
                 evidence::encode(&mut w, response).unwrap();
-            } else if self.authored && i == labels - 5 - usize::from(self.progress) {
+            } else if let Some(author) = self.author
+                && i == labels - 5 - usize::from(self.progress)
+            {
                 w.u32(1).unwrap();
                 evidence::encode(
                     &mut w,
                     &Label {
                         integrity: vec![IntegrityAtom::AuthoredBy {
-                            sender: did(self.requester),
+                            sender: did(author),
                             message_id: None,
                         }],
                         ..Default::default()
@@ -640,6 +643,7 @@ impl Worker {
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
                     plan_hash: PLAN,
+                    system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,

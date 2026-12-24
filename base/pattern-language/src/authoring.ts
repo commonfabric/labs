@@ -240,6 +240,18 @@ export type PatternState<Input> = {
 export interface PatternContext {
   readonly viewer: Principal;
   readonly utcDay: number;
+
+  /**
+   * Returns the start of the current period, in seconds since 1970. The period
+   * is a literal of at least one minute, and it divides a day evenly. Periods
+   * are counted from midnight UTC. An open page is evaluated again at the end of
+   * each period.
+   */
+  readonly time: (
+    period:
+      | { readonly minutes: number; readonly hours?: never }
+      | { readonly hours: number; readonly minutes?: never },
+  ) => number;
 }
 
 /** The replayable context supplied to a handler by the runtime. */
@@ -289,6 +301,9 @@ export declare function principalOf(
   value: unknown,
   kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined;
+
+/** Gives the SHA-256 hash of the bytes, which has 32 bytes. */
+export declare function sha256(bytes: Uint8Array): Uint8Array;
 
 /**
  * Checks an item of parsed JSON against the type `T`. An item that does not
@@ -593,7 +608,10 @@ interface DemandOptions {
   /** Repeatability declaration checked against the installation. */
   repeatable?: true;
 
-  /** Duration of one cache bucket, in milliseconds. */
+  /**
+   * Duration of one cache bucket, in milliseconds. The shortest is 60000, one
+   * minute.
+   */
   freshness_interval_ms?: number;
 
   /** Maximum requests per second at this site and label class. */
@@ -617,9 +635,12 @@ type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
- * runs as the person whose act caused it, but it is not their own writing: an
- * `AuthoredByCurrentUser` field keeps the author that a value already has when
- * the handler stores the value unchanged, and otherwise has none.
+ * runs as the creator of the instance. With `once<PerUser<Result>>` each person
+ * who may write has an event of their own, which runs as that person. Their own
+ * change or first read sends it, and not one of somebody else. The person it
+ * runs as has not written what the handler stores: an `AuthoredByCurrentUser`
+ * field keeps the author of a value that is stored unchanged, and otherwise has
+ * none.
  */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },

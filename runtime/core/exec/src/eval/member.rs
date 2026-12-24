@@ -192,6 +192,12 @@ fn translate(
                 .map(|v| translate(v, ty, labels, remaining))
                 .collect::<Result<_, _>>()?,
         ),
+        (Translation::Map(ty), Value::Map(entries)) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), translate(v, ty, labels, remaining)?)))
+                .collect::<Result<_, _>>()?,
+        ),
         (Translation::Union(cases), Value::Union { tag, payload }) => Value::Union {
             tag: *tag,
             payload: translate(
@@ -204,15 +210,30 @@ fn translate(
         (Translation::Record(columns), Value::Record(fields)) => {
             let mut result = PlanTable::new();
             for column in columns {
-                if let Some(v) = fields.get(&column.source) {
-                    result.insert(
-                        column.target,
-                        translate(v, &column.value, labels, remaining)?,
-                    );
-                } else if !column.optional {
-                    return Err(Refusal::Missing);
-                } else {
-                    *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                match fields.get(&column.source) {
+                    // A computed field can be present and `undefined`.
+                    Some(v) if column.optional && *v.value == Value::Undefined => {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                        result.insert(column.target, v.clone());
+                    }
+                    Some(v) => {
+                        let next = match (&*v.value, &column.value) {
+                            (_, Translation::Optional(_) | Translation::OptionalColumn(_)) => None,
+                            // An optional column of a row has a wrapper.
+                            (Value::Some(inner), _) if column.optional => Some(inner),
+                            _ => None,
+                        };
+                        let mut value =
+                            translate(next.unwrap_or(v), &column.value, labels, remaining)?;
+                        if next.is_some() {
+                            value.label = join(labels, &value.label, &v.label)?;
+                        }
+                        result.insert(column.target, value);
+                    }
+                    None if column.optional => {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                    }
+                    None => return Err(Refusal::Missing),
                 }
             }
             Value::Record(result)
@@ -424,10 +445,14 @@ impl QuerySource {
         let plan = self.plan.plan();
         let (shape, argument, window) = match member {
             Member::Method(id) => {
+                let query = &contract.queries[&id];
                 let binding = reader
                     .plan
-                    .member_query(&contract.queries[&id], &plan)
+                    .member_query(query, &plan)
                     .ok_or(Refusal::InvalidInput)?;
+                if query.parameters.len() != 1 {
+                    return Err(Refusal::InvalidInput);
+                }
                 let argument = translate(&args[0], &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
             }
@@ -531,6 +556,7 @@ mod tests {
     };
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+    use commonfabric_core_verify::MemberColumn;
 
     #[test]
     fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {
@@ -570,6 +596,150 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    // An optional field is absent, holds `Undefined` or holds its value. An
+    // optional column of a row can hold `Some`. The label of each part survives
+    // the selection.
+    #[test]
+    fn a_selected_record_keeps_absent_fields_and_the_label_of_each_value() {
+        use commonfabric_core_kernel::{IntegrityAtom, Label};
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str, authored: bool| {
+            let represents = IntegrityAtom::RepresentsPrincipal {
+                subject: reader.into(),
+            };
+            let author = IntegrityAtom::AuthoredBy {
+                sender: reader.into(),
+                message_id: None,
+            };
+            let mut integrity = vec![represents];
+            integrity.extend(authored.then_some(author));
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            labels
+                .intern(Label {
+                    confidentiality,
+                    integrity,
+                })
+                .unwrap()
+        };
+        let [whole, presence, inner, load, dropped] =
+            ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
+        let bare_whole = label("whole", false);
+        let joined = labels.join_ids(&inner, &presence).unwrap();
+        let bare_joined = labels.without_authorship(&joined).unwrap();
+        let bare_inner = labels.without_authorship(&inner).unwrap();
+        let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
+            Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
+        };
+        let column = |source, target, optional, value| MemberColumn {
+            source,
+            target,
+            optional,
+            value,
+        };
+        let shape = Translation::Record(vec![column(1, 0, false, Translation::Copy)]);
+        let shape = Translation::Record(vec![column(3, 0, true, shape)]);
+        let int = |n, label: &TimedLabel| Datum::new(Value::Int(n), label.clone());
+        let held = |label| record(vec![(0, int(9, &dropped)), (1, int(7, &load))], label);
+        let selected = |label| record(vec![(0, int(7, &load))], label);
+        let absent = Datum::new(Value::Undefined, presence.clone());
+        let computed = Datum::new(Value::Some(held(&inner)), presence.clone());
+        for (given, read) in [
+            (None, None),
+            (Some(absent.clone()), Some(absent)),
+            (Some(held(&inner)), Some(selected(&bare_inner))),
+            (Some(computed), Some(selected(&bare_joined))),
+        ] {
+            let field = given.map(|v| (3, v)).into_iter();
+            let given = record(field.chain([(4, int(5, &dropped))]).collect(), &whole);
+            let expected = read.map(|v| (0, v)).into_iter().collect();
+            let result = translate(&given, &shape, &mut labels, &mut 20).unwrap();
+            assert_eq!(result, record(expected, &bare_whole));
+        }
+    }
+
+    #[test]
+    fn an_absent_value_counts_whether_or_not_its_field_is_present() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 3,
+            target: 0,
+            optional: true,
+            value: Translation::Copy,
+        }]);
+        let present = (3, Datum::new(Value::Undefined, public.clone()));
+        for fields in [[].into(), [present].into()] {
+            let record = Datum::new(Value::Record(fields), public.clone());
+            assert!(matches!(
+                translate(&record, &shape, &mut labels, &mut 1),
+                Err(Refusal::Limit)
+            ));
+            assert!(translate(&record, &shape, &mut labels, &mut 2).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_record_that_can_be_null_keeps_the_label_of_each_part() {
+        use commonfabric_core_kernel::Label;
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str| {
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            let label = Label {
+                confidentiality,
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        };
+        let [whole, inner, number] = ["whole", "inner", "number"].map(&mut label);
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 1,
+            target: 0,
+            optional: false,
+            value: Translation::Copy,
+        }]);
+        let shape = Translation::Union([(0, Translation::Copy), (1, shape)].into());
+        let case = |tag, value| {
+            let payload = Datum::new(value, inner.clone());
+            Datum::new(Value::Union { tag, payload }, whole.clone())
+        };
+        let record = |fields: &[(u32, i64)]| {
+            let datum = |n| Datum::new(Value::Int(n), number.clone());
+            Value::Record(fields.iter().map(|&(id, n)| (id, datum(n))).collect())
+        };
+        let wide = record(&[(0, 9), (1, 7)]);
+        for (given, expected) in [
+            (case(0, Value::Null), Ok(case(0, Value::Null))),
+            (case(1, wide.clone()), Ok(case(1, record(&[(0, 7)])))),
+            (case(2, wide), Err(Refusal::InvalidInput)),
+        ] {
+            let result = translate(&given, &shape, &mut labels, &mut 20);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn a_map_keeps_its_keys_and_translates_each_value() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::OptionalColumn(Box::new(Translation::Copy));
+        let shape = Translation::Map(Box::new(shape));
+        let datum = |value| Datum::new(value, public.clone());
+        let map = datum(Value::Map(vec![(
+            datum(Value::Int(3)),
+            datum(Value::Int(7)),
+        )]));
+        assert!(matches!(
+            translate(&map, &shape, &mut labels, &mut 2),
+            Err(Refusal::Limit)
+        ));
+        let read = translate(&map, &shape, &mut labels, &mut 3).unwrap();
+        let present = datum(Value::Some(datum(Value::Int(7))));
+        assert_eq!(
+            *read.value,
+            Value::Map(vec![(datum(Value::Int(3)), present)])
+        );
     }
 
     #[test]

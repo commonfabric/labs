@@ -108,6 +108,10 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/client/src/calls.rs") {
       source = source.replace('"home":home,', "home:home,");
     }
+    // A session request to create a space carries the same flag.
+    if (path === "runtime/core/cf/src/session.rs") {
+      source = source.replace('flag(message, "home")', "flag(message)");
+    }
     // Only the numeric index in the cf-map declaration shares this workload key.
     if (path === "runtime/core/compiler/src/table.rs") {
       source = source.replace(

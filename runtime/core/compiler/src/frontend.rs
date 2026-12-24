@@ -839,7 +839,7 @@ pub(crate) fn analyze(
 }
 
 // A colon excludes this compiler module from all source bundle paths.
-pub(crate) const UTC: &str = "compiler:utc.ts";
+pub(crate) const DATES: &str = "compiler:dates.ts";
 
 struct Linked<'a> {
     sources: BTreeMap<&'a str, crate::types::Source<'a>>,
@@ -978,11 +978,11 @@ pub(crate) fn analyze_with(
         if stage == crate::Stage::Emit {
             // Link the pure helpers after bundle resolution so they cannot
             // change source identity or participate in authored imports.
-            if !facts.utc.is_empty() {
-                let text = include_str!("utc.ts");
-                let (module, mut source) = parse(UTC, text, budget, &arena)?;
+            if !facts.dates.is_empty() {
+                let text = include_str!("dates.ts");
+                let (module, mut source) = parse(DATES, text, budget, &arena)?;
                 let mut linker = Linker {
-                    file: UTC,
+                    file: DATES,
                     text,
                     paths: BTreeMap::new(),
                     linked: &linked,
@@ -990,12 +990,12 @@ pub(crate) fn analyze_with(
                 };
                 let (exports, info) = linker.link(module, budget)?;
                 source.origins = linker.locals;
-                linked.insert(UTC.into(), exports);
-                let helpers = BTreeMap::from([(UTC, source)]);
+                linked.insert(DATES.into(), exports);
+                let helpers = BTreeMap::from([(DATES, source)]);
                 let checked = crate::types::check(
                     &helpers,
                     &linked,
-                    &mut BTreeMap::from([(UTC.into(), info)]),
+                    &mut BTreeMap::from([(DATES.into(), info)]),
                     budget,
                 )?;
                 facts.calls.extend(checked.calls);
