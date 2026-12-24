@@ -440,14 +440,6 @@ impl Shared {
         if !readable.contains(&file.space) {
             return Fetched::Refused;
         }
-        // RULING-PENDING(LABEL-105) The bytes have the label of the field that
-        // holds them, and only a row of their space can hold them. Another
-        // server's answer is no such row. The file is delivered if the value
-        // also holds it without the answers that name it.
-        let named = worker.remote.borrow_mut().withhold(&file);
-        if named && self.evaluate(live, id, peer, at).as_ref() != Some(&file) {
-            return Fetched::Refused;
-        }
         let bytes = if file.space == id {
             stored(live, &file)
         } else {

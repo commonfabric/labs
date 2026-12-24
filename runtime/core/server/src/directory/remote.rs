@@ -23,10 +23,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
-    events::PrincipalId,
-    instances::ExternalInstance,
-    log::RemoteBasisEntry,
-    schema::{BlobRef, Role, Value},
+    events::PrincipalId, instances::ExternalInstance, log::RemoteBasisEntry, schema::Role,
 };
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
 
@@ -124,15 +121,6 @@ pub struct ExportImage {
 }
 
 impl ExportImage {
-    /// Whether an export holds a reference to `file`.
-    fn names(&self, file: &BlobRef) -> bool {
-        self.fields
-            .values()
-            .filter_map(|field| field.value.as_ref())
-            .flat_map(Value::files)
-            .any(|held| (held.space, held.hash) == (file.space, file.hash))
-    }
-
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
         RemoteBasisEntry {
             space_id: space,
@@ -418,8 +406,6 @@ pub(super) struct Pass {
     pub touched: BTreeSet<SpaceId>,
     /// The other spaces that could not be read now, but might be read later.
     pub lacking: BTreeSet<SpaceId>,
-    /// A file whose images this evaluation reads as refused.
-    withheld: Option<BlobRef>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -444,11 +430,6 @@ impl Pass {
             .entry(key.clone())
             .or_insert_with(|| view.get(key))
             .clone();
-        if let (Some(file), RemoteLookup::Ready(image)) = (&self.withheld, &found)
-            && image.names(file)
-        {
-            return RemoteLookup::Refused;
-        }
         match &found {
             RemoteLookup::Pending => self.lack(view, key.clone(), None),
             RemoteLookup::Ready(image) => match self.cuts.entry((key.read_by(), key.space)) {
@@ -513,15 +494,6 @@ impl Pass {
         } else {
             self.missing.insert(key, stale);
         }
-    }
-
-    /// Refuses the images that name `file` from now on. Returns whether one of
-    /// them was read before.
-    pub fn withhold(&mut self, file: &BlobRef) -> bool {
-        self.withheld = Some(file.clone());
-        self.reads
-            .values()
-            .any(|found| matches!(found, RemoteLookup::Ready(image) if image.names(file)))
     }
 
     /// Whether the view now answers differently for an image of `space`.

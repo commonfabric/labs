@@ -9,7 +9,19 @@ use std::collections::BTreeMap;
 
 /// Yields each file reference the values hold, at any depth.
 fn files<'a>(values: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a BlobRef> {
-    values.into_iter().flat_map(Value::files)
+    let mut pending: Vec<_> = values.into_iter().collect();
+    std::iter::from_fn(move || {
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Blob(file) => return Some(&**file),
+                Value::Record(fields) => pending.extend(fields.values()),
+                Value::Array(items) => pending.extend(items.iter().flatten()),
+                Value::Union(_, Some(v)) => pending.push(v),
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 pub(super) fn change(db: &Database, before: Option<&Row>, after: Option<&Row>) -> Result<()> {

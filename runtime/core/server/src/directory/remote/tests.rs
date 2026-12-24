@@ -23,7 +23,7 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_store::{
     instances::{Binding, Labeled, Source},
-    schema::Value as Stored,
+    schema::{BlobRef, Value as Stored},
 };
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -508,8 +508,8 @@ impl Host {
         Ok(std::mem::replace(&mut self.place, place))
     }
 
-    /// An [`ALBUM`] that shows the picture of a [`COVER`] in the returned place.
-    async fn with_cover() -> HostResult<(Self, Client, Place)> {
+    /// An empty [`ALBUM`], and a [`COVER`] with a picture in the returned place.
+    async fn beside_cover() -> HostResult<(Self, Client, Place)> {
         let mut host = Self::with(ALBUM, RemoteLookup::Refused).await?;
         let mut client = host.connect();
         let album = host.open(&client, 4, COVER).await?;
@@ -517,6 +517,12 @@ impl Host {
         let choose = host.event("choose", file, 1);
         committed(host.settle(&mut client, choose).await?);
         let cover = std::mem::replace(&mut host.place, album);
+        Ok((host, client, cover))
+    }
+
+    /// An [`ALBUM`] that shows the picture of a [`COVER`] in the returned place.
+    async fn with_cover() -> HostResult<(Self, Client, Place)> {
+        let (host, mut client, cover) = Self::beside_cover().await?;
         let link = host.link("add", cover.home, cover.people, 2);
         committed(host.settle(&mut client, link).await?);
         Ok((host, client, cover))
@@ -1481,53 +1487,6 @@ fn a_peer_request_inside_a_turn_panics() {
     assert_not_in_turn();
 }
 
-#[test]
-fn a_pass_withholds_the_images_that_name_a_file() {
-    let file = BlobRef {
-        space: [3; 32],
-        hash: [4; 32],
-        size: 7,
-        media_type: "image/png".into(),
-        upload: None,
-    };
-    let picture = Stored::Blob(Box::new(file.clone()));
-    let mut image = profile("Ada", 1);
-    Arc::make_mut(&mut image.fields)
-        .get_mut("name")
-        .unwrap()
-        .value = Some(Stored::Array(vec![
-        None,
-        Some(Stored::Record(
-            [(0, Stored::Union(1, Some(picture.into())))].into(),
-        )),
-    ]));
-    let key = ImageKey {
-        space: ELSEWHERE,
-        instance: Id::from_bytes(INSTANCE),
-        viewer: PrincipalId([1; 32]),
-        authority: [2; 32],
-        exports: Arc::new(["name".to_owned()].into()),
-        path: [[1; 32]].into(),
-    };
-    let other = BlobRef {
-        hash: [5; 32],
-        ..file.clone()
-    };
-    let mut pass = Pass::default();
-    assert!(!pass.withhold(&file));
-    pass.reads.insert(key.clone(), ready(image));
-    assert!(!pass.withhold(&other));
-    assert!(matches!(
-        pass.read(&NoRemoteView, &key),
-        RemoteLookup::Ready(_)
-    ));
-    assert!(pass.withhold(&file));
-    assert!(matches!(
-        pass.read(&NoRemoteView, &key),
-        RemoteLookup::Refused
-    ));
-}
-
 #[tokio::test]
 async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResult<()> {
     let mut host = Host::with(NOTES, RemoteLookup::Refused).await?;
@@ -1713,55 +1672,38 @@ async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> Ho
 }
 
 #[tokio::test]
-async fn a_picture_of_a_space_here_is_fetched_although_another_server_names_it() -> HostResult<()> {
-    let (mut host, mut client, cover) = Host::with_cover().await?;
-    let picture = Value::Blob(Box::new(BlobRef {
+async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> HostResult<()> {
+    let (host, mut client, cover) = Host::beside_cover().await?;
+    let named = Value::Blob(Box::new(BlobRef {
         space: cover.home,
         ..host.file(b"picture")
     }));
-    let named = |label| Value::Some(Datum::new(picture, label));
-    host.peers.answer(ready(image(COVER, "picture", named, 1)));
+    let picture = |label| Value::Some(Datum::new(named, label));
+    let public = image(COVER, "picture", picture, 1);
+    let mut private = public.clone();
+    private.cut.position = 2;
+    let fields = Arc::make_mut(&mut private.fields);
+    for label in &mut fields.get_mut("picture").unwrap().labels {
+        label.confidentiality = vec![vec![Atom::User(did(&[9; 32]))]];
+    }
+    host.peers.answer(ready(public));
     committed(host.settle(&mut client, host.remote("add", 3)).await?);
     let at = host.locate(&mut client, "picture").await?;
-    let fetched = host.fetch(&client, &at).await?;
-    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
-    // The fetch evaluates the other server's cover as well. Setting the answer
-    // without an arrival leaves no other read that could request it.
-    while host.requests.try_recv().is_ok() {}
-    *host.peers.answer.lock().unwrap() = RemoteLookup::Pending;
-    host.fetch(&client, &at).await?;
-    assert_eq!(host.requests.try_recv()?.space, ELSEWHERE);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_file_that_only_another_server_names_is_not_fetched() -> HostResult<()> {
-    let host = Host::with(ALBUM, RemoteLookup::Pending).await?;
-    let mut client = host.connect();
-    host.upload(&client, b"picture").await?;
-    let named = Value::Blob(Box::new(host.file(b"picture")));
-    let image = image(
-        COVER,
-        "picture",
-        |label| Value::Some(Datum::new(named, label)),
-        1,
+    // The turn keeps the page as it was sent, whatever the server answers now.
+    let shared = &host.directory.shared;
+    let mut page = shared.turn(host.home).await?;
+    let mut fetch = || shared.fetch(&mut page, Default::default(), &client.peer, &at);
+    let fetched = fetch();
+    assert!(
+        matches!(&fetched, Fetched::File { bytes, .. } if bytes == b"picture"),
+        "{fetched:?}"
     );
-    host.peers.answer(ready(image));
-    committed(host.settle(&mut client, host.remote("add", 1)).await?);
-    let at = host.locate(&mut client, "picture").await?;
-    let mut page = host.directory.shared.turn(host.home).await?;
-    let fetched = host
-        .directory
-        .shared
-        .fetch(&mut page, Default::default(), &client.peer, &at);
+    host.peers.answer(ready(private));
+    let fetched = fetch();
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
-    // The turn keeps the page as it was sent.
     host.peers.answer(RemoteLookup::Unavailable);
-    let fetched = host
-        .directory
-        .shared
-        .fetch(&mut page, Default::default(), &client.peer, &at);
+    let fetched = fetch();
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
     Ok(())
 }
