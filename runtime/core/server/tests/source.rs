@@ -1529,7 +1529,7 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     gesture.extend(binding.to_le_bytes());
     gesture.extend(5u32.to_le_bytes());
     gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
-    gesture.extend([0; 8]);
+    gesture.extend([0; 12]);
     let reply = core.submit(&gesture);
     // Both bindings wait for confirmation. The successful reply has no
     // speculative templates or changes and one event on subscription 1.
@@ -3335,8 +3335,17 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 let [event] = batch.events.as_slice() else {
                     panic!("Expected one event in the creating batch")
                 };
+                // The log also keeps the place of the new row, which no answer
+                // states (CLIENT-46).
+                let mut logged = event.outcome.clone();
+                if let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } =
+                    &mut logged
+                    && let Disposition::Committed { minted, .. } = &mut receipt.disposition
+                {
+                    assert!(minted[0].place.take().is_some());
+                }
                 assert_eq!(
-                    event.outcome,
+                    logged,
                     commonfabric_core_store::log::EventOutcome::Invocation {
                         receipt: receipt.clone(),
                         applied: true,

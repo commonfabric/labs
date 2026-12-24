@@ -224,7 +224,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.windows.expiry.include(expiry);
         self.look_up_in_space(part, open, world)?;
         let supplied = home
-            .supply(part, world, page.session, page.identity, labels, open)
+            .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
         let mut handles = Handles::new();
         {

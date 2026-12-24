@@ -57,6 +57,7 @@ import {
   DirectoryBusy,
   exchangeGenesis,
   guestChannel,
+  hostChannel,
   interfaceView,
   type RecoveryPeer,
   RowSession,
@@ -338,9 +339,9 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
-  it("explains a changed review and keeps server guard details private", () => {
+  it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
-      "The action changed. Review it and try again.",
+      "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
       "The action could not be completed (guard).",
@@ -683,6 +684,45 @@ describe("Compiled-row shell", () => {
     welcome();
     await expect(pending).rejects.toThrow("Session expired");
     expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("refuses a host port's message that is no canonical navigation or proof", async () => {
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(new SigningKey()),
+      new SigningKey().did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    const went: string[] = [];
+    const bindings = {
+      navigate: (address: string) => void went.push(address),
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    };
+    // An origin is exact: a path or a trailing slash names something else.
+    expect(() => hostChannel("https://host.invalid/embed", bindings)).toThrow(
+      "Invalid embedding origin",
+    );
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(port.challenge).not.toBe(
+      hostChannel("https://host.invalid", bindings).challenge,
+    );
+    for (
+      const message of [
+        undefined,
+        "navigate",
+        { kind: "open" },
+        { kind: "navigate" },
+        { kind: "navigate", address: 7 },
+        { kind: "navigate", address: "not an address" },
+        { kind: "navigate", address: "not an address", extra: true },
+        { kind: "delegate", space: "did:key:z6MkSpace" },
+      ]
+    ) expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(went).toEqual([]);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {

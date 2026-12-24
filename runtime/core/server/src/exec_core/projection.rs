@@ -490,10 +490,15 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
-        self.host
-            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
-                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
-            })?;
+        self.host.bind_local_roles(
+            plan,
+            self.policy,
+            self.session,
+            projection,
+            self.labels,
+            columns::Source::Store(self.store),
+            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+        )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
@@ -905,11 +910,16 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || supplied.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }

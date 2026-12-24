@@ -136,26 +136,29 @@ impl Trees {
         self.trees.remove(&id);
     }
 
+    /// Moves the embedded views of one subscription out.
+    pub fn take(&mut self, id: u32) -> Self {
+        let taken = self.trees.remove(&id).map(|it| (id, it));
+        Self {
+            trees: taken.into_iter().collect(),
+            next: 0,
+        }
+    }
+
+    /// Finds the event binding of a gesture in an embedded view of a
+    /// subscription. Returns nothing if none shows its element any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn event(
         &self,
+        id: u32,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Result<EventSource, Refusal> {
+    ) -> Option<EventSource> {
+        let tree = self.trees.get(&id)?;
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
-                    }
-                }
-            }
-            return Err(Refusal::Missing);
-        };
-        *target = local;
+        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows.event(gesture, plans, id);
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
@@ -163,9 +166,8 @@ impl Trees {
                 let context = tree
                     .active
                     .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
+                    .find(|c| c.hash == hash && &c.key == key)?;
+                return Some(EventSource {
                     id,
                     plan: hash,
                     instance: context.instance.clone(),
@@ -176,7 +178,7 @@ impl Trees {
                 });
             }
         }
-        Err(Refusal::Refused)
+        None
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -318,7 +320,10 @@ impl Trees {
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } | Change::Threw { .. } => {}
+                    Change::Refused { .. }
+                    | Change::Baseline
+                    | Change::Outdated
+                    | Change::Threw { .. } => {}
                 },
             }
             out.push(command);

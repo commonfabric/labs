@@ -321,7 +321,7 @@ const PAGES: [Page; 15] = [
         name: "a value of another type, passed on",
         lookup: "",
         content: "<i>Kept</i><Passing/>",
-        shows: &["Kept"],
+        shows: &["empty", "Kept"],
         without_home: &["no name", "no name", "empty", "Kept"],
     },
     Page {
@@ -335,7 +335,7 @@ const PAGES: [Page; 15] = [
         name: "a profile beside failed lookups",
         lookup: "",
         content: "<i>Kept</i><ByProfile/><Passing/>",
-        shows: &["Grace", "Kept"],
+        shows: &["Grace", "empty", "Kept"],
         without_home: &["no name", "no name", "no profile", "empty", "Kept"],
     },
     Page {

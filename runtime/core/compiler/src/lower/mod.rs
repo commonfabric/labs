@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod arrays;
 mod bytes;
 mod composition;
 mod data;
@@ -31,6 +32,7 @@ mod json;
 mod null;
 mod period;
 mod query;
+mod records;
 mod removal;
 mod schema;
 mod sites;
@@ -138,6 +140,9 @@ struct Lower<'a, 'b> {
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
     share_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 struct Slot {
@@ -514,6 +519,7 @@ pub(crate) fn build(
             tool_views: Map::new(),
             style_work,
             share_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
