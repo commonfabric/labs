@@ -848,7 +848,7 @@ longer one ends the event. Split it first, for example by lines with
 `Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
 device. The last digit can differ from the one that a browser gives.
 
-The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+The [standard library table](../../specs/runtime/02-pattern-language.md#the-standard-library)
 lists the methods of texts, numbers, arrays and records, and which of them the
 compiler still refuses.
 
