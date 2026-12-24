@@ -184,6 +184,7 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 // requires its live chain and can never recover as an unrestricted writer.
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+/// The handlers that a target names for the scan of a batch.
 pub(in crate::directory) const ISSUE_SCANS: [u32; 2] = [ISSUE_SCAN, RESTRICTED_SCAN];
 
 impl Live {
@@ -510,6 +511,16 @@ struct Remote<'a> {
     busy: &'a mut BTreeSet<SpaceId>,
 }
 
+/// What an evaluation for a change of another space left.
+struct Evaluated {
+    /// When the allowance renews for which an event waits.
+    retry: Option<u64>,
+    /// The spaces for whose turns a rule waits.
+    busy: BTreeSet<SpaceId>,
+    /// Whether a rule that runs as a person did not run.
+    unrun: bool,
+}
+
 impl Live {
     /// Sends the events in the space scope that a change in another space
     /// causes. They run as the creators of their instances (VIEW-90). The caller
@@ -524,13 +535,67 @@ impl Live {
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
-        let (depth, mut retry);
-        (self, depth, retry) = self.refuse_replaced(cause.id, settings)?;
-        // The calls of the creators can read the errors.
-        let cause = &PendingRule {
-            depth: cause.depth.max(depth),
-            ..cause.clone()
+        let evaluated;
+        (self, evaluated) = self.evaluate_cause(cause, peer, current, held, settings)?;
+        let Evaluated {
+            mut retry,
+            mut busy,
+            unrun,
+        } = evaluated;
+        // The events that the change made due use the allowance first. The rest is
+        // for the refusals.
+        let path = self.core.store().path();
+        let left = if retry.is_some() || !busy.is_empty() {
+            restore::replaced_issues(path, cause.id)?
+        } else {
+            if !self.core.store().queued_issues(cause.id)?.is_empty() {
+                restore::release_issues(path, Holder::Cause(cause.id))?;
+            }
+            // A newer projection may have withdrawn a deferred candidate.
+            let mut left = self.core.store().queued_issues(cause.id)?;
+            if unrun && left.is_empty() {
+                left.push(EventTarget {
+                    instance: self.instance,
+                    handler: ISSUE_SCAN,
+                    owning_row: None,
+                });
+            }
+            left
         };
+        let refusals;
+        (self, refusals) = self.refuse_issues(&cause.writer, left, settings)?;
+        if !refusals.instances.is_empty() {
+            for instance in refusals.instances {
+                self.publish_response(instance)?;
+            }
+            // The calls of the creators can read the errors.
+            let depth = cause.depth.max(refusals.depth);
+            let after = PendingRule {
+                depth,
+                ..cause.clone()
+            };
+            let evaluated;
+            (self, evaluated) = self.evaluate_cause(&after, peer, current, held, settings)?;
+            Evaluated { retry, busy, .. } = evaluated;
+            // Another space can have its turn before this one refuses more.
+            if retry.is_none() && !self.core.store().queued_issues(cause.id)?.is_empty() {
+                retry = Some(refusals.deadline.unwrap_or_else(now));
+            }
+        }
+        let retry = retry.into_iter().chain(refusals.deadline).min();
+        Ok((self, retry, busy))
+    }
+
+    /// Sends the events that `cause` made due, as far as the allowances of their
+    /// rules permit.
+    fn evaluate_cause(
+        mut self,
+        cause: &PendingRule,
+        peer: Option<&Peer>,
+        current: bool,
+        held: &BTreeSet<SpaceId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Evaluated)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         let may_write = self.core.role(actor).is_some_and(Role::can_write)
@@ -541,6 +606,7 @@ impl Live {
         // The rows can hold a later change, which is not this person's.
         let admitted = current && may_write;
         let mut unrun = !current;
+        let mut retry = None;
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
         let mut unknown = BTreeSet::new();
@@ -595,37 +661,7 @@ impl Live {
             }
         }
         self.forget_sources(&watching, &unknown)?;
-        if retry.is_none() && busy.is_empty() {
-            if !self.core.store().queued_issues(cause.id)?.is_empty() {
-                let holder = Holder::Cause(cause.id);
-                restore::release_issues(self.core.store().path(), holder)?;
-            }
-            // A newer projection may have withdrawn a deferred candidate.
-            let mut remaining = self.core.store().queued_issues(cause.id)?;
-            if unrun && remaining.is_empty() {
-                remaining.push(EventTarget {
-                    instance: self.instance,
-                    handler: ISSUE_SCAN,
-                    owning_row: None,
-                });
-            }
-            let refusals;
-            (self, refusals) = self.refuse_issues(writer, remaining, settings)?;
-            retry = refusals.deadline;
-            if !refusals.instances.is_empty() {
-                for instance in refusals.instances {
-                    self.publish_response(instance)?;
-                }
-                // The calls of the creators can read the errors.
-                let depth = cause.depth.max(refusals.depth);
-                let cause = PendingRule {
-                    depth,
-                    ..cause.clone()
-                };
-                return self.fire_space_issues(&cause, peer, current, held, settings);
-            }
-        }
-        Ok((self, retry, busy))
+        Ok((self, Evaluated { retry, busy, unrun }))
     }
 
     /// Whether an evaluation has to wait for one of the `busy` spaces. If the
@@ -674,31 +710,6 @@ impl Live {
             restore::replace_issues(path, cause.id, later.id)?;
         }
         Ok(self)
-    }
-
-    /// Refuses the events of the changes that `cause` has replaced, as far as the
-    /// allowance of their rules permits. Returns the greatest depth of these
-    /// events, and when the allowance renews if some are left.
-    fn refuse_replaced(
-        mut self,
-        cause: i64,
-        settings: &CreationPolicy,
-    ) -> HostResult<(Self, u32, Option<u64>)> {
-        let (mut depth, mut deadline) = (0, None);
-        if self.core.store().queued_issues(cause)?.is_empty() {
-            return Ok((self, depth, deadline));
-        }
-        let replaced = restore::replaced_issues(self.core.store().path(), cause)?;
-        for issues in replaced.chunk_by(|a, b| a.1 == b.1) {
-            let writer = &issues[0].1;
-            let targets = issues.iter().map(|(target, _)| *target).collect();
-            let refusals;
-            (self, refusals) = self.refuse_issues(writer, targets, settings)?;
-            self.publish_for(writer, refusals.instances)?;
-            depth = depth.max(refusals.depth);
-            deadline = deadline.into_iter().chain(refusals.deadline).min();
-        }
-        Ok((self, depth, deadline))
     }
 
     /// Refuses `targets`, each for the person whose act it waited for. That is
@@ -757,7 +768,8 @@ impl Live {
                     Entry::Occupied(usage) => usage.into_mut(),
                     Entry::Vacant(slot) => slot.insert(self.usage(refused, &target, allowance)?),
                 };
-                let class = LabelStore::open(self.core.store())?.find_class(&refused.call.label()?);
+                let label = refused.call.label()?.class_shape();
+                let class = LabelStore::open(self.core.store())?.find_class(&label);
                 let count = class.map_or(0, |class| usage.get(&class).copied().unwrap_or(0));
                 // A rule that may send nothing can still refuse.
                 if count > 0 && !allowance.permits(count) {

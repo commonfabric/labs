@@ -1335,8 +1335,10 @@ pub(super) fn release_issues(database: &Path, holder: Holder) -> HostResult<()> 
     Ok(())
 }
 
-/// Leaves the events that `batch` caused in `instance`, and that a read can send,
-/// to the next act or read of the same person. Nobody else can send them.
+/// Leaves the events that `batch` caused in `instance` and that run as a person,
+/// if they have no call to refuse. A read or the next act of that person can send
+/// one of the user scope. A run of an agent that an older server stored without
+/// its call stays pending.
 pub(super) fn leave_issues(database: &Path, batch: u64, instance: [u8; 32]) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
@@ -1355,7 +1357,9 @@ pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostR
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     for (target, mut pin) in Holder::Cause(earlier).issues(&tx)? {
-        pin.replaced = true;
+        if std::mem::replace(&mut pin.replaced, true) {
+            continue;
+        }
         tx.execute(
             "UPDATE issue_writers SET writer=? WHERE target=?",
             params![rmp_serde::to_vec(&pin)?, target],
@@ -1369,20 +1373,14 @@ pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostR
     Ok(())
 }
 
-/// The events that `cause` holds for the changes that it has replaced, each with
-/// whose act it waits for.
-pub(super) fn replaced_issues(
-    database: &Path,
-    cause: i64,
-) -> HostResult<Vec<(EventTarget, super::routing::RuleWriter)>> {
+/// The events that `cause` holds for the changes that it has replaced.
+pub(super) fn replaced_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
     let mut db = reader(database)?;
     let mut issues = Holder::Cause(cause).issues(&db.transaction()?)?;
     issues.retain(|(_, pin)| pin.replaced);
-    let replaced = issues.into_iter().map(|(target, pin)| {
-        let target = EventTarget::decode(ValueRef::Blob(&target))?;
-        Ok((target, pin.writer()))
-    });
-    replaced.collect()
+    let targets = issues.iter().map(|(target, _)| target);
+    let targets = targets.map(|target| EventTarget::decode(ValueRef::Blob(target)));
+    Ok(targets.collect::<Result<_, _>>()?)
 }
 
 /// Whose act each of the events `targets` waits for.
@@ -1418,7 +1416,7 @@ pub(super) fn held_calls(
 /// Gives up the pin of an event that its writer does not send any more. A server
 /// that ran the events of a creator as the person who caused them stored such
 /// pins: only the scan of that person's act could send the event, and that scan
-/// can have ended. A scan leaves an event of a person too that a read can send,
+/// can have ended. A scan also leaves an event that a read of the person can send,
 /// and so does a read whose session ends before the event is sent. The next act
 /// or read of the same person then sends the event with the authority of its own
 /// session. `reads` tells whether an open session waits to send what its read

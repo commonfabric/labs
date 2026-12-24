@@ -825,8 +825,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   handler runs. A firing over budget is held until the budget allows it, and
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. The refusal of a held firing is charged as a run
-  too, and waits for the budget in the same way. A held firing is recorded and
-  is visible to whoever installed the rule.
+  too, and waits for the budget in the same way. An evaluation charges the
+  firings that are due before the refusals. A held firing is recorded and is
+  visible to whoever installed the rule.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -849,12 +850,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   waits for the next change by a person who may. An event of a person that the
   budget still holds back (VIEW-69) is not sent any more. It is refused as the
   budget allows, and its call then reads as the error `unavailable`. A rule that
-  still has to read the changed space waits too
-  while that space is sealed for a move. If that space leaves the server, the
-  next evaluation with another cause sends what is due. Any other space that is
-  sealed, or that has left the server, is unavailable to the rule, which runs
-  without it: a trigger query that reads that space sends nothing yet, and the
-  event of a handler that reads it fails and is not sent again.
+  still has to read the changed space waits too while that space is sealed for a
+  move. If that space leaves the server, the next evaluation with another cause
+  sends what is due. Any other space that is sealed, or that has left the
+  server, is unavailable to the rule, which runs without it: a trigger query
+  that reads that space sends nothing yet, and the event of a handler that reads
+  it fails and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
