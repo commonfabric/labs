@@ -348,6 +348,7 @@ async fn subscribe(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     tab.send(Message::Binary(request.encode().unwrap().into()))
         .await

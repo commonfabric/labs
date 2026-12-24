@@ -597,6 +597,15 @@ fn transfer_size(value: &Datum) -> Result<usize, Refusal> {
     Ok(bytes)
 }
 
+/// The result of a query that another instance ran.
+pub(crate) struct Answer {
+    pub value: Datum,
+    pub bytes: usize,
+    /// Whether the value comes from another space, and its label is only that
+    /// of the space.
+    pub plain: bool,
+}
+
 impl QuerySource {
     pub fn new(
         plan: Rc<dyn SourcePlan>,
@@ -630,7 +639,7 @@ impl QuerySource {
         args: &[Datum],
         labels: &mut LabelDictionary,
         remaining: &mut u64,
-    ) -> Result<(Datum, usize), FailedRead> {
+    ) -> Result<Answer, FailedRead> {
         if reader.session.principal_key() != self.session.principal_key()
             || args
                 .iter()
@@ -733,7 +742,7 @@ impl QuerySource {
             )?;
             sized(answer, dictionary)
         };
-        let (value, bytes) = if let Some(source) = &self.labels {
+        let (value, bytes, plain) = if let Some(source) = &self.labels {
             let mut dictionary = source
                 .try_borrow_mut()
                 .map_err(|_| FailedRead::unread(Refusal::Limit))?;
@@ -744,21 +753,27 @@ impl QuerySource {
                 .map_err(FailedRead::unread)?;
             evaluate(arg, &mut dictionary)
                 .and_then(|(value, bytes)| {
+                    let plain = crate::across::unrestricted(&value, &dictionary);
                     transfer_observing(&value, &dictionary, labels, &self.audience)
-                        .map(|value| (value, bytes))
+                        .map(|value| (value, bytes, plain))
                         .map_err(|refusal| {
                             FailedRead::after(refusal, read_label(&value, &mut dictionary))
                         })
                 })
                 .map_err(|failed| failed.across(&dictionary, labels, &self.audience))?
         } else {
-            evaluate(argument, labels)?
+            let (value, bytes) = evaluate(argument, labels)?;
+            (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
             let label = read_label(&value, labels);
             return Err(FailedRead::after(Refusal::Refused, label));
         }
-        Ok((value, bytes))
+        Ok(Answer {
+            value,
+            bytes,
+            plain,
+        })
     }
 }
 
@@ -1387,7 +1402,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
                 &mut fuel,
             );
             let failure = match answer {
-                Ok((value, _)) => value.reason().map(|_| value.label),
+                Ok(Answer { value, .. }) => value.reason().map(|_| value.label),
                 Err(failed) => {
                     assert_eq!(failed.refusal, Refusal::Refused);
                     failed.label.unwrap()

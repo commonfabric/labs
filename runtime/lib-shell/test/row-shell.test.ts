@@ -54,6 +54,7 @@ import {
   deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
+  DirectoryBusy,
   exchangeGenesis,
   guestChannel,
   interfaceView,
@@ -926,6 +927,35 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("gives a recovered result to every view that moved at the same time", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const recovered: string[] = [];
+      const view = (name: string) => (outcome: { clientEventId: string }) =>
+        void recovered.push(name + " " + outcome.clientEventId);
+      const [first, second] = [view("first"), view("second")];
+      original.submit(events[0], "Edit");
+      await Promise.all([
+        original.reconnected(first),
+        original.reconnected(second),
+      ]);
+      expect(recovered).toEqual(["first e1", "second e1"]);
+
+      original.releaseRecovered(first);
+      original.submit(events[1], "Edit");
+      await original.reconnected(second);
+      expect(recovered.slice(2)).toEqual(["second e2"]);
+    } finally {
+      original.close();
+    }
+  });
+
   for (const problem of ["fresh-gesture-required", "unknowable"]) {
     it(
       "reports " + problem + " without re-signing a reviewed action",
@@ -1558,7 +1588,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow(DirectoryBusy);
       expect(attempts).toBeGreaterThanOrEqual(2);
     }
   });

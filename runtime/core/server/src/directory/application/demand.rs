@@ -566,14 +566,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let calls = Subscription::activation_for(&self, instance, None, vec![], missing, || {
-            let mut store = self.reader.borrow_mut();
-            super::event::installation(
-                &mut store,
-                Id::from_bytes(instance),
-                reader.actor,
-                installed.hash,
-            )
-            .ok()?
+            self.installation(Id::from_bytes(instance), reader.actor, installed.hash)
+                .ok()?
         });
         self.send(reader, calls.unwrap_or_default(), settings)
     }

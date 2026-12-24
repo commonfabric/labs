@@ -1349,16 +1349,86 @@ async fn install_instance(
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_instance_of(server, 1, number, entry, modules, bindings, rooted).await
+}
+
+/// Creates the space `number` for the person `owner` and installs an instance
+/// in it. The space with the owner's own number is that person's home. In the
+/// other spaces of the first person, the second one can write.
+async fn install_instance_of(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, target) = save_first(server, owner, number, entry, modules, rooted).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(rooted)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    (frame, lock, target)
+}
+
+/// Makes the first person's home as `cf home setup` does, which also names the
+/// texts of the home's first rows.
+async fn set_up_home(
+    server: &Server,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, home) = save_first(server, 1, 1, "main.tsx", modules, true).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(true)),
+            (4, Value::Bytes(b"[]".to_vec())),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let setup = event(home, 2, SpaceVerbId::Instantiate, args, None);
+    (invoke(&mut owner, setup).await, lock, home)
+}
+
+/// Creates a space as `install_instance_of` does and saves the first revision
+/// of a pattern in it. Returns the owner's session, the lock and the space.
+async fn save_first(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    rooted: bool,
+) -> (Socket, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
-    let mut owner = server.connect(1).await;
+    let shared = owner == 1 && number != 1;
     let lineage = LineageId([42; 32]);
-    let mut space = genesis(number, 1, 7);
+    let mut space = genesis(number, owner, 7);
+    let mut owner = server.connect(owner).await;
     space.genesis.root = rooted.then_some(lineage);
     space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
-    if number != 1 {
+    if shared {
         commit(
             &mut owner,
             target,
@@ -1387,21 +1457,7 @@ async fn install_instance(
         panic!("{response:?}")
     };
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let args = arguments(
-        &[
-            (1, Value::Bytes(lineage.0.to_vec())),
-            (2, Value::Record(bindings(&lock))),
-            (3, Value::Bool(rooted)),
-        ]
-        .into(),
-    )
-    .unwrap();
-    let frame = invoke(
-        &mut owner,
-        event(target, 2, SpaceVerbId::Instantiate, args, None),
-    )
-    .await;
-    (frame, lock, target)
+    (owner, lock, target)
 }
 
 async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
@@ -2319,6 +2375,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         held_plan_hashes: vec![],
         positions: Some(first.positions),
         include_changes: false,
+        session_values: vec![],
     });
     reader
         .send(Message::Binary(resume.encode().unwrap().into()))
@@ -6065,10 +6122,19 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/cross_space_verbs.rs"]
+mod cross_space_verbs;
+
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/part_lookups.rs"]
+mod part_lookups;
+#[path = "support/plan_loads.rs"]
+mod plan_loads;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/root_upgrades.rs"]
+mod root_upgrades;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {

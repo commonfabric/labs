@@ -29,6 +29,22 @@ pub(crate) fn content<'a>(
     (field.optional && !tagged).then_some(content)
 }
 
+/// Gives a value the form in which a type that includes `undefined` holds it.
+/// A delivered row can hold the value of such a column without `Some`. A reason
+/// stays as it is, because an expression looks for it at the top.
+pub fn with_presence(plan: &ExecutablePlan, ty: TypeId, value: Datum) -> Datum {
+    if matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. })
+        && !matches!(
+            *value.value,
+            Value::Some(_) | Value::Undefined | Value::Reason(_)
+        )
+    {
+        let label = value.label.clone();
+        return Datum::new(Value::Some(value), label);
+    }
+    value
+}
+
 /// As `content`. The label of the field's presence moves to the value.
 pub(crate) fn present(
     plan: &ExecutablePlan,

@@ -3309,21 +3309,11 @@ impl Evaluator<'_> {
                         .contains_key(&(id, parameter.id))
                     && self.plan.inputs[&input].wish.is_some() =>
             {
-                let value = match self.wish(input, labels) {
-                    Ok(value) => value,
-                    Err(crate::wish::Unavailable::Integrity)
-                        if matches!(
-                            self.plan.types[parameter.ty.0 as usize],
-                            TypeDef::Optional { .. }
-                        ) =>
-                    {
-                        Datum::new(Value::Undefined, labels.public())
-                    }
-                    Err(_) => {
-                        Datum::new(Value::Reason(UnavailableReason::Refused), labels.public())
-                    }
-                };
-                Some(value)
+                let optional = matches!(
+                    self.plan.types[parameter.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+                Some(self.looked_up(input, optional, labels))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
