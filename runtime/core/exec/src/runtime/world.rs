@@ -518,6 +518,11 @@ pub struct World {
     pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// The members of instances in other spaces whose label is only that of
+    /// their space. A member that is not here can have more.
+    pub plain_members: PlanKeys<(Id, InterfaceId, Option<ExportFieldId>)>,
+    /// The member that an input holds, for each input that holds one.
+    pub member_inputs: PlanTable<InputId, (Id, InterfaceId, ExportFieldId)>,
     /// The read-only source behind a projected collaborative string.
     pub member_text: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Read-only text from a separately installed provider. Its fields are

@@ -25,7 +25,7 @@ fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
-async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
+pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
     let (saved, _) = if source == CARD {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
@@ -59,7 +59,7 @@ async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> Plan
     PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
 }
 
-async fn instance(
+pub(super) async fn instance(
     owner: &mut Socket,
     target: Space,
     lock: &PlanLock,
@@ -5276,6 +5276,49 @@ export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s),
     let copy = unit_event(&mut owner, app, "copy", 9).await;
     let reply = invoke(&mut owner, copy).await;
     assert_eq!(refusal_reason(&reply).class(), ReasonClass::Policy);
+    server.stop().await;
+}
+
+/// VIEW-90. A handler that `once` calls runs as the creator of its instance.
+/// It reads the member although the creator has no session.
+#[tokio::test]
+async fn a_once_call_reads_a_member_while_its_creator_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 1, grant).await;
+    let copier = r#"
+import {pattern,handler,once,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{count:number}>;asked:Default<{name:string}[],[]>;last:Default<number,0>};
+const ask=handler<{},State>((_,s)=>{s.asked.push({name:"fig"});});
+const copy=handler<{name:string},State>((_,s)=>{s.last=s.board.count;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const send=copy(s);
+    return {ask:ask(s), send, sent:s.asked.map(row=>({pending:once(send,{name:row.name}).pending})),
+        [UI]:<p>{`last ${s.last}`}</p>};
+});
+"#;
+    let lock = pattern(&mut owner, space, COUNTED, 2).await;
+    let board = instance(&mut owner, space, &lock, 3, &[]).await;
+    let page = pattern(&mut owner, space, copier, 4).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 5, &inputs).await;
+    drop(owner);
+    let mut writer = server.connect(2).await;
+    for (target, verb, n) in [(board, "add", 6), (board, "add", 7), (app, "ask", 8)] {
+        invoke_unit(&mut writer, target, verb, n).await;
+    }
+    let copied = async {
+        while !matches!(open(&server, 2, app, &page).await,
+            ServerMessage::First(first) if contains_value(&first.rows, text("last 2")))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), copied)
+        .await
+        .unwrap();
     server.stop().await;
 }
 

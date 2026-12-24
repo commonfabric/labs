@@ -498,6 +498,45 @@ export const members = test("reads the members of a board", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The server gives the same reasons. The member itself has no value for
+/// `small`, and a record that holds a failed field is no argument for a handler.
+#[test]
+fn a_handler_is_refused_for_a_member_that_its_provider_cannot_compute() {
+    let board = r#"import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { count: Default<number, 3> };
+const small = (n: number): number => { if (n > 2) throw new Error("large"); return n; };
+export const Board = pattern((s: PatternState<State>) => ({
+  count: s.count, small: small(s.count), pair: { good: s.count, bad: small(s.count) },
+}));"#;
+    let app = r#"import {handler, pattern, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Board = { count: number; small: number; pair: { good: number; bad: number } };
+type State = { board: InstanceRef<Board>; seen: Default<number, 0> };
+const count = handler<void, State>((_, s) => { s.seen = s.board.count; });
+const small = handler<void, State>((_, s) => { s.seen = s.board.small; });
+const good = handler<void, State>((_, s) => { s.seen = s.board.pair.good; });
+const bad = handler<void, State>((_, s) => { s.seen = s.board.pair.bad; });
+export const App = pattern((s: PatternState<State>) => ({
+  count: count(s), small: small(s), good: good(s), bad: bad(s), seen: s.seen,
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const members = test("reads members that failed", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({ board });
+  return [
+    ada.sends(app.count, undefined), ada.sees(app.seen, 3),
+    ada.sends(app.small, undefined).refused("not-found"),
+    ada.sends(app.good, undefined).refused("policy"),
+    ada.sends(app.bad, undefined).refused("policy"),
+    ada.sees(app.seen, 3),
+  ];
+});"#;
+    let report = app_report(app, board, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn a_rule_reads_the_current_members_of_an_instance() {
     let board = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -1250,6 +1289,35 @@ export const loops = test("loops", t => {
     ada.sees(app.out, "nothing"),
     ada.sends(app.go, { text: "ab" }),
     ada.sees(app.out, "b..-b,v,x,y,zyyy"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_view_calls_a_generic_function_with_several_type_arguments() {
+    let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string | null; count: number }[], []> };
+function test<T>(value: T): string { return value ? "yes" : "no"; }
+const add = handler<{ name: string | null; count: number }, State>(({ name, count }, s) => { s.items.push({ name, count }); });
+export const App = pattern((s: PatternState<State>) => ({
+  add: add(s),
+  size: test<string | null>(null) + test<number>(s.items.length),
+  lines: s.items.map((item) => test<string | null>(item.name) + test<number>(item.count)),
+  [UI]: <ul>{s.items.map((item) => <li>{test<string | null>(item.name)} {test<number>(item.count)}</li>)}</ul>,
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const shows = test("shows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.size, "nono"),
+    ada.sends(app.add, { name: null, count: 1 }),
+    ada.sends(app.add, { name: "a", count: 0 }),
+    ada.sees(app.size, "noyes"),
+    ada.sees(app.lines, ["noyes", "yesno"]),
   ];
 });"##;
     let report = list_test(main, tests);

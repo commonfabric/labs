@@ -2550,6 +2550,33 @@ fn a_handler_takes_only_the_instance_members_that_it_needs() {
     }
 }
 
+/// The question reads the instance. Only the handler takes the member, so that
+/// it is loaded before the handler runs.
+#[test]
+fn no_helper_takes_a_member_that_a_handler_asks_about() {
+    let source = r#"
+        import {pattern,handler,isUnavailable,type Default,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+        type State={board:InstanceRef<{note:string}>;total:Default<number,0>};
+        function ask(s:PatternState<State>):void { if(isUnavailable(s.board.note)) s.total=1; }
+        function bump(s:PatternState<State>):void { s.total+=1; }
+        const run=handler<{},State>((_,s)=>{CALLS});
+        export const App=pattern((s:PatternState<State>)=>({run:run(s)}));
+    "#;
+    for calls in ["ask(s);bump(s);", "bump(s);ask(s);"] {
+        let (app, plan) = linked(&request(&source.replace("CALLS", calls)));
+        let note = app.updated_lock.exports.active["member:entry#App.board.note"];
+        let handler = plan.handlers.values().next().unwrap();
+        assert!(handler.state.values().any(|id| id.0 == note), "{calls}");
+        let helpers = &plan.functions[handler.function.0 as usize].calls;
+        assert_eq!(helpers.len(), 2, "{calls}");
+        for id in helpers {
+            let parameters = &plan.functions[id.0 as usize].body.parameters;
+            let mut types = parameters.iter().map(|ty| &plan.types[ty.0 as usize]);
+            assert!(types.all(|ty| *ty != TypeDef::String), "{calls} {id:?}");
+        }
+    }
+}
+
 #[test]
 fn two_named_slots_keep_their_ids_when_reordered() {
     let mut req = request(
@@ -10222,11 +10249,12 @@ fn t_lang_31_links_opened_and_title() {
             .values()
             .any(|o| o.kind() == OutputKind::Title)
     );
-    assert!(
-        plan.interface
-            .opened_handlers
-            .contains(&plan.interface.verbs.values().next().unwrap().handler)
-    );
+    let block = LINKS.replace("return open(room);", "{ return open(room); }");
+    assert_ne!(block, LINKS);
+    for plan in [&plan, &accepted(&request(&block)).1] {
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(plan.interface.opened_handlers.contains(&verb.handler));
+    }
     let mut changed = plan.clone();
     let inside = changed
         .templates
@@ -14489,3 +14517,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
 
 #[path = "lowering/loops.rs"]
 mod loops;
+
+#[path = "lowering/statements.rs"]
+mod statements;
