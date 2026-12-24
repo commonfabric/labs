@@ -16370,11 +16370,14 @@ export const Relay=pattern((s:PatternState<State>)=>{
 
     /// A directory whose spaces have rules that read other spaces.
     fn open_watched(dir: &std::path::Path) -> HostResult<super::super::Directory> {
-        let policy = super::super::CreationPolicy {
+        super::super::Directory::open(dir, three_spaces())
+    }
+
+    fn three_spaces() -> super::super::CreationPolicy {
+        super::super::CreationPolicy {
             default: Some(3),
             ..Default::default()
-        };
-        super::super::Directory::open(dir, policy)
+        }
     }
 
     impl RuleSpace {
@@ -16579,13 +16582,19 @@ export const Relay=pattern((s:PatternState<State>)=>{
     }
 
     /// The board changes after the rule has read it and before the catalog has
-    /// the edge, so the commit finds no rule to run.
-    #[tokio::test]
-    async fn a_rule_runs_for_a_change_that_came_before_its_edge() -> HostResult<()> {
+    /// the edge, so the commit finds no rule to run. The board can be `sealed` for
+    /// a while right after that.
+    async fn change_before_the_edge(sealed: bool) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
-        let directory = open_watched(dir.path())?;
+        let gate = Arc::new(LocationGate::default());
+        for seed in [3, 9] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            gate.table.open(&crate::auth::did(&key.did().digest()), 1);
+        }
+        let directory =
+            super::super::Directory::gated(dir.path(), three_spaces(), Some(gate.clone()))?;
         let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
         let shared = &directory.shared;
@@ -16593,6 +16602,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, watcher.id)?;
         let change = {
             let (shared, peer, board) = (shared.clone(), peer.clone(), board.clone());
+            let gate = gate.clone();
             let runtime = tokio::runtime::Handle::current();
             move || {
                 let _runtime = runtime.enter();
@@ -16601,6 +16611,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 let mut turn = shared.available(board.id).ok().unwrap();
                 let add = board.act(&shared, &mut turn, (2, &peer), "add", None);
                 add.unwrap();
+                if sealed {
+                    gate.table.seal(&crate::auth::did(&board.id));
+                }
             }
         };
         // Other requests commit on threads of their own.
@@ -16609,9 +16622,25 @@ export const Relay=pattern((s:PatternState<State>)=>{
         live.application.after_rule_read = Some(Box::new(change));
         watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
         drop(turn);
+        if sealed {
+            shared.rules_rest(watcher.id).await;
+            assert_eq!(watcher.sent(dir.path())?, 0);
+            gate.table.open(&crate::auth::did(&board.id), 2);
+        }
         rules_have_run(shared).await?;
         assert_eq!(watcher.sent(dir.path())?, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_that_came_before_its_edge() -> HostResult<()> {
+        change_before_the_edge(false).await
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_before_its_edge_after_the_space_was_sealed() -> HostResult<()>
+    {
+        change_before_the_edge(true).await
     }
 
     /// The rule reads a value that its source computes from a third space, and
