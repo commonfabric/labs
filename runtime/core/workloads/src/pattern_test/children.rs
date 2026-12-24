@@ -70,7 +70,7 @@ impl Instance<'_> {
         entry: &Staged,
         world: &World,
         labels: &LabelDictionary,
-        store: &mut Store,
+        store: &Store,
     ) -> Result<(Child, Created)> {
         let parent = self.declaration(self.children.imports.len())?;
         let Destination::Instance(site) = entry.destination else {
@@ -91,22 +91,16 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
-        let identity = store.space_identity().map_err(debug)?;
-        let mut classes = LabelStore::open(store).map_err(debug)?;
+        let classes = LabelStore::open(store).map_err(debug)?;
         let (pending, state) = Child::linked(
             &parent,
             &self.declaration(provider)?,
             self.id,
             entry,
             world,
-            &identity,
+            &store.space_identity().map_err(debug)?,
             labels,
-            // The instance can keep a label that the store does not have yet.
-            |label| {
-                let shape = labels.resolve(label).ok()?;
-                let stored = classes.find_class(shape);
-                stored.or_else(|| classes.write(store, |tx| tx.intern_class_shape(shape)).ok())
-            },
+            |label| classes.find_class(labels.resolve(label).ok()?),
         )
         .map_err(debug)?;
         Ok((pending, Created { provider, state }))

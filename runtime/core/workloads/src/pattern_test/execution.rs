@@ -1809,7 +1809,7 @@ impl Runner<'_> {
             if firing.is_none()
                 && creations.next().is_none()
                 && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
+                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
