@@ -385,14 +385,15 @@ pub fn returned(
     let ty = member(plan, output, 2)?;
     let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
     let handler = &plan.handlers[&definition.handler];
-    let result = if matches!(plan.types[handler.result.0 as usize], TypeDef::Unit)
-        && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
-    {
-        Stored::Bool(true)
+    // A call that names no type for its result reads `true` once its event ran.
+    // That says nothing about what the handler returned.
+    let is_bool = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Bool);
+    let (result, label) = if is_bool(ty) && !is_bool(handler.result) {
+        (Stored::Bool(true), labels.public())
     } else {
-        crate::client::encode_field(plan, ty, value)?
+        let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+        (crate::client::encode_field(plan, ty, value)?, label)
     };
-    let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
     let label = labels
         .join_ids(&label, &run.branch_label)
         .map_err(|_| Refusal::Refused)?;

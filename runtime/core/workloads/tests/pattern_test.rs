@@ -2418,6 +2418,33 @@ fn an_event_is_sent_once_for_each_row() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The type of a call's result is optional. A call without it does not use what
+/// the handler returns.
+#[test]
+fn a_call_can_leave_out_the_type_of_a_result() {
+    for (returned, result) in [
+        ("s.copies.length", "true"),
+        ("name", "true"),
+        ("false", "false"),
+    ] {
+        let handlers = format!(
+            r#"const copy = handler<{{ name: string }}, State>(({{ name }}, s) => {{ s.copies.push({{ name }}); return {returned}; }});"#
+        );
+        let steps = format!(
+            r#"ada.sends(app.addItem, {{ name: "fig" }}),
+    ada.sees(app.copies, [{{ name: "fig" }}]),
+    ada.sees(app.sent, [{{ pending: false, result: {result} }}])"#
+        );
+        let report = rule_test(
+            &handlers,
+            r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: s.items.map(item => once(copyItem, { name: item.name })) };"#,
+            &steps,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{returned}: {report}");
+    }
+}
+
 #[test]
 fn a_refused_event_reads_as_an_error_and_is_not_sent_again() {
     let handlers = r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
