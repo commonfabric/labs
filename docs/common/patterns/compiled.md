@@ -1031,8 +1031,10 @@ to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
 default. An optional field, as in `mine?: PerUser<string>`, needs none and then
 reads as `undefined`. So does one that a handler sets back to `undefined`. The
-compiler refuses a required field without a `Default`. `cf test` refuses every
-event that adds, changes or removes a row of a list with such a field.
+compiler refuses a required field without a `Default`. A row, a record, a date
+and a file cannot be a default, so a field of such a type has to be optional.
+`cf test` refuses every event that adds, changes or removes a row of a list with
+such a field.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`

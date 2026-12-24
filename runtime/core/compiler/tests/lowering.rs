@@ -2258,13 +2258,23 @@ import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-lang
 export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
 "#,
     ));
-    for field in ["tag:PerUser<string>", "tag:PerSession<number|null>"] {
+    for (field, ways) in [
+        ("tag:PerUser<string>", "needs a `Default`"),
+        ("tag:PerSession<number|null>", "needs a `Default`"),
+        ("tag:PerUser<{x:number}>", "must be optional, as `tag?`"),
+    ] {
         let message = refused(&source(field), "PLAN-50").message;
-        assert!(
-            message.contains("`tag` of the rows of `items` needs a `Default`"),
-            "{message}"
-        );
+        let start = format!("`tag` of the rows of `items` {ways}");
+        assert!(message.contains(&start), "{message}");
     }
+    // The provider of a wished list stores its rows.
+    linked(&request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type PerUser,type Wish} from '@commonfabric/pattern-language';
+type Item={title:string;tag:PerUser<string>};
+export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
+"#,
+    ));
 }
 
 #[test]

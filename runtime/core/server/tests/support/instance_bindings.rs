@@ -4,6 +4,7 @@ use super::*;
 use super::{
     cross_space_verbs::{holds, refused},
     observations::created,
+    part_lookups::{Tab, times},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
@@ -1515,12 +1516,9 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-/// The compiler refuses a required personal field without a default, but a stored
-/// plan can have one. Its page opens with rows, and an event is refused only if
-/// it gives the field a value.
+/// A person's own reference to a row brings the row to their page only.
 #[tokio::test]
-async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_runs() {
-    use commonfabric_core_server::source::other_compiler;
+async fn a_personal_reference_in_a_row_is_read_by_its_person() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1528,16 +1526,80 @@ async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_run
     commit(&mut owner, target, 10, grant).await;
     let source = r#"
 import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+interface Choice {title:string}
+type Vote = {title:string;pick?:PerUser<Choice>};
+type State = {choices:Default<Choice[],[]>;votes:Default<Vote[],[]>};
+const add = handler<void,State>((_,s)=>{s.choices.push({title:"soup"});s.votes.push({title:"lunch"});});
+const pick = handler<void,State>((_,s)=>{
+    const choice = s.choices.at(-1);
+    if (choice === undefined) throw new Error("No choice.");
+    for (const vote of s.votes) vote.pick = choice;
+});
+const clear = handler<void,State>((_,s)=>{for(const vote of s.votes) vote.pick = undefined;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), pick:pick(s), clear:clear(s),
+    [UI]: <div>{s.votes.map(vote=><p>{vote.title}{vote.pick?.title ?? "nothing"}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let paint = async |server: &Server, viewer| {
+        let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        let (_, render) = Tab::show(tab, "votes", app, &page).await;
+        ["lunch", "soup", "nothing"].map(|text| times(&render, text))
+    };
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let (mut open, _) = Tab::open(&server, "votes", app, &page).await;
+    invoke_unit(&mut owner, app, "pick", 4).await;
+    open.follow("votes", vec!["soup"]).await;
+    assert_eq!(paint(&server, 1).await, [1, 1, 0]);
+    assert_eq!(paint(&server, 2).await, [1, 0, 1]);
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    assert_eq!(paint(&server, 1).await, [1, 1, 0]);
+    assert_eq!(paint(&server, 2).await, [1, 0, 1]);
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "clear", 5).await;
+    assert_eq!(paint(&server, 1).await, [1, 0, 1]);
+    server.stop().await;
+}
+
+/// The compiler refuses a required personal field without a default, but a stored
+/// plan can have one. Its page opens with rows, and an event is refused only if
+/// it gives the field a value.
+#[tokio::test]
+async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_runs() {
+    let parts = [
+        "{s.items.map(item=><p>{item.title}{item.tag}</p>)}",
+        "{s.items.map(item=><Line item={item}/>)}",
+    ];
+    for part in parts {
+        installed_without_a_default(part).await;
+    }
+}
+
+async fn installed_without_a_default(part: &str) {
+    use commonfabric_core_server::source::other_compiler;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = &r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
 type Item = {title:string;tag:PerUser<Default<string,"none">>};
 type State = {items:Default<Item[],[]>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"first",tag:"given"});});
 const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="changed";});
 const rename = handler<void,State>((_,s)=>{for(const item of s.items) item.title="second";});
+const Line = pattern((s:PatternState<{item:Item}>)=>({[UI]:<p>{s.item.title}{s.item.tag}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), mark:mark(s), rename:rename(s), items:s.items,
-    [UI]: <div>{s.items.map(item=><p>{item.title}{item.tag}</p>)}</div>
+    [UI]: <div>PART</div>
 }));
-"#;
+"#
+    .replace("PART", part);
     let lineage = [43; 32];
     let page = save_lineage(&mut owner, target, source, 1, Some(lineage)).await;
     let app = instance(&mut owner, target, &page, 2, &[]).await;
@@ -1569,12 +1631,13 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     other_compiler::clear(&name);
 
-    assert_value(
-        &shows(open(&server, 1, app, &page).await, "first").rows,
-        text("given"),
-    );
-    let others = shows(open(&server, 2, app, &page).await, "first");
-    assert!(!holds(&others.rows, "given") && !holds(&others.rows, "none"));
+    let paint = async |viewer| {
+        let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        let (_, render) = Tab::show(tab, part, app, &page).await;
+        ["first", "second", "given", "none"].map(|text| times(&render, text))
+    };
+    assert_eq!(paint(1).await, [1, 0, 1, 0]);
+    assert_eq!(paint(2).await, [1, 0, 0, 0]);
     for (name, nonce) in [("add", 5), ("mark", 6)] {
         let event = unit_event(&mut owner, app, name, nonce).await;
         let reply = invoke(&mut owner, event).await;
@@ -1582,10 +1645,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         assert_eq!(refused(&reply.replies[0].kind), policy, "{name}");
     }
     invoke_unit(&mut owner, app, "rename", 7).await;
-    assert_value(
-        &shows(open(&server, 1, app, &page).await, "second").rows,
-        text("given"),
-    );
+    assert_eq!(paint(1).await, [0, 1, 1, 0]);
     server.stop().await;
 }
 
