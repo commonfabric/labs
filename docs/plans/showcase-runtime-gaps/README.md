@@ -21,9 +21,9 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
-| 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ✅ | #10891 | `25cb7e1188` | ✅ | ☐ | `6eb0cd55a5` only merges `main` into it |
-| 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | in review; contains #10891, which has to merge first |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | answered (Topic, comment 6): refuse every gesture while something around the embedded view is scaled, turned or skewed, and allow only a plain move. Free to build; merges after #10891 and item 4 |
+| 22 | An embedded view stays inside its own area | SHOW-39 | runtime review | | ☐ | | | ☐ | ☐ | **open again:** the embedded view is taken out of #10891 and will be drawn in another way. The confirmation of `25cb7e1188` was for the version that does not merge |
+| 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | **do not merge yet:** contains the old #10891. After the reduced #10891 is in, merge `main` and keep only the drawing change |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | first only the attribute `transform` inside a drawing; `transform` in `style` waits for item 22 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
@@ -240,6 +240,11 @@ the check has succeeded. A file of *another* space is other work and not part of
 
 ### 22. An embedded view stays inside its own area
 
+**Changed on 23 December.** Berni finds the embedded view of #10891 (`cf-space-view` and the check in the shell) too complex.
+It is taken out of #10891. A view of another instance will be drawn by combining the render trees in the one core of the tab.
+The fault stays open until then. The *Confirm* list holds for the new way too, and its marks are for the old one. The browser
+cases are kept by the confirmer.
+
 **Files:** `shell/src/row/space-view.ts` as in #10891, its browser tests, and CLIENT-134 in
 `docs/specs/compiled-row-runtime/09-client-and-rendering.md`. The session that owns #10891 fixes this in #10891. It merges
 before items 4 and 5.
@@ -255,10 +260,10 @@ covers the pattern around it and takes its presses. `main` has the fault too, in
   without a gesture in its own view. If it can, it still covers the parent: say so in the pull request and in the Topic.
 
 **Confirm.**
-- [x] A browser test in which the inner button is larger than its view and the outer pattern gets its own press. The test
+- [ ] A browser test in which the inner button is larger than its view and the outer pattern gets its own press. The test
   fails without the clip.
-- [x] The same with `position:fixed`, and with a view inside an embedded view.
-- [x] A select, a menu, a popover, a dialog and a review dialog inside an embedded view open where they should and can be used,
+- [ ] The same with `position:fixed`, and with a view inside an embedded view.
+- [ ] A select, a menu, a popover, a dialog and a review dialog inside an embedded view open where they should and can be used,
   both the kind drawn in the page and the kind in the top layer. What is cut off is listed. (Select and dialog: run in Chrome.
   Review dialog: checked by reading. A menu drawn in the page is cut off at the edge, as #10891 says.)
 
@@ -304,6 +309,12 @@ The builder also expects to change `compiler/src/lower/view/style.rs`, `compiler
   build: at most a quarter of the elements, and not slower.
 
 ### 5. Turn, move and scale
+
+**Changed on 23 December.** The embedded view and its check of what a person can see are taken out of #10891, so change B below
+has nothing to build on. Item 5 is now two steps:
+1. The attribute `transform` inside a drawing. An embedded view cannot be inside a drawing; add a test that says so. This step
+   can be built now, on top of item 4.
+2. `transform` in `style`, with changes A and B. It waits until embedded views are drawn in the new way (item 22).
 
 Test patterns: [`cases/5-transform`](cases/5-transform).
 
