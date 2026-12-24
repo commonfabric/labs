@@ -5,9 +5,19 @@ use commonfabric_core_store::image::SecondaryIndex;
 use std::collections::{BTreeSet, btree_map};
 
 mod miss;
-use miss::{Input, Scalar, Trace};
+use miss::{Absent, Input, Scalar, Trace};
 
-type Site = (PlanHash, RelationId, FunctionId, bool);
+/// One use of a predicate over a collection. The rows that it can keep
+/// depend on which of its optional arguments are absent.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Site {
+    plan: PlanHash,
+    relation: RelationId,
+    function: FunctionId,
+    /// The predicate takes a reference to a row, and not a copy of its fields.
+    references: bool,
+    absent: Absent,
+}
 
 #[derive(Default)]
 pub(crate) struct LookupCache(BTreeMap<Site, Index>);
@@ -24,6 +34,7 @@ impl LookupCache {
                     + index.members.estimated_bytes()
                     + index.postings.estimated_bytes()
                     + index.dependents.estimated_bytes()
+                    + index.widths.capacity() * size_of::<u32>()
                     + index.inputs.len() * size_of::<(Input, usize)>()
                     + index.groups.capacity() * size_of::<Trace>()
                     + index.groups.iter().map(Trace::heap_bytes).sum::<usize>()
@@ -33,8 +44,8 @@ impl LookupCache {
     }
 
     pub(crate) fn changed(&mut self, key: &RowKey) {
-        for ((_, relation, _, _), index) in &mut self.0 {
-            if *relation == key.relation || !index.dependents.positions(key).is_empty() {
+        for (site, index) in &mut self.0 {
+            if site.relation == key.relation || !index.dependents.positions(key).is_empty() {
                 index.dirty.insert(key.clone());
             }
         }
@@ -44,7 +55,7 @@ impl LookupCache {
 struct Entry {
     keys: Box<[(Input, Scalar)]>,
     targets: Box<[RowKey]>,
-    group: usize,
+    group: Option<usize>,
 }
 
 impl Entry {
@@ -92,13 +103,17 @@ struct Index {
     existence: TimedLabel,
     order: Option<TimedLabel>,
     groups: Vec<Trace>,
-    members: SecondaryIndex<usize>,
+    // The rows that miss with each trace. Those without a trace are always
+    // tested.
+    members: SecondaryIndex<Option<usize>>,
     // Each input owns one operand tree shared by all its row keys and
     // posting buckets. Count row keys, including duplicates within a row.
     inputs: BTreeMap<Input, usize>,
     postings: SecondaryIndex<(Input, Scalar)>,
     dependents: SecondaryIndex<RowKey>,
     entries: Vec<Entry>,
+    // What each row's miss charges for the length of its texts.
+    widths: Vec<u32>,
     // Maintain the total on refresh so cache admission stays independent of row count.
     entry_bytes: usize,
     dirty: BTreeSet<RowKey>,
@@ -111,7 +126,7 @@ impl Index {
         counts: &mut EvalCounters,
         budget: u64,
     ) -> Option<Self> {
-        let (_, relation, function, _) = site;
+        let relation = site.relation;
         let world = e.world;
         let mut rows = Vec::new();
         let mut data = world
@@ -121,29 +136,18 @@ impl Index {
             .peekable();
         let (first, row) = *data.peek()?;
 
-        let function = &e.plan().functions[function.0 as usize];
+        let function = &e.plan().functions[site.function.0 as usize];
         // Bound cold construction by the scan and the minimum predicate work.
         if !function.calls.is_empty()
             || !function.effects.reads.queries.is_empty()
             || !function.effects.reads.inputs.is_empty()
             || !function.effects.context.is_empty()
-            || !function.body.instructions.iter().any(|step| {
-                matches!(
-                    step.operation,
-                    Operation::NumberCompare {
-                        op: Comparison::Equal,
-                        ..
-                    } | Operation::IntCompare {
-                        op: Comparison::Equal,
-                        ..
-                    } | Operation::RefEq { .. }
-                        | Operation::EnumEq { .. }
-                        | Operation::BoolEq { .. }
-                        | Operation::If { .. }
-                        | Operation::Block { .. }
-                )
-            })
         {
+            return None;
+        }
+        let mut scratch = miss::Scratch::default();
+        miss::classify(e, function, first, row, site, &mut scratch)?;
+        if scratch.miss.hopeless {
             return None;
         }
         let minimum = function.body.instructions.len() as u64 + 1;
@@ -186,19 +190,19 @@ impl Index {
             postings: Default::default(),
             dependents: Default::default(),
             entries: Vec::with_capacity(rows.len()),
+            widths: Vec::with_capacity(rows.len()),
             entry_bytes: 0,
             dirty: Default::default(),
         };
-        let mut scratch = miss::Scratch::default();
         for (i, original) in sorted.into_iter().enumerate() {
             let (_, key, source) = rows[original];
             index.positions[original] = i;
             index.ids.push(key.id);
             counts.index_rows += 1;
-            miss::classify(e, function, key, source, site.3, &mut scratch)?;
-            index.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
+            miss::classify(e, function, key, source, site, &mut scratch)?;
+            index.record(i, &scratch.miss, &mut scratch.trace, site.references)?;
         }
-        (!index.inputs.is_empty()).then_some(index)
+        Some(index)
     }
 
     fn record(
@@ -208,23 +212,25 @@ impl Index {
         trace: &mut Trace,
         references: bool,
     ) -> Option<()> {
-        let group = self
-            .groups
-            .iter()
-            .position(|t| t == trace)
-            .unwrap_or_else(|| {
-                self.groups.push(std::mem::take(trace));
-                self.groups.len() - 1
-            });
-        // Keep label diversity and the number of probes bounded. Record
-        // scans also require identical projection checks for every row.
-        if group >= 16 || (!references && group != 0) || miss.keys.len() > 16 {
+        // Record scans require identical projection checks for every row.
+        if !references && (miss.kept || self.groups.first().is_some_and(|t| t != trace)) {
             return None;
         }
+        // Keep label diversity and the number of probes bounded.
+        let group = if miss.kept || miss.keys.len() > 16 {
+            None
+        } else if let Some(group) = self.groups.iter().position(|t| t == trace) {
+            Some(group)
+        } else if self.groups.len() < 16 {
+            self.groups.push(std::mem::take(trace));
+            Some(self.groups.len() - 1)
+        } else {
+            None
+        };
         // A linked equality retains one key and one target per row. Keep
         // spare capacity in the shared scan buffers alone.
         let entry = Entry {
-            keys: Box::from(miss.keys.as_slice()),
+            keys: Box::from(group.map_or(&[][..], |_| miss.keys.as_slice())),
             targets: Box::from(miss.targets.as_slice()),
             group,
         };
@@ -245,8 +251,10 @@ impl Index {
                 self.dependents.remove(&target, i);
             }
             self.members.remove(&old.group, i);
+            self.widths[i] = miss.width;
         } else {
             self.entries.push(entry);
+            self.widths.push(miss.width);
         }
         for key in &mut self.entries[i].keys {
             match self.inputs.entry(key.0.clone()) {
@@ -274,13 +282,16 @@ impl Index {
             .iter()
             .zip(versions(e.world))
             .any(|(a, b)| !Rc::ptr_eq(a, &b))
-            || !Rc::ptr_eq(&self.version, &e.world.row_order.order_version(site.1))
+            || !Rc::ptr_eq(
+                &self.version,
+                &e.world.row_order.order_version(site.relation),
+            )
         {
             return None;
         }
         let mut updates = BTreeSet::new();
         for key in std::mem::take(&mut self.dirty) {
-            if key.relation == site.1 {
+            if key.relation == site.relation {
                 let at = self
                     .positions
                     .binary_search_by_key(&key.id, |&i| self.ids[i])
@@ -292,7 +303,7 @@ impl Index {
         let mut scratch = miss::Scratch::default();
         for i in updates {
             let key = RowKey {
-                relation: site.1,
+                relation: site.relation,
                 id: self.ids[i],
             };
             counts.index_rows += 1;
@@ -302,9 +313,9 @@ impl Index {
             {
                 return None;
             }
-            let function = &e.plan().functions[site.2.0 as usize];
-            miss::classify(e, function, &key, source, site.3, &mut scratch)?;
-            self.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
+            let function = &e.plan().functions[site.function.0 as usize];
+            miss::classify(e, function, &key, source, site, &mut scratch)?;
+            self.record(i, &scratch.miss, &mut scratch.trace, site.references)?;
         }
         Some(())
     }
@@ -319,7 +330,7 @@ impl Index {
         for trace in &self.groups {
             trace.check(e, labels)?;
         }
-        let mut hits = Vec::new();
+        let mut hits = self.members.positions(&None).to_vec();
         for input in self.inputs.keys() {
             let value = input.value(e, function, args, labels)?;
             hits.extend_from_slice(
@@ -348,8 +359,10 @@ impl Read<'_, '_> {
         let id = mount.query;
         let access = mount.access;
         let source = access.source;
-        let (_, relation, function, references) = site;
-        if !references
+        let Site {
+            relation, function, ..
+        } = site;
+        if !site.references
             || !e.world.positions.is_empty()
             || !e.world.references.is_empty()
             || e.plan.interface.listing_reads.contains_key(&id)
@@ -469,7 +482,13 @@ impl Read<'_, '_> {
         {
             return None;
         }
-        let site = (e.plan.hash(), relation, function, references);
+        let site = Site {
+            plan: e.plan.hash(),
+            relation,
+            function,
+            references,
+            absent: Absent::new(arguments, params),
+        };
         if i == 0 && project && e.mounted.is_some() {
             let start = self.mark();
             // A nested collection read shares its caller's scan allowance.
@@ -497,7 +516,8 @@ impl Read<'_, '_> {
         }
         let index = &cache.0[&site];
         let n = index.ids.len();
-        if !windowed && n > MAX_ELEMENTS {
+        // References travel as a scan, which has no array bound.
+        if !windowed && !references && n > MAX_ELEMENTS {
             return None;
         }
         let start = self.mark();
@@ -510,7 +530,9 @@ impl Read<'_, '_> {
 
     /// Charges the whole logical scan. Within an eligible index every row has
     /// identical existence and order labels. Materialized records additionally
-    /// have fixed-width scalar slots with identical projection labels.
+    /// have fixed-width scalar slots with identical projection labels. A
+    /// skipped row costs what a row of its class cost, with the length of its
+    /// own texts in place of that row's.
     fn probe(
         &mut self,
         index: &Index,
@@ -521,11 +543,9 @@ impl Read<'_, '_> {
         project: bool,
     ) -> Option<Rows> {
         let n = index.ids.len();
-        self.existence(site.1).ok()?;
+        self.existence(site.relation).ok()?;
         let fuel = self.fuel.remaining();
-        let sample = self
-            .for_row(|read| read.index_row(index, site.1, site.3, 0))
-            .ok()?;
+        let sample = self.for_row(|read| read.index_row(index, site, 0)).ok()?;
         let cost = fuel - self.fuel.remaining();
         self.fuel
             .charge(
@@ -537,7 +557,7 @@ impl Read<'_, '_> {
         self.charge(n + 1).ok()?;
         let mut args = Vec::new();
         self.append_arguments(&mut args, arguments, params).ok()?;
-        let hits = index.candidates(self.evaluator, site.2, &args, self.labels)?;
+        let hits = index.candidates(self.evaluator, site.function, &args, self.labels)?;
         let scan_label = sample.record.label.clone();
         let mut output = vec![];
         let mut cursor = 0;
@@ -549,7 +569,7 @@ impl Read<'_, '_> {
                 let mut next = hit;
                 for (group, cost) in costs.iter().enumerate() {
                     if cost.is_none() {
-                        let members = index.members.positions(&group);
+                        let members = index.members.positions(&Some(group));
                         if let Some(&at) = members.get(members.partition_point(|p| *p < cursor)) {
                             next = next.min(at);
                         }
@@ -558,7 +578,7 @@ impl Read<'_, '_> {
                 if next > cursor {
                     for (group, cost) in costs.iter().enumerate() {
                         if let Some((cost, steps)) = cost {
-                            let members = index.members.positions(&group);
+                            let members = index.members.positions(&Some(group));
                             let count = members.partition_point(|p| *p < next)
                                 - members.partition_point(|p| *p < cursor);
                             let total = cost.checked_mul(count as u64)?;
@@ -566,6 +586,10 @@ impl Read<'_, '_> {
                             self.counts.function_steps += steps.checked_mul(count as u64)?;
                         }
                     }
+                    let widths = index.widths[cursor..next].iter();
+                    let widths = widths.map(|&w| u64::from(w)).sum();
+                    self.fuel.charge(widths).ok()?;
+                    self.counts.function_steps += widths;
                     cursor = next;
                     continue;
                 }
@@ -574,15 +598,16 @@ impl Read<'_, '_> {
                 let steps = self.counts.function_steps;
                 let mut row = self.materialize(index, site, cursor, &scan_label, &sample)?;
                 if self
-                    .filter_row(site.2, &args, project, first, &mut row)
+                    .filter_row(site.function, &args, project, first, &mut row)
                     .ok()?
                 {
                     return None;
                 }
                 if (&self.observation, &self.shared) == (&branch.0, &branch.1) {
-                    costs[index.entries[cursor].group] = Some((
-                        fuel - self.fuel.remaining(),
-                        self.counts.function_steps - steps,
+                    let width = u64::from(index.widths[cursor]);
+                    costs[index.entries[cursor].group?] = Some((
+                        fuel - self.fuel.remaining() - width,
+                        self.counts.function_steps - steps - width,
                     ));
                 } else {
                     costs.fill(None);
@@ -595,7 +620,7 @@ impl Read<'_, '_> {
             let branch = (self.observation.clone(), self.shared.clone());
             let mut row = self.materialize(index, site, hit, &scan_label, &sample)?;
             if self
-                .filter_row(site.2, &args, project, first, &mut row)
+                .filter_row(site.function, &args, project, first, &mut row)
                 .ok()?
             {
                 self.push_row(&mut output, row).ok()?;
@@ -611,20 +636,14 @@ impl Read<'_, '_> {
         Some(output)
     }
 
-    fn index_row(
-        &mut self,
-        index: &Index,
-        relation: RelationId,
-        references: bool,
-        i: usize,
-    ) -> Result<OutputRow, Refusal> {
+    fn index_row(&mut self, index: &Index, site: Site, i: usize) -> Result<OutputRow, Refusal> {
         self.counts.rows_scanned += 1;
         self.charge(1)?;
         let key = RowKey {
-            relation,
+            relation: site.relation,
             id: index.ids[i],
         };
-        self.scan_row(&key, &self.evaluator.world.rows[&key], references)
+        self.scan_row(&key, &self.evaluator.world.rows[&key], site.references)
     }
 
     fn materialize(
@@ -642,7 +661,7 @@ impl Read<'_, '_> {
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
         let row = self.for_row(|read| {
             read.shared.clone_from(scan_label);
-            read.index_row(index, site.1, site.3, i)
+            read.index_row(index, site, i)
         });
         let row = row.ok()?;
         self.observation = observation;
@@ -691,6 +710,7 @@ fn empty_index(world: &crate::World, relation: RelationId) -> Index {
         postings: Default::default(),
         dependents: Default::default(),
         entries: vec![],
+        widths: vec![],
         entry_bytes: 0,
         dirty: Default::default(),
     }
@@ -700,7 +720,13 @@ fn empty_index(world: &crate::World, relation: RelationId) -> Index {
 fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed() {
     let mut world = crate::World::default();
     let relation = RelationId(0);
-    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let site = Site {
+        plan: PlanHash([0; 32]),
+        relation,
+        function: FunctionId(0),
+        references: true,
+        absent: Absent::new(&[], &Default::default()),
+    };
     let empty = world.projection_bytes();
     let index = empty_index(&world, relation);
     world.rows.cache.borrow_mut().0.insert(site, index);
@@ -708,6 +734,7 @@ fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed
         let miss = miss::Miss {
             keys: vec![(input, Scalar::Int(value))],
             targets: vec![],
+            ..Default::default()
         };
         let mut cache = world.rows.cache.borrow_mut();
         let index = cache.0.get_mut(&site).unwrap();
@@ -762,7 +789,13 @@ fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed
 fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
     let mut world = crate::World::default();
     let relation = RelationId(0);
-    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let site = Site {
+        plan: PlanHash([0; 32]),
+        relation,
+        function: FunctionId(0),
+        references: true,
+        absent: Absent::new(&[], &Default::default()),
+    };
     let mut index = empty_index(&world, relation);
     let target = RowKey {
         relation: RelationId(1),
@@ -772,6 +805,7 @@ fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
     let mut miss = miss::Miss {
         keys: Vec::with_capacity(16),
         targets: Vec::with_capacity(256),
+        ..Default::default()
     };
     miss.keys.push((Input::Argument(0), Scalar::Int(1)));
     let record = |index: &mut Index, miss: &miss::Miss| {

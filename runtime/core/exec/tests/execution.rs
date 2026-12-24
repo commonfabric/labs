@@ -6493,6 +6493,10 @@ mod bytes;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/filters.rs"]
+mod filters;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
