@@ -775,7 +775,7 @@ impl BrowserBindings {
         time: i64,
     ) -> BrowserPolicy {
         BrowserPolicy {
-            viewer_role: self.roots.read_role(actor),
+            viewer_role: role(actor.principal, &self.roots.roles),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
             instance,
@@ -1258,7 +1258,7 @@ impl BrowserBindings {
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
             plan,
-            &policy,
+            self.roots.access(actor),
             &browser(&self.connections, actor),
             projection,
             labels,

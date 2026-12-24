@@ -709,7 +709,7 @@ impl BrowserBindings {
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
-        policy: &BrowserPolicy,
+        access: Option<composition::SpaceAccess>,
         reader: &BrowserSession,
         projection: &mut world::Projection,
         classes: &LabelStore,
@@ -719,7 +719,7 @@ impl BrowserBindings {
         let Some(live) = &self.directory_instances else {
             return Ok(());
         };
-        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+        let Some(access) = access else {
             return Ok(());
         };
         if !plan.reads_membership() || plan.interface.requires.is_empty() {
@@ -747,9 +747,10 @@ impl BrowserBindings {
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
             let existence = instance_existence(source, classes, id, labels)?;
-            world
-                .instance_roles
-                .insert(id, (reader.principal.as_str().into(), role, existence));
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), access.role(), existence),
+            );
         }
         Ok(())
     }
@@ -1143,7 +1144,7 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    access: self.roots.access(actor).ok_or("Missing read access")?,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.

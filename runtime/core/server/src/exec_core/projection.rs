@@ -491,7 +491,7 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
-            self.policy,
+            self.roots.access(self.actor),
             self.session,
             projection,
             self.labels,

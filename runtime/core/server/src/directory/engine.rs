@@ -1673,9 +1673,9 @@ impl Live {
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
-                    if !peer
-                        .read_role(&engine.id, |person| self.core.role(person))
-                        .is_some_and(|r| r.can_read())
+                    if peer
+                        .access_by(&engine.id, |person| self.core.role(person))
+                        .is_none()
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();

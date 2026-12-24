@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::Retry,
+    exec_core::{Retry, composition::SpaceAccess},
     http::socket::Request,
     interconnect::WritePermit,
     protocol::{
@@ -339,30 +339,35 @@ impl Peer {
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
+    /// How the session reads the space, if it may.
+    pub(super) fn space_access(&self, live: &Live) -> Option<SpaceAccess> {
+        SpaceAccess::new(self.access(live), self.reader(live).is_some())
+    }
+
     /// The same, where `role` knows the roles in `space` and the space is not
     /// open. The caller has checked that the session is active.
-    pub(super) fn read_role(
+    pub(super) fn access_by(
         &self,
         space: &SpaceId,
         role: impl Fn(PrincipalId) -> Option<Role>,
-    ) -> Option<Role> {
+    ) -> Option<SpaceAccess> {
         let own = role(self.session.principal).map(|role| role.min(self.verified.cap()));
         let person = self.verified.reader(space).and_then(&role);
-        own.max(person.filter(|role| role.can_read()).map(|_| Role::Reader))
+        SpaceAccess::new(own, person.is_some_and(Role::can_read))
     }
 
-    /// The role with which a page with this clearance reads another space, whose
-    /// readers have the label `audience`.
+    /// How a page with this clearance reads another space, whose readers have the
+    /// label `audience`.
     pub(super) fn access_for(
         &self,
         live: &Live,
         audience: &commonfabric_core_kernel::Label,
         page: &commonfabric_core_kernel::Clearance,
-    ) -> Option<Role> {
+    ) -> Option<SpaceAccess> {
         if self.shares(audience, page) {
-            self.read_access(live)
+            self.space_access(live)
         } else {
-            self.access(live)
+            SpaceAccess::new(self.access(live), false)
         }
     }
 

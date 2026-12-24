@@ -60,7 +60,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-const TEXTS: [&str; 7] = [
+const TEXTS: [&str; 10] = [
     "Ada",
     "Grace",
     "unavailable",
@@ -68,6 +68,9 @@ const TEXTS: [&str; 7] = [
     "no note",
     "note: ",
     "marked",
+    "no role",
+    "role: owner",
+    "role: reader",
 ];
 
 /// Each text of the page, as often as it is painted.
@@ -617,9 +620,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// A page that shows the title of one card.
+/// A page that shows the title of one card and the viewer's role in the card's space.
 const SINGLE: &str = r#"
-import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,isUnavailable,myRole,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 type Card = {title:string;finds:string};
 type State = {title:string;card?:InstanceRef<Card>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.card=card;});
@@ -628,6 +631,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     [UI]: <ol>
         <li>{s.title}</li>
         <li>{s.card===undefined ? "nothing" : isUnavailable(s.card.title) ? "unavailable" : s.card.title}</li>
+        <li>{s.card===undefined ? "nothing" : isUnavailable(myRole(s.card)) ? "no role" : "role: "+myRole(s.card)}</li>
     </ol>
 }));
 "#;
@@ -717,7 +721,8 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
 
 /// What a page outside a person's home shows of a card in the home and of one in
 /// another space. The card has its place on every page, and "unavailable" stands there
-/// if the session may not read it or the page may not show it.
+/// if the session may not read it or the page may not show it. Reading for a person
+/// gives no role in the card's space (LANG-125).
 #[tokio::test]
 async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
@@ -767,15 +772,18 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
         "no card: Ada | Ada | Ada | Ada | Ada | Ada",
         "a card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
          | Ada, unavailable | Ada, Grace | Ada, unavailable",
-        "one card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
-         | Ada, unavailable | Ada, Grace | Ada, unavailable",
-        "the same beside a lookup: Ada, Grace, marked | Ada, unavailable, nothing \
-         | Ada, Grace, marked | Ada, unavailable, marked \
-         | Ada, Grace, marked | Ada, unavailable, marked",
+        "one card of the home: Ada, Grace, role: owner | Ada, unavailable, no role \
+         | Ada, unavailable, no role | Ada, unavailable, no role \
+         | Ada, Grace, no role | Ada, unavailable, no role",
+        "the same beside a lookup: Ada, Grace, marked, role: owner \
+         | Ada, unavailable, nothing, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role",
         "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
          | Ada, Grace | Ada, Grace",
-        "one card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
-         | Ada, Grace | Ada, Grace",
+        "one card of a space: Ada, Grace, role: owner | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader",
         "a lookup: Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
          | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note \
          | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note",

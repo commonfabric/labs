@@ -31,7 +31,7 @@ use tokio_util::sync::DropGuard;
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, SpaceAccess, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -196,7 +196,7 @@ impl ExportImage {
                 handle,
                 interface,
                 audience: audience.clone(),
-                role: Role::Reader,
+                access: SpaceAccess::new(Some(Role::Reader), false)?,
             },
             &plan,
             &viewer,
