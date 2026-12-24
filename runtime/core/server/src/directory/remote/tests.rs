@@ -103,6 +103,7 @@ const removeProfile = handler<Entry,State>(({profile},s)=>{
     if (row!==undefined) s.profiles.remove(row);
 });
 const greetLast = handler<{},State>((_,s)=>{
+    s.greeting="nobody";
     for (const row of s.profiles) s.greeting=row.profile.name;
 });
 const relay = handler<{people:InstanceRef<{greetLast:Verb<{}>}>},State>(({people})=>{
@@ -1015,8 +1016,8 @@ async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostR
     };
     let outcome = host.settle(&mut client, relay()).await?;
     assert_eq!(rejected(outcome), ReasonClass::Unavailable);
-    // Without the row, the handler reads no remote value. The same event now
-    // commits, so its refusal was not recorded.
+    // Without the row, the called handler reads no remote value. The same event
+    // now runs and commits, so its refusal was not recorded.
     let removal = host.remote("removeProfile", 3);
     let before = committed(host.settle(&mut client, removal).await?);
     let outcome = host.settle(&mut client, relay()).await?;

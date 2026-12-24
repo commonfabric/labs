@@ -110,6 +110,9 @@ export type InterfaceExport =
     readonly rows: StructuralType;
   });
 
+/** A declaration that delivers rows. */
+export type ReadableExport = Exclude<InterfaceExport, { kind: "verb" }>;
+
 /** The interface at a specific executable hash. */
 export interface Described extends Session {
   readonly kind: "described";

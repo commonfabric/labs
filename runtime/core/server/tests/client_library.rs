@@ -1070,3 +1070,76 @@ async fn merge_save_and_removal(delegated: bool) {
         assert_eq!(store.event_provenance(ingress).unwrap(), expected);
     }
 }
+
+/// Four outputs with the same items, each delivered in another form.
+const LISTS: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string; at: number }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const add = handler<Item,State>(({title,at},s)=>{s.items.push({title,at});});
+export const Lists = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    array:s.items.length ? s.items.map(i=>({title:i.title,at:i.at})) : [],
+    items:s.items.map(i=>({title:i.title,at:i.at})),
+    columns:s.items.filter(i=>i.at > 0),
+    titles:s.items.map(i=>i.title),
+}));
+"#;
+
+#[tokio::test]
+async fn a_list_reads_the_same_in_each_form_of_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup_source(&mut client, LISTS).await;
+    let lists = ["array", "items", "columns"].map(|name| export(&app, name));
+    let record = |at: f64, title: &str| {
+        let fields = [
+            (0, TypedValue::Number(at)),
+            (1, TypedValue::Text(title.into())),
+        ];
+        Some(TypedValue::Record(fields.into()))
+    };
+    let mut follows = Vec::new();
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), [], "{list}");
+        let mut follow = client.follow_list(list).await.unwrap();
+        assert_eq!(follow.next().await.unwrap(), [], "{list}");
+        follows.push(follow);
+    }
+    let mut expected = Vec::new();
+    for (at, title) in [(1u8, "one"), (2, "two")] {
+        let reply = client
+            .call(
+                &export(&app, "add"),
+                json!({"title":title,"at":at}),
+                [at + 10; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+        expected.push(record(at.into(), title));
+        for (list, follow) in lists.iter().zip(&mut follows) {
+            let next = timeout(Duration::from_secs(30), follow.next()).await;
+            assert_eq!(next.unwrap().unwrap(), expected, "{list}");
+        }
+    }
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), expected, "{list}");
+    }
+    let titles = client.read_list(&export(&app, "titles")).await.unwrap();
+    assert_eq!(
+        titles,
+        ["one", "two"].map(|title| Some(TypedValue::Text(title.into())))
+    );
+    // The outputs have to differ in their form for this test to mean anything.
+    let mut rows = Vec::new();
+    for list in &lists {
+        let delivery = client.read_typed(list, Read::default()).await.unwrap();
+        let updates = delivery.changes.values().flatten();
+        let updates = updates.filter(|edit| matches!(edit, TypedEdit::Update(_)));
+        rows.push((updates.count(), update(&delivery).fields.len()));
+    }
+    assert_eq!(rows, [(1, 1), (2, 1), (2, 2)]);
+}
