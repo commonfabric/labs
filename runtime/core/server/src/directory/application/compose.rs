@@ -831,7 +831,12 @@ impl Live {
             self.observe(address.space)?;
             result
         } else {
-            let Some(trail) = trail.enter(*edge.0.as_bytes()) else {
+            let instance = *edge.0.as_bytes();
+            let Some(trail) = trail.enter(instance) else {
+                // The reason tells that the instance exists, as a value would.
+                if let Some(target) = self.instance_plan(peer, instance, None) {
+                    *edge.2 = labels.intern(target.existence.clone()).ok()?;
+                }
                 return ended();
             };
             let context = (labels, dependencies);
