@@ -224,6 +224,7 @@ impl Drop for Renderer {
 struct Viewer {
     signer: u8,
     socket: Socket,
+    connected: bool,
     core: Core,
     renderer: Renderer,
     view: View,
@@ -260,6 +261,7 @@ impl Viewer {
         let mut viewer = Self {
             signer,
             socket,
+            connected: true,
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
@@ -788,7 +790,7 @@ impl Harness {
             assert_eq!(receipt.client_event_id, event.client_event_id);
             outcome = Some(receipt.kind.clone());
             for (index, peer) in self.viewers.iter_mut().enumerate() {
-                if index != submission.actor {
+                if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
                 }
             }
@@ -864,18 +866,31 @@ impl Harness {
         assert_eq!(changed, 1);
     }
 
-    /// Continues the same page on a new session of its person.
+    /// Closes the connection of a page, which then misses every change until it
+    /// reconnects.
     #[allow(dead_code)]
-    pub async fn reconnect(&mut self, index: usize) {
-        self.reconnect_holding(index, vec![self.hash.0]).await;
+    pub async fn disconnect(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        viewer.socket.close(None).await.unwrap();
+        viewer.connected = false;
+    }
+
+    /// Continues the same page on a new session of its person. Returns whether
+    /// the server sent only what changed, and not the whole page.
+    #[allow(dead_code)]
+    pub async fn reconnect(&mut self, index: usize) -> bool {
+        self.reconnect_holding(index, vec![self.hash.0]).await
     }
 
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
-    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> bool {
         let values = self.resumed_values(index);
+        if self.viewers[index].connected {
+            self.disconnect(index).await;
+        }
         let viewer = &mut self.viewers[index];
-        viewer.socket.close(None).await.unwrap();
+        viewer.connected = true;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -913,6 +928,7 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.deliver(&message, mode);
+        mode == 2
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.

@@ -512,6 +512,28 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.server.stop().await;
 }
 
+/// SERVER-18: the history of the page's own rows does not hold the old value of
+/// a field that belongs to another instance.
+#[tokio::test]
+async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let held = shows(link.read(1).await, "bound").positions;
+    let mut writer = link.writer().await;
+    link.write(&mut writer, 8, "entry#rename").await;
+
+    let view = link.page.views.active["entry#Page.[UI]"];
+    let request = subscription(link.consumer.0, link.consumer.1, view);
+    let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
+        panic!("Expected a subscribe")
+    };
+    request.positions = Some(held);
+    let request = ClientMessage::Subscribe(request).encode().unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", link.server.addr), 1).await;
+    shows(open_view(&mut tab, request).await, "updated");
+    link.server.stop().await;
+}
+
 fn bound_labels(first: &FirstMessage) -> Vec<Label> {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     let projection = decode_projection(&first.rows, false).unwrap();
