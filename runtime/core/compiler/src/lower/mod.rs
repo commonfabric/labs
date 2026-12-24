@@ -35,6 +35,7 @@ mod query;
 mod records;
 mod removal;
 mod schema;
+mod sites;
 mod temporal;
 mod text;
 mod view;
@@ -308,7 +309,7 @@ pub(crate) fn build(
     // Keep the version 1 lock shape and preserve unmarked locks on replay.
     // Each reservation pairs a declaration path with a source field. Both
     // strings may contain punctuation, including the path separators.
-    if req.lock_mode != crate::LockMode::Check
+    if !req.lock_mode.keeps_numbers()
         || req
             .lock
             .as_ref()
@@ -359,11 +360,20 @@ pub(crate) fn build(
         .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
         .map_err(|e| {
             let message = match e {
-                lock::LockError::Changes(diff) => format!(
-                    "lock differs by {} additions and {} retirements",
-                    diff.added.len(),
-                    diff.retired.len()
-                ),
+                lock::LockError::Changes(diff) => {
+                    let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
+                    format!(
+                        "lock differs by {} additions and {} retirements{}",
+                        diff.added.len(),
+                        diff.retired.len(),
+                        if numbered {
+                            ". It numbers requests or children by their order. Update it once, \
+                             so that it names them"
+                        } else {
+                            ""
+                        }
+                    )
+                }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
                     "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
                     edit_names(&missing), edit_names(&added)
@@ -757,6 +767,9 @@ pub(crate) fn build(
         }
     }
     let primary = primary.unwrap();
+    if req.lock_mode == crate::LockMode::NameSites {
+        lock.rename_sites(&decl.renames);
+    }
     Ok(Some(CompiledPlan {
         root: primary.root,
         plan_bytes: primary.plan_bytes,
