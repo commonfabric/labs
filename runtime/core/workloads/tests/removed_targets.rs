@@ -260,7 +260,10 @@ export const Links = pattern((s: PatternState<State>) => {
     tasks: s.tasks, log: s.log.map((l) => l.text), noted: log,
     add: add(s), album: album(s), link: link(s), remove: remove(s), keep: keep(s), open: open(s),
     loose: s.loose?.title ?? "none", opened: s.open?.title ?? "none",
-    sent: s.links.map((l) => ({ error: once(log, { text: l.note + ":" + (l.task?.title ?? "none") }).error })),
+    sent: s.links.map((l) => {
+      const title = l.task?.title ?? "none";
+      return { error: once(log, { text: l.note + ":" + title }, title).error };
+    }),
     sizes: s.albums.map((a) => a.tasks.length),
     [UI]: <section>{s.albums.map((a) => <p role="note" aria-label="Album">{a.name}:{
       a.tasks.map((t) => (isUnavailable(t.title) ? "gone" : t.title) + ";").join("")}</p>)}</section>

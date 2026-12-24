@@ -116,7 +116,10 @@ impl Functions {
             }
             let fields = plan.row_fields(function, relation, |_| true)?;
             let columns = &plan.relations[&relation].fields;
-            if fields.iter().any(|id| loses_target(plan, &columns[id].ty)) {
+            if fields
+                .iter()
+                .any(|id| !client::optional_references(plan, &columns[id].ty).is_empty())
+            {
                 // Removing the target writes no row here, so what a function
                 // computes from the reference can be out of date. A comparison
                 // of the reference itself with a row that exists cannot.
@@ -352,30 +355,6 @@ impl<'a> RowRun<'a> {
         }
         classes
     }
-}
-
-/// Whether a value of a field can have an optional reference to a row.
-fn loses_target(plan: &ExecutablePlan, field: &FieldType) -> bool {
-    let mut pending = vec![(field.ty, field.optional)];
-    let mut seen = PlanKeys::new();
-    while let Some((ty, optional)) = pending.pop() {
-        if !seen.insert((ty, optional)) {
-            continue;
-        }
-        match &plan.types[ty.0 as usize] {
-            TypeDef::Reference {
-                kind: RefKind::RowRef { .. } | RefKind::FieldRef { .. } | RefKind::Writable { .. },
-            } if optional => return true,
-            TypeDef::Optional { value } => pending.push((*value, true)),
-            TypeDef::Array { element } => pending.push((*element, false)),
-            TypeDef::Record { fields } => {
-                pending.extend(fields.values().map(|field| (field.ty, field.optional)));
-            }
-            TypeDef::Union { cases } => pending.extend(cases.values().map(|&case| (case, false))),
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Finds the relations of the rows that a stored value names. The functions
