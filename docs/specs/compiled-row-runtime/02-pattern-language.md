@@ -1320,8 +1320,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   is a compile error. The outer pattern makes the request and passes the
   answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
-  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
-  an expression over the pattern's values. This is how something that is true
+  `verb` at most once. `verb` is a reference to a verb that the pattern
+  returns (LANG-111), and `event` is an expression over the pattern's values.
+  This is how something that is true
   of the data, and not a person's gesture, causes a change: the change is the
   verb's handler's (D14), and the derived value still writes nothing
   (LANG-46). The event is sent once for each instance and call site, for each
@@ -1338,8 +1339,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. No person's event is sent because another
-  person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
+  the call's value while it has one. Nothing is sent for a user who may not
+  write to the space. Once they may, their next commit or the next view that
+  they open sends it. No person's event is sent because another person wrote
+  or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
   nothing. In the space scope the event runs as the creator of the instance,
@@ -1647,35 +1650,42 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `T extends X` holds when the argument is assignable to `X`. Callback
   parameters receive their expected types from the other arguments before
   the compiler infers the callback's result. No plan holds a generic function.
-- **LANG-106.** A type is narrowed, from a test to the end of the branch
-  the test guards, by these forms and no others: a comparison with
-  `undefined` or `null` by `===` or `!==`; a comparison by `===` or `!==`
-  of a literal with a value typed as a literal union or with the tag of a
-  tagged union; a `switch` over such a value; the truth of a value whose
-  type includes `undefined` or `null`; `?.` and `??`; and a guard of the
-  authoring module (LANG-91, LANG-92). The first value of a `let` with a
-  written union type narrows it too. After an `if` whose guarded branch
-  always ends in `return`, `throw`, `break`, or `continue`, the rest of
+- **LANG-106.** A type is narrowed, from a test to the end of the branch the
+  test guards, by these forms and no others: a comparison with `undefined` or
+  `null` by `===` or `!==`; a comparison by `===` or `!==` of a literal with a
+  value typed as a literal union or with the tag of a tagged union; a `switch`
+  over such a value; the truth of a value whose type includes `undefined` or
+  `null`; `?.` and `??`; and a guard of the authoring module (LANG-91,
+  LANG-92). A test that finds a value through an optional chain also narrows
+  the receivers of its `?.`, so `r` is there after `if (r?.name === text)`,
+  and a last field that the test finds is there too. `if (shape?.kind === "a")`
+  narrows a tagged union as `if (shape.kind === "a")` does. The first value of a
+  `let` with a written union type narrows it too. After an `if` whose guarded
+  branch always ends in `return`, `throw`, `break`, or `continue`, the rest of
   the block has the narrowing of the other branch. Where a test leaves no
-  case, as in the last `else` of a chain over every case, the code never
-  runs and the tested value has its declared type there. The records around
-  the value stay narrowed, unless only their declared types give it another
-  case. What is narrowed is a
-  variable, a parameter, or a field read from one of these through constant
-  property names. An assignment to the binding ends its narrowing, unless
-  the assigned value has the narrowed type too. A function expression that
-  assigns the binding ends its narrowing also, and so does each later call of
-  a function that changes a variable outside it. Inside a function
-  expression, only what is never assigned keeps its narrowing. Inside a
-  function declaration, nothing from outside is narrowed, because a call
-  can come before the test. The narrowing of a field ends at the next
-  write, at the next assignment to any field, and at the next call of a
-  function that writes (LANG-73) or changes a variable or a record outside it,
-  because the field may then hold another value. A field of an event keeps its
-  narrowing, because nothing can change an event. The right side of `&&` or `||` runs after the test on
-  its left, so a change there ends the narrowing by that test. Comparing
-  distinct literal types by `===` or `!==` is a type error even where both
-  widen to the same base type.
+  case, as in the last `else` of a chain over every case, the code never runs
+  and the tested value has its declared type there. The records around the
+  value stay narrowed, unless only their declared types give it another case.
+  What is narrowed is a variable, a parameter, or a field read from one of
+  these through constant property names, and also a group of a match and an
+  element of a tuple read by a constant number. An assignment to the binding
+  ends its narrowing, unless the assigned value has the narrowed type too. A
+  function expression that assigns the binding ends its narrowing also, and so
+  does each later call of a function that changes a variable outside it.
+  Inside a function expression, only what is never assigned keeps its
+  narrowing. Inside a function declaration, nothing from outside is narrowed,
+  because a call can come before the test. The narrowing of a field ends at
+  the next write, at the next assignment to any field, and at the next call of
+  a function that writes (LANG-73) or changes a variable or a record outside
+  it, because the field may then hold another value. A field of an event and a
+  group of a match keep their narrowing, because nothing can change them. The
+  right side of `&&` or `||` runs after the test on its left, so a change
+  there ends the narrowing by that test. In a condition only the truth of the
+  operands of `&&` and `||` counts, so they need no type in common, as in
+  `if (found && count > 1)`. Comparing distinct literal types by `===` or
+  `!==` is a type error even where both widen to the same base type. A
+  comparison with `undefined` is accepted also where the value is always
+  there, as in TypeScript.
   - In a loop, a narrowing from before the loop holds if it also holds at the
     end of every round, because the next round starts there. So a variable
     that the loop assigns, or a field when the loop writes, has its declared
@@ -1790,6 +1800,38 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of any other type is a compile error, because the test would have one
   result for every value. None of them narrows its argument's type
   (LANG-106).
+- **LANG-152.** The literal of a regular expression gives its matches their
+  type.
+  - `text.match(regexp)` and `regexp.exec(text)` give the first match, or
+    `null` if there is none. With the flag `g`, `match` gives an array of the
+    matched texts or `null`, and `matchAll` gives an array of the matches.
+    `search` gives the index of the first match, or -1.
+  - A match `m` has `m.index`, `m.input` and `m.length`. `m[0]` is the matched
+    text and `m[1]` the text of the first group. `m.at(1)`, `m.groups.name`
+    and `const [whole, first] = m` read the same texts. The number is a
+    constant, and the number of a group that the literal lacks is a compile
+    error, as is the name of one.
+  - TypeScript declares `m.index` and `m.input` as optional for `text.match`
+    and not for `regexp.exec`. The compiler accepts both, and an editor asks
+    for `m.index ?? 0` after `text.match`.
+  - The text of a group has the type `string` if the group takes part in every
+    match of the literal. It has the type `string | undefined` if a match can
+    leave it out, as in `/a(b)?/` and `/(a)|(b)/`. `split(regexp)` puts the texts
+    of the groups into its array. If a match can leave one of them out, each
+    element of the array has the type `string | undefined`.
+  - `??` keeps `null` (LANG-96), so a fallback for a missing match is written
+    `text.match(/a/g) || []`. An optional chain gives `undefined`, as in
+    `text.match(/(a)/)?.[1] ?? ""`.
+  - A match is a local value. It cannot be stored, sent in an event or
+    returned by a pattern, its type cannot be written, and it has no methods of
+    an array. The texts read from it have no such limits.
+  - A `const`, also one of a module, can hold a literal or
+    `new RegExp("a", "g")` with constant texts. In JavaScript such an
+    expression with the flag `g` keeps a position from one call of `test` or
+    `exec` to the next, so these calls are compile errors.
+  - A regular expression reads a text of at most 4,096 UTF-16 code units. A
+    longer one ends the event with a `Range` fault. `matchAll` puts a copy of
+    the text into each match as `m.input`, and is charged for it.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of
@@ -1997,25 +2039,27 @@ declarations. Compiling a pattern requires no TypeScript type check.
 
 The compiler maps each supported method to an operation of the pinned
 operation library ([Core execution](04-core-execution.md)). A method that is
-not in this table is a compile error that names the method.
+not in this table is a compile error that names the method. The last column
+lists the supported entries that the compiler still refuses. A test compares it
+with the fixtures that the compiler refuses.
 
-| On | Supported | Not supported |
-| --- | --- | --- |
-| `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` whose replacement is a function that writes |
-| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
-| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
-| `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit |
-| `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits |
-| `boolean` | `!`, `&&`, `||`, `??`, `Boolean(x)` on a typed value | |
-| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved |
-| Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
-| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
-| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
-| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
-| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
-| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
-| Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
-| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+| On | Supported | Not supported | Not yet compiled |
+| --- | --- | --- | --- |
+| `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` or `replaceAll` whose replacement is a function (use `matchAll`) | |
+| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex`, and so `test` and `exec` on a named expression with the flag `g` | |
+| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` | |
+| `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit | |
+| `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits | |
+| `boolean` | `!`, `&&`, `\|\|`, `??`, `Boolean(x)` on a typed value | | |
+| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, array index, array index assignment, array destructuring, spread arguments |
+| Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk | `insertBefore`, `insertAfter`, `moveBefore` |
+| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | `Object.assign`, `Object.entries`, `Object.values`, record spread, rest of a record |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | `Map.delete`, `Map.size`, a Map made from entries |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
+| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
+| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
+| Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
+| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2325,6 +2369,13 @@ implementation plan sets out.
   `href` that is a verb reference, an `action` on a form, `open` in a derived
   value, `open` of a string, `open` that is not the operand of a `return`, a
   `[TITLE]` that is a number, and `[TITLE]` in a written type.
+- **T-LANG-32. Matches.** A helper reads a match by number, by name, with `at`
+  and by destructuring, in a handler and in a view, and gives what JavaScript
+  gives for a text with the match, with a group left out, and with no match.
+  Each of these fails to compile: a group that the literal lacks, by number
+  and by name, a computed number, a group that a match can leave out where a
+  `string` is needed, a match in a field, `matchAll` without the flag `g`, and
+  `test` on a named expression with it.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and gives the same values with the type and without it. `Kept`
   on a value that is not a collection, on a stored collection, on a

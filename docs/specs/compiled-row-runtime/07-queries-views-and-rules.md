@@ -757,11 +757,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
   that caused it. A commit in the space by somebody who may not write to it
-  causes no event of an issue. The next evaluation of the instance with
-  another cause sends what such a commit made due: a commit of a person who
-  may write, an answer, or a change in another space that is read here. The
-  server evaluates and runs an event of the creator in a session of its own,
-  which has the rights of the creator acting with no delegation, belongs to no
+  causes no event of an issue. The next evaluation of the instance with another
+  cause sends what such a commit made due: a commit of a person who may write,
+  an answer, or a change in another space that is read here. The server
+  evaluates and runs an event of the creator in a session of its own, which has
+  the rights of the creator acting with no delegation, belongs to no
   connection, and serves only this. That holds as well for an instance that a
   delegate made, whose creator is the person it acted for, and after the
   delegation has ended. The event's record then holds no signer and no
@@ -770,8 +770,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   user-scope call ([EFFECT-61](10-effects-and-agents.md)) has the principal of
   the user it fires for: the one whose commit caused it, or the one whose
   session's read caused it, in which case the firing is recorded with that
-  session's principal as an event of that session is. An event of an `agent`
-  call (LANG-137) has the principal of the person whose event began the chain
+  session's principal as an event of that session is. No such event is due for
+  a user whose session may not write to the space, so none is refused or
+  recorded when they read. An event of an `agent` call (LANG-137) has the principal of the person whose event began the chain
   that made it due, because a run works for one person. For this the chain
   goes on through the events and the answers that an event leads to, also
   through those of the creator, while VIEW-70 counts from each answer anew.
@@ -1132,33 +1133,35 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-27. The principal of an issue.** A pattern issues an event once for
   each row of a list in the space scope. Its creator and another writer each
   add a row, with no subscription open: each event has the creator as its
-  acting principal and no signer. A row that a sender adds sends no event
-  until a writer adds the next one, and then both rows send theirs. A row that
-  only its writer may read sends nothing, and one that only the creator may
-  read sends an event whose result no other member reads. The creator's role
-  is revoked: the next row gives a refusal that is recorded, and its call
-  reads as `creator-lost-access` for every reader, one who joined later
-  included. The role is granted again: the row after that sends its event. Two
-  people each make an instance, and each instance's events have its own
-  creator. A member who may not read an instance changes a row in another
-  space that the instance reads: its event is sent. An event is held, and its
-  retry fails, or a newer change replaces the one in the other space: a later
-  evaluation sends it. Fifty rows added in one event send fifty events, and
-  one batch of fifty events does the same. A crash between a commit and its
-  firing, and a replay of the log, each leave one event for each row. A change
-  of the event under the same key sends nothing, a change of the key sends
-  one, and a row removed and brought back by an undo sends none. With the call
-  in the user scope, two people who each add a row each have one event, with
-  that person as its acting principal, and each person's partition holds one
-  value. A person whose role is revoked after their write and before the
-  firing causes a refusal that is recorded and no write. A row added through a
-  session with an `acts-for` link gives a user-scope event that records the
-  delegate and is refused a verb the delegation does not cover. A firing
-  carries no evidence of a gesture, and a verb that requires it refuses the
-  event. A user-scope issue sends nothing for a person who has neither written
-  nor read. It sends one event for a person on their first read, as that
-  person, and none on their second read or on another person's read or write.
-  Each person's marker is in that person's partition.
+  acting principal and no signer. A row that a sender adds sends no event until
+  a writer adds the next one, and then both rows send theirs. A row that only
+  its writer may read sends nothing, and one that only the creator may read
+  sends an event whose result no other member reads. The creator's role is
+  revoked: the next row gives a refusal that is recorded, and its call reads as
+  `creator-lost-access` for every reader, one who joined later included. The
+  role is granted again: the row after that sends its event. Two people each
+  make an instance, and each instance's events have its own creator. A member
+  who may not read an instance changes a row in another space that the instance
+  reads: its event is sent. An event is held, and its retry fails, or a newer
+  change replaces the one in the other space: a later evaluation sends it.
+  Fifty rows added in one event send fifty events, and one batch of fifty
+  events does the same. A crash between a commit and its firing, and a replay
+  of the log, each leave one event for each row. A change of the event under
+  the same key sends nothing, a change of the key sends one, and a row removed
+  and brought back by an undo sends none. With the call in the user scope, two
+  people who each add a row each have one event, with that person as its acting
+  principal, and each person's partition holds one value. A person whose role
+  is revoked after their write and before the firing causes a refusal that is
+  recorded and no write. A row added through a session with an `acts-for` link
+  gives a user-scope event that records the delegate and is refused a verb the
+  delegation does not cover. A firing carries no evidence of a gesture, and a
+  verb that requires it refuses the event. A user-scope issue sends nothing for
+  a person who has neither written nor read. It sends one event for a person on
+  their first read, as that person, and none on their second read or on another
+  person's read or write. Each person's marker is in that person's partition.
+  Opening a page sends the calls of its lists too. A person who may only read
+  sends nothing by opening it, and no refusal is recorded. They send the event
+  when they open the page after they may write.
 - **T-VIEW-25. Concatenation.** `older.concat(latest)` and
   `[...older, ...latest]`, where the two inputs are a window of the first
   replies of a thread and a window of its last 100, give under the engine

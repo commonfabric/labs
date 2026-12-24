@@ -171,6 +171,29 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
+  A request, and a child that is applied through a reference, are named by
+  the pattern, by every constant, property and attribute whose value contains
+  them, by the lists whose `map` contains them, and by what they call. These
+  are the names that the source uses, such as `room.editor`, without the
+  parameter that holds the state. A constant that binds a handler, as in
+  `const speak = say(s)`, is named by the handler. Any other constant is named
+  by its own name and not by what it stands for, so another value for it
+  changes no name. A constant that takes several fields out of a value is named
+  by all of them. A property name can hold a character that separates the parts
+  of a name, such as `/`, and the lock then has the code of that character. Two
+  sites with the same name are refused, and a constant for each one gives them
+  names.
+
+  A lock can also number these sites by their order. Such a lock says
+  which entry a site continues only together with the source that it was made
+  from. A server has that source and gives the entries their names when it
+  saves the next one. A save that may not change the lock compares the names
+  in the same way and fails if a site would continue the entry of another.
+
+  Without that source, or when the compiler cannot compile it, the author
+  decides about each numbered entry. A space that does not have the pattern yet
+  takes the source and the lock together if they give the plan that the caller
+  names.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).

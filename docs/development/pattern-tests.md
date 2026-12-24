@@ -220,9 +220,10 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   before the first step. It runs as the creator of the instance, who is the
   first owner that the test names. A call in the user scope runs as each person
   for themselves: after a step of that person, or when that person first reads
-  its value. A step of another person does not start it. After a step of a
-  person who may not write, no call runs. The calls that it made due run after
-  the next step of a person who may write.
+  its value or a view that shows it. A step of another person does not start
+  it, and no call runs as a person who may only read. After a step of a person
+  who may not write, no call runs. The calls that it made due run after the
+  next step of a person who may write.
 - An `agent` call stays pending until a `wait`. The reply is the result as
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step

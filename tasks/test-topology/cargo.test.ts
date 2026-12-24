@@ -63,7 +63,7 @@ describe("cargo", () => {
       );
     });
 
-    it("reaches a build through the crates it builds and a lint through nothing", async () => {
+    it("reaches a build through the crates it builds", async () => {
       const suites = await loadCargoSuites(ROOT);
       const reached = (id: string, file: string) =>
         suites.find((suite) => suite.id === id)!.unitsForChange!(
@@ -86,12 +86,34 @@ describe("cargo", () => {
         .toContain("compare-row-plans");
       expect(reached("cargo-checks", "tasks/test-topology/cargo.ts"))
         .toContain("compare-row-plans");
-      expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
-        .toEqual([]);
       // A source file changes no lockfile, and a crate's manifest can.
       expect(checks).not.toContain("review-lockfile");
       expect(reached("cargo-checks", "runtime/core/oplib/Cargo.toml"))
         .toContain("review-lockfile");
+    });
+
+    it("reaches the lints through what they read and the formatting through nothing", async () => {
+      const checks = (await loadCargoSuites(ROOT))
+        .find(({ id }) => id === "cargo-checks")!;
+      const reached = (file: string) =>
+        checks.unitsForChange!(new Set([file]))
+          .filter((name) => /^cargo-(fmt|clippy)/.test(name)).sort();
+      const workspace = ["cargo-clippy", "cargo-clippy-wasm"];
+      const every = [
+        "cargo-clippy",
+        "cargo-clippy-abi-wasm",
+        "cargo-clippy-wasm",
+      ];
+      // The ABI is built from the kernel, and not from the server.
+      expect(reached("runtime/core/kernel/src/lib.rs")).toEqual(every);
+      expect(reached("runtime/core/server/src/lib.rs")).toEqual(workspace);
+      expect(reached("runtime/core/server/tests/new.rs")).toEqual(workspace);
+      expect(reached("runtime/core/server/Cargo.toml")).toEqual(workspace);
+      expect(reached("runtime/core/Cargo.toml")).toEqual(every);
+      expect(reached("runtime/core/Cargo.lock")).toEqual(every);
+      expect(reached("runtime/core/rust-toolchain.toml")).toEqual(every);
+      expect(reached("runtime/core/README.md")).toEqual([]);
+      expect(reached("runtime/client/src/index.ts")).toEqual([]);
     });
 
     it("gives each crate's coverage member its counted Rust files alone", async () => {
