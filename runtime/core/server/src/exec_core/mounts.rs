@@ -1191,16 +1191,17 @@ impl Source for Windows<'_, '_> {
             return resolver.map_or(unknown, |resolver| resolver.watchers(id, &target));
         }
         let id = target.instance;
-        match read.store.read(|s| s.instance(id)) {
+        let instance = match read.store.read(|s| s.instance(id)) {
             Ok(None) => return None,
-            Ok(Some(_)) => (),
+            Ok(Some(instance)) => instance,
             Err(_) => return unknown,
-        }
+        };
         if !crate::describe::visible(read.store, read.actor.principal, read.labels, id) {
             return None;
         }
-        let root = read.host.resolve_root(read.store, id.as_bytes());
-        match root.ok().and_then(|r| read.assets.installed_plan(r.plan)) {
+        // A handler can have made the instance from a pattern that its own
+        // pattern links. Such a plan is not installed as a root.
+        match read.assets.entries.get(&instance.plan) {
             Some(asset) => embedded::watchers(&asset.installed.verified(), read.store.members()),
             None => unknown,
         }

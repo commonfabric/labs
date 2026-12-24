@@ -69,6 +69,24 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A board whose handler makes the instances that it shows from a pattern of
+/// the same source.
+const MAKING: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+export const Note = pattern((_: PatternState<{}>)=>({name: "Note", [UI]: <b>made</b>}));
+const make = handler<void,State>((_,s)=>{
+    const profile: InstanceRef<{name: string}> = Note({});
+    s.profiles.push({profile});
+});
+export default pattern((s: PatternState<State>)=>({
+    make: make(s), note: s.note, name: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>{row.profile}</section>)}</main>
+}));
+"#;
+
 /// The root of a person's home, which offers the first profile that it lists.
 const OFFERING: &str = r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Default}
@@ -226,11 +244,16 @@ impl Pair {
         page.unwrap().view
     }
 
-    /// The parts of the home's page for `viewer`.
-    async fn parts(&self, viewer: u8) -> Vec<Part> {
+    /// The home's page for `viewer`.
+    async fn first(&self, viewer: u8) -> FirstMessage {
         let mut tab = tab(&self.consumer, viewer, &["base", PARTS]).await;
         let at = (self.home.space(), self.home.row());
-        let first = first(subscribe(&mut tab, at, Ok(self.page())).await);
+        first(subscribe(&mut tab, at, Ok(self.page())).await)
+    }
+
+    /// The parts of the home's page for `viewer`.
+    async fn parts(&self, viewer: u8) -> Vec<Part> {
+        let first = self.first(viewer).await;
         // The server draws none of them.
         let ids = &first.dictionaries.identifiers;
         let drawn = mount_delivery(ids, false).unwrap();
@@ -481,6 +504,102 @@ async fn an_open_page_gets_the_address_of_a_new_instance() {
     }
     drop(owner);
     pair.stop().await;
+}
+
+/// `MAKING` with a list that only its owner reads.
+fn making_privately() -> String {
+    MAKING
+        .replace(
+            "type Default}",
+            "type Default, type PerUser, type Confidential, type CurrentPrincipal}",
+        )
+        .replace(
+            "type Entry",
+            "type Own = readonly [{type: \"https://commonfabric.org/cfc/atom/User\"; subject: CurrentPrincipal}];\ntype Entry",
+        )
+        .replace(
+            "profiles: Default<Entry[], []>",
+            "profiles: PerUser<Confidential<Default<Entry[], []>, Own>>",
+        )
+}
+
+/// `source` with a part that keeps a field, so that the browser draws the parts.
+fn with_form(source: &str) -> String {
+    source
+        .replace("type Default}", "type Default, type PerSession}")
+        .replace(
+            "const make",
+            "const Form = pattern((s: PatternState<{draft: PerSession<Default<string, \"\">>}>)=>({[UI]: <i>{s.draft}</i>}));\nconst make",
+        )
+        .replace("<main>", "<main><Form/>")
+}
+
+/// A page gets the address of an instance that its handler made, and a
+/// subscription to that address opens it. A part with a field of its own does
+/// not change that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_gets_the_address_of_an_instance_that_a_handler_made() {
+    let form = with_form(MAKING);
+    let sources = [
+        MAKING.to_owned(),
+        editing(MAKING),
+        form.clone(),
+        editing(&form),
+    ];
+    join_all(sources.iter().map(|source| made(source))).await;
+}
+
+async fn made(source: &str) {
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.replace_home(&mut owner, 40, source).await;
+    let home = pair.home.instance.to_string();
+    call(&mut owner, &format!("{home}/make"), json!({}), 44).await;
+    let parts = parts(&pair.first(OWNER).await);
+    let [(Opening::Public, path)] = parts.as_slice() else {
+        panic!("{parts:?}: {source}")
+    };
+    let authority = &home[..home.len() - self::path(&home).len()];
+    let note = parse_lenient(&format!("{authority}{path}"), None).unwrap();
+    let mut tab = tab(&pair.consumer, OWNER, &["base", PARTS]).await;
+    let at = (pair.home.space(), row(&note));
+    first(subscribe(&mut tab, at, Err(Choice::Public)).await);
+    drop(owner);
+    pair.stop().await;
+}
+
+/// A private value that chose an instance which a handler made keeps it closed
+/// only if the instance shows who is present.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_choice_opens_a_made_instance_that_shows_nobody() {
+    let quiet = making_privately();
+    let room = quiet
+        .replace("type Default,", "type Default, present, type Presence,")
+        .replace(
+            "(_: PatternState<{}>)=>({name: \"Note\", [UI]: <b>made</b>})",
+            "(s: PatternState<{pointer: Presence<number>}>)=>({name: \"Room\", [UI]: <b>{present(s.pointer).map(e=><i>{e.value}</i>)}</b>})",
+        );
+    assert!(room.contains("present(s.pointer)"));
+    let sources = [
+        (quiet.clone(), Opening::Private),
+        (editing(&quiet), Opening::Private),
+        (room.clone(), Opening::Asks),
+        (editing(&room), Opening::Asks),
+    ];
+    let pages = sources.iter().map(|(source, opening)| async move {
+        let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+        let mut owner = pair.consumer.client(OWNER).await;
+        pair.replace_home(&mut owner, 40, source).await;
+        grant(&mut owner, &pair.home, READER, 43).await;
+        let make = format!("{}/make", pair.home.instance);
+        call(&mut owner, &make, json!({}), 44).await;
+        let parts = parts(&pair.first(OWNER).await);
+        assert_eq!(parts.len(), 1, "{source}");
+        assert_eq!(parts[0].0, *opening, "{source}");
+        drop(owner);
+        pair.stop().await;
+    });
+    join_all(pages).await;
 }
 
 /// The space of the page has no record of a reference from the person's home.
