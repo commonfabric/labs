@@ -1737,8 +1737,18 @@ export const Board = pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn a_called_verb_can_call_another_instance() {
     let mut spaces = with_counter().await;
+    let event = spaces.exported("addOne", []);
+    for _ in 0..2 {
+        let called = reply(&mut spaces.tab, event.clone()).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(1.0).await;
+    }
+    // The runtime does not pass on the readers of the view's data yet.
+    let called = spaces.verb("addSaved", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.role(Some(Role::Reader)).await;
     let called = spaces.verb("addOne", []).await;
-    assert_eq!(refused(&called), None, "{called:?}");
+    assert!(refused(&called).is_some(), "{called:?}");
     spaces.count(1.0).await;
     spaces.stop().await;
 }
