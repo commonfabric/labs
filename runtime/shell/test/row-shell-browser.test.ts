@@ -200,12 +200,65 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
+/** Refuses chosen sessions of a page, and counts what the others do. */
+function refuseSessions(page: Page) {
+  let refusals = 0;
+  let alternating = false;
+  let turn = 0;
+  const counts = { refused: 0, created: 0, lostBeforeOpening: 0 };
+  const refuses = () => {
+    if (alternating ? turn++ % 2 : !refusals) return false;
+    if (!alternating) refusals--;
+    counts.refused++;
+    return true;
+  };
+  const refusal = Buffer.from(encodeControl({
+    kind: "refused",
+    reason: "unavailable",
+    features: [],
+    retryAfterMs: 300,
+  }));
+  const ready = page.routeWebSocket(/\/ws$/, (route) => {
+    if (refuses()) {
+      route.send(refusal);
+      route.close();
+      return;
+    }
+    const server = route.connectToServer();
+    route.onMessage((message) => {
+      const bytes = new Uint8Array(message as Buffer);
+      // Message 30 opens another session on this connection.
+      if (bytes[5] === 30 && refuses()) {
+        route.send(refusal);
+        return;
+      }
+      // Message 26 creates a space.
+      if (bytes[5] === 26) counts.created++;
+      server.send(message);
+    });
+    route.onClose(() => {
+      if (refusals) counts.lostBeforeOpening++;
+      server.close();
+    });
+  });
+  return Object.assign(counts, {
+    ready,
+    next(count: number) {
+      refusals = count;
+    },
+    alternate() {
+      alternating = true;
+    },
+  });
+}
+
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
-  visit: (page: Page) => Promise<void>,
+  visit: (page: Page, key: string) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
+  otherQuota?: number,
 ) {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
@@ -271,7 +324,7 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          await visit(page, key);
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -287,6 +340,7 @@ async function exerciseInstance(
     "commonfabric-row-server",
     // The shell also creates the owner's personal space at sign-in.
     standalone ? 3 : 2,
+    otherQuota,
   );
 }
 
@@ -477,6 +531,59 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(refused).toBe(4);
         expect(await page.locator("span[data-drawn=once]").count()).toBe(1);
       },
+    );
+  });
+  it("keeps the page's connection while a second sign-in waits for the server (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.reload();
+        await draft.waitFor();
+        refuse.next(2);
+        await page.evaluate(() => {
+          location.hash = "k=malformed";
+        });
+        const loaded = page.waitForEvent("load");
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        await loaded;
+        expect(refuse.refused).toBe(2);
+        // Only the reload after the sign-in ends the page's connection.
+        expect(refuse.lostBeforeOpening).toBe(0);
+        await draft.waitFor();
+      },
+    );
+  });
+  it("creates one persona when each of its sessions is refused once (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.reload();
+        await draft.waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        refuse.alternate();
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        const loaded = page.waitForEvent("load");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await loaded;
+        await page.getByText("No profile yet.").waitFor();
+        expect(refuse.refused).toBeGreaterThanOrEqual(4);
+        // The persona has one Home and one profile.
+        expect(refuse.created).toBe(2);
+      },
+      false,
+      [],
+      5,
     );
   });
   it("keeps a separate session count for repeated static tabs", async () => {

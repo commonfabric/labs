@@ -56,7 +56,7 @@ import {
   registrationStatus,
 } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
-import { openFirst } from "./busy.ts";
+import { openWithNotice } from "./busy.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
@@ -260,7 +260,7 @@ async function browserRuntime(
     const connect = () => connectDevice(server, as, did, end, address);
     return primary
       ? connect()
-      : openFirst(server, connect, () => !stopped && !ending);
+      : openWithNotice(server, connect, () => !stopped && !ending);
   };
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {

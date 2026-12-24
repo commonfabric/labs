@@ -119,6 +119,7 @@ export async function withDirectory(
   settings: Record<string, unknown> = {},
   binary: "commonfabric-row-server" | "cf" = "commonfabric-row-server",
   ownerQuota = guest === owner.did ? 2 : 1,
+  otherQuota?: number,
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -137,6 +138,7 @@ export async function withDirectory(
     await Deno.writeTextFile(
       dir + "/creation.json",
       JSON.stringify({
+        default: otherQuota,
         creators: { [guest]: 1, [owner.did]: ownerQuota },
         invitation_lifetime_ms: 120000,
         invitation_by_secret: true,

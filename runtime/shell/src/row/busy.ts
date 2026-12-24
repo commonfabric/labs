@@ -5,11 +5,12 @@ import { type Deployment, whenAvailable } from "@commonfabric/lib-shell/row";
 import { element } from "./controls.ts";
 
 /**
- * Returns what `open` opens for a page that has no other session. While the
- * server is unavailable, the page says so. Before each further attempt it
- * reads the server's address again. It stops when `wanted` returns false.
+ * Returns what `open` opens. While the server is unavailable, the page says
+ * so. Before each further attempt it reads the server's address again, which
+ * ends every session of the page. It does not do so while the page has a
+ * session. It stops when `wanted` returns false.
  */
-export async function openFirst<T>(
+export async function openWithNotice<T>(
   server: Deployment,
   open: () => Promise<T>,
   wanted?: () => boolean,
@@ -21,8 +22,9 @@ export async function openFirst<T>(
         notice = element("output", "The server is busy. Trying again…");
         document.body.append(notice);
       }
-      if (server.channels) await server.channels.refresh(ms);
-      else await new Promise((resolve) => setTimeout(resolve, ms));
+      if (server.channels && !server.channels.inUse) {
+        await server.channels.refresh(ms);
+      } else await new Promise((resolve) => setTimeout(resolve, ms));
     });
   } finally {
     notice?.remove();

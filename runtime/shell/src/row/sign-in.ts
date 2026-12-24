@@ -22,7 +22,7 @@ import {
   consumeDeviceLinkFragment,
   type DeviceLinkFragment,
 } from "../lib/device-link.ts";
-import { openFirst } from "./busy.ts";
+import { openWithNotice } from "./busy.ts";
 import { element } from "./controls.ts";
 import { brandMark } from "./navigation.ts";
 
@@ -321,7 +321,7 @@ export async function openEnrolledConnection(
   const establishHome = options.establish ?? registerHome;
   let connection: DeviceConnection | undefined;
   const connect = () =>
-    openFirst(server, () =>
+    openWithNotice(server, () =>
       openDevice(
         server,
         candidate,
@@ -332,7 +332,7 @@ export async function openEnrolledConnection(
   const establishAndReconnect = async () => {
     connection?.socket.close();
     connection = undefined;
-    await openFirst(server, () => establishHome(server, root));
+    await openWithNotice(server, () => establishHome(server, root));
     connection = await connect();
   };
   let opened: DeviceConnection;

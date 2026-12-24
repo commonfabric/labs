@@ -60,6 +60,7 @@ import {
 import { registrationStatus } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
+import { openWithNotice } from "../src/row/busy.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -1587,6 +1588,7 @@ describe("Row shell browser", () => {
         base: new URL("https://server.invalid/"),
         identity: new SigningKey().did,
         channels: {
+          inUse: false,
           open: () => Promise.reject(new Error("Unexpected socket")),
           refresh(ms) {
             shown.push(body.children.map((c) => c.textContent).join());
@@ -1638,6 +1640,43 @@ describe("Row shell browser", () => {
         Array(3).fill("The server is busy. Trying again…"),
       );
       expect(body.children).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  it("reads the server's address again only while the page has no session", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      for (const inUse of [true, false]) {
+        let refreshes = 0;
+        let attempts = 0;
+        const opened = await openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                refreshes++;
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () =>
+            attempts++
+              ? Promise.resolve("opened")
+              : Promise.reject(new ServerUnavailable(1)),
+        );
+        expect(opened).toBe("opened");
+        expect(attempts).toBe(2);
+        expect(refreshes).toBe(inUse ? 0 : 1);
+      }
     } finally {
       restore();
     }
