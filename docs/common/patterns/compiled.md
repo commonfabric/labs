@@ -157,6 +157,12 @@ A loop that does not end uses up the budget of its event. The event is refused
 and changes nothing. In a function whose result a view uses, such a loop refuses
 the query of that view with `Limit`.
 
+A `for` loop can update two variables:
+`for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
+
+An assignment is a statement and not a value. Write `i++` on a line of its own
+instead of inside `items.at(i++)`.
+
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
 `text.indexOf("\n", start)` costs the distance to the next line. `result += part`
@@ -169,9 +175,6 @@ function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. The keys come in the order of their
 names, as in `JSON.stringify`, and not in the order in which the record was
 written. Declare variables with `const` or `let`, not `var`.
-
-End a function that returns a value with `return`, also after a loop that only
-`return` leaves. Inside a `switch`, set a variable and return it afterwards.
 
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
@@ -348,6 +351,68 @@ pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
+
+## Choose with a switch
+
+A `switch` can test the tag of a tagged union, a literal union, a string, a
+number or a boolean. Cases without statements share those of the next case. A
+case with statements ends with `break`, `continue`, `return` or `throw`, unless
+it is the last.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Size = "small" | "medium" | "large";
+type State = { grams: Default<number, 0>; last: Default<string, ""> };
+
+function gramsOf(size: Size): number {
+  switch (size) {
+    case "small":
+      return 250;
+    case "medium":
+    case "large":
+      return 500;
+  }
+}
+
+const key = handler<{ key: string }, State>(({ key }, state) => {
+  switch (key) {
+    case "s":
+      state.grams += gramsOf("small");
+      break;
+    case "l":
+      state.grams += gramsOf("large");
+      break;
+    default:
+      return;
+  }
+  state.last = key;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  grams: state.grams,
+  last: state.last,
+  key: key(state),
+}));
+```
+
+The compiler reports a `switch` that leaves out a value of a union or a
+boolean. Add the missing cases or a `default`. A `switch` on a string or a
+number needs no `default`.
+
+A function that declares a result needs a `return` only where its end can be
+reached. It needs none after `while (true)` without a `break`, or after a
+`switch` whose cases all return, if the `switch` has a `default` or names every
+value.
+
+What a case reads decides what runs after it. If a case returns early because of
+a private value, a later write to a field with more readers is refused.
 
 ## Read another instance's query
 
@@ -1459,6 +1524,75 @@ to it, it reports a `D18` error. A refusal on some paths can produce a
 notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
+
+## Call an instance in another space
+
+A view can show a board from another space and call its verbs. Declare the
+board as an `InstanceRef` with the exports and verbs you use, and call a verb
+as in one space:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+type Board = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type State = { board?: Board };
+
+const addTwo = handler<void, State>((_, { board }) => {
+  if (board === undefined) throw new Error("Choose a board first.");
+  board.add({ by: 2 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const { board } = s;
+  return {
+    [UI]: (
+      <div>
+        <button type="button" onClick={addTwo(s)}>Add two</button>
+        {board !== undefined && (
+          <button type="button" onClick={() => board.add({ by: 1 })}>
+            Add one
+          </button>
+        )}
+      </div>
+    ),
+  };
+});
+```
+
+The person who presses needs their own access to the board. The board's space
+checks it as for a call made there. If it refuses, the person sees the kind of
+refusal. The text of an error thrown by the board stays in its space, so check
+what you can in your own view.
+
+Data keeps its label when a call takes it to the board. If the handler uses
+data saved beside your view, in the argument or in a condition, that data goes
+to the board with the label of your view's space. A field of the board admits
+it if everybody can read your view's space, or if the field declares
+confidentiality for people who can read it. Any other field refuses it, and the
+person sees `policy`. What the person typed, constants, and the board's own
+exports do not add this label. An export of another board does, because which
+boards your view names is data of its space.
+
+The server receives the value of a press, but not which button sent it. If one
+button passes saved data to `board.add`, the values of every button in the view
+that calls `board.add` get the label. Pass saved data and other values to
+different verbs, or through different handlers of the view.
+
+A handler that calls another space makes that one call and can change
+`PerSession` state, such as clearing a draft. It cannot write anything else
+yet.
+
+[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+say how labels cross and which calls the runtime does not support yet, such as
+several calls in one handler and calls to a space on another server.
 
 ## Show a pending action
 

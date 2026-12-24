@@ -4823,6 +4823,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         BytesSha256,
     ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
@@ -4840,7 +4841,9 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringIncludes, LibraryOp::String("includes")),
         (StringStartsWith, LibraryOp::String("startsWith")),
         (StringEndsWith, LibraryOp::String("endsWith")),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6515,6 +6518,14 @@ mod bytes;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
@@ -6529,6 +6540,10 @@ mod foreign_files;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
