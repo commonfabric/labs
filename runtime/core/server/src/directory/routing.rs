@@ -15028,8 +15028,8 @@ export const Form=pattern((s:PatternState<State>)=>({
 
     /// A server of an earlier release reads the queued rules of all spaces when
     /// it starts, and it can start again with the files of this one.
-    #[test]
-    fn an_older_server_reads_a_stored_writer_with_a_count() -> HostResult<()> {
+    #[tokio::test]
+    async fn an_older_server_reads_a_stored_writer_with_a_count() -> HostResult<()> {
         use commonfabric_core_store::space::Provenance;
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Older {
