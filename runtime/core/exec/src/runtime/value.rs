@@ -8,7 +8,9 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
 
 use super::QueryCursor;
 
@@ -303,10 +305,7 @@ impl Datum {
     }
 
     /// Joins the labels of this value and of every value that it holds.
-    pub fn joined_label(
-        &self,
-        labels: &mut LabelDictionary,
-    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
+    pub fn joined_label(&self, labels: &mut LabelDictionary) -> Result<TimedLabel, KernelFault> {
         join_labels(self.label.clone(), self.children(), labels)
     }
 

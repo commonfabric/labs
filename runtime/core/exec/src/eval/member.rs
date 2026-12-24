@@ -142,7 +142,10 @@ pub(crate) fn window(
     let items = match &*array.value {
         Value::Array(items) => items,
         Value::Reason(_) => return Ok((array.clone(), array.value.allocation_bytes())),
-        _ => return Err(Refusal::InvalidInput.into()),
+        _ => {
+            let label = Ok(array.label.clone());
+            return Err(FailedRead::after(Refusal::InvalidInput, label));
+        }
     };
     let mut membership = array.label.clone();
     let mut failed = None;
@@ -910,6 +913,10 @@ mod tests {
             let label = failed.map(|failed| failed.label.unwrap());
             assert_eq!(label.as_ref().map(Option::as_ref), read);
         }
+        let absent = Datum::new(Value::Undefined, private.clone());
+        let count = [Datum::new(Value::Int(1), public)];
+        let failed = window(&absent, &count, &mut labels, &mut 3).unwrap_err();
+        assert_eq!(failed.label, Ok(Some(private)));
     }
 
     /// Each row has a public key, a value of its own reader and a value of
