@@ -472,26 +472,51 @@ struct Welcome {
   ([SERVER-12](11-server-host.md#transport)), and the next message the
   session reads for each such subscription is a `first`.
 
-### A reason the client does not know
+### When a session ends, and reasons the client does not know
 
-- **CONN-29.** A client that receives `refused` or `closing` with a reason
-  it does not know reads the rest of the message. If the message states a
-  time to wait, the client connects again after the longer of two times:
-  the stated one, and its own wait between attempts. Its own wait grows with
-  each attempt, and starts again from its shortest only after a session has
-  opened. If the message states no time, the client does not connect again
-  by itself. It connects again only when the person asks it to, and each
-  request makes one attempt. Its library returns to the program that the
-  reason is unknown, with the unsettled events, and keeps them (CONN-22). The
-  program decides what it shows. A `closing` with an unknown reason ends only
-  the session it names.
-- **CONN-30.** The same holds for one request. A client that receives an
-  answer, a reason or a cause that it does not know treats it as the general
-  one of its group. An unknown reason in a `refusal`, or an unknown class in a
-  refused or `rejected` event ([CALL-14](20-invocation-and-outcomes.md#what-an-outcome-holds)),
-  is a refusal with no detail. The library returns it as refused, with
-  `unknown` as the reason. The session and its other requests go on, and the
-  client does not ask again by itself.
+- **CONN-29.** A client whose session ends, or is refused, does this:
+
+  - _It connects again by itself_ where CONN-11 or CONN-17 says so. With a
+    reason it does not know, it reads the rest of the message, and connects
+    again by itself only if the message states a time to wait. A server
+    states a time with each later reason that can pass by itself.
+  - _It waits_ before it connects again after `unavailable`, after a
+    `restart` it did not ask for, and after a reason it does not know. It
+    waits the longer of two times, and a random part more, so that clients
+    that were ended together do not return together. The two times are the
+    stated one and the client's own wait between attempts. Its own wait grows
+    with each attempt up to a longest wait. It starts again from the shortest
+    only after a session has served something: a `first`, or an answer to a
+    request.
+  - _It stops_ in every other case, and connects again only when its program
+    asks. Each request makes one attempt. An interactive program asks only
+    when its person asks.
+  - _It keeps its unsettled events_, whatever the reason. Its library returns
+    the reason to the program, or that the reason is unknown, with those
+    events. Before a client gives up its memory, as a page does when it
+    loads again, it writes its unsettled events to storage that it reads when
+    it starts, or, where it cannot, it tells the person which actions were
+    not confirmed. It never discards an unsettled event without one of the
+    two, as CONN-21 says for an update.
+
+  A `closing` ends only the session it names, also with a reason the client
+  does not know. In `closing`, the reason `protocol` has the number 4.
+- **CONN-30.** The same holds for one request.
+
+  - _An unknown reason or class is a refusal._ An unknown reason in a
+    `refusal`, or an unknown class in a refused or `rejected` event
+    ([CALL-14](20-invocation-and-outcomes.md#what-an-outcome-holds)), is a
+    refusal with no detail. The library returns it as refused, with
+    `unknown` as the reason, and not as a class that it knows. The client
+    does not ask again by itself.
+  - _An unknown kind of outcome leaves the event uncertain_, and so does an
+    unknown answer to an `outcome` query. The event may have taken effect. The
+    library reports it as uncertain
+    ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)). The
+    client keeps the event, and neither sends it again nor reports it as
+    refused.
+
+  In each case the session and its other requests go on.
 
   A server sends a new answer only to a session that listed its feature
   (CONN-6), and gives any other session the general one. If a later version
@@ -564,7 +589,9 @@ CONN-29 and CONN-30 are not built.
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
-| A server gives a reason that an older client does not know, and the client connects again for ever, or loses its whole session over one request | CONN-6, CONN-29, CONN-30 | T-CONN-17 | |
+| A server gives a reason that an older client does not know, and the client connects again for ever, or loses its whole session over one request, or reports as refused a change that was saved | CONN-6, CONN-29, CONN-30 | T-CONN-17 | |
+| A session ends for a reason other than an update, and the person's unconfirmed actions are lost without notice | CONN-29 | T-CONN-17 | |
+| A server restarts, and all its clients connect again at one moment, or stop because they were refused for a short time | CONN-29 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
@@ -708,18 +735,30 @@ CONN-29 and CONN-30 are not built.
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
-- **T-CONN-17. A reason the client does not know.** `refused` and `closing`
-  are each sent with a reason that no version defines. With a time to wait,
-  the client connects once after it. With a time of zero, sent at every
-  attempt, the waits between attempts grow to the client's longest wait, and
-  do not start again before a session opens. With no time, the client makes
-  no connection by itself, counted over a time longer than its longest wait,
-  makes one attempt when the person asks, and returns its unsettled events.
-  Another session on the same connection continues. A `refusal` and a
-  `rejected` with a reason that no version defines each end their own request
-  as refused. The request is not sent again, and a second request on the same
-  session is served. The browser shell, an embedded shell and the native
-  client each pass.
+- **T-CONN-17. The end of a session, and reasons the client does not know.**
+  `refused` and `closing` are each sent with a reason that no version defines.
+  With a time to wait, the client connects once after it, and so it does after
+  `unavailable` and after `restart`. With a time of zero, sent at every
+  attempt, the waits between attempts grow to the client's longest wait. They
+  do not start again when a session opens and ends before it served anything,
+  and do after a session that delivered a `first`. Many clients that are
+  ended at one moment with one stated time do not connect at one moment, and
+  none connects before that time. With no time, the client makes no
+  connection by itself, counted over a time longer than its longest wait, and
+  makes one attempt for each request of its program. Another session on the
+  same connection continues. A `closing` with the number 4 is read as
+  `protocol`.
+  For each reason of CONN-11 and CONN-17, and for an unknown one, a client
+  with an event that was not sent and one that was sent and not answered
+  returns both. After a page has loaded again, it still has both, or the
+  person was told which they are.
+  A `refusal` and a `rejected` with a reason that no version defines each end
+  their own request as refused, with `unknown` as the reason. The request is
+  not sent again, and a second request on the same session is served. An
+  outcome of a kind that no version defines, and such an answer to an
+  `outcome` query, each leave the event uncertain and kept, and the session
+  serves a second request. The browser shell, an embedded shell and the
+  native client each pass.
 
 ## Interfaces to other modules
 
