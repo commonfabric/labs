@@ -3341,7 +3341,8 @@ impl Execution<'_> {
                 .member_owner(peer, *id.as_bytes(), &contract_verb.name)
                 .map_err(|_| ReasonClass::Unavailable)?
                 .ok_or(ReasonClass::NotFound)?;
-            // The receiver would learn which instance a private input names.
+            // Without a label, what the receiver stores would tell everyone which
+            // instance a private input names.
             if path != Label::default() {
                 return Err(ReasonClass::Policy);
             }
