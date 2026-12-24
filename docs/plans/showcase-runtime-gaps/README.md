@@ -31,6 +31,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
+| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | | | ☐ | | | ☐ | ☐ | free; after item 23, before item 24. Found by the builder |
 
 ### Items that already have an owner
 
@@ -173,6 +174,8 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [ ] The same cases with a wish for a value of the space.
 - [ ] A person who may not read the offered value cannot tell from the page or from `cf read` whether it exists, unless the
   policy lets them know.
+- [ ] A page whose list filters by the wished profile keeps its page, list included, for a person without a profile. For a
+  profile of another shape the whole page is still lost; that is item 29.
 
 ### 24. A page can wish for some of the fields of a record
 
@@ -561,6 +564,25 @@ It is not the work limit of #10882. The most that a finished showcase uses of th
 - [ ] A filter with many shared values compiles too (`selection.rs` calls the same function).
 - [ ] The 17 entries of the finished showcases compile.
 - [ ] A function that an author writes with more than 64 parameters gets a message with the limit and the line.
+
+### 29. A list that uses an unavailable value is missing only at its own place
+
+Test pattern: [`cases/29-list-with-unavailable`](cases/29-list-with-unavailable).
+
+**Fault.** `s.saved.filter((r) => r.note === s.profile?.name).map(…)` takes the whole page away when `s.profile` is
+unavailable. The list is a query of its own, and a query without one of its inputs ends the view. This holds for every
+unavailable value, not only for a wish. A count of the same rows is missing at its own place, and the rest stays. #10884 did
+this for values.
+
+**Build.** A list, a lookup or an order whose input is unavailable is unavailable itself, with the same reason, at its own
+place. The rest of the view stays. A view that repeats over it draws nothing there. `isUnavailable` can ask about it.
+
+**Confirm.**
+- [ ] The test pattern shows the heading, the count and a button that works, for a person with a profile of another shape.
+- [ ] The same for a `sort`, a `find`, a list in a row of another list, and a list whose rows have buttons.
+- [ ] When the value becomes available while the page is open, the list appears, and it goes again when the value does.
+- [ ] A value that is withheld from the reader gives the same result, and the reason tells nothing about it.
+- [ ] A handler that uses such a list is refused, and does not run with an empty one.
 
 ## Batch 2
 
