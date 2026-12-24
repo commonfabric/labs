@@ -14647,6 +14647,52 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    /// As above, with a call for each user in place of an agent.
+    #[tokio::test]
+    async fn a_call_for_each_user_runs_after_an_act_of_a_limited_session() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; seen:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const see=handler<{text:string},State>(({text},s)=>{s.seen.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const seeTask=see(s);
+ return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let markers = space.key(space.plan.rules.keys().next().unwrap().0);
+        let returned = (
+            Value::Bytes(person.session.principal.0.to_vec()),
+            Value::Record([(1, Value::Bool(false)), (2, Value::Bool(true))].into()),
+        );
+        let limits = [
+            AuthorityCase::DelegateWriter,
+            AuthorityCase::Verb(space.plan.header.lineage.0, "add"),
+        ];
+        for (n, limits) in (1..).zip(limits) {
+            let (_lease, session, _output) = connect_writer(&host, limits);
+            space.submit(shared, &mut turn, n, &session, "add")?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(markers))?;
+            let runs = rows.iter().map(|row| (&row.fields[&7], &row.fields[&11]));
+            let runs = Vec::from_iter(runs);
+            assert_eq!(runs, vec![(&returned.0, &returned.1); n.into()]);
+        }
+        Ok(())
+    }
+
     /// A handler refuses because of a field that only the person it runs as may
     /// read. The commit is another member's than the creator's.
     #[tokio::test]
