@@ -356,8 +356,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             },
         );
     let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
-        // The first two request sites in Work put the copy before the agent
-        // in the rule scan. Check the actual prompt below as well as its label.
+        // The names of the requests decide the order of their rules in the scan.
+        // The rule of `copy` comes before the agent's. Check the actual prompt
+        // below as well as its label.
         let message = if scenario == Scenario::Fired {
             r#"message:Default<string,"">;"#
         } else {
@@ -365,8 +366,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         source.replace("interface State {", &format!("interface State {{ {message}"))
             .replace("const set=handler", "const post=handler<{text:string},State>(({text},s)=>{s.message=text;});\nconst set=handler")
-            .replace(" REQUEST", " const addTask=add(s);\n const copied=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
-            .replace("add:add(s)", "add:addTask,post:post(s),copied,copies:{count:s.tasks.length}")
+            .replace(" REQUEST", " const addTask=add(s);\n const copy=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
+            .replace("add:add(s)", "add:addTask,post:post(s),copied:copy,copies:{count:s.tasks.length}")
     } else {
         source
     };
