@@ -2368,7 +2368,8 @@ const sign = handler<void,State>((_, s) => { s.seen = s.seen + "," + (s.profile?
 const need = handler<void,State>((_, s) => { s.seen = s.needed.name; });
 export const Page = pattern((s: PatternState<State>) => ({
     sign: sign(s), need: need(s), seen: s.seen,
-    [UI]: <main><p>{s.seen}</p><b>{isUnavailable(s.profile) ? "hidden" : s.profile?.name}</b></main>
+    offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
+    [UI]: <p>{s.seen}</p>
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
@@ -2418,14 +2419,11 @@ export const Page = pattern((s: PatternState<State>) => ({
             )
             .await;
             assert!(matches!(control, Control::Welcome { .. }), "{case}");
-            if browser {
-                let view = lock.views.active["entry#Page.[UI]"];
-                let page = (id(10).to_vec(), instance.clone());
-                let (socket, first) =
-                    socket::subscription(limited, page.0, page.1, false, view).await;
-                let hidden = Value::text(&"hidden".into());
-                assert!(contains_value(&first.rows, hidden), "{case}");
-                limited = socket;
+            // The server opens no page for a browser with such a session.
+            if !browser {
+                let offer = lock.views.active["entry#Page.offer"];
+                let shown = rows(&mut limited, app, offer, None).await;
+                assert_value(&shown, Value::text(&"Not readable".into()));
             }
             // A session can call a root only after it asked for it itself. It asks
             // before the first call, whose changes come on the same connection.
