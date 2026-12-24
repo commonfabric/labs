@@ -409,7 +409,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   commits between the read and the edge, the host records that commit as a
   cause of the rule. If a source space is in use during the evaluation, the
   host records its last commit as a cause for the person whose act is
-  evaluated, and VIEW-95 applies to it as to a change of that space. The host
+  evaluated. VIEW-95 applies to both as to a change of that space, so the rule
+  waits while the source is sealed for a move. The host
   stores the number of VIEW-70 with each cause, so it survives a restart. An
   evaluation that could not read every source adds edges and removes none. If
   the server stops without closing a space, or an error closes it, the last
