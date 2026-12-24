@@ -1681,6 +1681,7 @@ async fn run(
                             // somebody still waits for the outcome.
                             let read = match &request {
                                 Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, Left::default())),
+                                Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, Left::default())),
                                 _ => None,
                             };
                             let left = read.as_ref().map(|(_, left)| left.clone());

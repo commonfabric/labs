@@ -59,7 +59,7 @@ impl Inbox {
         }
     }
 
-    /// Awaits the read of the view that subscription `sub` opens. Meanwhile it
+    /// Awaits a read of the view of subscription `sub`. Meanwhile it
     /// looks at the messages that follow, and sets `left` when one of them ends
     /// the subscription, or the session if `releases`, and when the connection
     /// closes. The session handles those messages after the read, in order.

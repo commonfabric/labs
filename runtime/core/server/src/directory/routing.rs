@@ -4826,7 +4826,9 @@ impl Shared {
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
-                    let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
+                    let bytes = Left::during(admission.left.as_ref(), || {
+                        d.release(live, peer, m.sub_id, &mut batch.dictionaries, true)
+                    });
                     if bytes.is_none() {
                         // The view keeps its earlier window and state.
                         d.window = old;
@@ -4839,6 +4841,11 @@ impl Shared {
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
+                if delta.is_none() && admission.left.as_ref().is_some_and(Left::is_set) {
+                    live.subscribers.insert(peer.id, subscriber);
+                    live.application.forget_reads();
+                    return Ok(());
+                }
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
@@ -6064,7 +6071,7 @@ pub(crate) struct Admission {
     /// has the event answered as unavailable.
     aside: Option<Arc<Mutex<Option<SetAside>>>>,
     /// Set while a view is read if its session stops waiting. Only a request
-    /// that opens a view has one, and a save or a rule never does.
+    /// that opens a view or moves its window has one, never a save or a rule.
     pub(crate) left: Option<Left>,
 }
 
@@ -11977,27 +11984,31 @@ export const Notes = pattern((s: PatternState<State>) => ({
         for n in 0..6 {
             assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(n))?);
         }
-        let read = |turn: &mut Turn, once, left: Option<Left>| {
+        let window = |count| ViewWindow {
+            cursor: vec![],
+            count,
+        };
+        let subscribe = || {
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: window(20),
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            })
+        };
+        let serve = |turn: &mut Turn, message, once, left: Option<Left>| {
             shared.serve(
                 &mut turn.slot,
                 &peer,
                 Request::View(
-                    ClientMessage::Subscribe(SubscribeMessage {
-                        sub_id: 1,
-                        request_id: 1,
-                        space: id.to_vec(),
-                        instance: instance.to_vec(),
-                        view,
-                        parameters: vec![],
-                        window: ViewWindow {
-                            cursor: vec![],
-                            count: 100,
-                        },
-                        held_plan_hashes: vec![],
-                        positions: None,
-                        include_changes: false,
-                        session_values: vec![],
-                    }),
+                    message,
                     crate::protocol::ReadOptions {
                         once,
                         ..Default::default()
@@ -12012,39 +12023,63 @@ export const Notes = pattern((s: PatternState<State>) => ({
                 &mut false,
             )
         };
+        // Nothing that an earlier read left in memory helps the next one.
+        let wake = |turn: &mut Turn| {
+            turn.slot.live = None;
+            peer.subs.lock().unwrap().clear();
+            turn.slot.wake(shared, id)
+        };
         for once in [true, false] {
-            // Nothing that an earlier read left in memory helps the next one.
-            let wake = |turn: &mut Turn| {
-                turn.slot.live = None;
-                turn.slot.wake(shared, id)
-            };
             wake(&mut turn)?;
-            read(&mut turn, once, None)?;
+            serve(&mut turn, subscribe(), once, None)?;
             let whole = inbox.try_recv()?.0.to_vec();
             let ServerMessage::First(first) = ServerMessage::decode(&whole)? else {
                 panic!("expected a baseline")
             };
-            assert!(first.rows.len() > 24);
-            peer.subs.lock().unwrap().clear();
-
-            let mut ended = 0;
-            loop {
+            // Each row has at least its identifier of 32 bytes.
+            assert!(first.rows.len() > 20 * 32);
+            for questions in 0.. {
                 wake(&mut turn)?;
-                read(&mut turn, once, Some(Left::after(ended)))?;
+                let left = Left::after(questions);
+                serve(&mut turn, subscribe(), once, Some(left))?;
                 if let Ok(packet) = inbox.try_recv() {
                     assert_eq!(packet.0.to_vec(), whole);
-                    peer.subs.lock().unwrap().clear();
+                    assert!(questions > 3, "the read asked {questions} times");
                     break;
                 }
-                ended += 1;
                 assert!(peer.subs.lock().unwrap().is_empty());
                 let live = turn.slot.live.as_mut().expect("the space stays open");
                 assert_eq!(live.active_subscriptions(), 0);
-                read(&mut turn, once, None)?;
-                assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "after {ended}");
-                peer.subs.lock().unwrap().clear();
+                serve(&mut turn, subscribe(), once, None)?;
+                assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
             }
-            assert!(ended > 3, "the read asked {ended} times");
+        }
+        // A window that does not move leaves the view as it was.
+        let scroll = || {
+            ClientMessage::Window(crate::protocol::WindowMessage {
+                sub_id: 1,
+                request_id: 2,
+                window: window(24),
+            })
+        };
+        let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| -> HostResult<()> {
+            wake(turn)?;
+            serve(turn, subscribe(), false, None)?;
+            inbox.try_recv()?;
+            Ok(())
+        };
+        open(&mut turn, &mut inbox)?;
+        serve(&mut turn, scroll(), false, None)?;
+        let whole = inbox.try_recv()?.0.to_vec();
+        for questions in 0.. {
+            open(&mut turn, &mut inbox)?;
+            serve(&mut turn, scroll(), false, Some(Left::after(questions)))?;
+            if let Ok(packet) = inbox.try_recv() {
+                assert_eq!(packet.0.to_vec(), whole);
+                break;
+            }
+            serve(&mut turn, scroll(), false, None)?;
+            assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
         }
         assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(9))?);
         Ok(())
@@ -12137,7 +12172,8 @@ export const Notes = pattern((s: PatternState<State>) => ({
         let ServerMessage::First(first) = ServerMessage::decode(&first)? else {
             panic!("expected a baseline")
         };
-        assert!(first.rows.len() >= 8);
+        // Four rows of each event pass the filter.
+        assert!(first.rows.len() > 8 * 32);
         Ok(())
     }
 
