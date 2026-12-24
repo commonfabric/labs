@@ -3,22 +3,21 @@
 This document says which part of the runtime decides what, which statements
 always hold, and how to change the runtime without breaking them. Read it before
 you add, move or remove a check, a refusal, an error reason or a label rule, and
-before you write code that behaves differently for another space, another server,
-an agent or one particular pattern.
+before you write code that behaves differently for another space, another
+server, an agent or one particular pattern.
 
 The Contextual Flow Control (CFC) specification defines what labels mean. This
 document says where in the runtime each question is decided. The code does not
-follow it everywhere yet.
-[Bring the runtime in line with its layers](../plans/runtime-layers.md) lists the
-known differences and the order in which to repair them. Do not implement one
-statement of this document alone if the plan lists a step before it. Where a
-runtime specification under `docs/specs/` disagrees with this document, the
-specification needs the fix.
+follow it everywhere yet. [Bring the runtime in line with its
+layers](../plans/runtime-layers.md) lists the known differences and the order in
+which to repair them. Do not implement one statement of this document alone if
+the plan lists a step before it. Where a runtime specification under
+`docs/specs/` disagrees with this document, the specification needs the fix.
 
 ## What protects people
 
-People run programs that they have not read, over their own data, and combine the
-results. Two mechanisms make that safe:
+People run programs that they have not read, over their own data, and combine
+the results. Two mechanisms make that safe:
 
 - **Labels.** Every value carries who may read it and who or what made it.
   Whatever is computed from the value carries the same limits.
@@ -28,11 +27,29 @@ results. Two mechanisms make that safe:
   Trusted UI is about acts. It does not limit what a component may draw.
 
 Nothing else protects people from programs. Where a check uses neither a label
-nor such evidence, it is one of the supporting checks listed under
-[The checks](#the-checks), a limit that keeps the service running, or a mistake.
+nor such evidence, it is one of the supporting checks listed under [The
+checks](#the-checks), a limit that keeps the service running, or a mistake.
 
 The runtime fails in two ways. It can show a value to somebody who may not read
 it. It can also stop somebody from doing what their data allows. Both are bugs.
+
+In short:
+
+1. A label says who may read a value and who made it. It stays with the value
+   everywhere.
+2. Only the kernel compares a label with a recipient, and only where somebody
+   receives the value. Only the kernel decides whether a write has what the
+   field asks for.
+3. A limit is lifted only by a release that somebody declared and that has the
+   evidence it asks for.
+4. Evidence is a press on a control that the person could see, a command that
+   they gave, or an instruction that they left standing.
+5. Untrusted code has no other way out.
+6. Storage, spaces, servers and sessions move values and say who is asking. They
+   decide nothing else.
+7. No pattern, server, operator or kind of session is special.
+8. A withheld value withholds only itself, and a refusal says its true reason.
+9. A refusal that the first five do not require is a bug, as a leak is.
 
 ## The layers
 
@@ -53,34 +70,39 @@ These checks protect people. The list is complete.
 1. **Who is asking.** The signature and the delegation of a session are valid,
    and each event is accepted once. A delegation can cover fewer spaces, a lower
    role, fewer verbs or a limit on what may be read. The runtime applies that
-   scope once, where it computes the session's access. The server that stores a
-   space says who its members are and in which role. The other checks use these
-   facts.
+   scope in one place, where it computes the session's access, and computes the
+   access again when the delegation changes. A profile is a person of its own
+   here. The server that stores a space says who its members are and in which
+   role. The other checks use these facts.
 2. **May this recipient have this value.** The kernel decides from the value's
    label when a value is delivered to a person or an agent, and when it leaves
-   for an address outside. A model service that the deployment provides may
-   receive a value unless the value's label asks for a guarantee that the service
-   does not state. Every other outside address counts as everyone.
+   for an address outside. A service that the deployment provides, such as a
+   model, may receive a value unless the value's label asks for a guarantee that
+   the service does not state. Every other outside address counts as everyone,
+   and so does a log or an error report that an operator reads. A label's own
+   rule or a release can still admit such an address (statement 5).
 3. **May this value be written here.** The kernel decides from the value's label
    and from the readers, writers and evidence that the field declares. A field
-   that declares no writers can be written by the writers of its space. The check
-   belongs to each stored write, not to a handler as a whole. Writing a
+   that declares no writers can be written by the writers of its space. The
+   check belongs to each stored write, not to a handler as a whole. Writing a
    `PerSession` value needs no role.
 4. **Did a person do this.** The record of a press names the instance and the
-   version of the plan, and matches what the control displayed. It authorizes one
-   act, once.
+   version of the plan, and matches what the control displayed. A press on a
+   control that was covered or invisible gives no record. The record authorizes
+   one act, once.
 5. **Is there another way out.** Untrusted code runs where it can send nothing
-   except through checks 2 and 3. The plan verifier, the sandbox of a guest frame
-   or a tool, and the rule that images come from stored files belong here. An
-   address that a page loads or that a person follows is a send to that address.
+   except through checks 2 and 3. The plan verifier, the sandbox of a guest
+   frame or a tool, and the rule that images come from stored files belong here.
+   An address that a page loads or that a person follows is a send to that
+   address.
 
 These are not in the list: whether an operation crosses a space or a server, who
-drew a control, a list of allowed plans, a pattern's name, who owns a space, and
-whether the session is an agent, a device or a tab.
+drew a control, a list of allowed plans, a pattern's name, and whether the
+session is an agent, a device or a tab.
 
-If you find a leak that needs another kind of check, change this list first, with
-a test that shows the leak, or the act without evidence, between two people in
-one space. Timing and counters are open problems in the CFC specification
+If you find a leak that needs another kind of check, change this list first,
+with a test that shows the leak, or the act without evidence, between two people
+in one space. Timing and counters are open problems in the CFC specification
 (§14.3). Do not add a check for them here.
 
 ## What always holds
@@ -88,12 +110,12 @@ one space. Timing and counters are open problems in the CFC specification
 ### Data
 
 **1. The kernel decides, and it decides where somebody receives the value.**
-Other code does not compare readers, roles or labels to decide who gets a value. Moving,
-storing, linking and passing as an argument show the value to nobody, because the
-label is still there when somebody reads. Reading from a cache or a copy is
-receiving. A decision stands until a fact that it used changes: a membership, a
-grant, a delegation or a time. If the kernel cannot express a question, extend
-the kernel and the CFC specification.
+Other code does not compare readers, roles or labels to decide who gets a value.
+Moving, storing, linking and passing as an argument show the value to nobody,
+because the label is still there when somebody reads. Reading from a cache or a
+copy is receiving. A decision stands until a fact that it used changes: a
+membership, a grant, a delegation or a time. If the kernel cannot express a
+question, extend the kernel and the CFC specification.
 
 **2. A label goes wherever its value goes.** This includes variables, lists,
 conditions, event arguments, references, files, prompts, other spaces and other
@@ -122,9 +144,8 @@ know about is a different case: the pattern declares whether such rows are left
 out (CFC §8.17.2).
 
 A field that declares no readers stores a value whatever limits it has, and the
-value keeps them. A field that
-declares its readers refuses a value that they may not read, unless a declared
-release covers it.
+value keeps them. A field that declares its readers refuses a value that they
+may not read, unless a declared release covers it.
 
 **4. Where a value is stored does not say who may read it.**
 
@@ -132,48 +153,54 @@ release covers it.
   space. A value from such a field carries that limit like any other, also in
   another space and on another server. "Everyone" is a declared label, and it
   differs from no declaration. Whether a person is a member is looked up when
-  they read. If the lookup is not possible, the value is unavailable, never
-  readable. A space has no other meaning for privacy, and its owner has no other
-  special right over data.
+  they read. An answer from another server holds for a stated time. Without a
+  valid answer the value is unavailable, never readable. A space has no other
+  meaning for privacy. `owner` is a role like the others: a declaration can ask
+  for it, and it gives no right over data that no declaration states.
 - *Servers* are peers. The same program, people and labels give the same result
   within one instance, between two spaces and between two servers. Distance can
   add waiting and "unavailable". Whether to connect to a server is decided for
-  the whole server. A label may ask for a guarantee that a server states. Nothing
-  else distinguishes servers.
-- *`PerUser` and `PerSession`* give each person or each tab a value of their own.
-  They make nothing private. Private data is private because of its label.
+  the whole server. A label may ask for a guarantee that a server states.
+  Nothing else distinguishes servers.
+- *`PerUser` and `PerSession`* give each person or each tab a value of their
+  own. They make nothing private. Private data is private because of its label.
 
 ### People and evidence
 
-**5. A release is declared, never automatic.** There are three forms:
+**5. A release is declared, never automatic.** The forms are:
 
-- *A press.* The pattern declares which values a control releases and which field
-  receives them. The press releases those values, as they were displayed, to the
-  readers of that field, once. No second question follows.
+- *An act of the person.* The pattern declares which values a control releases
+  and which field receives them. The press releases those values, as they were
+  displayed, to the readers of that field, once. No second question follows.
+  Other evidence that statement 9 accepts releases what it names in the same
+  way.
 - *A rule in the value's own label* releases the limit that carries the rule to
   the recipient that the rule names, for example a token to the service that
   issued it. A limit that the value has from another source stays.
 - *A grant* releases a value until somebody withdraws it.
+- *Following a link* sends its address to where it leads, if a person wrote the
+  address and nothing changed it on the way, or a rule covers how it was made
+  (CFC §13.13).
 
 A release lifts only the limits that this person may lift. When several people
 hold a value, its label says whether one of them is enough. Nothing in the event
-and nothing that the handler computes changes the audience. A pattern that nobody
-has reviewed can release with one press.
+and nothing that the handler computes changes the audience. A pattern that
+nobody has reviewed can release with one press.
 
 **6. Patterns declare trusted UI, and no pattern is special.** The runtime
 verifies what a control displayed and that a person pressed it. It does not
 matter which pattern drew the control, or whether that pattern is embedded in
 another one. Such a press can release data, start an agent, invite a member or
-send a message, if the person has the role that the act needs. The act is exactly
-what the control displayed: the person and the role invited, the text of the
-command, the message and its recipient.
+send a message, if the person has the role that the act needs. The act is
+exactly what the control displayed: the person and the role invited, the text of
+the command, the message and its recipient.
 
 The runtime and the shell do not recognize a pattern by its name, hash, lineage
 or fields. Data may name code: a field names the handlers that may write it, a
-label may ask for a particular surface, and evidence names the plan that drew the
-control.
+label may ask for a particular surface, and evidence names the plan that drew
+the control.
 
-The program that draws the page, the shell or a native app, is trusted to draw
+The program that draws the page or reads the command line is trusted to draw
 what the pattern declared and to report what the person did. A native app may
 wrap a pattern and use its verbs.
 
@@ -186,22 +213,27 @@ No code upstream removes evidence because somebody could misread it.
 
 **8. Behind every session is a person.** A device, a tab and a session only show
 which person is acting. An agent acts for a person, with that person's access as
-the delegation narrows it. There is one difference: an event from an agent's
-session, and an event that nobody sent, carries no press, and what it writes is
-marked as written for the person. Two things refuse such an event: a field that
-declares that it needs a press, and an act named in statement 9 without the
-evidence that it accepts. Every other control, for example "Archive", works for
-the agent as in the person's own session. An event that nobody sent,
-such as one from a rule or a clock, runs with the access of the person who
-created the instance.
+the delegation narrows it. There is one difference: its events carry no press,
+and what they write is marked as written for the person. Two things refuse such
+an event: a field that declares that it needs a press, and an act named in
+statement 9 without the evidence that it accepts. Every other control, for
+example "Archive", works for the agent as in the person's own session.
+
+An event that nobody sent, such as one from a rule or a clock, carries no press
+either and names no author. It runs with the access of the person who created
+the instance, and for a value that each person has of their own, of that person.
+A run of an agent has the access of the person whose event led to it.
 
 **9. Ask a person only what they can judge, once, and only where it matters.**
 Work inside the fabric that shows nothing to anybody new needs no permission. An
-act that changes something outside, releases a value, gives a grant or changes
-who is a member needs evidence that names the act: a press on a control that
-shows it, a command that the person typed or confirmed by a press, or a standing
-instruction that they gave and can take back. A question that shows an identifier
-or JSON is not evidence of anything.
+act needs evidence that names it if it changes something outside, releases a
+value, gives a person access or takes it from them, deletes a space, or leaves a
+standing instruction. The evidence is a press on a control that shows the act, a
+command that the person typed or confirmed by a press, or a standing instruction
+that they gave and can take back. It can name a later time, as "Send tomorrow at
+nine" does. Installing a pattern, following its updates, joining and leaving are
+not such acts. A question that shows an identifier or JSON is not evidence of
+anything.
 
 ### The system
 
@@ -215,13 +247,13 @@ cannot see people's data, so nothing waits for an operator to review it.
 reason is a value too. It has the label of what decided it, and a person who may
 not read it gets "not found".
 
-**12. Patterns compose without extra rules.** What works in a pattern alone works
-when the pattern is embedded, called, or used from another space or server. That
-includes several calls in one handler, a call together with a write, a call from
-a rule, a reference or a file as an argument, and a verb that has effects.
-Embedding is a reference in the template, and the templates are combined. Each
-person sees what they may read, and the author does not have to know where the
-other instance is.
+**12. Patterns compose without extra rules.** What works in a pattern alone
+works when the pattern is embedded, called, or used from another space or
+server. That includes several calls in one handler, a call together with a
+write, a call from a rule, a reference or a file as an argument, and a verb that
+has effects. Embedding is a reference in the template, and the templates are
+combined. Each person sees what they may read, and the author does not have to
+know where the other instance is.
 
 An operation has one implementation. If the runtime chooses between two by a
 property of the program or the session, the two differ somewhere, and a person
@@ -244,10 +276,11 @@ implementation that is to remain.
 
 Choose in this order. If the person may not know that the thing exists, say "not
 found". If its label keeps it from them, say that. If waiting can change the
-result, say "unavailable" and what the runtime is waiting for. Do not use
-"not found" for a missing role on something that the person can see, and never use
-"unavailable" for something that waiting cannot change. When one part calls another, the reason of the inner part reaches
-the person unchanged, if they may read it.
+result, say "unavailable" and what the runtime is waiting for. Do not use "not
+found" for a missing role on something that the person can see, and never use
+"unavailable" for something that waiting cannot change. When one part calls
+another, the reason of the inner part reaches the person unchanged, if they may
+read it.
 
 ## Reasons for a restriction that do not hold
 
@@ -265,17 +298,17 @@ These thoughts usually come before a restriction that has to be removed later.
   person gave it, and what it writes says so. Only a press is missing.
 - **"The text could be an instruction to an agent."** The harness gives text its
   role from the label. Text without the evidence for a command is data.
-- **"Nobody reviewed this pattern, and it declares its own trusted control."** The
-  person sees what the control shows. The press releases that and nothing else,
-  and only from the limits that this person may lift.
+- **"Nobody reviewed this pattern, and it declares its own trusted control."**
+  The person sees what the control shows. The press releases that and nothing
+  else, and only from the limits that this person may lift.
 - **"The component or the frame could pass the value on."** What comes out has
   the limits of what went in.
-- **"The person could press without thinking."** They press a second question the
-  same way.
+- **"The person could press without thinking."** They press a second question
+  the same way.
 - **"An operator should allow this first."** An operator cannot see the data and
   cannot judge the case. The label can state what the data needs.
-- **"This is not decided yet, and refusing is safe."** A refusal breaks a use, and
-  later work builds on it as if it were a rule.
+- **"This is not decided yet, and refusing is safe."** A refusal breaks a use,
+  and later work builds on it as if it were a rule.
 
 A new refusal because of a label or evidence needs the CFC section that requires
 it, and a test that fails without it: a person reads a value that its label
@@ -294,17 +327,18 @@ choice between mechanisms.
 
 1. **Describe what a person wanted to do, and what happened instead.** One
    sentence each, without identifiers.
-2. **Find the question that was decided wrongly, and the layer that decides it.**
-   Use the table of layers and [Where things belong](#where-things-belong). Often
-   the symptom appears in one layer and the cause is in another.
+2. **Find the question that was decided wrongly, and the layer that decides
+   it.** Use the table of layers and [Where things
+   belong](#where-things-belong). Often the symptom appears in one layer and the
+   cause is in another.
 3. **Test your idea against these four questions.**
    - *One space.* Would the same rule make sense between two instances in one
      space? If not, leave it out.
    - *Own session.* Would you refuse the same act if the person did it in their
      own session? If not, do not refuse it for their agent, tab or device. The
      exception is an act that asks for a press.
-   - *Any other.* Does the rule still make sense with another pattern, component,
-     consumer or service? If it names one, it is in the wrong layer.
+   - *Any other.* Does the rule still make sense with another pattern,
+     component, consumer or service? If it names one, it is in the wrong layer.
    - *Remove it.* Without this check, who reads a value that its label forbids?
      Or which act happens without the evidence that is asked for, or which value
      names an author who did not write it? If you cannot name the person and the
@@ -320,32 +354,32 @@ choice between mechanisms.
 6. **Remove what compensated for the bug in the same pull request, and not
    earlier.** Search for checks, lists, settings and special types that exist
    because of it. One that prevents a leak stays until the cause is repaired.
-7. **If the change adds a mechanism beside labels and trusted UI, stop and return
-   to step 2.** If the correct repair needs much new code for a rare case, leave
-   the behavior as it is, and tell the owner what the case is and what a person
-   notices. A rare case is no reason to add a refusal.
+7. **If the change adds a mechanism beside labels and trusted UI, stop and
+   return to step 2.** If the correct repair needs much new code for a rare
+   case, leave the behavior as it is, and tell the owner what the case is and
+   what a person notices. A rare case is no reason to add a refusal.
 8. **If infrastructure is missing, build it.** Until it is built, return "not
-   supported yet" and name the item in the plan that builds it. Changing only the
-   reason of a refusal does not repair it. If the act works in one of the four
-   places of step 10, the gap in the other places is a bug, and no reason to add a
-   rule here or in a specification.
+   supported yet" and name the item in the plan that builds it. Changing only
+   the reason of a refusal does not repair it. If the act works in one of the
+   four places of step 10, the gap in the other places is a bug, and no reason
+   to add a rule here or in a specification.
 
 ### Tests and the pull request
 
 9. **Test that the useful act works, and that the wrong person still sees
    nothing.** One test without the other proves little.
 10. **Run the same test in four places**: within one instance, between two
-    instances in one space, between two spaces, and between two servers. Write it
-    once, with the place as a parameter. The result is the same, except that a
-    part that cannot be reached reads "unavailable". Add a run in which an agent acts for the
-    person, where the act asks for no press.
+    instances in one space, between two spaces, and between two servers. Write
+    it once, with the place as a parameter. The result is the same, except that
+    a part that cannot be reached reads "unavailable". Add a run in which an
+    agent acts for the person, where the act asks for no press.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 
 ### Keep it fast
 
-- Decide for each pair of label and recipient, not for each value or at each step
-  in between.
+- Decide for each pair of label and recipient, not for each value or at each
+  step in between.
 - Do work in proportion to the rows that changed.
 - Do not evaluate a view a second time to verify the first result. Use a test.
 - If the browser and the server both have to decide, both run the kernel. Do not
@@ -385,10 +419,11 @@ message, a special type for files from elsewhere, or a dialog that asks whether
 to copy.
 
 **A private note is blank inside a card component.** The renderer withheld it,
-because a press on the card could carry the note into an event, and events had no
-place for a label. The cause is in the engine: a label got lost. *Right:* event
-arguments carry labels, and the same pull request removes the list of properties
-that may show private text. *Wrong:* a longer list, or removing the list first.
+because a press on the card could carry the note into an event, and events had
+no place for a label. The cause is in the engine: a label got lost. *Right:*
+event arguments carry labels, and the same pull request removes the list of
+properties that may show private text. *Wrong:* a longer list, or removing the
+list first.
 
 **A shopping page for four people has a total, and one item has a private
 price.** The three others get no page at all. *Right:* they see the page, the
