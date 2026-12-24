@@ -516,18 +516,18 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             // Each expression that uses a failed value fails by itself, and so
-            // does one that uses a wish from a space that cannot be opened now.
-            // Another value that is refused or not there yet stops the query,
-            // and so does a wish that nothing answers.
+            // does one that uses a wish whose offer is unavailable or cannot be
+            // read now. Another value that is refused or not there yet stops
+            // the query, and so does a required wish that nothing answers.
             #[cfg(not(target_arch = "wasm32"))]
-            let value = match self.waiting_wish(query, parameter, &value) {
-                Some(input) => {
-                    // If the view cannot be computed after all, this is why.
-                    self.counts.refused_wish = Some(input);
-                    Datum::new(Value::Reason(UnavailableReason::Error), value.label)
-                }
-                None => value,
-            };
+            if let Some(input) = self.isolated_wish(query, parameter, &value) {
+                // If the view cannot be computed after all, this is why.
+                self.counts.refused_wish = Some(input);
+                let reason = Value::Reason(UnavailableReason::Error);
+                let value = Datum::new(reason, value.label);
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
             let failed = self.evaluator.isolated && value.failed();
             if matches!(*value.value, Value::Reason(_))
                 && !failed
@@ -626,10 +626,10 @@ impl Read<'_, '_> {
         Ok((params, mask))
     }
 
-    /// The wish in `parameter` if the view goes on without it, because its
-    /// space cannot be opened now. A query that guards the wish gets the reason.
+    /// The wish in `parameter` if the view goes on without it. A query that
+    /// guards the wish receives its reason instead.
     #[cfg(not(target_arch = "wasm32"))]
-    fn waiting_wish(
+    fn isolated_wish(
         &self,
         query: &QueryDef,
         parameter: &Parameter,
@@ -638,11 +638,14 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = parameter.source else {
             return None;
         };
-        let waits = self.evaluator.isolated
+        let evaluator = self.evaluator;
+        let isolated = evaluator.isolated
             && matches!(*value.value, Value::Reason(_))
+            && evaluator.plan.inputs[&input].wish.is_some()
+            && !evaluator.world.inputs.contains_key(&input)
             && !query.guards.iter().any(|g| g.parameter == parameter.id)
-            && self.evaluator.wish_waits(input);
-        waits.then_some(input)
+            && (evaluator.optional_wish(input) || !evaluator.unmatched(input));
+        isolated.then_some(input)
     }
 
     /// The complete world bounds every per-space scan. Each merge has
@@ -3337,6 +3340,10 @@ impl Evaluator<'_> {
         self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input } if self.goes_without(input) => {
+                Some(Datum::new(Value::Undefined, labels.public()))
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)
