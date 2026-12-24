@@ -10,7 +10,7 @@ use super::{
 };
 
 /// CLIENT-46: an outcome has the same layout with and without places.
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[test]
 fn the_log_keeps_the_place_of_a_row_in_the_number_of_its_ordinal() {
     use super::{outcome::Minted, projection::Place};

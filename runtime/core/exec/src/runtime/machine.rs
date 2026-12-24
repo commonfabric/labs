@@ -3,7 +3,7 @@
 use crate::try_map;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use commonfabric_core_ir::{bundle::content_hash, plan::*};
+use commonfabric_core_ir::{identity::content_hash, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,

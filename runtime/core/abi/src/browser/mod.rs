@@ -1249,12 +1249,15 @@ pub fn event_arguments(
     Core::resolved_arguments(bytes, label, &NewRows::default())
 }
 
+/// The one row that an event created in each place, or none for several.
+type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
+
 /// The rows that earlier events of a session created, for the later events that
 /// name them. A name holds the place where the session predicted the row, and
 /// reaches no row that the server's run created in another place (CLIENT-46).
 #[derive(Default)]
 pub struct NewRows {
-    events: BTreeMap<Vec<u8>, BTreeMap<(SiteId, Place), Option<[u8; 32]>>>,
+    events: BTreeMap<Vec<u8>, Places>,
     missed: std::cell::Cell<bool>,
 }
 
