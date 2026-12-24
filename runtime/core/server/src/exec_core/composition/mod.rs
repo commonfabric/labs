@@ -1097,6 +1097,8 @@ mod review;
 pub use review::{Challenge, Confirmation};
 mod setter;
 pub use setter::{Setter, WriterGrant};
+mod collection;
+pub use collection::Collection;
 
 /// Maps the submitted offsets at the checked field's durable version.
 pub(crate) fn mapped_edit(
