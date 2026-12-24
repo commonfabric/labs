@@ -1024,6 +1024,63 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn once_on_a_page_reads_a_wished_text() {
+    let report = run(
+        r#"import {pattern,handler,isReady,once,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State={text:Wish<string,"space","text">;n:Default<number,0>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const count=handler<{by:number},State>(({by},s)=>{s.n+=by;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,isReady(s.text)?{text:`${s.text} ${s.n}`}:undefined,s.n);
+ return {send,count:count(s),got:s.got,[UI]:<div>{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({text:"rye"});
+ return [
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;"),
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;rye 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The rule of `once` runs without arguments, so it takes the query of `waits`.
+#[test]
+fn once_is_sent_beside_an_export_with_arguments() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={shop:Default<string,"">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const open=handler<{text:string},State>(({text},s)=>{s.shop=text;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,s.shop===""?undefined:{text:s.shop});
+ return {send,open:open(s),got:s.got,waits:sent.pending,
+  area:(q:{text:string})=>`${q.text}${sent.pending}`};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [a.sends(p.open,{text:"North"}),a.sees(p.got,"North;")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // `cf test` predicts an event in the browser's executor before the server runs
 // it, so each view here also reads the record that a prediction wrote.
 #[test]

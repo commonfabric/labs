@@ -41,12 +41,13 @@ impl<'a> Lower<'a, '_> {
                     None => Error::error("", "LANG-136", message),
                 });
             }
-            let (&query, q) = self
-                .plan
-                .queries
-                .iter()
-                .rev()
-                .find(|(_, q)| q.issues(&self.plan, id))
+            // A rule runs its query without arguments. A query of the pattern's
+            // caller has them, so it serves only where there is no other.
+            let mut queries = self.plan.queries.iter().rev();
+            let (&query, q) = queries
+                .clone()
+                .find(|(_, q)| q.issues(&self.plan, id) && !q.takes_arguments())
+                .or_else(|| queries.find(|(_, q)| q.issues(&self.plan, id)))
                 .ok_or_else(|| {
                     Error::error("", "PLAN-105", "Use the issued value in a projection")
                 })?;
@@ -117,13 +118,7 @@ impl<'a> Lower<'a, '_> {
             )?;
             self.wishes_guarded(frame, collections, &parameters, guard_slots, &live)?;
             let function = self.finish(f, result, false)?;
-            let reads = &self.plan.functions[function.0 as usize].effects.reads;
-            inputs.extend(
-                reads
-                    .relations
-                    .iter()
-                    .map(|&relation| ViewInput::Relation { relation }),
-            );
+            self.count_reads(function, &mut inputs);
             let query = (0..=u32::MAX)
                 .rev()
                 .map(QueryId)
@@ -239,14 +234,15 @@ impl<'a> Lower<'a, '_> {
                 &test.alternate
             };
             let cond = self.expr(f, &test.test)?;
-            Some((self.truthy(f, cond)?, yes))
+            Some((self.truthy(f, cond)?, yes, &test.test))
         } else {
             None
         };
         let mut branch;
-        let frame = if let Some((cond, yes)) = &guard {
+        let frame = if let Some((cond, yes, test)) = &guard {
             branch = self.branch_frame(f, u32::from(!yes))?;
             branch.branch.extend(cond.trace.clone());
+            self.narrow_wish(&mut branch, test, *yes)?;
             &mut branch
         } else {
             &mut *f
@@ -387,7 +383,7 @@ impl<'a> Lower<'a, '_> {
             },
             event.trace.into_iter().chain(key.trace).collect(),
         );
-        if let Some((cond, yes)) = guard {
+        if let Some((cond, yes, _)) = guard {
             let active = frame
                 .clone_with_budget(self.graph.budget)?
                 .arm(output, Some(result.id));

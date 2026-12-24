@@ -639,12 +639,73 @@ export const Work = pattern((s: PatternState<State>) => {
         let rule = plan.rules.values().next().unwrap();
         assert_eq!(plan.queries[&rule.query].guards.len(), 1, "{read}");
     }
+    // The check can also stand in the request itself.
+    let direct = source
+        .replace(
+            "text === undefined ? undefined",
+            "!isReady(s.name) ? undefined",
+        )
+        .replace("text], c", "s.name], c")
+        .replace("READ", r#""x""#);
+    accepted(&direct);
     let unchecked = source.replace("READ", "s.orders.at(0)?.text");
     let refused = format!("{:?}", compile(&unchecked));
     assert!(
         refused.contains("handle refusal before reading"),
         "{refused}"
     );
+}
+
+/// A wished list is an argument of the query and a stored one is a source,
+/// whichever name comes first.
+#[test]
+fn a_wished_list_can_stand_before_a_stored_one() {
+    for name in ["a", "z"] {
+        let source = r#"import { isReady, pattern, UI, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; NAME: Wish<Order[], "space", "orders"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const count = (isReady(s.NAME) ? s.NAME.length : 0) + s.orders.length;
+    return { count, [UI]: <main>{count}</main> };
+});"#;
+        accepted(&source.replace("NAME", name));
+    }
+}
+
+/// The request's own query has the inputs of the queries that its event runs.
+#[test]
+fn a_request_on_a_page_can_read_an_answer_and_instances() {
+    for (read, text) in [
+        ("generateText({ prompt: s.who })", "read.result"),
+        (
+            r#"fetchText({ url: "https://example.com" })"#,
+            "read.result",
+        ),
+        (
+            r#"s.shops.find((shop) => shop.name === "North")"#,
+            "read?.name",
+        ),
+    ] {
+        for request in [
+            "once(send, TEXT ? { text: TEXT } : undefined)",
+            "agent<{ answer: string }>(TEXT ? { prompt: TEXT, ceiling: [] } : undefined)",
+        ] {
+            let source = r#"import { agent, fetchText, generateText, handler, once, pattern, UI, type Default, type Members, type PatternState } from "@commonfabric/pattern-language";
+interface Shop { name?: string }
+interface State { who: Default<string, "Ada">; got: Default<string, "">; shops: Members<Shop> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const read = READ;
+    const run = REQUEST;
+    return { send, waits: run.pending, [UI]: <main>{s.who}</main> };
+});"#
+                .replace("REQUEST", request)
+                .replace("READ", read)
+                .replace("TEXT", text);
+            accepted(&source);
+        }
+    }
 }
 
 #[test]

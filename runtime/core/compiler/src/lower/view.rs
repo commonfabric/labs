@@ -1019,6 +1019,18 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// Adds what a query reads through its function: rows, and the inputs of
+    /// the queries that the function runs, such as that of a request's answer.
+    pub(super) fn count_reads(&self, function: FunctionId, inputs: &mut Set<ViewInput>) {
+        let reads = &self.plan.functions[function.0 as usize].effects.reads;
+        for nested in &reads.queries {
+            inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
+        }
+        for &relation in &reads.relations {
+            inputs.insert(ViewInput::Relation { relation });
+        }
+    }
+
     /// Records what a query pays for the collections that it scans.
     pub(super) fn count_scans(
         &mut self,
@@ -2168,14 +2180,16 @@ impl<'a> Lower<'a, '_> {
             handles.insert(ParameterId(array.id.0), (sub_plan, element));
             self.instances.insert(start, array);
         }
-        // Apply receives source arrays before scalar query arguments.
-        for (name, input, relation) in self
+        // Apply receives source arrays before its other arguments. A stored
+        // collection is a source, and a wished one is an argument.
+        let mut lists: Vec<_> = self
             .state
             .iter()
             .filter(|(_, s)| s.field.is_none())
             .map(|(n, s)| (n.clone(), s.input, s.relation))
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        lists.sort_by_key(|(_, input, _)| self.plan.inputs[input].wish.is_some());
+        for (name, input, relation) in lists {
             let row_type = self.plan.relations[&relation].row_type;
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
@@ -2910,20 +2924,7 @@ impl<'a> Lower<'a, '_> {
                 )?;
             }
             let function = self.finish(f, result, false)?;
-            for nested in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-            {
-                inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
-            }
-            for &relation in &self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .relations
-            {
-                inputs.insert(ViewInput::Relation { relation });
-            }
+            self.count_reads(function, &mut inputs);
             self.count_scans(file, body.body.span, &scans, &mut inputs);
 
             let site = self
