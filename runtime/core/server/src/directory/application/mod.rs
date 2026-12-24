@@ -121,7 +121,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked in the current turn.
+    /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.

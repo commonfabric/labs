@@ -453,6 +453,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -609,7 +610,13 @@ impl Subscription {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
-                if let Some(image) = &result.0 {
+                // An image that lacks a source is not kept, because its next
+                // viewer would not learn that something is missing.
+                if let Some(image) = &result.0
+                    && result
+                        .2
+                        .is_disjoint(&live.application.busy_sources.borrow())
+                {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
