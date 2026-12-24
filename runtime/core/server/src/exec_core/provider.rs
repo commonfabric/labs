@@ -800,7 +800,7 @@ impl BrowserBindings {
             let page = &demand.subscription;
             if demand.reads_members {
                 pending.extend(&demand.children);
-            } else if !self.has_instances(page.instance) {
+            } else if !self.has_instances(page.instance.as_slice().try_into()?) {
                 continue;
             }
             pending.insert(page.plan);

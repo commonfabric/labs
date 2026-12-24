@@ -1254,7 +1254,7 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
         let inputs = &plan.views[&id].inputs;
         let mut reads = demand::collections(plan, inputs.iter().cloned());
         for dependency in demand::dependencies(plan, inputs.iter().cloned()) {

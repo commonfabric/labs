@@ -639,7 +639,7 @@ impl BrowserBindings {
             references: Some(Default::default()),
         };
         if directory.external().next().is_some() {
-            let labels = match &mut labels {
+            let labels = match labels {
                 Some(labels) => labels,
                 None => labels.insert(LabelStore::open(store)?),
             };
