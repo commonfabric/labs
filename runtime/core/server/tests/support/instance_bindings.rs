@@ -25,7 +25,13 @@ fn text(s: &str) -> Value {
 }
 
 async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
-    let (saved, _) = if source == CARD {
+    save_as(owner, target, source, n, source == CARD).await
+}
+
+/// Saves a pattern, with the lineage that `space_for_root` names if it is for
+/// the root.
+async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
+    let (saved, _) = if root {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -921,7 +927,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     title:s.title, rename:rename(s), [UI]: <p>{s.title}</p>
 }));
 "#;
-    let card = pattern(&mut owner, target, source, 1).await;
+    let card = save_as(&mut owner, target, source, 1, true).await;
     let root = instance(&mut owner, target, &card, 2, &[]).await;
     designate(&mut owner, root).await;
     let grant = SpaceVerb::Grant(person(2), Role::Sender);
@@ -947,7 +953,7 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
         shows(open(&server, 1, app, &page).await, "first");
 
         // Someone who may only send to the space cannot read its root this way.
-        let call = unit_event(&mut sender, app, "note", n + 3).await;
+        let call = unit_event(&mut owner, app, "note", n + 3).await;
         let reply = invoke(&mut sender, call).await;
         assert!(
             matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
