@@ -754,6 +754,60 @@ async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch(
     desk.server.stop().await;
 }
 
+/// The hashes of the plans that a new browser gets with a page on a branch.
+async fn delivered(desk: &Desk, app: &App, branch: u64) -> Vec<PlanHash> {
+    let mut tab = desk.tab(1).await;
+    let page = read(&mut tab, app.address, app.page, vec![], Some(branch)).await;
+    let ServerMessage::First(first) = page else {
+        panic!("{page:?}")
+    };
+    let mut table = &first.dictionaries.plans[4..];
+    let mut plans = Vec::new();
+    while let Some((hash, rest)) = table.split_first_chunk::<32>() {
+        let (length, rest) = rest.split_first_chunk::<4>().unwrap();
+        table = &rest[u32::from_le_bytes(*length) as usize..];
+        plans.push(PlanHash(*hash));
+    }
+    plans
+}
+
+/// Only the branch has the plans of a version that was saved on it.
+#[tokio::test]
+async fn a_refused_part_of_a_version_on_a_branch_withholds_only_that_page() {
+    let source = PARENT.replace("NAME", "parent r");
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root r")).await;
+    let app = desk.install(&source).await;
+    let branch = desk.branch().await;
+    let source = source.replace("<b>{s.total}</b>", "<i>{s.total}</i>");
+    let saved = replace_on(&mut desk, &app, &source, Some(branch)).await;
+    let SaveResult::Accepted { plan_hash, .. } = saved.0 else {
+        panic!("{saved:?}")
+    };
+    let mut plans = delivered(&desk, &app, branch).await;
+    plans.retain(|plan| plan.0 != plan_hash);
+    let [part] = plans[..] else {
+        panic!("{plans:?}")
+    };
+    let stored = "SELECT count(*) FROM plans WHERE hash IN (?, ?)";
+    let count = |row: &rusqlite::Row<'_>| row.get::<_, u32>(0);
+    let database = desk.database();
+    assert_eq!(
+        database.query_row(stored, [plan_hash, part.0], count),
+        Ok(0)
+    );
+    drop(database);
+
+    desk = desk.stricter(part).await;
+    assert_shown_unavailable(&desk.on_branch(&app, branch).await);
+    let page = desk.on_branch(&root, branch).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    desk.works(&app, 0).await;
+
+    desk = desk.repaired(part).await;
+    assert_eq!(delivered(&desk, &app, branch).await.len(), 2);
+    desk.server.stop().await;
+}
+
 /// Sends an event that the server must reject without a record of it.
 async fn rejected(socket: &mut Socket, event: &EventMessage, class: ReasonClass) {
     let reply = invoke(socket, event.clone()).await;

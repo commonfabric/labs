@@ -1891,7 +1891,8 @@ export const Board"
             )
             .replace("<p>{s.n}</p>", "<p><Count n={s.n}/></p>");
         let view = VIEW.replace("s.saved=6", &format!("s.saved={n}"));
-        let mut spaces = Spaces::with(&board, &view).await;
+        let limits = serde_json::json!({ "sender_role": true });
+        let mut spaces = Spaces::configured(limits, &board, &view, &[]).await;
         let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
         spaces.restart(broken).await;
         let event = spaces.exported("addOne", []);
