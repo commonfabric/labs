@@ -14,7 +14,7 @@ const ENTRIES: usize = 4096;
 #[derive(Clone, Copy)]
 pub(super) struct Cut {
     generation: u64,
-    batch: u64,
+    pub(super) batch: u64,
     /// The transactions that changed rows without a batch record.
     unlogged: u64,
 }
