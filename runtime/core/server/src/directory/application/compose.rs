@@ -3822,9 +3822,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let press = |nonce| {
-            ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce))
-        };
+        let press =
+            |nonce| ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce));
         let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
         let before = batch();
         let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
