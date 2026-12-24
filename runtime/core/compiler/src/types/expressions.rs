@@ -936,7 +936,7 @@ impl<'a> Checker<'a, '_> {
         match root {
             Expression::Identifier(id) => match self.symbol(id) {
                 Some((_, symbol)) if self.source().module.contains(&symbol) => Effect::STATE,
-                Some((_, symbol)) if member && self.source().parameters.contains(&symbol) => {
+                Some((_, symbol)) if member && self.source().parameters.contains_key(&symbol) => {
                     Effect::STATE
                 }
                 Some(_) => Effect::LOCAL,

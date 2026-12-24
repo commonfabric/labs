@@ -435,6 +435,7 @@ pub(crate) fn is_numbered(name: &str) -> bool {
         "/nearest/",
         "/integrity/",
         "/dynamic:",
+        "/fetch/",
     ];
     kinds.iter().any(|kind| has_number(name, kind))
 }
