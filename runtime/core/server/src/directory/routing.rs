@@ -15475,8 +15475,8 @@ export const Watcher=pattern((s:PatternState<State>)=>{
  const send=note(s);
  const changed=board!==undefined&&board.n>0;
  return {connect:connect(s),refer:refer(s),append:append(s),send,
- noted:once(send,changed?{n:1}:undefined,"changed").pending,
- again:once(send,changed?{n:2}:undefined,"changed").pending,
+ noted:once(send,changed?{n:1}:undefined,{key:"changed"}).pending,
+ again:once(send,changed?{n:2}:undefined,{key:"changed"}).pending,
  asked:agent<string>(changed?{prompt:"Look",key:"changed"}:undefined).pending};
 });"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;

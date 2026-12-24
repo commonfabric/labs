@@ -4747,7 +4747,7 @@ export const Work=pattern((s:PatternState<State>)=>{{
     }
     app.query(query);
     let events = candidates.events.take();
-    let mut pending: Vec<_> = events.values().map(|(_, event)| (event, false)).collect();
+    let mut pending: Vec<_> = events.values().map(|c| (&c.event, false)).collect();
     let mut found = BTreeSet::new();
     while let Some((datum, private_outside)) = pending.pop() {
         let label = app.labels.resolve(&datum.label).unwrap();

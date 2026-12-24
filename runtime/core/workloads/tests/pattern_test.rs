@@ -3089,9 +3089,9 @@ export const rules = test("rules", t => {
   const ada = t.owner("Ada");
   const eve = t.sender("Eve");
   const app = Rules({});
-  const done = mock("harness", { ok: '"done"' });
   return [
-    mock("model", { ok: "later" }), done, done, done, done,
+    mock("model", { ok: "later" }), mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
     eve.sends(app.add, { topic: "offered" }),
     wait(60_000),
     wait(1),
@@ -3416,7 +3416,7 @@ export const greets = test("greets", t => {
 const CHECKS: &str = r#"import {every, handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
 type State = { on: Default<boolean, true>; runs: Default<number, 0>; seen: Default<number, 0>; told: PerUser<Default<string, "">> };
 const turn = handler<{}, State>((_, s) => { s.on = !s.on; });
-const check = handler<{}, State, number>((_, s) => { s.runs = s.runs + 1; s.told = s.told + "x"; return s.runs; });
+const check = handler<{}, State>((_, s) => { s.runs = s.runs + 1; s.told = s.told + "x"; return s.runs; });
 const see = handler<{ runs: number }, State>(({ runs }, s) => { s.seen = runs; });
 export default pattern((s: PatternState<State>) => {
   const checkAll = check(s);
