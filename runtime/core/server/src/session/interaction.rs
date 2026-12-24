@@ -609,7 +609,10 @@ mod tests {
             sub_id: SUB,
             request_id: 1,
             positions: POSITIONS,
-            ..Default::default()
+            dictionaries: Default::default(),
+            rows: vec![],
+            support_rows: vec![],
+            changes: None,
         });
         renders.delivered(&first.encode().unwrap(), seq, at, validity);
         renders
