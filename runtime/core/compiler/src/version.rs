@@ -33,6 +33,7 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
     "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
     "Local arrays and records are changed in place, and are read by index and with a rest.",
     "A parameter can have a default, and a record argument can leave out optional fields.",
 ];

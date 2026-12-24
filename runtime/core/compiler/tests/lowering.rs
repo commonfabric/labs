@@ -9146,8 +9146,8 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
             "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
         ),
         (
-            "{ ...{ first: s.note }, second: s.note }",
-            "<cf-copy-button text={value.first} />",
+            "{ ...{ note: s.note } }",
+            "<cf-copy-button text={value.note} />",
         ),
     ] {
         refused(&page(mine, value, jsx), "D18");
@@ -12003,6 +12003,9 @@ mod nested;
 
 #[path = "lowering/dates.rs"]
 mod dates;
+
+#[path = "lowering/search.rs"]
+mod search;
 
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {

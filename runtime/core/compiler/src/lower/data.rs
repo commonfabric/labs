@@ -1372,6 +1372,66 @@ impl<'a> Lower<'a, '_> {
         Ok(record)
     }
 
+    /// The type of an object literal that no declaration gives a type. The
+    /// source names a row by the type of its fields, so a property that holds
+    /// a row keeps the reference, as a variable that holds it does.
+    pub(super) fn row_fields(
+        &mut self,
+        f: &Frame,
+        literal: &'a ObjectExpression<'a>,
+        ty: TypeId,
+    ) -> TypeId {
+        let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] else {
+            return ty;
+        };
+        let mut fields = fields.clone();
+        let mut changed = false;
+        for property in &literal.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = property
+                && let Some(name) = p.key.static_name().filter(|_| !p.computed)
+                && let Some(index) = self.names[&ty].iter().position(|n| *n == name)
+                && let Some(field) = fields.get_mut(&(index as u32))
+                && let Some(value) = self.local_type(f, &p.value)
+                && value != field.ty
+                && matches!(self.plan.types[field.ty.0 as usize], TypeDef::Record { .. })
+                && matches!(
+                    self.plan.types[value.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                )
+            {
+                field.ty = value;
+                changed = true;
+            }
+        }
+        if changed {
+            self.record_type(self.names[&ty].clone(), fields)
+        } else {
+            ty
+        }
+    }
+
+    /// The type of a local variable, or of a field of a record that one holds.
+    fn local_type(&self, f: &Frame, e: &'a Expression<'a>) -> Option<TypeId> {
+        match e.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => {
+                let record = self.local_type(f, &member.object)?;
+                let TypeDef::Record { fields } = &self.plan.types[record.0 as usize] else {
+                    return None;
+                };
+                let name = member.property.name.as_str();
+                let index = self.names.get(&record)?.iter().position(|n| n == name)?;
+                fields.get(&(index as u32)).map(|field| field.ty)
+            }
+            e @ Expression::Identifier(_) => match self.binding(f, e)? {
+                Binding::Local(value) => Some(value.ty),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn expected(
         &mut self,
         f: &mut Frame,

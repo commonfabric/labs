@@ -164,6 +164,47 @@ impl<'a> Checker<'a, '_> {
             Ok(())
         })
     }
+    /// The type of an array literal that a pattern takes apart, as in
+    /// `const [a, b] = [1, "x"]`. As in TypeScript it is a tuple, so each
+    /// variable has the type of its own element.
+    fn taken_apart(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<Ty>> {
+        let pattern = match pattern {
+            BindingPattern::AssignmentPattern(a) => &a.left,
+            pattern => pattern,
+        };
+        let (BindingPattern::ArrayPattern(parts), Expression::ArrayExpression(list)) =
+            (pattern, e.get_inner_expression())
+        else {
+            return Ok(None);
+        };
+        if parts.rest.is_some()
+            || parts.elements.len() > list.elements.len()
+            || list.elements.iter().any(|item| !item.is_expression())
+        {
+            return Ok(None);
+        }
+        self.step(|c| {
+            let mut types = vec![];
+            for (i, item) in list.elements.iter().enumerate() {
+                let item = item.to_expression();
+                let part = parts.elements.get(i).and_then(|part| part.as_ref());
+                let nested = match part {
+                    Some(part) => c.taken_apart(part, item)?,
+                    None => None,
+                };
+                types.push(match nested {
+                    Some(tuple) => tuple,
+                    None => c.expr(item, None)?.wide(),
+                });
+            }
+            Ok(Some(T::Tuple(types.into())))
+        })
+    }
+
     fn variable(&mut self, v: &'a VariableDeclarator<'a>) -> Result<Ty> {
         let key =
             v.id.get_binding_identifier()
@@ -226,7 +267,10 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (Some(e), None) => {
-                let t = self.expr(e, None)?;
+                let t = match self.taken_apart(&v.id, e)? {
+                    Some(tuple) => self.checked(e, &tuple)?,
+                    None => self.expr(e, None)?,
+                };
                 if v.kind == VariableDeclarationKind::Const {
                     t
                 } else {
