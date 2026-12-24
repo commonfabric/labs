@@ -1249,18 +1249,6 @@ impl Live {
                     )),
                     ok => ok,
                 };
-                if let Ok((overlay, _, effects)) = &mut prepared
-                    && let Some(call) = effects.call.take()
-                {
-                    release(&mut self.application)?;
-                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
-                    let admitted = (queued, admitted_at_ms);
-                    let edits =
-                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
-                    let (live, outcome) =
-                        self.make_call(peer, message, admitted, signed, call, made, edits)?;
-                    return Ok((live, outcome, None));
-                }
                 if prepared.is_ok()
                     && let Some((_, anchor)) = peer.verified.interaction
                     && let Some(bytes) = message.evidence.as_deref()
@@ -1293,6 +1281,32 @@ impl Live {
                         release(&mut self.application)?;
                         return Ok((self, Some(outcome), None));
                     }
+                }
+                if let Ok((overlay, _, effects)) = &mut prepared
+                    && let Some(call) = effects.call.take()
+                {
+                    release(&mut self.application)?;
+                    let review = overlay
+                        .plane_records
+                        .iter()
+                        .find_map(|record| match record {
+                            PlaneRecord::ConsumedClaim { claim } => Some(*claim),
+                            _ => None,
+                        });
+                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
+                    let admitted = (queued, admitted_at_ms);
+                    let edits =
+                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
+                    let (live, outcome) = self.make_call(
+                        peer,
+                        message,
+                        admitted,
+                        signed,
+                        (call, review),
+                        made,
+                        edits,
+                    )?;
+                    return Ok((live, outcome, None));
                 }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
@@ -2685,7 +2699,13 @@ impl Execution<'_> {
                     class: self.application.public,
                     id,
                 };
-                if classes.is_consumed(&consumed) {
+                // A call into another space holds its review until it settles.
+                let held = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| commonfabric_core_store::calls::reviewed(s, &id))
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                if held || classes.is_consumed(&consumed) {
                     return Err(ReasonClass::Evidence);
                 }
                 claim = Some(id);
@@ -3071,10 +3091,6 @@ impl Execution<'_> {
                         peer.access(live).is_none_or(|role| role < required)
                             || !peer.active()
                             || peer.verified.live(now()).is_err()
-                            || ((peer.session.acts_for || peer.verified.restricts_verbs())
-                                && definition.exported_verb.is_none_or(|v| {
-                                    verb_access(peer, v.0, plan, self.core).is_none()
-                                }))
                     })
                 {
                     return Err(ReasonClass::Policy);
@@ -3337,7 +3353,7 @@ impl Execution<'_> {
             &world,
             &home_inputs,
             &effects.external,
-            claim.is_none() && prefix.is_none(),
+            prefix.is_some(),
             &mut labels,
         )?;
         // The other space receives the call after this event is durable.
@@ -3349,7 +3365,8 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        let (instance, installed, required, policy, configured) = if let [entry] =
+        // The review covers only the verb that the person confirmed.
+        let (instance, installed, required, policy, configured, covered) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3366,10 +3383,7 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
-            if installed.branch.is_some()
-                || peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || claim.is_some()
+            if installed.branch.is_some() || peer.session.acts_for || !peer.verified.unrestricted()
             {
                 return Err(ReasonClass::Policy);
             }
@@ -3488,9 +3502,11 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
+                false,
             )
         } else {
-            (instance, installed, required, policy, configured)
+            let covered = claim.is_some();
+            (instance, installed, required, policy, configured, covered)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3577,7 +3593,7 @@ impl Execution<'_> {
             // it. Stage the executor's exact label with the row and the consumed
             // gesture. A certificate needs the review also where the label has
             // an author.
-            let reviewed = claim.is_some()
+            let reviewed = covered
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
@@ -3979,6 +3995,15 @@ impl Execution<'_> {
                     && let Some(scope) = plan.interface.field_scopes.get(&column)
                     && *scope != Scope::PerSpace
                 {
+                    // The shared occurrence stores only the declared default.
+                    let def = &def.fields[&field];
+                    let constant = def.default.ok_or(ReasonClass::Policy)?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let default =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    let default = client::encode_field(plan, def.ty.ty, &default)?;
                     let written = run
                         .changes
                         .iter()
@@ -3987,18 +4012,25 @@ impl Execution<'_> {
                         .changes
                         .iter()
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
-                    if written || created && *scope == Scope::PerSession {
-                        if installed.branch.is_some() {
-                            return Err(ReasonClass::Policy);
-                        }
+                    if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
-                            label: class(&v.label)?,
+                            value: client::encode_field(plan, def.ty.ty, v)?,
+                            label: class_for(&v.label, def.write_ceiling)?,
                         };
+                        // Everyone reads the default, so a new row that has it
+                        // needs no value of its creator.
+                        let unchanged = !written && value.value == default;
                         match scope {
-                            Scope::PerUser => effects.flag(plan, &k, &column, value),
+                            _ if unchanged && value.label == stored.labels.existence => {}
+                            Scope::PerUser if installed.branch.is_none() => {
+                                effects.flag(plan, &k, &column, value)
+                            }
+                            // The merge of a branch has no live space.
                             Scope::PerSession
-                                if matches!(input, Input::Verb(..)) && peer.is_some() =>
+                                if installed.branch.is_none()
+                                    && self.core.is_some()
+                                    && matches!(input, Input::Verb(..))
+                                    && peer.is_some() =>
                             {
                                 effects.session_columns.insert(
                                     (
@@ -4011,19 +4043,14 @@ impl Execution<'_> {
                                     value,
                                 );
                             }
+                            // Here nobody can have a value of their own. The
+                            // row's own label, which the default gets, has the
+                            // confidentiality of every value in the `push`.
+                            _ if unchanged => {}
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    let constant = def.fields[&field].default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    let initial =
-                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    stored.fields.insert(
-                        field.0,
-                        client::encode_field(plan, def.fields[&field].ty.ty, &initial)?,
-                    );
+                    stored.fields.insert(field.0, default);
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
@@ -5190,7 +5217,11 @@ fn commit_batch(
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
-                    commonfabric_core_store::calls::remove(writer, settled.sequence)?;
+                    commonfabric_core_store::calls::remove(
+                        writer,
+                        settled.sequence,
+                        settled.unknown,
+                    )?;
                 }
                 Ok(())
             })),

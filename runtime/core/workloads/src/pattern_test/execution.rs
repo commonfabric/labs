@@ -468,6 +468,13 @@ fn restore_text(
                             FieldId(field.field),
                         ))
                     },
+                    |(row, field)| {
+                        let column = FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        };
+                        !plan.interface.field_scopes.contains_key(&column)
+                    },
                     |_, class, dictionary| {
                         let invalid = || binding::Error::Format("Unresolved text label");
                         let label = classes.label(class).ok_or_else(invalid)?;

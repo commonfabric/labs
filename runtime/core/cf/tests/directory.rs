@@ -4264,8 +4264,17 @@ fn unified_deployment() -> (TempDir, String) {
 }
 
 fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
+    serve_program(env!("CARGO_BIN_EXE_cf").as_ref(), dir, deployment, settings)
+}
+
+fn serve_program(
+    program: &Path,
+    dir: TempDir,
+    deployment: String,
+    settings: &[(&str, &str)],
+) -> Server {
     let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_cf"))
+        Command::new(program)
             .arg("serve")
             .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
@@ -4286,6 +4295,26 @@ fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
     // A server that writes a program for its child has nowhere to put it.
     let missing = dir.path().join("missing");
     let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+/// A build can replace the file of a server that still runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, deployment) = unified_deployment();
+    let built = Path::new(env!("CARGO_BIN_EXE_cf"));
+    // A link and not a copy: a process that another test starts while the copy is
+    // written would hold it open for writing, and Linux would refuse to run it. A
+    // link has to be on the file system of the build.
+    let release = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let program = release.path().join("cf");
+    fs::hard_link(built, &program).unwrap();
+    let s = serve_program(&program, dir, deployment, &[]);
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
 }
 
