@@ -340,11 +340,27 @@ impl Subscription {
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
     ) -> bool {
-        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        self.deferred = delta && self.follow_busy(live, dependencies);
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
         self.deferred
+    }
+
+    /// Follows the busy spaces if one of them is in `dependencies`, and returns
+    /// whether it is. A provider that waits for a space gives no value, and so
+    /// does not say which one the reader has to follow.
+    fn follow_busy(
+        &mut self,
+        live: &Live,
+        dependencies: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> bool {
+        let busy = live.application.busy_sources.borrow();
+        let waits = !dependencies.is_disjoint(&busy);
+        if waits {
+            self.upstream.extend(busy.iter());
+        }
+        waits
     }
 
     fn subscription(
@@ -668,6 +684,7 @@ impl Subscription {
                 self.upstream.extend(provider.upstream());
             }
         }
+        self.follow_busy(live, &dependencies);
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {

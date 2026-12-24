@@ -2767,6 +2767,7 @@ impl Shared {
             // Close the gap between pinning a cut and installing its watcher.
             let elsewhere = self.elsewhere(source);
             if busy.contains(&source)
+                || images.closed.contains(&source) && self.heads.get(source).is_some()
                 || images.changed(self.remote.as_ref(), source)
                 || images.consulted(source) && !elsewhere
                 || observed.get(&source).is_some_and(|old| {
