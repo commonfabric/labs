@@ -7,6 +7,12 @@ The verified plan maps a view and its editor value hole to an input in
 `World.inputs`. Use the provider's lineage, relation, permanent row ID and field
 ID for the durable address. Two editors of one stored field share this address.
 
+An editor in a conditional part of a page is in `interface.region_editors`, by
+its template. A client's address names no template, so the server serves none of
+these editors: they stay empty and read-only. When such an editor has the view
+and the hole of an editor in `interface.text_editors`, the server also refuses
+the other one, because an edit of one would change the field of the other.
+
 For a member, `Member::resolve_text` checks the reader's contract and the
 provider's plan hash, then resolves the provider input in its world. Pass the
 world belonging to that member. Request write access only for a `Writable<Text>`

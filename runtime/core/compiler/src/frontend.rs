@@ -16,7 +16,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
+        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, SwitchCase,
+        SwitchStatement, TemplateElement,
     },
 };
 use oxc_parser::{ParseOptions, Parser};
@@ -144,6 +145,19 @@ macro_rules! diagnostic_offset {
         let offset = label.map_or(0, |l| l.offset());
         offset
     }};
+}
+
+/// The cases of a `switch` in groups that share statements, which the last case
+/// of a group has, and the position of the group with `default`.
+pub(crate) fn cases<'a, 's>(
+    sw: &'s SwitchStatement<'a>,
+) -> (Vec<&'s [SwitchCase<'a>]>, Option<usize>) {
+    let groups = sw.cases.split_inclusive(|case| !case.consequent.is_empty());
+    let groups = Vec::from_iter(groups);
+    let default = groups
+        .iter()
+        .position(|group| group.iter().any(|case| case.test.is_none()));
+    (groups, default)
 }
 
 /// Reconstructs JavaScript code units before interning a value or a literal type.
