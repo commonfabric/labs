@@ -1606,7 +1606,7 @@ fn noted_line() -> String {
 #[track_caller]
 fn expect_unavailable(outcome: &Outcome) {
     assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Unavailable),
+        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unavailable),
         "{outcome:?}"
     );
 }
@@ -1629,11 +1629,11 @@ async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
 }
 
 #[tokio::test]
-async fn an_instance_whose_list_got_another_order_is_refused() {
+async fn an_instance_whose_list_got_another_index_is_refused() {
     let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
-        "s.lines.toSorted((a, b) => b.rank - a.rank).map(",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
     expect_unavailable(&create_after_an_edit(&ranked, &sorted).await);
 }

@@ -2729,11 +2729,14 @@ export const Note = pattern((s: PatternState<State>) => ({{
     let mut store = Store::open(dir.path().join("space"))?;
     store.install_plan(&first)?;
     let sorted = "s.lines.toSorted((a, b) => b.rank - a.rank)";
+    // Only the first rows of a sorted list need an index.
+    let top = format!("{sorted}.slice(0, 5)");
     let wider = format!("{ranked}; done: Default<boolean, false>");
     for (rows, view, what) in [
         (ranked, "s.lines", None),
         (wider.as_str(), "s.lines", Some("fields")),
-        (ranked, sorted, Some("indexes")),
+        (ranked, sorted, None),
+        (ranked, top.as_str(), Some("indexes")),
     ] {
         let (plan, lock) = compile(rows, view, Some(lock.clone()));
         let hash = commonfabric_core_ir::plan::executable_hash(&plan)?;
@@ -2758,7 +2761,8 @@ export const Note = pattern((s: PatternState<State>) => ({{
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
-        assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
+        let fits = child.fits(&store, &mut reported)?;
+        assert_eq!(fits, what.is_none(), "{rows} {view}");
         // A second press adds no line.
         assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
