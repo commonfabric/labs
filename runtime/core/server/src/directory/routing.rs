@@ -2527,8 +2527,8 @@ impl Shared {
     }
 
     /// Shows other spaces what a write left in the Home space `id`.
-    pub(super) fn publish_home(&self, id: SpaceId, slot: &SpaceSlot) -> HostResult<()> {
-        let Some(live) = slot.live.as_ref() else {
+    pub(super) fn publish_home(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
+        let Some(live) = slot.live.as_deref_mut() else {
             self.homes.remove(id);
             return Ok(());
         };
@@ -2536,9 +2536,9 @@ impl Shared {
             engine.mount_home(id);
             return Ok(());
         }
-        live.with_space_engine(|engine| {
-            engine.directory_home(&live.core, &self.homes, &live.application.plans)
-        })
+        let engine = live.application.space.get_mut();
+        let engine = engine.as_mut().ok_or("Missing space engine")?;
+        engine.directory_home(&mut live.core, &self.homes, &live.application.plans)
     }
 
     // Resolve each target on its first acquire. A peer can release its
