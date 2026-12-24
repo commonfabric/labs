@@ -90,10 +90,16 @@ named features.
   a session for no reason outside CONN-11. There is one exception. An
   operator can stop a key or a person until a time that the operator states.
   The stop covers each session whose proven chain names that key or person,
-  as signer, issuer or delegate: a person's devices, agents and profiles. A
+  as signer, issuer or delegate: a person's devices, agents and profiles. It
+  also covers each session that presents a `reads-for` delegation
+  ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)) which
+  that person or key issued, whoever presents it. The same client can open a
+  session without that delegation. A
   service that acts for several people keeps its sessions for the others,
   unless its own key is stopped. A device that opens a session with no
-  delegation is stopped by its own key. Until the stated time the deployment
+  delegation is stopped by its own key. A stop of a person does not reach a
+  right that was given to another key itself, such as a role in a space. Until
+  the stated time the deployment
   refuses such a session with `authentication`, and ends an open one with
   `closing` and `authority`. An event already admitted runs and settles. One
   not yet admitted is not refused as IDENT-20 says, so the client keeps it. A
@@ -660,7 +666,9 @@ struct Welcome {
   while an event of it waits: its session ends with `authority`, the event
   gets no refusal, and a new `open` is refused with `authentication`. Another
   device of the same person is still served, until the operator stops the
-  person. Then a profile and an agent of the person are refused too, and a
+  person. Then a profile and an agent of the person are refused too. So is
+  a device that presents the person's `reads-for` delegation and no chain. The
+  same device opens a session without that delegation. A
   service that acts for two people keeps its session for the second. After
   the stated time each opens a session again when its program asks, and an
   event within the retry window settles once.
