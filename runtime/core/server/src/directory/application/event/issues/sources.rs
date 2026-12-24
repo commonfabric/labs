@@ -44,15 +44,25 @@ pub(super) fn by_person(
         let scope = plan.interface.field_scopes.get(field);
         shared(&field.relation) && scope.is_none_or(|&scope| scope == Scope::PerSpace)
     };
+    let binding =
+        |input: &commonfabric_core_ir::plan::InputId| policy.inputs.get(input).is_some_and(field);
     let same_for_all = |input: &ViewInput| match input {
         ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => shared(relation),
         ViewInput::ThroughField {
             field: use_,
             target,
         } => field(use_) && shared(target),
-        ViewInput::Binding { input } => policy.inputs.get(input).is_some_and(field),
+        ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => binding(input),
+        ViewInput::BindingRelation { input, relation } => binding(input) && shared(relation),
         ViewInput::Viewer => false,
-        _ => true,
+        // A query lists an override for each field of a row type, also for those
+        // that it does not read. A call for everybody cannot read a field that
+        // each person has for themself (LANG-136).
+        ViewInput::Override { .. } | ViewInput::Members { .. } | ViewInput::View { .. } => true,
+        ViewInput::PolicyPosition
+        | ViewInput::GrantPosition
+        | ViewInput::CurrentDate
+        | ViewInput::TimeBucket { .. } => true,
     };
     firing::personal(&rule.principal)
         && plan
@@ -162,7 +172,10 @@ impl Live {
                 // opens its files until then, so without a head they run for the
                 // cut that was read.
                 Err(GateRefusal::GateClosed { current: Some(_) }) if changed => {
-                    let read = read.map(|read| (read.basis.generation, read.basis.position));
+                    let read = read.and_then(|read| {
+                        let position = read.cut.space_position()?;
+                        Some((read.basis.generation, position))
+                    });
                     let Some(cut) = head.map(position).or(read) else {
                         continue;
                     };
