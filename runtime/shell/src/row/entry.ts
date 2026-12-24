@@ -4,10 +4,13 @@ import {
   browserDeployment,
   connectDevice,
   type Deployment,
+  describeSettled,
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
   ensurePersonalRoot,
+  invokeSettled,
+  lookupSettled,
   mintPersona,
   mountPattern,
   type PatternAssets,
@@ -436,17 +439,21 @@ async function browserRuntime(
     try {
       const { driver } = conn;
       const [instance] = await Promise.all([
-        driver.spaceInstance(),
+        lookupSettled(() => driver.spaceInstance()),
         verb === "record-delegation"
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      const outcome = await driver.call(
-        verb === "record-delegation"
-          ? spaceVerbs.recordDelegation
-          : spaceVerbs.revokeDelegation,
-        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-        { instance },
+      const outcome = await invokeSettled(
+        driver,
+        driver.event(
+          verb === "record-delegation"
+            ? spaceVerbs.recordDelegation
+            : spaceVerbs.revokeDelegation,
+          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+          undefined,
+          { instance },
+        ),
       );
       // Navigation can lose a receipt after Home commits. The guard only
       // confirms that the ID is taken, so check what Home actually stored.
@@ -454,7 +461,7 @@ async function browserRuntime(
         verb === "record-delegation" && outcome.kind === "refused" &&
         outcome.reason.class === "guard"
       ) {
-        const api = await driver.describe(instance);
+        const api = await describeSettled(driver, instance);
         for await (const { fields } of reviewRows(driver, api, instance, 14)) {
           if (
             matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
