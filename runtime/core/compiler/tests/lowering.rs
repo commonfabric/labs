@@ -9423,6 +9423,10 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
             "s.open",
             "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
         ),
+        (
+            "{ ...{ note: s.note } }",
+            "<cf-copy-button text={value.note} />",
+        ),
     ] {
         refused(&page(mine, value, jsx), "D18");
     }
@@ -9449,6 +9453,14 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         (
             "{ open: s.open, note: s.note }",
             "<Copy text={value.open} />",
+        ),
+        (
+            "{ ...{ open: s.open }, note: s.note }",
+            "<cf-copy-button text={value.open} />",
+        ),
+        (
+            "s.open; const { note, ...rest } = { open: value, name: s.open, note: s.note }",
+            "<p>{note}<cf-copy-button text={rest.name} /></p>",
         ),
         ("s.open", "<Pair open={value} note={s.note} />"),
         (
@@ -10333,9 +10345,11 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         matches!(&response, CompileResponse::Analyzed { diagnostics, .. } if diagnostics.is_empty()),
         "{response:?}"
     );
+    // An index on the field would not find the rows that lack it.
     let response = compile("note='x'");
     assert!(
-        matches!(&response, CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-61"),
+        matches!(&response, CompileResponse::Analyzed { executable: Some(_), diagnostics, .. }
+            if diagnostics.len() == 1 && diagnostics[0].message.contains("reads every row")),
         "{response:?}"
     );
 }
@@ -12276,6 +12290,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
         .insert(req.entry.clone(), source.replace("WIDE", &narrow));
     accepted(&req);
 }
+
+#[path = "lowering/arrays.rs"]
+mod arrays;
 
 #[path = "lowering/matches.rs"]
 mod matches;

@@ -43,7 +43,8 @@ const PLAN_CHANGES: &[&str] = &[
     "A function in a handler can create an instance.",
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
-    "A handler reads a member of an instance when its code gets there, and waits for the server if it can read one.",
+    "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
+    "A handler takes only the inputs that it uses, and reads a member of an instance when its code gets there.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
