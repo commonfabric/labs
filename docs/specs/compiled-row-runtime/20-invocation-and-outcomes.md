@@ -40,7 +40,7 @@ success the sender may not observe, and retrieval.
   | Client event identifier | The client | The retry key of STORE-15. At least 16 bytes that the client chose so that no other action of its principal on the same target has them. |
   | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14). The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
   | Arguments | The client | One value of the verb's event type (PLAN-51), in the encoding of the `abi` crate |
-  | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
+  | Created time | The client | Used for the refusals that STORE-17 names and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
   | Optional ordering predecessor (`after_burst_id`) | A client recovering a rotated micro-frame burst standalone | Names an earlier rotated burst on the same `(principal, target)` that must settle first without `CLIENT-47` cancellation if refused (STORE-89, CLIENT-116) |
@@ -230,7 +230,7 @@ enum Shown<T> { Value(T), Withheld }
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
-  | `expired` | The created time is outside the retry window (STORE-17) | The window | `rejected` |
+  | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |

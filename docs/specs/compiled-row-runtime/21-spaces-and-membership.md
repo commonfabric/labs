@@ -491,8 +491,8 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, under another session's anchor, outside the retry window,
-  replayed under a second client event identifier, or signed by a key that
+  space, under another session's anchor, outside the retry window, created
+  more than `render_validity_ms` ago (SPACE-25), replayed under a second client event identifier, or signed by a key that
   is not the session's signing key is refused, and each is refused again
   after a restart. Changing the signed surface also fails. A `grant` from a
   device whose clock is ahead by less than the bound of CALL-6 commits. A native

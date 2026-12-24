@@ -191,11 +191,10 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
             .to_vec();
         let reply = exchange(&mut s, ahead.encode().unwrap()).await;
         let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
-        let outcome = &reply.outcomes[0].kind;
         if n == 3 {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+            assert_committed(&reply);
         } else {
-            assert_expired(outcome);
+            assert_expired(&reply);
         }
     }
     // A valid signature cannot attest to a delivery this session never saw.
@@ -2065,10 +2064,18 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     server.stop().await;
 }
 
-fn assert_expired(outcome: &Outcome) {
+fn assert_committed(reply: &FrameMessage) {
     assert!(
-        matches!(outcome, Outcome::Rejected { reason } if reason.class() == ReasonClass::Expired),
-        "{outcome:?}"
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
+fn assert_expired(reply: &FrameMessage) {
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Expired),
+        "{reply:?}"
     );
 }
 
@@ -2077,18 +2084,14 @@ async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
     // The delivery that the press names proves when the page was drawn. A clock
     // on the device that is slow or fast by minutes proves nothing about it.
     for clock_ms in [0, -300_000, 50_000] {
-        let outcome = press_template(clock_ms).await;
-        assert!(
-            matches!(outcome, Outcome::Committed { .. }),
-            "{clock_ms}: {outcome:?}"
-        );
+        assert_committed(&press_template(clock_ms).await);
     }
     // A press gets no more lead than any other event (CALL-6).
     assert_expired(&press_template(300_000).await);
 }
 
 /// Presses a reviewed control once, on a device whose clock is `clock_ms` off.
-async fn press_template(clock_ms: i64) -> Outcome {
+async fn press_template(clock_ms: i64) -> FrameMessage {
     use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
@@ -2304,8 +2307,7 @@ export default pattern((s: PatternState<State>) => ({
     if let Ok(failure) = wire::Failure::decode(&reply) {
         panic!("{clock_ms}: {:?}", failure.reason);
     }
-    let (mut frame, _) = FrameMessage::decode_batch(&reply).unwrap();
-    frame.outcomes.remove(0).kind
+    FrameMessage::decode_batch(&reply).unwrap().0
 }
 
 #[tokio::test]

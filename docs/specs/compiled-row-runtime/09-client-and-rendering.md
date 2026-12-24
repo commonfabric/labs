@@ -1165,8 +1165,9 @@ collaboration were compared against the real-time targets:
   new `render_seq` and asks for a fresh gesture. Both times are the
   server's. The `created_at_ms` that the evidence signs is the device's. It
   is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event, and is compared with neither of them: that the evidence names
-  a delivery proves that the gesture came after it.
+  every event, and is compared with neither of them. The shell that signs the
+  evidence names only a delivery that it has drawn, so the gesture came after
+  that delivery.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,

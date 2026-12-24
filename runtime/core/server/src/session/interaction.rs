@@ -569,3 +569,93 @@ impl Renders {
             .then(|| render.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FirstMessage, SubscribeMessage, ViewWindow};
+
+    const SUB: u32 = 1;
+    const VIEW: u32 = 4;
+    const POSITIONS: Positions = Positions {
+        space: 7,
+        user: None,
+    };
+
+    /// The deliveries of one subscription that got its first view at `at`.
+    fn delivered(seq: u64, at: u64, validity: u64) -> Renders {
+        let mut renders = Renders::default();
+        renders.request(
+            &ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: SUB,
+                request_id: 1,
+                space: vec![2; 32],
+                instance: vec![3; 32],
+                view: VIEW,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 64,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }),
+            true,
+        );
+        let first = ServerMessage::First(FirstMessage {
+            seq,
+            sub_id: SUB,
+            request_id: 1,
+            positions: POSITIONS,
+            ..Default::default()
+        });
+        renders.delivered(&first.encode().unwrap(), seq, at, validity);
+        renders
+    }
+
+    /// A press on the view that the message `render_seq` delivered.
+    fn press(render_seq: u64, created_at_ms: f64) -> (EventMessage, Review) {
+        let event = EventMessage {
+            client_event_id: vec![1; 32],
+            space: vec![2; 32],
+            instance: vec![3; 32],
+            plan: None,
+            handler: 0,
+            created_at_ms,
+            owning_row: None,
+            arguments: vec![],
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        };
+        let review = Review {
+            template_hash: [0; 32],
+            action_node: 0,
+            path: [SUB.to_le_bytes(), VIEW.to_le_bytes()].concat(),
+            instance_handle: event.instance.clone(),
+            row_handle: event.instance.clone(),
+            rendered_positions: POSITIONS.space.to_le_bytes().to_vec(),
+            render_seq,
+            snapshot_digest: [0; 32],
+            discloses_digest: [0; 32],
+            inputs_digest: [0; 32],
+        };
+        (event, review)
+    }
+
+    #[test]
+    fn a_press_is_judged_by_the_age_of_its_delivery_and_not_by_the_device() {
+        let renders = delivered(5, 1000, 60);
+        for created_at_ms in [0., 1000., 1e12] {
+            let (event, review) = press(5, created_at_ms);
+            for (now, valid) in [(999, false), (1000, true), (1060, true), (1061, false)] {
+                let render = renders.resolve(&event, &review, now, 60);
+                assert_eq!(render.is_some(), valid, "{now} {created_at_ms}");
+            }
+        }
+        let (event, review) = press(6, 1000.);
+        assert!(renders.resolve(&event, &review, 1000, 60).is_none());
+    }
+}
