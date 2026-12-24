@@ -909,6 +909,183 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// Answers whether an optional wish for the root's `title` shows as absent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wished {
+    Absent,
+    Shared,
+    /// The page does not open, because a branch does not read the root.
+    Refused,
+}
+
+/// Opens the page of `SPACE_WISH` on the main line or on a branch.
+async fn wished(server: &Server, app: Space, page: &PlanLock, branch: Option<u64>) -> Wished {
+    let view = page.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let request = request.encode_scoped(branch).unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    match open_view(&mut tab, request).await {
+        ServerMessage::First(first) if contains_value(&first.rows, text("shared")) => {
+            Wished::Shared
+        }
+        reply @ ServerMessage::First(_) => {
+            shows(reply, "missing");
+            Wished::Absent
+        }
+        ServerMessage::Refusal(_) => Wished::Refused,
+        reply => panic!("{reply:?}"),
+    }
+}
+
+/// A space with a root, an instance that wishes for the root's `title`, and a
+/// branch that was made after both.
+struct Wishing {
+    space: Space,
+    root: [u8; 32],
+    root_lock: PlanLock,
+    app: Space,
+    page: PlanLock,
+    branch: u64,
+}
+
+async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
+    let bind = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("shared"))].into()
+    };
+    let (frame, root_lock, space) =
+        instantiate_bound_root(server, "main.tsx", &[("main.tsx", source)], bind).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = root.as_slice().try_into().unwrap();
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, space, &page, 13, &[]).await;
+    let branch = fork_now(&mut owner, space, 14).await;
+    // The branch has the instance, so only its wish can refuse the page.
+    let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
+    assert!(instances.contains(&app.1));
+    let wishing = Wishing {
+        space,
+        root,
+        root_lock,
+        app,
+        page,
+        branch,
+    };
+    (owner, wishing)
+}
+
+impl Wishing {
+    async fn on_main(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, None).await
+    }
+
+    async fn on_branch(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, Some(self.branch)).await
+    }
+}
+
+/// Makes a branch at the last batch, which the history of the space lists. A
+/// reported position can be lower, because not every batch advances it.
+async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+    let history = ids(&rows(owner, space, 10, None).await);
+    let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
+    let batch = (1..).take_while(listed).last().unwrap();
+    fork(owner, space, batch, n).await
+}
+
+#[tokio::test]
+async fn an_optional_wish_in_a_space_without_a_root_is_absent_on_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    let branch = fork_now(&mut owner, target, 5).await;
+    for scope in [None, Some(branch)] {
+        assert_eq!(wished(&server, app, &page, scope).await, Wished::Absent);
+    }
+    server.stop().await;
+}
+
+/// A branch decides by its own version of the root's pattern.
+#[tokio::test]
+async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
+    use Wished::*;
+    for upgrade_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        // The root has no export under the wished name.
+        let plain = CARD.replace("    title:s.title, ", "    ");
+        let (mut owner, w) = wishing(&server, &plain).await;
+        assert_eq!(w.on_main(&server).await, Absent);
+        assert_eq!(w.on_branch(&server).await, Absent);
+
+        // The new version exports the title, either on the branch or outside it.
+        let update = SourceMessage::SavePattern {
+            request_id: 4,
+            space: w.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), CARD.into())].into(),
+                lock: Some(w.root_lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let mut edit = options(15, Condition::ExpectedRevision(1));
+        edit.branch = upgrade_branch.then_some(w.branch);
+        let (_, saved) = save_message(&mut owner, update, edit).await;
+        assert_eq!(saved.revision, Some(2));
+        let (main, forked) = if upgrade_branch {
+            (Absent, Refused)
+        } else {
+            (Shared, Absent)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        server.stop().await;
+    }
+}
+
+/// A removal on one side leaves the root on the other, which still exports.
+#[tokio::test]
+async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
+    use Wished::*;
+    for remove_on_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, mut w) = wishing(&server, CARD).await;
+        assert_eq!(w.on_main(&server).await, Shared);
+        assert_eq!(w.on_branch(&server).await, Refused);
+
+        let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
+        let scope = remove_on_branch.then_some(w.branch);
+        let remove = ClientMessage::Event(remove).encode_scoped(scope).unwrap();
+        let reply = exchange(&mut owner, remove).await;
+        let removed = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(result(&removed), &Value::Unit);
+        let (main, forked) = if remove_on_branch {
+            (Shared, Absent)
+        } else {
+            (Absent, Refused)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        // A new branch has what the main line has, also after a restart.
+        w.branch = fork_now(&mut owner, w.space, 16).await;
+        let latest = if remove_on_branch { Refused } else { Absent };
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+        let server = Server::start(dir.path(), 99).await;
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+    }
+}
+
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
     let page = pattern(owner, target, DIRECT, 30).await;
     let app = instance(

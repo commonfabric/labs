@@ -771,21 +771,44 @@ enum Offer {
 }
 
 impl Offer {
+    /// A private branch has its own version of the root's pattern. It can still
+    /// hold a root that is gone from the main line.
     fn read(
         reader: &mut commonfabric_core_store::binding::Reader,
         live: &Live,
+        branch: Option<&(
+            commonfabric_core_exec::space_instance::BranchView,
+            super::branch::Image,
+        )>,
         name: &Text,
     ) -> Option<Self> {
+        let core = &live.core;
+        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(live, view, id));
         let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-            return Some(Self::NoRoot);
+            let absent =
+                branch.is_none() || !core.root_made() || core.made_root().is_some_and(gone);
+            return Some(if absent { Self::NoRoot } else { Self::Other });
         };
+        if gone(root.id) {
+            return Some(Self::NoRoot);
+        }
         let label = reader.read(|s| s.instance_label(root.id)).ok()?;
-        if !live.core.live_instance(root.id) || label.unwrap_or(0) != 0 {
+        if !core.live_instance(root.id) || label.unwrap_or(0) != 0 {
             return Some(Self::Other);
         }
-        let bytes = reader.read(|s| s.plan_bytes(root.plan)).ok()?;
+        let (hash, bytes) = match branch {
+            None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
+            Some((_, image)) => {
+                let Some(version) = image.version(root.lineage) else {
+                    return Some(Self::Other);
+                };
+                let hash = PlanHash(version.hash);
+                let stored = || core.executable_bytes(hash).ok().flatten();
+                (hash, version.executable.clone().or_else(stored))
+            }
+        };
         let plans = &live.application.plans;
-        let plan = bytes.and_then(|bytes| plans.declared(live.core.store(), root.plan, &bytes));
+        let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
             outputs.all(|output| output.name.current != *name)
@@ -2015,8 +2038,7 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if installed.branch.is_none()
-                && let (Some(live), Some(peer)) = (self.live, peer)
+            if let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
                 && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
@@ -2030,7 +2052,12 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let root = match Offer::read(&mut reader, live, &wish.name)? {
+                    let root = match Offer::read(
+                        &mut reader,
+                        live,
+                        installed.branch.as_ref(),
+                        &wish.name,
+                    )? {
                         Offer::NoRoot => {
                             world.wishes.no_root(live.core.space_id());
                             continue;
