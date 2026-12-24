@@ -360,16 +360,14 @@ impl<'a> Checker<'a, '_> {
                             &format!("`aria-hidden` cannot hide `{tag}`, which can take focus"),
                         ));
                     }
-                    if drawing(tag) && matches!(name, "aria-hidden" | "aria-label" | "role") {
+                    if drawing(tag) && name == "role" {
                         let Some(literal) = literal else {
                             return Err(c.error(
                                 a.span,
                                 &format!("write `{name}` on `{tag}` as a literal"),
                             ));
                         };
-                        if name == "role"
-                            && !matches!(literal.as_str(), "img" | "none" | "presentation")
-                        {
+                        if !matches!(literal.as_str(), "img" | "none" | "presentation") {
                             return Err(c.error(
                                 a.span,
                                 &format!("`{tag}` takes the role `img`, `none` or `presentation`"),
@@ -426,6 +424,7 @@ impl<'a> Checker<'a, '_> {
                 "time" => &["dateTime", "datetime"],
                 "svg" => &["viewBox", "xmlns", "preserveAspectRatio"],
                 "path" => &["d"],
+                "polyline" | "polygon" => &["points"],
                 _ => &[],
             };
             for &name in strings {
@@ -445,6 +444,10 @@ impl<'a> Checker<'a, '_> {
                     "fillRule",
                     "transform",
                     "opacity",
+                    "fill-opacity",
+                    "fillOpacity",
+                    "stroke-opacity",
+                    "strokeOpacity",
                     "width",
                     "height",
                     "x",
@@ -459,7 +462,7 @@ impl<'a> Checker<'a, '_> {
                     "x2",
                     "y2",
                 ] {
-                    special.insert(name, "number | string");
+                    special.insert(name, "geometry");
                 }
             }
             if tag == "progress" {
@@ -689,6 +692,7 @@ impl<'a> Checker<'a, '_> {
                                     && matches!(actual, T::Row(..) | T::Instance(_)))
                                 || text.ends_with("| string") && actual.wide() == T::String
                         }
+                        Some(&"geometry") => geometry(&actual.without_absence()),
                         Some(&"TailwindNumberType" | &"number | string") => {
                             matches!(actual.wide(), T::Number | T::String)
                         }
@@ -742,9 +746,22 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// Reports whether an element belongs to static vector graphics.
+/// Reports whether an element belongs to a drawing.
 pub(crate) fn drawing(tag: &str) -> bool {
-    matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g")
+    commonfabric_core_verify::drawing_element(&tag.into())
+}
+
+/// Reports whether each value of the type is a number, or each one a text.
+fn geometry(ty: &Ty) -> bool {
+    let cases = match ty {
+        T::Union(cases) => &cases[..],
+        ty => std::slice::from_ref(ty),
+    };
+    let text = |ty: &Ty| ty.wide() == T::String;
+    cases.iter().all(text)
+        || cases
+            .iter()
+            .all(|ty| matches!(ty.wide(), T::Number | T::Int))
 }
 
 /// Reads an attribute whose value is written as a string or a boolean. An
