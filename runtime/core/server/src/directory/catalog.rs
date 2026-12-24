@@ -59,6 +59,8 @@ pub(super) struct PendingRule {
     pub consumer: SpaceId,
     pub cut: RuleCut,
     pub writer: super::routing::RuleWriter,
+    /// The rule firings between the change and the act that started the chain.
+    pub depth: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +121,18 @@ impl Catalog {
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='charged'")?
             .exists([])?;
         let tx = db.transaction()?;
+        for table in ["rule_intents", "rule_queue"] {
+            let columns =
+                format!("SELECT count(*),sum(name='depth') FROM pragma_table_info('{table}')");
+            let columns = tx.query_row(&columns, [], |r| {
+                Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?))
+            })?;
+            if matches!(columns, (1.., Some(0))) {
+                let add =
+                    format!("ALTER TABLE {table} ADD COLUMN depth INTEGER NOT NULL DEFAULT 0");
+                tx.execute(&add, [])?;
+            }
+        }
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS charged (
                 space_id BLOB PRIMARY KEY, owner BLOB NOT NULL) WITHOUT ROWID;
@@ -145,10 +159,12 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS rule_intents(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
                 position INTEGER NOT NULL, writer BLOB NOT NULL,
+                depth INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
+                depth INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_cuts(
@@ -980,15 +996,39 @@ impl Catalog {
         writer: &super::routing::RuleWriter,
         targets: &BTreeSet<SpaceId>,
     ) -> HostResult<()> {
+        self.queue_chain(source, cut, (writer, 0), targets)?;
+        Ok(())
+    }
+
+    /// As `queue_rules`, for a change that a chain of `depth` rule firings made.
+    /// Returns whether the queue had none of these rules for this cut before.
+    pub(super) fn queue_chain(
+        &self,
+        source: SpaceId,
+        cut: (u64, u64),
+        (writer, depth): (&super::routing::RuleWriter, u32),
+        targets: &BTreeSet<SpaceId>,
+    ) -> HostResult<bool> {
         if targets.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let bytes = rmp_serde::to_vec(writer)?;
         let mut db = self.db();
         let tx = db.transaction()?;
+        let mut new = true;
         for target in targets {
-            tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
-                ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
+            new &= !tx
+                .prepare_cached(
+                    "SELECT 1 FROM rule_queue
+                     WHERE consumer=? AND source=? AND generation=? AND position=?",
+                )?
+                .exists(params![target, source, cut.0, cut.1])?;
+            tx.execute(
+                "INSERT INTO rule_intents(consumer,source,generation,position,writer,depth)
+                 VALUES(?,?,?,?,?,?)
+                 ON CONFLICT(consumer,source,generation,position) DO NOTHING",
+                params![target, source, cut.0, cut.1, bytes, depth],
+            )?;
             // The last cut of the source for which the rules were queued.
             tx.execute(
                 "INSERT INTO rule_cuts(consumer,source,generation,position) VALUES(?,?,?,?)
@@ -1002,7 +1042,8 @@ impl Catalog {
         // The intent survives a failed queue insertion. Keep the first
         // writer even if another notification retries the same cut.
         tx.commit()?;
-        Self::enqueue_intents(&mut db, Some(source))
+        Self::enqueue_intents(&mut db, Some(source))?;
+        Ok(new)
     }
 
     /// Whether a later change of the same source also waits to run the rules of
@@ -1017,6 +1058,20 @@ impl Catalog {
         )?)
     }
 
+    /// The depth of the events that `cause` sends. The events that a later change
+    /// of the same source makes due can be among them, so this is the least depth
+    /// of the changes that wait.
+    pub(super) fn chain_depth(&self, cause: &PendingRule) -> HostResult<u32> {
+        let cut = cause.cut;
+        let waiting: Option<u32> = self.db().query_row(
+            "SELECT min(depth) FROM rule_queue
+             WHERE consumer=? AND source=? AND (generation,position)>=(?,?)",
+            params![cause.consumer, cut.source, cut.generation, cut.position],
+            |row| row.get(0),
+        )?;
+        Ok(waiting.unwrap_or(cause.depth).min(cause.depth))
+    }
+
     pub(super) fn recover_intents(&self) -> HostResult<()> {
         Self::enqueue_intents(&mut self.db(), None)
     }
@@ -1024,8 +1079,8 @@ impl Catalog {
     fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer)
-             SELECT consumer,source,generation,position,writer FROM rule_intents
+            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
+             SELECT consumer,source,generation,position,writer,depth FROM rule_intents
              WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
              ON CONFLICT(consumer,source,generation,position) DO NOTHING",
             [source],
@@ -1041,7 +1096,7 @@ impl Catalog {
     pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
         let mut rows = stmt.query(params![
@@ -1060,6 +1115,7 @@ impl Catalog {
                     position: row.get(4)?,
                 },
                 writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+                depth: row.get(6)?,
             });
         }
         Ok(causes)

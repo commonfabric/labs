@@ -922,6 +922,9 @@ pub(crate) struct Shared {
     /// since. Empty at a start, for the files can have changed before it.
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
+    /// The greatest depth of a rule's event in each space since the space was
+    /// published last (VIEW-70).
+    pub(super) chains: Mutex<BTreeMap<SpaceId, u32>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
@@ -1277,6 +1280,7 @@ impl Directory {
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
+            chains: Default::default(),
             watchers: Default::default(),
             followed: Default::default(),
             commits: Default::default(),
@@ -2287,6 +2291,10 @@ impl Shared {
             .unwrap()
             .retain(|id, _| watchers.contains_key(id));
         self.published
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
+        self.chains
             .lock()
             .unwrap()
             .retain(|id, _| registry.slots.contains_key(id));

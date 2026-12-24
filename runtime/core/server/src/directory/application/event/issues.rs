@@ -205,7 +205,10 @@ impl Live {
         {
             return Ok(false);
         }
-        let handler = if RuleWriter::new(person, peer).session.is_some() {
+        // The answer to a request that nobody waits for lends no authority.
+        let answer = self.application.response_writer.as_ref();
+        let limited = answer.is_some_and(|writer| peer.is_none() && writer.session.is_some());
+        let handler = if limited || RuleWriter::new(person, peer).session.is_some() {
             RESTRICTED_SCAN
         } else {
             ISSUE_SCAN
@@ -332,7 +335,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    (actor, admitted.then_some((actor, peer))),
+                    (scan.writer.began(), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -408,6 +411,8 @@ impl Live {
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
+    /// The rule firings between the change and the act that started the chain.
+    depth: u32,
     /// Whose commit changed it.
     writer: &'a RuleWriter,
     /// The space that has changed.
@@ -471,13 +476,14 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (actor, person),
+                (writer.began(), person),
                 (target, &installed),
                 None,
                 (
                     None,
                     Some(Remote {
                         cause: cause.id,
+                        depth: cause.depth,
                         writer,
                         source: cause.cut.source,
                         held,
@@ -711,8 +717,9 @@ impl Live {
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
-    /// The event of the person who `began` the chain led to the evaluation. They
-    /// are also the `person` whose own events it sends, unless they may not write.
+    /// The event of the person who `began` the chain led to the evaluation, or
+    /// that of `NOBODY` whose authority the chain can use. They are also the
+    /// `person` whose own events it sends, unless they may not write.
     fn evaluate_issues(
         mut self,
         (began, person): (PrincipalId, Option<Person<'_>>),
@@ -745,7 +752,7 @@ impl Live {
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
-            Passes::new(plan)
+            Passes::after(plan, remote.as_ref().map_or(0, |remote| remote.depth))
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -840,7 +847,8 @@ impl Live {
                     // for the occupied ones below.
                     let none = BTreeSet::new();
                     let occupied = if remote.is_some() { &none } else { &busy };
-                    self.evaluate_later(&added, occupied, causer)?;
+                    let chain = (causer, passes.depth().saturating_sub(1));
+                    self.evaluate_later(&added, occupied, chain)?;
                 }
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
@@ -1209,6 +1217,11 @@ impl Live {
                         if !report.changed.is_empty() {
                             passes.fired();
                             changed = true;
+                            if let Some(directory) = self.application.directory.upgrade() {
+                                let mut chains = directory.chains.lock().unwrap();
+                                let chain = chains.entry(self.application.space_id).or_default();
+                                *chain = depth.max(*chain);
+                            }
                         }
                         let mut store = Self::install_batch(
                             &mut self.engine,

@@ -126,12 +126,14 @@ impl Live {
     /// query has to read again, as if that space had changed now. These are the
     /// `occupied` spaces, and those of the spaces `added` to the record that
     /// changed after the query read them: that commit found no rule to run. For
-    /// the others that were `added`, the catalog gets the cut that was read.
+    /// the others that were `added`, the catalog gets the cut that was read. Each
+    /// has the writer and the depth of the evaluation here, unless the rules here
+    /// already wait for the same change in a wave of its own.
     pub(super) fn evaluate_later(
         &self,
         added: &BTreeSet<SpaceId>,
         occupied: &BTreeSet<SpaceId>,
-        writer: &RuleWriter,
+        chain: (&RuleWriter, u32),
     ) -> HostResult<()> {
         let Some(directory) = self.application.directory.upgrade() else {
             return Ok(());
@@ -170,13 +172,14 @@ impl Live {
                 generation,
                 position,
             };
-            directory.catalog.queue_rules(
-                source,
-                (generation, position),
-                writer,
-                &[space].into(),
-            )?;
-            directory.resume_consumer(cut, space, self.application.writer.upgrade())?;
+            let consumer = [space].into();
+            let cause = (generation, position);
+            if directory
+                .catalog
+                .queue_chain(source, cause, chain, &consumer)?
+            {
+                directory.resume_consumer(cut, space, self.application.writer.upgrade())?;
+            }
         }
         Ok(())
     }

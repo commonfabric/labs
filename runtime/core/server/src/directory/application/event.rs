@@ -12,7 +12,7 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{Publication, RuleWriter},
+        routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -4631,9 +4631,15 @@ impl Live {
             // first who may write of those who waited for it.
             let writes =
                 |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let person = reply.causes.iter().find(writes).or(reply.causes.first());
-            let person = person.copied().unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
+            let first = people.clone().next();
+            let person = people.find(writes).or(first).copied();
+            let nobody = person.is_none() && !reply.causes.is_empty();
+            let person = person.unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(match nobody {
+                true => RuleWriter::ended(person),
+                false => RuleWriter::new(person, None),
+            });
             let mut installed = reply.installation(&self, registry)?;
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {

@@ -1091,6 +1091,10 @@ impl Live {
     }
 }
 
+/// Stands for the person who began a chain where no session can lend the chain
+/// its authority. No key has this digest.
+pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
+
 // Only a live verified session can supply narrowed authority. Persist
 // its identity and attribution, never a reusable credential.
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1120,8 +1124,19 @@ impl RuleWriter {
     pub(super) fn ended(actor: PrincipalId) -> Self {
         Self {
             actor,
-            session: Some([0; 32]),
+            session: Some(Self::ENDED),
             proof: None,
+        }
+    }
+
+    const ENDED: SpaceId = [0; 32];
+
+    /// The person for whom the answer to a request can continue the chain of this
+    /// act: nobody, if the session has ended.
+    pub(super) fn began(&self) -> PrincipalId {
+        match self.session {
+            Some(Self::ENDED) => NOBODY,
+            _ => self.actor,
         }
     }
 }
@@ -1268,6 +1283,7 @@ impl EnginePublication {
                 .lock()
                 .unwrap()
                 .insert(id, (cut.generation, cut.position));
+            directory.chains.lock().unwrap().remove(&id);
             drop(waves);
             directory.commits.committed(id);
             directory.push_watches(id);
@@ -2807,8 +2823,9 @@ impl Shared {
             if let Some(cause) = &writer
                 && !targets.is_empty()
             {
-                self.catalog
-                    .queue_rules(home, cut, &cause.writer, &targets)?;
+                let depth = self.chains.lock().unwrap().get(&home).copied();
+                let chain = (&cause.writer, depth.unwrap_or_default());
+                self.catalog.queue_chain(home, cut, chain, &targets)?;
                 pending = self.catalog.pending_rules(Some(RuleCut {
                     source: home,
                     generation: cut.0,
@@ -2816,6 +2833,7 @@ impl Shared {
                 }))?;
             }
             self.published.lock().unwrap().insert(home, cut);
+            self.chains.lock().unwrap().remove(&home);
         }
         if !ranks.is_empty() {
             self.start_wave(
@@ -2954,21 +2972,26 @@ impl Shared {
     }
 
     /// Runs the rules of `consumer` that wait for `cut`, in a wave without the
-    /// other spaces that read its source.
+    /// other spaces that read its source. The spaces that read `consumer` follow.
     pub(super) fn resume_consumer(
         self: &Arc<Self>,
         cut: RuleCut,
         consumer: SpaceId,
         peer: Option<Arc<Peer>>,
     ) -> HostResult<()> {
+        let (behind, mut targets) = self.delivery_graph(consumer, true)?;
         let mut waves = self.waves.lock().unwrap();
         let mut pending = self.catalog.pending_rules(Some(cut))?;
         pending.retain(|item| item.consumer == consumer);
         if pending.is_empty() {
             return Ok(());
         }
-        let (mut ranks, mut targets) = (Ranks::new(), BTreeSet::new());
+        let mut ranks = Ranks::new();
         reach(&pending, &mut ranks, &mut targets);
+        ranks.extend(behind.into_iter().map(|mut rank| {
+            rank.remove(&cut.source);
+            rank
+        }));
         self.start_wave(&mut waves, cut.source, ranks, targets, pending, peer);
         Ok(())
     }
@@ -3379,13 +3402,15 @@ impl Shared {
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
         let _use = self.authority.read().expect("authority turn");
         live.application.writer = peer.map(Arc::downgrade).unwrap_or_default();
-        let fired = live.fire_space_issues(
-            &turn.cause,
+        let mut cause = turn.cause.clone();
+        cause.depth = self.catalog.chain_depth(&cause)?;
+        let (mut live, retry, busy) = live.fire_space_issues(
+            &cause,
             peer.map(|peer| &**peer),
             current,
             held,
             &self.policy,
-        );
+        )?;
         // The events can change what rules in further spaces read. A later event
         // or refusal can commit too, so those rules run for the last commit.
         if self.unpublished_cut(space).is_some_and(|cut| cut != before)
@@ -3394,7 +3419,8 @@ impl Shared {
             let (writer, peer) = (writer.clone(), peer.cloned());
             self.invalidate_from(space, Some(RuleCause { writer, peer }))?;
         }
-        let (mut live, retry, busy) = fired?;
+        // The next act here starts a chain of its own.
+        self.chains.lock().unwrap().remove(&space);
         live.application.writer = Weak::new();
         if let Some(at) = retry
             && busy.is_empty()
@@ -16212,6 +16238,98 @@ export const Relay=pattern((s:PatternState<State>)=>{
             shared.invalidate_from(self.id, Some(RuleCause::session(peer)))
         }
 
+        /// Connects the effects with the names in `services`, which has to include
+        /// "model", to services that answer at once and record their number in
+        /// `asked`. Returns the relation of the answers of the model.
+        fn connect_services(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            creator: &Peer,
+            services: &[(u8, &str)],
+            asked: &Arc<Mutex<Vec<u8>>>,
+        ) -> HostResult<commonfabric_core_store::schema::RelationKey> {
+            use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+            use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
+            use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
+            use commonfabric_core_store::labels::{Grant, LabelStore};
+            struct Service([u8; 32], Arc<Mutex<Vec<u8>>>);
+            impl Connector for Service {
+                fn sink_id(&self) -> [u8; 32] {
+                    self.0
+                }
+                fn accepts(&self, _: &[u8]) -> bool {
+                    true
+                }
+                fn decodes(&self, _: &[u8]) -> bool {
+                    true
+                }
+                fn send(&mut self, _: Delivery<'_>) -> Reply {
+                    self.1.lock().unwrap().push(self.0[0]);
+                    Reply::Immediate(Ok(br#"{"text":"fruit"}"#.to_vec()))
+                }
+            }
+            let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
+            let mut registry = Registry::default();
+            let mut grants = vec![];
+            let mut responses = None;
+            for &(n, name) in services {
+                let model = name == "model";
+                let mut effects = self.plan.effects.iter();
+                let (&effect, _) = effects.find(|(_, e)| e.sink == name.into()).unwrap();
+                let site = match model {
+                    true => {
+                        let id = RuleId(effect.0);
+                        let site = Site::from_plan(&verified, self.instance, id, name)?;
+                        responses = Some(site.relation);
+                        site.call_site
+                    }
+                    false => SiteId([n; 32]),
+                };
+                registry.register(
+                    SinkSpec {
+                        sink_id: [n; 32],
+                        ceiling: vec![],
+                        integrity: vec![],
+                        response_confidentiality: vec![],
+                        repeatable: model,
+                        idempotent: true,
+                        max_retries: 0,
+                        max_response_bytes: 4096,
+                    },
+                    Service([n; 32], asked.clone()),
+                    vec![SinkBinding {
+                        plan: verified.hash(),
+                        effect,
+                        name: name.into(),
+                        site,
+                        grant: [n; 32],
+                        lifetime: std::time::Duration::from_secs(60),
+                        demand_installer: model.then_some(creator.session.principal),
+                    }],
+                )?;
+                grants.push(Grant {
+                    id: [n; 32],
+                    kind: "send".into(),
+                    resource: [n; 32],
+                    grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                        &creator.session.principal.0,
+                    )),
+                    deadline: None,
+                });
+            }
+            turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+            self.edit(shared, turn, |store| {
+                LabelStore::open(store)?.write(store, |tx| {
+                    grants
+                        .into_iter()
+                        .try_for_each(|grant| tx.record_grant(grant))
+                })?;
+                Ok(())
+            })?;
+            Ok(responses.unwrap())
+        }
+
         /// Lets everybody read the space, so that rules can store what they read
         /// here. The space has to be parked.
         fn open_to_all(&self, dir: &std::path::Path) -> HostResult<()> {
@@ -16511,6 +16629,117 @@ export const Relay=pattern((s:PatternState<State>)=>{
         rules_have_run(shared).await?;
         assert_eq!(middle.sent(dir.path())?, 1);
         assert_eq!(last.sent(dir.path())?, 1);
+        Ok(())
+    }
+
+    /// Each event in one space makes the next one in the other space due, so the
+    /// chain ends only at the limit on its length (VIEW-70).
+    #[tokio::test]
+    async fn rules_of_two_spaces_that_read_each_other_stop() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        let code = WATCHER
+            .replace("saved:Default", "total:Default<number,0>; saved:Default")
+            .replace("s.saved.push({n});", "s.saved.push({n}); s.total+=1;")
+            .replace(
+                "const leave=",
+                "const add=handler<void,State>((_,s)=>{s.total+=1;});\nconst leave=",
+            )
+            .replace("leave:leave(s),", "leave:leave(s),add:add(s),n:s.total,");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let first = RuleSpace::install(&directory, &peer, &code, |_| {}).await?;
+        let second = RuleSpace::install_seeded(&directory, &peer, 10, &code, |_| {}).await?;
+        let shared = &directory.shared;
+        for (n, (from, to)) in (1..).zip([(&first, &second), (&second, &first)]) {
+            from.open_to_all(dir.path())?;
+            let mut turn = shared.turn(from.id).await.unwrap();
+            from.act(shared, &mut turn, (n, &peer), "connect", Some(to))?;
+        }
+        let mut turn = shared.turn(first.id).await.unwrap();
+        first.act(shared, &mut turn, (3, &peer), "add", None)?;
+        drop(turn);
+        let run = rules_have_run(shared);
+        tokio::time::timeout(std::time::Duration::from_secs(300), run).await??;
+        // The last event is refused and recorded.
+        let sent = first.sent(dir.path())? + second.sent(dir.path())?;
+        assert_eq!(sent, HOP_LIMIT as usize + 1);
+
+        // Another act starts a chain of its own.
+        let mut turn = shared.turn(first.id).await.unwrap();
+        first.act(shared, &mut turn, (4, &peer), "add", None)?;
+        drop(turn);
+        let run = rules_have_run(shared);
+        tokio::time::timeout(std::time::Duration::from_secs(300), run).await??;
+        let sent = first.sent(dir.path())? + second.sent(dir.path())?;
+        assert_eq!(sent, 2 * (HOP_LIMIT as usize + 1));
+        Ok(())
+    }
+
+    /// A rule asks a model because a board changed, and the answer makes an
+    /// agent's call due. The call works for the person who changed the board, if
+    /// there is one whose authority it can use.
+    #[tokio::test]
+    async fn an_answer_starts_an_agent_only_for_a_person_who_began_the_chain() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,once,agent,generateText,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; kind?:string}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const save=handler<{kind:string},State>(({kind},s)=>{s.kind=kind;});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ const n=board===undefined?0:board.n;
+ const kind=n>0?generateText({prompt:`${n}`}).result:undefined;
+ return {connect:connect(s),send,
+ saved:once(send,kind?{kind}:undefined,`${n}`).pending,
+ run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
+});"#;
+        for ended in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let reader = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            board.open_to_all(dir.path())?;
+            let shared = &directory.shared;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let mut turn = shared.turn(reader.id).await.unwrap();
+            turn.slot.wake(shared, reader.id)?;
+            let services = [(7, "model")];
+            reader.connect_services(shared, &mut turn, &peer, &services, &asked)?;
+            reader.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            drop(turn);
+            let mut turn = shared.turn(board.id).await.unwrap();
+            turn.slot.wake(shared, board.id)?;
+            board.submit(shared, &mut turn, 2, &peer, "add")?;
+            let writer = match ended {
+                true => RuleWriter::ended(peer.session.principal),
+                false => RuleWriter::new(peer.session.principal, None),
+            };
+            shared.invalidate_from(board.id, Some(RuleCause::detached(writer)))?;
+            drop(turn);
+            rules_have_run(shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [7]);
+            let file = super::super::sharded_path(&dir.path().join("data"), reader.id);
+            let rows =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            let mut sent = [0, 0];
+            for (id, rule) in &reader.plan.rules {
+                if matches!(
+                    rule.principal,
+                    commonfabric_core_ir::plan::RulePrincipal::Writer { .. }
+                ) {
+                    let personal = commonfabric_core_exec::firing::personal(&rule.principal);
+                    let events = rows.snapshot().scan_relation(reader.key(id.0))?;
+                    sent[usize::from(personal)] += events.len();
+                }
+            }
+            assert_eq!(sent, [1, usize::from(!ended)], "ended: {ended}");
+        }
         Ok(())
     }
 
@@ -17018,6 +17247,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     position: 1,
                 },
                 writer: RuleWriter::new(peer.session.principal, Some(peer)),
+                depth: 0,
             };
             let mut retry = None;
             turn.slot.update(|mut live| {
@@ -17242,30 +17472,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         over_rate: bool,
         leaves: bool,
     ) -> HostResult<()> {
-        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
-        use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
-        use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
-        use commonfabric_core_store::{
-            labels::{Grant, LabelStore},
-            members::Subject,
-            schema::Value,
-        };
-        struct Service([u8; 32], Arc<Mutex<Vec<u8>>>);
-        impl Connector for Service {
-            fn sink_id(&self) -> [u8; 32] {
-                self.0
-            }
-            fn accepts(&self, _: &[u8]) -> bool {
-                true
-            }
-            fn decodes(&self, _: &[u8]) -> bool {
-                true
-            }
-            fn send(&mut self, _: Delivery<'_>) -> Reply {
-                self.1.lock().unwrap().push(self.0[0]);
-                Reply::Immediate(Ok(br#"{"text":"fruit"}"#.to_vec()))
-            }
-        }
+        use commonfabric_core_store::{members::Subject, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let sessions = people
@@ -17313,65 +17520,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, space.id)?;
 
         let asked = Arc::new(Mutex::new(vec![]));
-        let verified = commonfabric_core_verify::verify_plan(&space.plan)?;
-        let mut registry = Registry::default();
-        let mut grants = vec![];
-        let mut responses = None;
-        for (n, name) in [(7, "model"), (8, "save")] {
-            let model = name == "model";
-            let mut effects = space.plan.effects.iter();
-            let (&effect, _) = effects.find(|(_, e)| e.sink == name.into()).unwrap();
-            let site = match model {
-                true => {
-                    let id = RuleId(effect.0);
-                    let site = Site::from_plan(&verified, space.instance, id, name)?;
-                    responses = Some(site.relation);
-                    site.call_site
-                }
-                false => SiteId([n; 32]),
-            };
-            registry.register(
-                SinkSpec {
-                    sink_id: [n; 32],
-                    ceiling: vec![],
-                    integrity: vec![],
-                    response_confidentiality: vec![],
-                    repeatable: model,
-                    idempotent: true,
-                    max_retries: 0,
-                    max_response_bytes: 4096,
-                },
-                Service([n; 32], asked.clone()),
-                vec![SinkBinding {
-                    plan: verified.hash(),
-                    effect,
-                    name: name.into(),
-                    site,
-                    grant: [n; 32],
-                    lifetime: std::time::Duration::from_secs(60),
-                    demand_installer: model.then_some(creator.session.principal),
-                }],
-            )?;
-            grants.push(Grant {
-                id: [n; 32],
-                kind: "send".into(),
-                resource: [n; 32],
-                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                    &creator.session.principal.0,
-                )),
-                deadline: None,
-            });
-        }
-        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+        let services = [(7, "model"), (8, "save")];
+        let responses = space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
         space.edit(shared, &mut turn, |store| {
             for ((_, person, _), role) in &sessions {
                 store.set_member(Subject::Principal(person.session.principal), Some(*role))?;
             }
-            LabelStore::open(store)?.write(store, |tx| {
-                grants
-                    .into_iter()
-                    .try_for_each(|grant| tx.record_grant(grant))
-            })?;
             Ok(())
         })?;
 
@@ -17384,7 +17538,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         }
         // Nobody is recorded for a request that was not sent.
         let store = turn.slot.live.as_ref().unwrap().core.store();
-        let responses = store.read(|s| s.scan_relation(responses.unwrap()))?;
+        let responses = store.read(|s| s.scan_relation(responses))?;
         let db = rusqlite::Connection::open(store.path())?;
         let sql = "SELECT count(DISTINCT request) FROM request_causes";
         let recorded: usize = db.query_row(sql, [], |row| row.get(0))?;
