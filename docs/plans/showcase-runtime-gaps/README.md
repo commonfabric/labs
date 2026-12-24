@@ -28,7 +28,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ☐ | ✅ | merged; the confirmer runs the cases again with a new build of `main` |
-| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after #11018, which is held; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
+| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
@@ -47,7 +47,8 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); **works** at `1d2a12c20f`. Not covered: a page that closes with more waiting events than fit loses the rest |
 | SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); to be run again by the confirmer |
 | SHOW-17 | A plain input that nothing reads breaks browser handlers | fix session "pages" | #10974 | Merged (e0765889db); to be run again by the confirmer |
-| SHOW-15, SHOW-16 | Tab values are lost | fix session "pages" | #11018 for SHOW-16 | SHOW-16: held, a browser test fails and the cause is not known. SHOW-15: in work |
+| SHOW-16 | A tab value that a handler writes after reading stored rows is lost | fix session "pages" | #11018 | Merged (db9bcb85f0); to be run again by the confirmer |
+| SHOW-15 | Tab values are lost | fix session "pages" | | In work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
@@ -66,9 +67,8 @@ The runtime review's own work that touches the same places: page leaks (#10891: 
 `render/targets.rs`, shell), agent text (#10852: labels, server events), the clock and the removal of the effects engine
 (`store/src/log/mod.rs`, server), the device key (shell, sign-in), and SIDE-17 (server directory).
 
-**Known fault on `main`, being fixed by the fix session "pages":** since #11029 (dcaf6cf9d0) a press that stores a field of the
-type `PerSession<string | undefined>` is refused as invalid, so typed text is not saved. If a test loses drafts, wait for that
-fix before looking for another cause.
+**Builds to avoid:** `main` from #11029 (dcaf6cf9d0) up to `4bf73ba836` refuses a press that stores a field of the type
+`PerSession<string | undefined>`, so typed text is not saved. #11084 (d0e769e53d) repairs it.
 
 ## How we work
 
