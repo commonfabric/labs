@@ -2,7 +2,7 @@
 //! changed the fields of a list. All instances keep that list in one table,
 //! and the table has the fields of the installed plan.
 
-use super::instance_bindings::{instance, pattern, until};
+use super::instance_bindings::{instance, open_view, pattern, until};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
@@ -129,6 +129,21 @@ impl Older {
         let rows = super::rows(&mut self.owner, self.card, view, None).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
+    }
+
+    /// Opens the card in a new tab.
+    async fn draws(&self, texts: &[&str]) {
+        let view = self.lock.views.active["entry#Card.[UI]"];
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut tab = socket::authenticate_url(url, 1).await;
+        let request = subscription(self.card.0, self.card.1, view);
+        let first = match open_view(&mut tab, request).await {
+            ServerMessage::First(first) => first,
+            other => panic!("{other:?}"),
+        };
+        for value in texts {
+            assert_value(&first.rows, text(value));
+        }
     }
 
     async fn restart(self) -> Self {
@@ -270,21 +285,26 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
 async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     let mut source = page("; note:string", r#", note:"n""#);
     for (at, shown) in [
-        ("rank:number}[]", "rank:number; note:string}[]"),
-        ("rank:line.rank})", "rank:line.rank, note:line.note})"),
+        (
+            "[UI]: <p>card</p>",
+            r#"[UI]: <div>{s.lines.map(line=>
+                <p>{line.text}{isUnavailable(line.note) ? "no note" : line.note}</p>)}</div>"#,
+        ),
+        ("{handler,", "{handler,isUnavailable,"),
     ] {
         assert!(source.contains(at));
         source = source.replace(at, shown);
     }
     let mut older = Older::new(&source).await;
-    older.shows("lines", text("n")).await;
+    older.draws(&["first", "n"]).await;
     older.save(page("", "")).await;
     older.shows("lines", text("first")).await;
     older.call("add", 70).await;
     older.call("change", 71).await;
     older = older.restart().await;
-    // Only the field itself is missing in a line that the card shows.
     older.shows("lines", text("added")).await;
+    // Only the field itself is missing in the lines that the card draws.
+    older.draws(&["first", "added", "no note"]).await;
     let stopped = older.stop().await;
     let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 2);
