@@ -239,7 +239,9 @@ property takes public data only, unless `viewer_property` in the
 [verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
 viewer's page. The compiler refuses a `Confidential` value for any other
 property, even where the page shows it only under a condition or for some rows.
-It leaves a case to the server when it cannot be sure, such as:
+A `cf-code-editor` can still be bound to a private `Text` with `$value`, because
+that text comes in the editor's own stream, whose readers the server checks. The
+compiler leaves a case to the server when it cannot be sure, such as:
 
 - a reference to a row or an instance, whose label is known only at run time;
 - a private `value` of a text control, which follows CLIENT-62;
