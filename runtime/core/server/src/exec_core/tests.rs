@@ -287,6 +287,58 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A handler can make instances of a pattern that keeps fields. The page shows
+/// them through references, and they are no parts of it. So they do not decide
+/// whether the server composes the page, and it still follows what they look up.
+#[test]
+fn a_pattern_that_only_a_handler_makes_is_no_part_of_the_page() {
+    const PAGE: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+interface Marks {marks:Default<number,0>;WISH}
+const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",[UI]:<p>{s.marks}INNER</p>}));
+interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
+const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
+const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
+const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
+export const Page = pattern((s:PatternState<State>)=>({make:make(s),[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+"#;
+    let composed = |outer: &str, inner: &str, wish: &str| {
+        let source = PAGE.replace("OUTER", outer).replace("INNER", inner);
+        let compiled = compile(&source.replace("WISH", wish));
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: hash,
+            view: ViewId(compiled.updated_lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let policy = BrowserPolicy::default();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false).unwrap();
+        let asset = &assets.entries[&hash];
+        assert!(asset.parts.lookups.is_empty());
+        (demand.project_children, asset.reads_home())
+    };
+    assert_eq!(composed("", "", ""), (true, false));
+    // The page has a part that makes them, and they have a part with a field.
+    let maker = "<Maker title={s.title}/>";
+    assert_eq!(composed(maker, "<Form/>", ""), (true, false));
+    let wish = r#"name?:Wish<string,"home","name">"#;
+    assert_eq!(composed("", "", wish), (true, true));
+    // Only the browser has what a part of the page keeps.
+    assert_eq!(composed("<Form/>", "", ""), (false, false));
+}
+
 #[test]
 fn integrity_floors_preserve_each_required_atom() {
     let term = |kind| IntegrityExpr::Atom {

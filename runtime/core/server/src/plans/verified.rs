@@ -66,10 +66,12 @@ impl PlanAsset {
         self.installed.verified()
     }
 
-    /// The wishes of the plan and of its parts.
+    /// The wishes of the plan, of its parts, and of the instances that their
+    /// handlers make.
     pub(crate) fn wishes(&self) -> impl Iterator<Item = &WishSpec> {
         let own = self.inputs.values().filter_map(|input| input.wish.as_ref());
-        own.chain(self.parts.lookups.iter().map(|lookup| &lookup.wish))
+        let others = self.parts.lookups.iter().chain(&self.parts.made);
+        own.chain(others.map(|lookup| &lookup.wish))
     }
 
     /// Whether the plan or a part of it looks up something in the viewer's home.

@@ -311,7 +311,7 @@ fn project_windows(
         return Some(true);
     }
     let mut plans = vec![];
-    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+    for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
