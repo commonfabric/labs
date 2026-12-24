@@ -1450,6 +1450,11 @@ impl Subscription {
             }
             image
         };
+        if browser && !peer.verified.list_reason && views::has_reason(&image) {
+            let cause = commonfabric_core_exec::Refusal::Refused;
+            *failure = Some((ReadFailure { cause, bound: None }, false));
+            return None;
+        }
         // Preserve the field identity across link release. A withheld
         // destination cannot authorize a raw reference for prediction.
         let mut links = BTreeMap::new();

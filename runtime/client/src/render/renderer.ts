@@ -147,6 +147,9 @@ interface Region extends MountSlot {
   selection?: { readonly arm: number | undefined };
 }
 
+/** Stands in the place of a list that could not be computed (VIEW-79). */
+const failedList = "This list is not available.";
+
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
@@ -155,6 +158,9 @@ interface List {
   readonly drawing: boolean;
 
   readonly items: Map<ListKey, Mounted>;
+
+  /** What the page shows in the place of a list that failed. */
+  notice?: DomNode;
 }
 
 interface Mounted {
@@ -562,6 +568,18 @@ export class Renderer {
           report,
           gesture,
         );
+      }
+      case "ListReason": {
+        const list = this.#list(change.list);
+        const parent = list?.anchor.parentNode;
+        if (!list || !parent) return "unknown-target";
+        list.notice?.parentNode?.removeChild(list.notice);
+        list.notice = undefined;
+        if (change.reason === "failed") {
+          list.notice = this.#document.createTextNode(failedList);
+          parent.insertBefore(list.notice, list.anchor);
+        }
+        return;
       }
       case "ListInsert":
       case "ListMove":

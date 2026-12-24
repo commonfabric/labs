@@ -308,6 +308,20 @@ function change(read: FrameReader): Change {
       return { kind: "Refused", event: undefined, reason: changedReview };
     case 13:
       return { kind: "Baseline" };
+    case 14: {
+      const list = listRef(read);
+      const reason = optional(read, () => read.u8());
+      return {
+        kind: "ListReason",
+        list,
+        // A pending or a syncing list still loads.
+        reason: reason === undefined
+          ? undefined
+          : reason < 2
+          ? "loading"
+          : "failed",
+      };
+    }
     default:
       throw new TypeError("Invalid render command tag");
   }

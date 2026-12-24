@@ -869,6 +869,9 @@ fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
     Ok(terms)
 }
 
+/// A reason belongs to a page, and this client does not ask for one.
+pub(crate) const FAILED_LIST: &str = "A list of this view is not available";
+
 /// Keeps the order of placements, removals and partial field updates on the wire.
 fn edits(
     address: &Address,
@@ -881,6 +884,7 @@ fn edits(
         for change in changes {
             let (id, mut item) = match change {
                 Edit::Existence(_) => continue,
+                Edit::Reason(_) => return Err(FAILED_LIST.into()),
                 Edit::Remove(id) => (id, json!({"op":"remove"})),
                 Edit::Place { id, at } => (id, json!({"op":"place","at":at})),
                 Edit::Update {

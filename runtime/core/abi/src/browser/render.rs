@@ -197,6 +197,11 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             write.bytes(from.as_bytes())?;
             write.bytes(to.as_bytes())
         }
+        Change::ListReason { list, reason } => {
+            write.byte(14)?;
+            list_ref(write, list)?;
+            super::optional_reason(write, *reason)
+        }
         Change::Refused { event } => {
             write.byte(8)?;
             write.byte(u8::from(event.is_some()))?;

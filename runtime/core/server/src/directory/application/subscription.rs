@@ -825,6 +825,9 @@ impl Subscription {
 }
 
 pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
+    if !peer.verified.list_reason && views::has_reason(image) {
+        return false;
+    }
     for packed in image.values() {
         if !peer.verified.admits_label(&packed.existence)
             || packed.rows.iter().chain(packed.support.values()).any(|r| {

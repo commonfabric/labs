@@ -302,13 +302,18 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args)?;
+                    let base = eval
+                        .delivered_slot(query, 0, args)?
+                        .and_then(|output| output.as_ref().ok());
                     let derived;
                     let output = match eval
-                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                        .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Some(output) => output,
-                        None => {
+                        Ok(Some(output)) => output,
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        Err(error) => return Err(error),
+                        Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
@@ -466,7 +471,8 @@ impl Windows {
         let by_row = || {
             let mut rows = Confirmed::new();
             for ((query, _), output) in confirmed {
-                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+                let shown = output.iter().flat_map(|o| &o.rows);
+                rows.extend(shown.map(|row| ((*query, row.id), row)));
             }
             rows
         };
