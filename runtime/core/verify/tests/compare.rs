@@ -1348,6 +1348,22 @@ fn every_kind_of_change_is_listed_at_its_number() {
         }),
         [(Writers, "handler", Some(5))]
     );
+    // The same input refers to another field.
+    let refers = |field| {
+        let mut plan = plan();
+        plan.inputs.get_mut(&INPUT).unwrap().ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field,
+            },
+        });
+        plan
+    };
+    assert_eq!(
+        between(&refers(FIELD), &refers(FieldId(20))),
+        [(Writers, "input", Some(4)), (Interface, "input", Some(4))]
+    );
     // The same writes through a parameter at another position.
     assert_eq!(
         changed(|plan| {

@@ -686,6 +686,17 @@ impl<'a> Pair<'a> {
                 scope,
             } = a;
             self.types(Kind::Interface, "input", at, *ty, b.ty);
+            // Whatever writes through the input then writes another field.
+            let field = |plan: &ExecutablePlan, ty: TypeId| match plan.types.get(ty.0 as usize) {
+                Some(TypeDef::Reference {
+                    kind: RefKind::Writable { field, .. },
+                }) => Some(*field),
+                _ => None,
+            };
+            let (x, y) = (field(self.old, *ty), field(self.new, b.ty));
+            if x.is_some() && y.is_some() && x != y {
+                self.note(Kind::Writers, "input", Some(at));
+            }
             let same = match (kind, &b.kind) {
                 (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) => {
                     self.parameters(at, x, y)
@@ -1608,6 +1619,7 @@ fn written(handler: &HandlerDef) -> EffectSummary {
 // with what they capture.
 fn writable(plan: &ExecutablePlan, value: &mut Binding) -> bool {
     match value {
+        // The runtime makes every field that is bound this way writable.
         Binding::Collection { .. } | Binding::FieldRef { .. } => true,
         Binding::Input { input } => {
             let ty = plan.inputs.get(input).map(|def| def.ty.0 as usize);
