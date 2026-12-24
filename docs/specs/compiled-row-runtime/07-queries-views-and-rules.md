@@ -749,12 +749,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal, or that of an _issue_ (LANG-136), which only the rule of an issue
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
-  that caused it. A commit in the space by somebody who may not write to it
-  causes no event of an issue. The next evaluation of the instance with another
-  cause sends what such a commit made due: a commit of a person who may write,
-  an answer, or a change in another space that is read here. The server
-  evaluates and runs an event of the creator in a session of its own, which has
-  the rights of the creator acting with no delegation, belongs to no
+  that caused it. That includes a person who may only send events to the space.
+  What such a person causes is limited by the rate of their events (SHARE-17),
+  by the bound of their own rows (SHARE-25) and by the budget of the rule
+  (VIEW-69), which all people share. The rows that an event of the creator
+  writes have the creator as their author and do not count as the person's. The
+  server evaluates and runs an event of the creator in a session of its own,
+  which has the rights of the creator acting with no delegation, belongs to no
   connection, and serves only this. That holds as well for an instance that a
   delegate made, whose creator is the person it acted for, and after the
   delegation has ended. The event's record then holds no signer and no
@@ -788,27 +789,30 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   delegated session wrote such an event, or somebody else did than the person
   whose limited session merges, the answer makes nothing due for its author.
   The branch does not record other limits of the session that wrote an event. A
-  chain that was begun by someone who may not write to the space sends no event
-  of an `agent` call in it. The record that fixes the principal (LABEL-99) is
+  harness takes a run, and records its result, in a session of the person whom
+  the run works for and with verbs that need the role `writer`. A chain that was
+  begun by someone who may not write to the space therefore sends no event of an
+  `agent` call in it. The next evaluation that a person who may write causes
+  sends it for that person. The record that fixes the principal (LABEL-99) is
   the record of the instance's creation, or the causing event's own record,
   beside which the firing is written (VIEW-65), so no party chooses it
   afterwards. The check of VIEW-67 is made for that principal when the firing
   runs. A person whose access ended between the write and the firing causes a
-  refusal, which is recorded. Where the instance's creator may no longer write to the space or
-  read the instance, an event that would run as the creator is refused at the
-  next evaluation that a person who may write causes and in which the trigger
-  has the event for that person. The call then reads as the error
-  `creator-lost-access`, labeled with the trigger. The error tells whoever
-  reads the call that its creator has lost access. It needs no label for that,
-  because everyone who reads the space may read its member list (SPACE-16). As
-  after every refusal, that key sends nothing more, and events under other keys
-  are sent once the creator has access. An event that runs as the creator does
-  not depend on the act that caused it: where it was held (VIEW-69) and its
-  retry does not send it, or a newer change in another space replaced the one
-  that caused it, the next evaluation of the instance sends it. Where the
-  causing event of a person's firing came from a session with an `acts-for`
-  link, the firing is bound by that chain as the event was (IDENT-14) and
-  records the same delegate (IDENT-16).
+  refusal, which is recorded. Where the instance's creator may no longer write
+  to the space or read the instance, an event that would run as the creator is
+  refused at the next evaluation that a person who may write causes and in which
+  the trigger has the event for that person. The call then reads as the error
+  `creator-lost-access`, labeled with the trigger. The error tells whoever reads
+  the call that its creator has lost access. It needs no label for that, because
+  everyone who reads the space may read its member list (SPACE-16). As after
+  every refusal, that key sends nothing more, and events under other keys are
+  sent once the creator has access. An event that runs as the creator does not
+  depend on the act that caused it: where it was held (VIEW-69) and its retry
+  does not send it, or a newer change in another space replaced the one that
+  caused it, the next evaluation of the instance sends it. Where the causing
+  event of a person's firing came from a session with an `acts-for` link, the
+  firing is bound by that chain as the event was (IDENT-14) and records the same
+  delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -1123,12 +1127,17 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-27. The principal of an issue.** A pattern issues an event once for
   each row of a list in the space scope. Its creator and another writer each
   add a row, with no subscription open: each event has the creator as its
-  acting principal and no signer. A row that a sender adds sends no event until
-  a writer adds the next one, and then both rows send theirs. A row that only
-  its writer may read sends nothing, and one that only the creator may read
-  sends an event whose result no other member reads. The creator's role is
-  revoked: the next row gives a refusal that is recorded, and its call reads as
-  `creator-lost-access` for every reader, one who joined later included. The
+  acting principal and no signer. So does the event of a row that a sender adds,
+  also where the budget holds it and the sender has left the space before it is
+  sent. An `agent` call for that row, and a call in the user scope, starts
+  nothing for the sender. The `agent` call starts when a writer adds the next
+  row, and works for the writer.
+  A row that only its writer may read sends nothing, and one that only the
+  creator may read sends an event whose result no other member reads. The
+  creator's role is revoked: a row that a sender adds sends nothing, and the
+  next row of a writer gives a refusal for both that is recorded. Their calls
+  read as `creator-lost-access` for every reader, one who joined later
+  included. The
   role is granted again: the row after that sends its event. Two people each
   make an instance, and each instance's events have its own creator. A member
   who may not read an instance changes a row in another space that the instance
