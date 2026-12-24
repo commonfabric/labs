@@ -378,7 +378,7 @@ export async function displayPanels(
     identitiesControl.listPersonas().then((personas) => {
       if (!personaList.isConnected) return;
       for (const persona of personas) {
-        const tag = (persona.label || "Persona") +
+        const tag = (persona.label || "Unnamed profile") +
           (persona.principal === principal ? " (active)" : "");
         action(
           personaList,

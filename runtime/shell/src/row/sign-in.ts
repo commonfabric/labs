@@ -4,9 +4,11 @@ import type { EndSession } from "@commonfabric/client/protocol";
 import {
   browserGrantLifetimeMs,
   connectDevice,
+  createPersonaControl,
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  ensurePersonalRoot,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
@@ -23,6 +25,7 @@ import {
   type DeviceLinkFragment,
 } from "../lib/device-link.ts";
 import { element } from "./controls.ts";
+import { openDirectory } from "./membership.ts";
 import { brandMark } from "./navigation.ts";
 
 const invalidLink =
@@ -84,6 +87,7 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
   const words = element("p");
   const cancel = () => result.resolve(undefined);
   let entropy: Uint8Array | undefined;
+  let generated = false;
 
   /** Releases the previous screen's credentials before rendering another. */
   function clear() {
@@ -137,7 +141,9 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     const label = element("label");
     label.append(saved, " I've saved my recovery phrase");
     const confirm = button("Create identity & sign in", () => {
-      if (saved.checked) submit(words.textContent);
+      if (!saved.checked) return;
+      generated = true;
+      submit(words.textContent);
     });
     confirm.disabled = true;
     confirm.className = "primary";
@@ -285,7 +291,13 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     dialog.close();
     dialog.remove();
   });
-  return { show, answer };
+  return {
+    show,
+    answer,
+    get generated() {
+      return generated;
+    },
+  };
 }
 
 /** Requests an existing root for just one issuance or revocation. */
@@ -372,6 +384,43 @@ export async function openEnrolledConnection(
   return connection;
 }
 
+/**
+ * A new identity starts with one unnamed profile. Only its control statement
+ * goes into Home. There is no public profile space or reads-for grant.
+ * Look it up again on recovery before saving the new device.
+ */
+async function initialProfile(
+  server: Deployment,
+  device: DeviceIdentity,
+  connection: DeviceConnection,
+  generated: boolean,
+) {
+  const instance = await ensurePersonalRoot(server, connection);
+  if (!instance) {
+    if (generated) throw new Error("Personal directory not installed");
+    return;
+  }
+  const home = await openDirectory(
+    connection.driver,
+    device.principal,
+    instance,
+  );
+  const profiles = await home.personas();
+  // Only the initial profile has control alone. Its label can change.
+  const saved = profiles.filter((row) => !row.profileAddress && !row.readsFor);
+  if (saved.length > 1) throw new Error("Ambiguous initial profile");
+  if (saved.length || !generated) return saved[0]?.principal;
+  const { principal, control } = await createPersonaControl(server, device);
+  await home.recordPersona({
+    principal,
+    control: control.toBase64(),
+    readsFor: "",
+    profileAddress: "",
+    label: "",
+  });
+  return principal;
+}
+
 /** Queues links during deployment discovery and handles later identity changes. */
 export function deviceLogin(
   initial?: DeviceLinkFragment,
@@ -436,6 +485,7 @@ export function deviceLogin(
       pending = { kind: "absent" };
       const root = await active.answer;
       if (!root) return;
+      const generated = active.generated;
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
       }
@@ -452,7 +502,16 @@ export function deviceLogin(
               root,
               candidate,
               renewing,
-              { end, firstView: firstView?.(candidate) },
+              {
+                end,
+                firstView: generated ? undefined : firstView?.(candidate),
+              },
+            );
+            return await initialProfile(
+              server,
+              candidate,
+              connection,
+              generated,
             );
           },
         },

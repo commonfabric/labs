@@ -119,11 +119,68 @@ async function withLoom(
       { host_origins: [origin] },
       "cf",
       3,
+      1,
     );
   } finally {
     await host.shutdown();
   }
 }
+
+describe("Unnamed profile", { ignore: noChrome }, () => {
+  it("joins and reopens a Loom as the same profile after recovery", () =>
+    withLoom(async ({ origin, loom, owner, link, key }) => {
+      const invitation = await invite(loom.deployment, owner);
+      await chrome(async (page) => {
+        const ownerContext = await page.context().browser()!.newContext();
+        const host = await ownerContext.newPage();
+        await host.goto(link.href);
+        await host.getByLabel("Identity key file").setInputFiles(key);
+        await host.getByRole("heading", { name: "Members" }).waitFor();
+        await page.goto(origin + "/join" + invitation.search + invitation.hash);
+        const button = (name: string) =>
+          page.getByRole("button", { name, exact: true });
+        await button("Preview invitation").click();
+        await button("Create New Identity").click();
+        const person = await page.locator("dialog code").innerText();
+        const phrase = await page.locator("dialog .words").innerText();
+        await page.getByLabel("I've saved my recovery phrase").check();
+        await button("Create identity & sign in").click();
+        await page.getByText(/Role writer|Invitation unavailable/).waitFor();
+        expect(await page.locator("body").innerText()).toContain("Role writer");
+        await page.reload();
+        await button("Preview invitation").click();
+        await button("Join").click();
+        const members = page.getByRole("heading", { name: "Members" });
+        await page.getByText(/Members|Could not|Session ended|Space not found/)
+          .first().waitFor();
+        expect(await page.locator("body").innerText()).toContain("Members");
+        const writer = host.locator("p").filter({ hasText: "writer" });
+        const principal = await writer.locator("cf-principal").textContent();
+        expect(principal).toMatch(/^did:peer:/);
+        expect(principal).not.toBe(person);
+        expect(await writer.innerText()).not.toContain("Not yet joined");
+        expect(
+          await page.locator("p").filter({ hasText: "writer" }).locator(
+            "cf-principal",
+          ).textContent(),
+        ).toBe(principal);
+        expect(await host.locator("body").innerText()).not.toContain(person);
+        await page.reload();
+        await members.waitFor();
+        await button("Sign out").click();
+        await button("Use Passphrase").click();
+        await page.getByLabel("24-word recovery phrase").fill(phrase);
+        await button("Sign in with passphrase").click();
+        await members.waitFor();
+        expect(page.url()).toBe(link.href);
+        expect(await writer.count()).toBe(1);
+        expect(await writer.locator("cf-principal").textContent()).toBe(
+          principal,
+        );
+        await ownerContext.close();
+      });
+    }));
+});
 
 describe("Web Weaver", { ignore: noChrome }, () => {
   it("links a device and keeps a Loom rename across reload", () =>

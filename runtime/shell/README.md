@@ -6,6 +6,16 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+**Create New Identity** creates an unnamed profile in the shell and Web Weaver.
+Save the recovery phrase for the identity. The profile delegates to the
+identity, and the identity delegates to the device. The browser signs with the
+device key. Other members see the profile identifier. Creating the profile
+publishes no name and grants no access to the identity's Home.
+
+Signing in again with the recovery phrase restores the same profile from Home.
+Existing identities without an automatic profile keep their original
+memberships. Use **My Spaces** in the shell to switch the active profile.
+
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
 shell confirms registration only if Home lists the exact signed delegation and

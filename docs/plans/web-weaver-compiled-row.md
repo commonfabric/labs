@@ -1,16 +1,22 @@
 # Web Weaver on the compiled-row runtime
 
-**Status** — Both local routes work in Chrome. The guest profile and
-shared editing checks are next. Track the contract in [top/4790](http://top/4790)
+**Status** — Both local routes and unnamed profiles work in Chrome. The next
+local checks cover optional names and shared editing. Track the contract in [top/4790](http://top/4790)
 and [SHARE-26 through SHARE-29](../specs/compiled-row-runtime/23-sharing-and-invitations.md).
 Update each checkbox with a link to the change or test that verifies it.
 
 ## First usable flow
 
-A person without Weaver follows an invitation on fbrc.social in a fresh browser,
-chooses a name, previews the invitation and joins. The owner sees that name in
-the Loom. Both people can edit a note, and the guest can reopen it after a
-reload. A space link alone never grants access.
+A person without Weaver follows an invitation on fbrc.social in a fresh browser.
+They create an identity or sign in with an existing one, preview the invitation
+and join. Each new identity controls an unnamed profile. The device signs
+for the identity, and the identity acts for the profile. The profile holds
+the membership. An existing identity without a profile keeps its memberships.
+A display name is optional. A space link alone never grants access.
+
+The owner sees the new member in the Loom even if neither person has set a name.
+A writer and the owner can edit a shared note and reopen it after a reload.
+Either person can add a name later.
 
 ## Local checks
 
@@ -73,9 +79,23 @@ sessions, rendering and policy enforcement. The
       the redemption receipt and verifies that resuming sends no second
       preview or redemption. [Storage tests](../../runtime/shell/test/row-shell.test.ts)
       cover the one-hour and preview expiry limits.
-- [ ] Show the guest's profile on the compiled Loom roster. Test concurrent
-      edits, read-only access, revocation, panel failures, styles, back
-      navigation, updates with pending edits and mobile browsers.
+- [x] Create an unnamed profile with **Create New Identity**. The
+      [shell test](../../runtime/shell/test/row-auth-browser.test.ts) checks
+      both delegations and verifies that the profile has no grant to read
+      the identity's Home.
+- [x] Join with the owner already viewing the [Loom roster](../../patterns/system/loom/main.tsx).
+      The [two-browser test](../../runtime/shell/test/web-weaver.test.ts)
+      checks the writer's profile identifier and role on both screens and
+      reopens the membership after reload and recovery. The
+      [server](../../runtime/core/server/src/exec_core/world.rs) supplies
+      private defaults for a member admitted after installation.
+- [ ] Let a member add a name later. Verify the roster updates for both
+      viewers and the member keeps the same access.
+- [ ] Edit a shared note as the owner and an invited writer in separate
+      browsers. Verify each sees the other's edits and the writer can reopen
+      the note after a reload without using the invitation again.
+- [ ] Test concurrent edits, read-only access, revocation, panel failures,
+      styles, back navigation, updates with pending edits and mobile browsers.
 
 ## Cutover
 

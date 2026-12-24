@@ -354,7 +354,7 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
         <h3>Members</h3>
         {roster.map((m) => (
           <p>
-            {m.joined ? m.name : "Not yet joined"} {m.role}{" "}
+            {m.name} {m.role}{" "}
             {m.subject !== undefined && <cf-principal value={m.subject} />}
           </p>
         ))}

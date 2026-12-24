@@ -192,7 +192,22 @@ export async function signInForMount(server: Deployment) {
       enrollment ??= await connectDevice(server, device, device.principal, end);
       await recordStatement(server, enrollment, verb, bytes);
     });
-    return device;
+    if (!device.initialPersona) return device;
+    enrollment ??= await connectDevice(server, device, device.principal, end);
+    const home = await directoryFor(
+      () => Promise.resolve(enrollment!),
+      device.principal,
+      device.principal,
+      server.base.host,
+    );
+    const profile = (await home.personas()).find((p) =>
+      p.principal === device.initialPersona
+    );
+    if (!profile) throw new Error("Profile unavailable");
+    return device.asPersona({
+      principal: profile.principal,
+      control: Uint8Array.fromBase64(profile.control),
+    });
   } finally {
     enrollment?.socket.close();
   }
@@ -474,22 +489,28 @@ async function browserRuntime(
   let ending = false;
   let restartDelay: number | undefined;
   const pending = await pendingDelegation(server);
-  const personaKey = "cf.row.persona." + server.identity;
+  const selectionKey = (root: string) =>
+    "cf.row.persona." + server.identity + "." + root;
   let personal = route === "personal";
+  let personaKey = "";
   const signOut = route && installBrowserSignOut(() => {
-    sessionStorage.removeItem(personaKey);
+    if (personaKey) sessionStorage.removeItem(personaKey);
     if (personal) history.replaceState(null, "", "/");
   });
-  const requestedPersona = sessionStorage.getItem(personaKey);
   // The root session can be needed to select a separate persona.
   const firstView = (active: { principal: string }) =>
-    openingAddress(route, active.principal);
+    sessionStorage.getItem(selectionKey(active.principal))
+      ? undefined
+      : openingAddress(route, active.principal);
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     pending.save,
     end,
-    requestedPersona ? undefined : firstView,
+    firstView,
   );
+  personaKey = selectionKey(rootDevice.principal);
+  const requestedPersona = sessionStorage.getItem(personaKey) ??
+    rootDevice.initialPersona;
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
@@ -522,7 +543,8 @@ async function browserRuntime(
           device = restore(
             saved.readsFor ? Uint8Array.fromBase64(saved.readsFor) : undefined,
           );
-        } catch {
+        } catch (error) {
+          if (!saved.readsFor) throw error;
           try {
             const refreshed = await rootDevice.issueReadsFor(
               saved.principal,
@@ -545,6 +567,7 @@ async function browserRuntime(
         }
       } else {
         sessionStorage.removeItem(personaKey);
+        if (rootDevice.initialPersona) throw new Error("Profile unavailable");
       }
     } finally {
       conn?.socket.close();
@@ -837,12 +860,8 @@ async function browserRuntime(
               }
             },
             switchIdentity(nextPrincipal?: string) {
-              if (nextPrincipal && nextPrincipal !== rootDevice.principal) {
-                sessionStorage.setItem(personaKey, nextPrincipal);
-              } else {
-                sessionStorage.removeItem(personaKey);
-              }
               const targetSpace = nextPrincipal ?? rootDevice.principal;
+              sessionStorage.setItem(personaKey, targetSpace);
               if (localSpace(current.address) === principal) {
                 location.assign(
                   rowLocation(new URL(location.href), {

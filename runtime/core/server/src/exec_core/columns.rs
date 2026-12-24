@@ -221,6 +221,10 @@ impl BrowserBindings {
 }
 
 impl Viewer<'_, '_> {
+    pub fn identity(&self) -> Option<&SpaceIdentity> {
+        self.access.and_then(|(host, _, _)| host.identity.as_ref())
+    }
+
     pub fn session(&self) -> Option<SessionId> {
         self.access.map(|(_, id, _)| id)
     }

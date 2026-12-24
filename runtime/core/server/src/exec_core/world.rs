@@ -506,7 +506,11 @@ impl<'a> Hydration<'a, '_> {
             self.query.policy,
             self.query.labels,
             root,
-            self.query.actor.principal.into(),
+            self.query.host.viewer(
+                self.query.actor,
+                self.query.policy.instance,
+                columns::Source::Store(self.query.store),
+            ),
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
@@ -1282,6 +1286,20 @@ impl Projection {
                 .ok_or("Invalid collection binding")?;
         } else {
             headers.extend(singletons.map(header));
+            // Readers admitted after installation have no stored user defaults.
+            // Bind them just as a directory read does, before decoding inputs.
+            if let Some(identity) = viewer.identity() {
+                let stored = headers.len();
+                seed::user_singletons(
+                    identity,
+                    plan,
+                    policy,
+                    reader.principal,
+                    labels,
+                    &mut headers,
+                )?;
+                self.register(&headers[stored..])?;
+            }
             restore(&mut headers)?;
             self.update(plan, policy, labels, headers, false)?;
         }

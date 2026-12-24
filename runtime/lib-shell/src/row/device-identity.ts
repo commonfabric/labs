@@ -215,6 +215,7 @@ export class DeviceIdentity {
   readonly #key: SigningKey;
   readonly #principal: string;
   readonly #persona?: PersonaSession;
+  #initialPersona?: string;
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
   #statement: Bytes;
@@ -290,6 +291,11 @@ export class DeviceIdentity {
   /** Acting principal of sessions opened with this identity. */
   get principal() {
     return this.#persona?.principal ?? this.#principal;
+  }
+
+  /** Default profile selected at enrollment. Home still supplies its control statement. */
+  get initialPersona() {
+    return this.#initialPersona;
   }
 
   /** Underlying person's root identifier, even when acting as a persona. */
@@ -737,7 +743,7 @@ export class DeviceIdentity {
     record: RecordStatement,
     now = () => BigInt(Date.now()),
     enrollment?: {
-      open(device: DeviceIdentity): Promise<void>;
+      open(device: DeviceIdentity): Promise<void | string>;
     },
   ) {
     const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -772,7 +778,8 @@ export class DeviceIdentity {
             genesis: signGenesis(root, root.did, homeRoot),
           });
         try {
-          await enrollment.open(device);
+          const initial = await enrollment.open(device);
+          if (initial) device.#initialPersona = initial;
         } finally {
           device.#home = undefined;
         }
@@ -780,6 +787,9 @@ export class DeviceIdentity {
       await record("record-delegation", statement.slice());
       await binaryRecords(storage).write(storageKey, {
         principal: link.issuer,
+        ...(device.initialPersona
+          ? { initialPersona: device.initialPersona }
+          : {}),
         deviceSeed: seed,
         chain: [statement],
       });
@@ -846,6 +856,9 @@ export class DeviceIdentity {
         now,
         storage,
       );
+      if (typeof data.initialPersona === "string") {
+        device.#initialPersona = data.initialPersona;
+      }
       if (saved === undefined) {
         await records.update(storageKey, (current) =>
           current ?? {
