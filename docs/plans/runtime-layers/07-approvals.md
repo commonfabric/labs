@@ -67,20 +67,22 @@ Order: shows kind and count
        exports `title` ("2 rye loaves") and `done`
 ```
 
-**Preparing shows nothing to anybody new and needs no press,** because each
-prepared value keeps the limits of what the agent read. Members of the bakery
-see that a card exists and when it was made, not its values. The field that
-receives the order is declared with `ReleasedByAction` (plan 3), so they get the
-values only by the press, or by a statement of the agent for a command. Before
-events carry labels, the server puts the read bound of the harness's session on
-every argument (`write_bound` in `server/src/session/chain.rs`, IDENT-26). That
-is not enough here: an agent that read only the bakery's space adds no limit
-(plan 2, change 2). So the prepared fields of `Order` declare `Confidential<T,
-User>`. Plan 13, change 1 binds them to the person for whom the agent stored
-them, whatever the agent read. Without that declaration the members of the
-bakery read a prepared value before the press. A pattern whose control discloses
-stored values, such as a mail pattern with drafts, already has what an agent
-needs to prepare.
+**Preparing shows nothing to anybody new and needs no press.** The bakery keeps
+the prepared cards in a collection whose only reader is the person for whom the
+agent stored each one, and which hides rows (`AllowListingSkip`). The runtime
+chooses the key of a card. So the other members do not see that a card exists,
+and its values keep the limits of what the agent read. The field that receives
+the order is declared with `ReleasedByAction` (plan 3), so they get the values
+only by the press, or by a statement of the agent for a command. Before events
+carry labels, the server puts the read bound of the harness's session on every
+argument (`write_bound` in `server/src/session/chain.rs`, IDENT-26). That is not
+enough here: an agent that read only the bakery's space adds no limit (plan 2,
+change 2). So the prepared fields of `Order` declare `Confidential<T, User>`.
+Plan 13, change 1 binds them to the person for whom the agent stored them,
+whatever the agent read. Without that declaration the members of the bakery read
+a prepared value before the press. A pattern whose control discloses stored
+values, such as a mail pattern with drafts, already has what an agent needs to
+prepare.
 
 **A question is a reference with a reason.** The contract, in
 `patterns/system/home/asks.tsx`:
@@ -154,7 +156,7 @@ it cannot be reached. The other questions work.
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
 | 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
-| 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person reads no prepared value before the press, and reads it after. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
+| 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing; before plan 4, change 5 | +40, −5 | `exec/tests/dialogs_agents.rs`, where `proposal_needs_evidence_for_that_call_and_carries_person_integrity` expects the opposite today: after an approval, a field that asks for the person's own words refuses the model's text, and a field that asks for a press accepts it | nothing |
