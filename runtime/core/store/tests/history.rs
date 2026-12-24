@@ -248,6 +248,44 @@ fn location(id: u8, field: Option<u32>) -> Location {
     }
 }
 
+/// LIFE-98. The rows are those of a pattern that is not installed on its own, so
+/// it has no running plan. Another version of it can declare them differently.
+#[test]
+fn an_undo_needs_only_the_plans_of_the_lineage_that_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = setup(&path);
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(2, 2)], &[]));
+    drop(store);
+    let database = || rusqlite::Connection::open(&path).unwrap();
+    let running = "DELETE FROM meta WHERE k GLOB 'active/*'";
+    assert_eq!(database().execute(running, []).unwrap(), 1);
+    let undecodable = |lineage| {
+        let mut other = plan();
+        other.header.lineage = lineage;
+        let mut bytes = plan::encode_executable(&other).unwrap();
+        bytes.push(0);
+        let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+        let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+        database().execute(insert, (hash, bytes)).unwrap();
+        Store::open(&path).unwrap()
+    };
+
+    let mut store = undecodable(LineageId([9; 32]));
+    undo(&mut store, 2, input(3)).unwrap();
+    assert_eq!(get(&store, 2), None);
+    drop(store);
+
+    let mut store = undecodable(R.lineage);
+    let refused = undo(&mut store, 1, input(4));
+    assert!(
+        matches!(refused, Err(Error::Undecoded(lineage)) if lineage == R.lineage),
+        "{refused:?}"
+    );
+    assert!(get(&store, 1).is_some());
+}
+
 #[test]
 fn upgrade_preserves_builtin_history_without_a_handler_plan() {
     let dir = tempfile::tempdir().unwrap();
@@ -1102,6 +1140,12 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     let request = queue.request(key).unwrap().unwrap();
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
+
+    let ingress = queue.response(key).unwrap().unwrap().ingress;
+    let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
+    assert_eq!(stored.request_id, key);
+    assert_eq!(stored.response, OutboxResponse::Ok(vec![22]));
+    assert!(queue.response_for_ingress(ingress + 1).unwrap().is_none());
 }
 
 #[test]
