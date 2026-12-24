@@ -83,18 +83,35 @@ async fn challenge_for(
     credentials: &Credentials,
     grant: Option<&ReadDelegation>,
 ) -> Result<(Open, interaction::Session)> {
-    let identity = server.did().to_string();
-    let nonce = [number; 16];
+    let bytes = answer(peer, server, number).await?;
+    opened(authority, server, number, credentials, grant, &bytes)
+}
+
+/// Sends the challenge `number` and returns the client's answer.
+async fn answer(peer: &mut Socket, server: &SigningKey, number: u8) -> Result<Vec<u8>> {
     let challenge = Control::Challenge {
-        nonce,
-        identity: identity.clone(),
+        nonce: [number; 16],
+        identity: server.did().to_string(),
         time: 0,
         offers: vec!["base".into(), D52_COMPACT.into()],
         requires: vec![],
     };
     send(peer, 0, challenge.encode().unwrap()).await?;
-    let bytes = binary(peer).await?;
-    let Some(Control::Open(open)) = Control::decode(&bytes) else {
+    binary(peer).await
+}
+
+/// Checks the `open` that answers the challenge `number`.
+fn opened(
+    authority: &str,
+    server: &SigningKey,
+    number: u8,
+    credentials: &Credentials,
+    grant: Option<&ReadDelegation>,
+    bytes: &[u8],
+) -> Result<(Open, interaction::Session)> {
+    let identity = server.did().to_string();
+    let nonce = [number; 16];
+    let Some(Control::Open(open)) = Control::decode(bytes) else {
         panic!("Expected open")
     };
     let signer = &credentials.signer;
@@ -120,7 +137,7 @@ async fn challenge_for(
             .map(|link| link.encode_detached().unwrap())
             .collect::<Vec<_>>()
     );
-    let route = Routing::decode(&bytes).unwrap();
+    let route = Routing::decode(bytes).unwrap();
     assert_eq!(
         route.reads_for,
         grant.map(|g| g.encode_detached().unwrap()).as_deref()
@@ -306,6 +323,51 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+/// The first session and a further one state how far the request that the client
+/// works on is from an act of a person (VIEW-70).
+#[tokio::test]
+async fn each_session_states_the_count_of_the_request_that_its_client_works_on() -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let mut destination = destination(&server)?;
+    destination.config = Arc::new(ClientConfig {
+        hops: 5,
+        ..Default::default()
+    });
+    let respond = async {
+        for number in 1..=2 {
+            if number > 1 {
+                assert_eq!(binary(&mut peer).await?, Further.encode());
+            }
+            let bytes = answer(&mut peer, &server, number).await?;
+            assert_eq!(Routing::decode(&bytes).unwrap().hops, 5);
+            let open = opened("localhost", &server, number, &person, None, &bytes)?;
+            let session = u32::from(number) - 1;
+            welcome(
+                &mut peer,
+                &server,
+                open,
+                person.signer.did(),
+                session,
+                60000,
+            )
+            .await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let clients = async {
+        let host = "localhost".into();
+        let first = Client::authenticate(socket, host, destination, person.clone(), None, None);
+        let first = first.await?;
+        let further = first.open_further_session(person.clone()).await?;
+        assert_eq!((first.session(), further.session()), (0, 1));
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
     Ok(())
 }
 
