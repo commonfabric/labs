@@ -527,10 +527,15 @@ impl Live {
                     return Err(ReasonClass::Policy.into());
                 }
                 let mut text = crate::exec_core::PublishedText::default();
-                let report =
-                    self.core
-                        .undo(session, sender, bytes(first)?, time, Some(&mut text))?;
-                return Ok(commonfabric_core_exec::space_instance::undo_result(&report));
+                let report = self
+                    .core
+                    .undo(session, sender, bytes(first)?, time, Some(&mut text));
+                if text.refused {
+                    return Err(ReasonClass::Unavailable.into());
+                }
+                return Ok(commonfabric_core_exec::space_instance::undo_result(
+                    &report?,
+                ));
             }
             _ => return Err(invalid()),
         }

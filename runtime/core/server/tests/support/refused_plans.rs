@@ -19,6 +19,19 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// The same page, with a search for texts that a function makes.
+const SEARCH: &str = r#"
+import {pattern,handler,searchText,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length,
+    hits:searchText(s.items.map(i=>({text:`one ${i.title}`})),"added",{fields:r=>[r.text]})
+        .map(hit=>hit.row.text),
+    [UI]:<p>NAME {s.items.length}{s.draft}</p>
+}));
+"#;
+
 /// The same page, with a part that is a plan of its own.
 const PARENT: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
@@ -238,6 +251,30 @@ impl Desk {
         );
         self.outcome(&undo).await
     }
+}
+
+/// The index of the search can follow the rows only by running the plan.
+#[tokio::test]
+async fn an_undo_waits_for_a_plan_whose_functions_fill_an_index() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root z")).await;
+    let app = desk.install(&SEARCH.replace("NAME", "neighbor z")).await;
+    desk.works(&app, 0).await;
+    let last = desk.events;
+    desk = desk.stricter(app.plan).await;
+    let outcome = desk.undo(last).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
+        "{outcome:?}"
+    );
+    desk.withheld(&app).await;
+    desk.works(&root, 0).await;
+
+    desk = desk.repaired(app.plan).await;
+    desk.works(&app, 1).await;
+    let outcome = desk.undo(last).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    desk.works(&app, 1).await;
+    desk.server.stop().await;
 }
 
 #[tokio::test]

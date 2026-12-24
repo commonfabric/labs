@@ -569,6 +569,9 @@ fn published_sites(
     Ok(sites)
 }
 
+/// The error for an intact plan that this build cannot decode or refuses.
+const INVALID_PLAN: &str = "Invalid application plan";
+
 fn stored_plan(
     snapshot: &binding::Snapshot,
     hash: PlanHash,
@@ -576,7 +579,7 @@ fn stored_plan(
     let bytes = snapshot
         .plan_bytes(hash)?
         .ok_or(Error::Format("Missing application plan"))?;
-    let plan = decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+    let plan = decode_executable(&bytes).map_err(|_| Error::Format(INVALID_PLAN))?;
     Ok((bytes, plan))
 }
 
@@ -592,30 +595,38 @@ fn checked_plan(snapshot: &binding::Snapshot, hash: PlanHash) -> binding::Result
     }
     let imports: Vec<_> = imports.iter().collect();
     InstalledPlan::install_with_imports(&bytes, hash, &imports)
-        .map_err(|_| Error::Format("Invalid application plan"))
+        .map_err(|_| Error::Format(INVALID_PLAN))
 }
 
 /// Maintains the published sites of every lineage whose rows a batch
 /// changes, for a batch that no single plan produced.
 #[derive(Default)]
-pub(crate) struct PublishedText(Prepare);
+pub(crate) struct PublishedText {
+    sites: Prepare,
+
+    /// The batch failed because an index of its rows needs a plan that this
+    /// build refuses (LIFE-98).
+    pub(crate) refused: bool,
+}
 
 impl DeriveHook for PublishedText {
     fn flush(&mut self, relation: RelationKey, view: &BatchView) -> binding::Result<DerivedRows> {
-        self.0.flush(relation, view)
+        self.sites.flush(relation, view)
     }
 
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
         let lineages: BTreeSet<_> = view.changes().keys().map(|(r, _)| r.lineage).collect();
-        self.0.0.clear();
+        self.sites.0.clear();
         for lineage in lineages {
-            self.0.0.extend(published_sites(view.snapshot(), lineage)?);
+            let sites = published_sites(view.snapshot(), lineage);
+            self.refused = matches!(sites, Err(Error::Format(INVALID_PLAN)));
+            self.sites.0.extend(sites?);
         }
-        self.0.finish(view)
+        self.sites.finish(view)
     }
 
     fn write_indexes(&mut self, writer: &Writer) -> binding::Result<()> {
-        self.0.write_indexes(writer)
+        self.sites.write_indexes(writer)
     }
 }
 

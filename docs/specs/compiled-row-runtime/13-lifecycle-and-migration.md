@@ -313,8 +313,10 @@ source with the plan.
 
   An undo or a merge that would write rows of a lineage is refused when the
   plan it runs does not decode. While such a lineage has rows, a recovery of
-  the space is refused as well. A branch is unavailable as a whole when a
-  version that was saved on it does not decode.
+  the space is refused as well. An undo is also refused when the rows are in
+  a text index (SEARCH-16) whose texts come from functions of a plan that the
+  core refuses. A branch is unavailable as a whole when a version that was
+  saved on it does not decode.
 
   The server's log names the plan by its hash and gives the refusal, once
   for each time the space is opened. A session that opens, describes or
