@@ -2246,8 +2246,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let expected = match &outcome {
             Outcome::Committed { .. } => kind == "keeps",
             Outcome::Refused { reason } => {
-                kind == "shares"
-                    && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
+                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
             }
             _ => false,
         };
