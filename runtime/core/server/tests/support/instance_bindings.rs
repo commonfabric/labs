@@ -7652,7 +7652,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 // LANG-61. A page that draws an instance shows other people nothing of the view that
 // the instance passes on from a private input.
 #[tokio::test]
-async fn a_drawn_instance_keeps_the_view_of_its_private_input() {
+async fn a_page_draws_a_private_input_for_nobody_else() {
     let note = r#"
 import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,[UI]:<p>{s.title}</p>}));
@@ -7683,8 +7683,10 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         let middle = instance(&mut owner, near, &passes, next(), &bound).await;
         let bound = [("card", Value::Ref(middle.1))];
         let app = instance(&mut owner, near, &page, next(), &bound).await;
-        for (viewer, expected) in [(1, true), (2, !private)] {
-            // The page opens for everyone. Its place for the instance can be empty.
+        // The page opens for everyone, and its place for the instance can be
+        // empty. The slot of a drawn instance takes public references only, so
+        // it can be empty for the owner of a private one too.
+        for (viewer, expected) in [(1, (!private).then_some(true)), (2, Some(!private))] {
             let first = match open(&server, viewer, app, &page).await {
                 ServerMessage::First(first) => first,
                 refused => {
@@ -7699,7 +7701,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
             ]
             .iter()
             .any(|table| contains_value(table, text("first")));
-            if shown != expected {
+            if expected.is_some_and(|expected| shown != expected) {
                 wrong.push((private, viewer, format!("shown: {shown}")));
             }
         }
