@@ -1309,7 +1309,7 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
             None,
         ),
         (
-            "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
+            "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value)",
             None,
         ),
         (
@@ -1328,6 +1328,7 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
         ("return decode<Item>('{}')", Some(unknown)),
         ("return decode<Item>([x])", Some(unknown)),
         ("return decode<Item>([x].at(0))", Some(absent)),
+        ("return decode<Item>([x][0])", Some(absent)),
         (
             "const made: unknown = 1; return JSON.stringify(made)",
             Some(unknown),
