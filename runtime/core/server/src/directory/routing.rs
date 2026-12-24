@@ -6234,9 +6234,10 @@ impl Peer {
     }
 
     /// Whether this session may do less than its person. The device of a person
-    /// may do as much as they do (IDENT-10).
+    /// may do as much as they do (IDENT-10), and a profile that may read as a
+    /// person may do more (IDENT-24).
     pub(crate) fn has_limits(&self) -> bool {
-        self.session.acts_for || !self.verified.unrestricted() || self.verified.has_read_grant()
+        self.session.acts_for || !self.verified.unrestricted()
     }
 
     pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
@@ -15579,11 +15580,68 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            let message = self.message(n, name, argument);
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (live, outcome, publication) =
+                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{name}: {outcome:?}");
+                Ok(live)
+            })
+        }
+
+        /// Calls the verb `name` on a branch of `owner`, who then merges it.
+        fn submit_through_branch(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            owner: &Arc<Peer>,
+        ) -> HostResult<()> {
+            use commonfabric_core_exec::space_instance::Replay;
+            let message = self.message(n, name, None);
+            let now = crate::lifecycle::now() as i64;
+            turn.slot.update(|mut live| {
+                let image =
+                    super::super::branch::Image::fork(&live, owner.session.principal).unwrap();
+                let image = crate::persistence::encode(&image)?;
+                let base = live.core.store().read(|s| s.image_positions())?.batch;
+                let branch = live.core.fork(owner.session, base, image, now).unwrap();
+                let effects = live.application.effects.clone();
+                let branched = Some(branch);
+                (live, _, _) =
+                    live.application_event(peer, &message, &shared.policy, &effects, branched)?;
+                let (application, generation) = (&mut live.application, live.generation);
+                let report = live
+                    .core
+                    .merge_branch(owner.session, branch, now, |input| match input {
+                        Replay::Event(store, event) => {
+                            application.replay(store, owner, event, branch, generation)
+                        }
+                        _ => panic!("The branch has one event"),
+                    })
+                    .unwrap();
+                let [(_, EventOutcome::Invocation { applied: true, .. })] = &report.outcomes[..]
+                else {
+                    panic!("{:?}", report.outcomes)
+                };
+                Ok(live)
+            })
+        }
+
+        /// The call of the verb `name` as event `n`.
+        fn message(
+            &self,
+            n: u8,
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> crate::protocol::EventMessage {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let message = crate::protocol::EventMessage {
+            crate::protocol::EventMessage {
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
@@ -15598,14 +15656,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
-            };
-            turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                let (live, outcome, publication) =
-                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
-                Ok(live)
-            })
+            }
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -16472,7 +16523,8 @@ export const Relay=pattern((s:PatternState<State>)=>{
 
         /// Connects the effects with the names in `services`, which has to include
         /// "model", to services that answer at once and record their number in
-        /// `asked`. Returns the relation of the answers of the model.
+        /// `asked`. The "harness" for agents has no queue, so what an agent asks for
+        /// ends with an error. Returns the relation of the answers of the model.
         fn connect_services(
             &self,
             shared: &Shared,
@@ -16481,7 +16533,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
             services: &[(u8, &str)],
             asked: &Arc<Mutex<Vec<u8>>>,
         ) -> HostResult<commonfabric_core_store::schema::RelationKey> {
-            use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+            use crate::connectors::{Connector, Delivery, Harness, Registry, Reply, SinkBinding};
             use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
             use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
             use commonfabric_core_store::labels::{Grant, LabelStore};
@@ -16518,28 +16570,36 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     }
                     false => SiteId([n; 32]),
                 };
-                registry.register(
-                    SinkSpec {
-                        sink_id: [n; 32],
-                        ceiling: vec![],
-                        integrity: vec![],
-                        response_confidentiality: vec![],
-                        repeatable: model,
-                        idempotent: true,
-                        max_retries: 0,
-                        max_response_bytes: 4096,
-                    },
-                    Service([n; 32], asked.clone()),
-                    vec![SinkBinding {
-                        plan: verified.hash(),
-                        effect,
-                        name: name.into(),
-                        site,
-                        grant: [n; 32],
-                        lifetime: std::time::Duration::from_secs(60),
-                        demand_installer: model.then_some(creator.session.principal),
-                    }],
-                )?;
+                let mut spec = SinkSpec {
+                    sink_id: [n; 32],
+                    ceiling: vec![],
+                    integrity: vec![],
+                    response_confidentiality: vec![],
+                    repeatable: model,
+                    idempotent: true,
+                    max_retries: 0,
+                    max_response_bytes: 4096,
+                };
+                let bindings = vec![SinkBinding {
+                    plan: verified.hash(),
+                    effect,
+                    name: name.into(),
+                    site,
+                    grant: [n; 32],
+                    lifetime: std::time::Duration::from_secs(60),
+                    demand_installer: model.then_some(creator.session.principal),
+                }];
+                if name == "harness" {
+                    spec.integrity =
+                        vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                            policy_id: name.into(),
+                            enforcer: None,
+                        }];
+                    let harness = Harness::new([6; 32], [[5; 32]].into());
+                    registry.register_harness(spec, harness, bindings)?;
+                } else {
+                    registry.register(spec, Service([n; 32], asked.clone()), bindings)?;
+                }
                 grants.push(Grant {
                     id: [n; 32],
                     kind: "send".into(),
@@ -16600,6 +16660,37 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 }
             }
             Ok(sent)
+        }
+
+        /// Whose work the agents here have started, as the delegate of a session or
+        /// `None` for the person alone.
+        async fn agents(&self, shared: &Arc<Shared>) -> HostResult<Vec<Option<PrincipalId>>> {
+            use commonfabric_core_store::{log::read_batch, outbox::Outbox, schema::Value};
+            let mut turn = shared.turn(self.id).await.unwrap();
+            turn.slot.wake(shared, self.id)?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let mut delegates = vec![];
+            for (id, rule) in &self.plan.rules {
+                if !commonfabric_core_exec::firing::personal(&rule.principal) {
+                    continue;
+                }
+                for marker in store.read(|s| s.scan_relation(self.key(id.0)))? {
+                    let Value::Bytes(request) = &marker.fields[&5] else {
+                        panic!("{marker:?}")
+                    };
+                    if request.is_empty() {
+                        continue;
+                    }
+                    let request = Outbox::lookup(store, request.as_slice().try_into()?)?.unwrap();
+                    let batch = store.read(|s| {
+                        let generation = s.image_positions()?.generation;
+                        read_batch(s, generation, request.batch)
+                    })?;
+                    let started = store.event_provenance(batch.unwrap().events[0].ingress)?;
+                    delegates.push(started.map(|session| session.delegate));
+                }
+            }
+            Ok(delegates)
         }
 
         /// How many events the first rule here has sent, with those that were
@@ -17130,7 +17221,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             let asked = Arc::new(Mutex::new(vec![]));
             let mut turn = shared.turn(reader.id).await.unwrap();
             turn.slot.wake(shared, reader.id)?;
-            let services = [(7, "model")];
+            let services = [(7, "model"), (9, "harness")];
             reader.connect_services(shared, &mut turn, &peer, &services, &asked)?;
             reader.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
             drop(turn);
@@ -17151,13 +17242,16 @@ export const Reader=pattern((s:PatternState<State>)=>{
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7]);
             assert_eq!(reader.events(dir.path())?, [2, agents], "writer {n}");
+            let session = session.and_then(|(_, peer, _)| peer.provenance());
+            let started = vec![session.map(|session| session.delegate); agents];
+            assert_eq!(reader.agents(shared).await?, started, "writer {n}");
         }
         Ok(())
     }
 
     /// What happens between a request and its answer.
     #[derive(Clone, Copy, Debug)]
-    enum Meanwhile {
+    enum BeforeAnswer {
         Nothing,
         /// The session ends. The server can hold its connection longer.
         Ended,
@@ -17186,19 +17280,21 @@ export const Reader=pattern((s:PatternState<State>)=>{
  saved:once(send,kind?{kind}:undefined,s.text??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
-        use AuthorityCase::{DelegateWriter, Device, Direct};
+        use AuthorityCase::{DelegateWriter, Device, Direct, ReadsFor};
         for (limits, meanwhile, agents) in [
-            (Direct, Meanwhile::Nothing, 1),
-            (Direct, Meanwhile::Ended, 1),
-            (Direct, Meanwhile::Restart, 1),
-            (Direct, Meanwhile::PersonAlone, 0),
-            (Device, Meanwhile::Nothing, 1),
-            (Device, Meanwhile::Ended, 1),
-            (Device, Meanwhile::TakenBack, 1),
-            (DelegateWriter, Meanwhile::Nothing, 1),
-            (DelegateWriter, Meanwhile::Ended, 0),
-            (DelegateWriter, Meanwhile::TakenBack, 0),
-            (DelegateWriter, Meanwhile::Restart, 0),
+            (Direct, BeforeAnswer::Nothing, 1),
+            (Direct, BeforeAnswer::Ended, 1),
+            (Direct, BeforeAnswer::Restart, 1),
+            (Direct, BeforeAnswer::PersonAlone, 0),
+            (Device, BeforeAnswer::Nothing, 1),
+            (Device, BeforeAnswer::Ended, 1),
+            (Device, BeforeAnswer::TakenBack, 1),
+            // To read as another person too is not a limit.
+            (ReadsFor(5, [9; 32]), BeforeAnswer::Ended, 1),
+            (DelegateWriter, BeforeAnswer::Nothing, 1),
+            (DelegateWriter, BeforeAnswer::Ended, 0),
+            (DelegateWriter, BeforeAnswer::TakenBack, 0),
+            (DelegateWriter, BeforeAnswer::Restart, 0),
         ] {
             let case = format!("{limits:?}, meanwhile: {meanwhile:?}");
             let config = crate::lifecycle::SessionConfig::default();
@@ -17212,29 +17308,29 @@ export const Reader=pattern((s:PatternState<State>)=>{
             directory.shared.open_session(&peer);
             let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
             let asked = Arc::new(Mutex::new(vec![]));
-            let services = [(7, "model")];
+            let services = [(7, "model"), (9, "harness")];
             let mut turn = directory.shared.turn(space.id).await.unwrap();
             turn.slot.wake(&directory.shared, space.id)?;
             space.connect_services(&directory.shared, &mut turn, &creator, &services, &asked)?;
             space.submit(&directory.shared, &mut turn, 1, &peer, "add")?;
             match meanwhile {
-                Meanwhile::Nothing => {}
-                Meanwhile::Ended => drop(lease.take()),
-                Meanwhile::TakenBack => {
+                BeforeAnswer::Nothing => {}
+                BeforeAnswer::Ended => drop(lease.take()),
+                BeforeAnswer::TakenBack => {
                     use commonfabric_core_identity::Target;
                     let [person, delegate] = [2, 4].map(|n| SigningKey::from_seed(&[n; 32]));
                     let delegate = Target::Delegate(delegate.did().clone());
                     revocations.record(person.did(), &delegate)?;
                     assert!(!peer.active());
                 }
-                Meanwhile::PersonAlone => {
+                BeforeAnswer::PersonAlone => {
                     let store = turn.slot.live.as_ref().unwrap().core.store();
                     let person = peer.session.principal.0;
                     let changed = rusqlite::Connection::open(store.path())?
                         .execute("UPDATE request_causes SET person=?", [person])?;
                     assert_eq!(changed, 1);
                 }
-                Meanwhile::Restart => {
+                BeforeAnswer::Restart => {
                     drop(turn);
                     directory.shutdown().await;
                     drop(directory);
@@ -17251,12 +17347,24 @@ export const Reader=pattern((s:PatternState<State>)=>{
             rules_have_run(&directory.shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7], "{case}");
             assert_eq!(space.events(dir.path())?, [1, agents], "{case}");
+            let session = peer.provenance().map(|session| session.delegate);
+            let started = vec![session; agents];
+            assert_eq!(space.agents(&directory.shared).await?, started, "{case}");
         }
         Ok(())
     }
 
-    /// A handler sends a request, or a view reads the answer to one. The answer
-    /// starts the agent's call that has become due since.
+    /// What makes a request.
+    #[derive(Clone, Copy, Debug)]
+    enum Asks {
+        Handler,
+        /// A handler on a branch, which the creator merges.
+        Branch,
+        View,
+    }
+
+    /// The answer to a request starts the agent's call that has become due since
+    /// the request was made.
     #[tokio::test]
     async fn a_request_keeps_the_session_with_limits_that_made_it() -> HostResult<()> {
         let code = r#"
@@ -17273,17 +17381,20 @@ export const Tasks=pattern((s:PatternState<State>)=>({
 }));"#;
         use AuthorityCase::{DelegateWriter, Device};
         // The sessions belong to the creator, or to another person.
-        for (views, limits, person, ends, agents) in [
-            (false, DelegateWriter, 2, false, 1),
-            (false, DelegateWriter, 2, true, 0),
-            (false, Device, 2, true, 1),
-            (true, DelegateWriter, 2, false, 1),
-            (true, DelegateWriter, 2, true, 0),
-            (true, Device, 2, true, 1),
+        for (asks, limits, person, ends, agents) in [
+            (Asks::Handler, DelegateWriter, 2, false, 1),
+            (Asks::Handler, DelegateWriter, 2, true, 0),
+            (Asks::Handler, Device, 2, true, 1),
+            // The merge makes the request, and the session has no part in that.
+            (Asks::Branch, DelegateWriter, 2, false, 0),
+            (Asks::Branch, Device, 2, false, 1),
+            (Asks::View, DelegateWriter, 2, false, 1),
+            (Asks::View, DelegateWriter, 2, true, 0),
+            (Asks::View, Device, 2, true, 1),
             // The request of a view works for the creator of the instance.
-            (true, DelegateWriter, 5, true, 1),
+            (Asks::View, DelegateWriter, 5, true, 1),
         ] {
-            let case = format!("views: {views}, {limits:?} of {person}, ends: {ends}");
+            let case = format!("{asks:?}, {limits:?} of {person}, ends: {ends}");
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, creator, _out) = connect(&host);
             let (lease, peer, mut output) = connect_as(&host, limits, person);
@@ -17296,29 +17407,38 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             let asked = Arc::new(Mutex::new(vec![]));
-            let services = [(7, "model"), (8, "save")];
+            let services = [(7, "model"), (8, "save"), (9, "harness")];
             space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
             space.submit(shared, &mut turn, 1, &creator, "add")?;
-            if views {
-                let mut views = space.plan.views.iter();
-                let (view, _) = views.find(|(_, view)| view.template.is_some()).unwrap();
-                let (instance, view) = (space.instance, view.0);
-                subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
-            } else {
-                space.submit(shared, &mut turn, 2, &peer, "post")?;
-            }
+            let service = match asks {
+                Asks::Handler => {
+                    space.submit(shared, &mut turn, 2, &peer, "post")?;
+                    8
+                }
+                Asks::Branch => {
+                    let event = (2, &peer);
+                    space.submit_through_branch(shared, &mut turn, event, "post", &creator)?;
+                    8
+                }
+                Asks::View => {
+                    let mut views = space.plan.views.iter();
+                    let (view, _) = views.find(|(_, view)| view.template.is_some()).unwrap();
+                    let (instance, view) = (space.instance, view.0);
+                    subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+                    7
+                }
+            };
             space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
             if ends {
                 drop(lease);
             }
             shared.deliver(turn);
             rules_have_run(shared).await?;
-            assert_eq!(
-                *asked.lock().unwrap(),
-                [if views { 7 } else { 8 }],
-                "{case}"
-            );
+            assert_eq!(*asked.lock().unwrap(), [service], "{case}");
             assert_eq!(space.events(dir.path())?[1], agents, "{case}");
+            let session = peer.provenance().filter(|_| !ends);
+            let started = vec![session.map(|session| session.delegate); agents];
+            assert_eq!(space.agents(shared).await?, started, "{case}");
         }
         Ok(())
     }

@@ -4933,6 +4933,19 @@ struct Caller<'a> {
     replay: Option<&'a BranchEvent>,
 }
 
+impl Caller<'_> {
+    /// Who waits for the answer to a request of this event, if its session has
+    /// limits. The session that wrote an event of a branch has no part in the
+    /// merge, and the person who merges does not lend it their authority.
+    fn waiter(&self) -> Option<Waiter> {
+        let Some(event) = self.replay else {
+            return Waiter::limited(self.peer);
+        };
+        let limits = event.provenance.is_some() || self.peer.has_limits();
+        limits.then(|| RuleWriter::ended(PrincipalId(event.principal)).waiter(None))
+    }
+}
+
 #[test]
 fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
     use crate::exec_core::fixture::{REL, fixture};
@@ -5057,7 +5070,7 @@ fn commit_batch(
     caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
     if !requests.is_empty()
-        && let Some(waiter) = caller.and_then(|caller| Waiter::limited(caller.peer))
+        && let Some(waiter) = caller.and_then(|caller| caller.waiter())
     {
         let event = BTreeSet::from([queued.random_seed]);
         restore::record_causes(store, &event, waiter)

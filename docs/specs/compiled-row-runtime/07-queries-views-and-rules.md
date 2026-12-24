@@ -780,7 +780,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   the view, in a session with less access than they have (IDENT-14), the host
   records the session too. What the answer makes due for that person then has
   the limits of the session, and nothing is due for them once the session has
-  ended. The chain is then that of the next who waits. A chain that was begun by
+  ended. The chain is then that of the next who waits. Who opens the view after
+  the request was made is not recorded. A merge (LIFE-23) makes the requests of
+  the branch's events anew, and the session that wrote such an event has ended
+  for them. A chain that was begun by
   someone who may not write to the space sends no event of an `agent` call in
   it. The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
