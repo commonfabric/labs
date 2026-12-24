@@ -6772,39 +6772,7 @@ async fn client_of(server: &Server, dir: &Path, viewer: u8) -> commonfabric_core
         .unwrap()
 }
 
-// DATA-12, CORE-55. An instance passes on the fields of another one through an
-// input that only one person may read. Whoever may not read the input gets none
-// of them: on a page, by address, in a description or through a verb.
-#[tokio::test]
-async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
-    use commonfabric_core_client::{Entity, Read, at, parse_lenient};
-    let mut wrong = vec![];
-    for private in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let mut owner = server.connect(1).await;
-        let place = space_for_root(&mut owner).await;
-        let writer = SpaceVerb::Grant(person(2), Role::Writer);
-        commit(&mut owner, place, 10, writer).await;
-        let lock = pattern(&mut owner, place, PASSED, 11).await;
-        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
-        let lock = pattern(&mut owner, place, &passing_on(private), 13).await;
-        let named = [("card", Value::Ref(note.1))];
-        let middle = instance(&mut owner, place, &lock, 14, &named).await;
-        let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&place.0)), None).unwrap();
-        let of = |id: [u8; 32], name: &str| {
-            let path = if name.is_empty() {
-                vec![]
-            } else {
-                vec![name.into()]
-            };
-            at(&base, Entity::Row(id), path).unwrap()
-        };
-        for viewer in [2, 1] {
-            let expected = viewer == 1 || !private;
-            for editing in [false, true] {
-                let n = 20 + viewer * 4 + u8::from(editing) * 2;
-                let source = r#"
+const READS_PASSED: &str = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,type Verb,UI} from "@commonfabric/pattern-language";
 type State = {card:InstanceRef<{title:string;rename:Verb<{}>}>;log:Default<string,"empty">;body:Default<Text,"">};
 const copy = handler<void,State>((_,s)=>{s.log=s.card.title;});
@@ -6814,65 +6782,117 @@ export const Page = pattern((s:PatternState<State>)=>({
     [UI]:<div>EDITOR<p>{s.log}</p><p>{isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
 }));
 "#;
-                let editor = if editing {
-                    "<cf-code-editor $value={s.body}/>"
+
+// DATA-12, CORE-55. An instance passes on the fields of another one through an
+// input that only one person may read. Whoever may not read the input gets none
+// of them: on a page, by address, in a description or through a verb. That holds
+// for a public instance too that passes on what the first one passes on.
+#[tokio::test]
+async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
+    use commonfabric_core_client::{Entity, Read, at, parse_lenient};
+    let mut wrong = vec![];
+    for private in [false, true] {
+        let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            n
+        };
+        for space in [near, far] {
+            let writer = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, space, next(), writer).await;
+        }
+        let lock = pattern(&mut owner, near, PASSED, next()).await;
+        let title = [("title", text("first"))];
+        let note = instance(&mut owner, near, &lock, next(), &title).await;
+        let mut passing = vec![note];
+        for private in [private, false] {
+            let lock = pattern(&mut owner, near, &passing_on(private), next()).await;
+            let named = [("card", Value::Ref(passing.last().unwrap().1))];
+            passing.push(instance(&mut owner, near, &lock, next(), &named).await);
+        }
+        let mut pages = vec![];
+        for editing in [false, true] {
+            let editor = if editing {
+                "<cf-code-editor $value={s.body}/>"
+            } else {
+                ""
+            };
+            let source = READS_PASSED.replace("EDITOR", editor);
+            for (depth, elsewhere) in [(1, false), (2, false), (1, true)] {
+                let space = if elsewhere { far } else { near };
+                let card = if elsewhere {
+                    address(&server, passing[depth])
                 } else {
-                    ""
+                    Value::Ref(passing[depth].1)
                 };
-                let source = source.replace("EDITOR", editor);
-                let page = pattern(&mut owner, place, &source, n).await;
-                let bound = [("card", Value::Ref(middle.1))];
-                let app = instance(&mut owner, place, &page, n + 1, &bound).await;
-                let reply = open(&server, viewer, app, &page).await;
+                let page = pattern(&mut owner, space, &source, next()).await;
+                let app = instance(&mut owner, space, &page, next(), &[("card", card)]).await;
+                pages.push((
+                    format!("editor {editing}, depth {depth}, elsewhere {elsewhere}"),
+                    elsewhere,
+                    app,
+                    page,
+                ));
+            }
+        }
+        let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&near.0)), None).unwrap();
+        let of = |id: [u8; 32], name: Option<&str>| {
+            let path = name.map(String::from).into_iter().collect();
+            at(&base, Entity::Row(id), path).unwrap()
+        };
+        for viewer in [2, 1] {
+            let expected = viewer == 1 || !private;
+            let mut check = |what: String, got: bool, expected: bool| {
+                if got != expected {
+                    wrong.push((private, viewer, what, got));
+                }
+            };
+            for (case, elsewhere, app, page) in &pages {
+                let reply = open(&server, viewer, *app, page).await;
                 let seen = matches!(&reply, ServerMessage::First(first)
                     if [&first.rows, &first.support_rows]
                         .iter()
                         .any(|rows| contains_value(rows, text("first"))));
-                if seen != expected {
-                    wrong.push((private, viewer, format!("page, editor {editing}: {seen}")));
-                }
-                // Nobody can put a value of a private input where others read it.
+                check(format!("page, {case}"), seen, expected);
+                // Nobody can put a value of a private input, or one of another
+                // space, where others read it.
                 let mut socket = server.connect(viewer).await;
-                let copy = unit_event(&mut socket, app, "copy", 60).await;
+                let copy = unit_event(&mut socket, *app, "copy", 60).await;
                 let reply = invoke(&mut socket, copy).await;
                 let copied = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
-                if copied == private {
-                    wrong.push((private, viewer, format!("copy, editor {editing}: {copied}")));
-                }
-                let press = unit_event(&mut socket, app, "press", 61).await;
-                let reply = invoke(&mut socket, press).await;
-                let sent = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
-                if sent == private {
-                    wrong.push((private, viewer, format!("press, editor {editing}: {sent}")));
+                check(format!("copy, {case}"), copied, !private && !elsewhere);
+                if !elsewhere {
+                    let press = unit_event(&mut socket, *app, "press", 61).await;
+                    let reply = invoke(&mut socket, press).await;
+                    let sent = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+                    check(format!("press, {case}"), sent, !private);
                 }
             }
             let mut client = client_of(&server, dir.path(), viewer).await;
-            let read = client.read(&of(middle.1, "title"), Read::default()).await;
-            if read.is_ok() != expected {
-                wrong.push((private, viewer, format!("read by address: {read:?}")));
-            }
-            let resolved = client.resolve(&of(middle.1, "title")).await;
-            if resolved.is_ok() != expected {
-                wrong.push((private, viewer, format!("resolve: {resolved:?}")));
-            }
-            let described = client
-                .describe(&of(middle.1, ""))
-                .await
-                .unwrap()
-                .to_string();
-            let told = described.contains("title") || described.contains(&hex::encode(note.1));
-            if told != expected {
-                wrong.push((private, viewer, format!("describe: {described}")));
-            }
-            let call = of(middle.1, "rename");
-            let called = client
-                .call(&call, serde_json::json!({}), [90 + viewer; 32], &mut |_| {
-                    Ok(false)
-                })
-                .await;
-            let called = called.is_ok_and(|reply| reply["status"] == "committed");
-            if called != expected {
-                wrong.push((private, viewer, format!("call by address: {called}")));
+            for depth in [1, 2] {
+                let target = passing[depth].1;
+                let read = client
+                    .read(&of(target, Some("title")), Read::default())
+                    .await;
+                check(format!("read, depth {depth}"), read.is_ok(), expected);
+                let resolved = client.resolve(&of(target, Some("title"))).await;
+                check(
+                    format!("resolve, depth {depth}"),
+                    resolved.is_ok(),
+                    expected,
+                );
+                let described = client.describe(&of(target, None)).await.unwrap();
+                let described = described.to_string();
+                let told = described.contains("title") || described.contains(&hex::encode(note.1));
+                check(format!("describe, depth {depth}"), told, expected);
+                let event = [90 + 2 * viewer + depth as u8; 32];
+                let rename = of(target, Some("rename"));
+                let called = client
+                    .call(&rename, serde_json::json!({}), event, &mut |_| Ok(false))
+                    .await
+                    .is_ok_and(|reply| reply["status"] == "committed");
+                check(format!("call, depth {depth}"), called, expected);
             }
         }
         server.stop().await;
