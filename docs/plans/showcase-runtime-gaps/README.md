@@ -46,7 +46,8 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
 | SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); to be run again by the confirmer |
-| SHOW-15 to 17 | Tab values are lost | fix session "pages" | #11018 for SHOW-16 | SHOW-16: held, a browser test fails and the cause is not known. The others: in work |
+| SHOW-17 | A plain input that nothing reads breaks browser handlers | fix session "pages" | #10974 | Merged (e0765889db); to be run again by the confirmer |
+| SHOW-15, SHOW-16 | Tab values are lost | fix session "pages" | #11018 for SHOW-16 | SHOW-16: held, a browser test fails and the cause is not known. SHOW-15: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
@@ -58,12 +59,16 @@ Fix sessions started before this plan keep these. Do not start them.
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
 | SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Merged (98e310d9d2); to be run again by the confirmer |
-| SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | | After its work on SIDE-31 |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | #11055 | Merged (fcc3132c2e); to be run again by the confirmer |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
 The runtime review's own work that touches the same places: page leaks (#10891: `lower/data.rs`, `lower/view.rs`, verify,
 `render/targets.rs`, shell), agent text (#10852: labels, server events), the clock and the removal of the effects engine
 (`store/src/log/mod.rs`, server), the device key (shell, sign-in), and SIDE-17 (server directory).
+
+**Known fault on `main`, being fixed by the fix session "pages":** since #11029 (dcaf6cf9d0) a press that stores a field of the
+type `PerSession<string | undefined>` is refused as invalid, so typed text is not saved. If a test loses drafts, wait for that
+fix before looking for another cause.
 
 ## How we work
 
