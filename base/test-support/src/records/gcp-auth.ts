@@ -222,8 +222,10 @@ export const METADATA_TOKEN_URL =
   `${METADATA}/instance/service-accounts/default/token`;
 
 /** Asks the metadata server for the workload's own access token. */
-export async function tokenFromMetadata(): Promise<string> {
-  const res = await fetch(METADATA_TOKEN_URL, {
+export async function tokenFromMetadata(
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const res = await fetchImpl(METADATA_TOKEN_URL, {
     headers: { "metadata-flavor": "Google" },
     signal: AbortSignal.timeout(5_000),
   });

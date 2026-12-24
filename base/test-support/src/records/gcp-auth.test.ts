@@ -3,11 +3,15 @@ import { assert } from "@std/assert";
 import { encodeBase64 } from "@std/encoding/base64";
 
 import {
+  clockSkew,
   importRsaSigningKey,
   KeyRefusedError,
+  METADATA_TOKEN_URL,
+  refusesKey,
   saAssertion,
   type ServiceAccountKey,
   tokenFromKey,
+  tokenFromMetadata,
 } from "./gcp-auth.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -204,6 +208,69 @@ describe("gcp-auth", () => {
       }
       const empty = await exchanged(Response.json({ access_token: "" }));
       await expect(empty.token).rejects.toThrow("returned no access_token");
+    });
+  });
+
+  describe("refusesKey()", () => {
+    it("returns true only for a 400 whose error is invalid_grant", () => {
+      expect(refusesKey(400, '{"error":"invalid_grant"}')).toBe(true);
+      for (
+        const [status, body] of [
+          [401, '{"error":"invalid_grant"}'],
+          [400, '{"error":"invalid_scope"}'],
+          [400, "not json"],
+          [400, "null"],
+          [400, ""],
+        ] as const
+      ) {
+        expect(refusesKey(status, body)).toBe(false);
+      }
+    });
+  });
+
+  describe("clockSkew()", () => {
+    const at = (date: string | undefined) =>
+      new Response(null, date === undefined ? {} : { headers: { date } });
+
+    it("returns minutes fast, minutes slow, or 0 within five", () => {
+      const now = Date.now();
+      const minutes = (n: number) => new Date(now + n * 60_000).toUTCString();
+      expect(clockSkew(at(minutes(-30)), now)).toBe(30);
+      expect(clockSkew(at(minutes(30)), now)).toBe(-30);
+      expect(clockSkew(at(minutes(4)), now)).toBe(0);
+      expect(clockSkew(at(undefined), now)).toBe(0);
+    });
+  });
+
+  describe("tokenFromMetadata()", () => {
+    /** What `tokenFromMetadata()` makes of `answer`, and where it asked. */
+    async function asked(answer: Response) {
+      const requests: { url: string; flavor: string | null }[] = [];
+      const token = tokenFromMetadata((input, init) => {
+        requests.push({
+          url: String(input),
+          flavor: new Headers(init?.headers).get("metadata-flavor"),
+        });
+        return Promise.resolve(answer);
+      });
+      await token.catch(() => {});
+      return { token, requests };
+    }
+
+    it("returns the workload's token from the metadata server", async () => {
+      const { token, requests } = await asked(
+        Response.json({ access_token: "ya29" }),
+      );
+      expect(await token).toBe("ya29");
+      expect(requests).toEqual([{ url: METADATA_TOKEN_URL, flavor: "Google" }]);
+    });
+
+    it("throws for a refusal and for an answer with no token", async () => {
+      await expect((await asked(new Response("", { status: 404 }))).token)
+        .rejects.toThrow("metadata token failed: HTTP 404");
+      await expect((await asked(Response.json({}))).token).rejects.toThrow(
+        "metadata server returned no access_token",
+      );
     });
   });
 });
