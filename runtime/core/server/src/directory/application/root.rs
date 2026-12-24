@@ -15,10 +15,10 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::events::PrincipalId;
 use commonfabric_core_verify::VerifiedPlan;
-use std::{rc::Rc, sync::Arc};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use super::{Execution, InstancePlan, Live, Peer, compose::Program, cursor};
-use crate::{exec_core::demand, lifecycle::now, protocol::ReasonClass};
+use crate::{directory::SpaceId, exec_core::demand, lifecycle::now, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
 /// it.
@@ -153,19 +153,27 @@ impl Execution<'_> {
 }
 
 impl Live {
-    /// When work that runs as `actor` in the session of `peer` can continue, if
-    /// it reads a Home that cannot be read now. Nobody may have loaded the Home
-    /// before, because the work needs no open page. A space that is still being
-    /// opened can read no Home.
-    pub(super) fn home_opens_at(&self, actor: PrincipalId, peer: Option<&Peer>) -> Option<u64> {
+    /// The Homes that work reads which runs as `actor` in the session of `peer`,
+    /// if they cannot be read now, each with the time of the next attempt.
+    /// Nobody may have loaded such a Home before, because the work needs no open
+    /// page. A space that is still being opened can read no Home.
+    pub(super) fn closed_homes(
+        &self,
+        actor: PrincipalId,
+        peer: Option<&Peer>,
+    ) -> BTreeMap<SpaceId, u64> {
         let person = peer.and_then(|peer| peer.verified.read_home());
         let homes = [Some(actor), person].into_iter().flatten();
-        let mut homes = homes.filter(|home| home.0 != self.core.space_id());
-        let wait = match self.application.directory.upgrade() {
-            Some(directory) => homes.filter_map(|home| directory.home_wait(home.0)).max(),
-            None => homes.next().map(|_| 0),
-        };
-        Some(now() + u64::from(wait?))
+        let homes = homes.filter(|home| home.0 != self.core.space_id());
+        let directory = self.application.directory.upgrade();
+        let closed = homes.filter_map(|home| {
+            let wait = match &directory {
+                Some(directory) => directory.home_wait(home.0)?,
+                None => 0,
+            };
+            Some((home.0, now() + u64::from(wait)))
+        });
+        closed.collect()
     }
 }
 

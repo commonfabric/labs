@@ -806,7 +806,6 @@ impl Host {
     }
 }
 
-/// The space position at which an event committed.
 /// Returns the text fields that a delivery sets.
 fn texts(message: ServerMessage) -> Vec<String> {
     let (rows, delta) = match message {
@@ -840,6 +839,7 @@ fn deferred(message: &ServerMessage) {
     assert!(matches!(answer.reason, Refusal::Busy { .. }), "{message:?}");
 }
 
+/// The space position at which an event committed.
 fn committed(outcome: Outcome) -> u64 {
     match outcome {
         Outcome::Receipt(receipt) => match receipt.disposition {
@@ -1578,12 +1578,15 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Shows only what the Home offers.
-const FRIENDS: &str = r#"
-import {pattern, UI, type PatternState, type Wish} from "@commonfabric/pattern-language";
-type State = {friends:Wish<{name:string}[],"home","friends">};
+/// Shows only the rows that have the name from the Home.
+const OWN: &str = r#"
+import {pattern, handler, UI, type PatternState, type Default, type Wish}
+    from "@commonfabric/pattern-language";
+type State = {alias?:Wish<string,"home","alias">; notes:Default<{text:string}[],[]>};
+const write = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
 export default pattern((s:PatternState<State>)=>({
-    [UI]:<ul>{s.friends.map(f=><li>{f.name}</li>)}</ul>
+    write:write(s),
+    [UI]:<ul>{s.notes.filter(n=>n.text===s.alias).map(n=><li>{n.text}</li>)}</ul>
 }));
 "#;
 
@@ -1624,6 +1627,24 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// Signs once for each person when a friend in another space has a name.
+const FOLLOW: &str = r#"
+import {pattern, handler, once, type PatternState, type Default, type InstanceRef,
+    type PerUser, type Wish} from "@commonfabric/pattern-language";
+type Friend = {friend:InstanceRef<{name:string}>};
+type State = {alias?:Wish<string,"home","alias">; friend?:InstanceRef<{name:string}>;
+    kept:Default<{text:string}[],[]>};
+const follow = handler<Friend,State>(({friend},s)=>{s.friend=friend;});
+const sign = handler<{text:string},State>(({text},s)=>{
+    s.kept.push({text:`${text} by ${s.alias ?? "nobody"}`});
+});
+export default pattern((s:PatternState<State>)=>({
+    follow:follow(s), sign:sign(s), kept:s.kept.map(k=>k.text),
+    signed:once<PerUser<boolean>>(sign(s), s.friend?.name ? {text:"seen"} : undefined, "seen")
+        .pending
+}));
+"#;
+
 impl Client {
     /// Waits for a delivery that sets a field to `text`.
     async fn shows(&mut self, text: &str) -> HostResult<()> {
@@ -1647,6 +1668,47 @@ impl Host {
         };
         committed(tokio::time::timeout(Duration::from_secs(60), settled).await??);
         Ok(())
+    }
+
+    async fn write(&self, client: &mut Client, text: &str, id: u8) -> HostResult<()> {
+        let write = self.event("write", Argument::Text(text.into()), id);
+        self.commit(client, write).await
+    }
+
+    /// Waits until the output `kept` has the entries `all`.
+    async fn keeps(&self, all: &[&str]) -> HostResult<()> {
+        let kept = async {
+            loop {
+                let mut client = self.connect();
+                let mut kept = self.subscribe(&mut client, "kept").await?;
+                kept.sort();
+                if kept == all {
+                    return HostResult::Ok(());
+                }
+                assert!(kept.len() <= all.len(), "{kept:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), kept).await?
+    }
+
+    /// The commits whose rules wait, each with the time of the next attempt.
+    async fn waiting(&self) -> HostResult<std::collections::BTreeMap<u64, u64>> {
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(self.home).await?;
+        turn.slot.wake(shared, self.home)?;
+        let live = turn.slot.live.as_ref().ok_or("No space")?;
+        Ok(live.application.issue_deadlines.clone())
+    }
+
+    async fn waits_for_nothing(&self) -> HostResult<()> {
+        let done = async {
+            while !self.waiting().await?.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(60), done).await?
     }
 
     /// Parks every space, until `space` is parked.
@@ -1775,22 +1837,101 @@ async fn an_automatic_event_waits_for_a_home_that_cannot_open() -> HostResult<()
     assert!(host.subscribe(&mut client, "kept").await?.is_empty());
     drop(client);
     host.repair(home.home)?;
+    host.keeps(&["figs by Ada", "figs for Ada"]).await
+}
 
-    let kept = async {
-        loop {
-            let mut client = host.connect();
-            let mut kept = host.subscribe(&mut client, "kept").await?;
-            kept.sort();
-            if kept.len() == 2 {
-                return HostResult::Ok(kept);
-            }
-            assert!(kept.iter().all(|text| text.ends_with("Ada")), "{kept:?}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+/// A commit can leave an event whose handler reads the Home beside a rule that
+/// cannot tell which of its events are due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_withdrawn_while_a_home_was_closed_can_come_later() -> HostResult<()> {
+    let personal = RECORD.replace("once<boolean>", "once<PerUser<boolean>>");
+    let mut host = Host::with(&personal, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    host.write(&mut client, "figs", 2).await?;
+    host.write(&mut client, "pears", 3).await?;
+    assert_eq!(host.waiting().await?.len(), 2);
+    host.repair(home.home)?;
+    host.keeps(&["pears by Ada", "pears for Ada"]).await?;
+    host.waits_for_nothing().await?;
+    host.write(&mut client, "figs", 4).await?;
+    host.keeps(&[
+        "figs by Ada",
+        "figs for Ada",
+        "pears by Ada",
+        "pears for Ada",
+    ])
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> HostResult<()> {
+    let signed =
+        "signed:once<boolean>(sign(s), s.topic ? {text:s.topic} : undefined, s.topic).pending,";
+    let mut host = Host::with(&RECORD.replace(signed, ""), RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    for (topic, id) in ["figs", "pears", "plums"].into_iter().zip(2..) {
+        host.write(&mut client, topic, id).await?;
+    }
+    let stored = |waiting: &std::collections::BTreeMap<u64, u64>| {
+        let ingress = *waiting.first_key_value().unwrap().0;
+        let scan = crate::directory::restore::deferred_scan(&host.database(host.home)?, ingress)?;
+        HostResult::Ok(scan.unwrap().deadline)
     };
-    let kept = tokio::time::timeout(Duration::from_secs(60), kept).await??;
-    assert_eq!(kept, ["figs by Ada", "figs for Ada"]);
-    Ok(())
+    let first = host.waiting().await?;
+    assert_eq!(first.len(), 1);
+    let evaluated = stored(&first)?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let later = host.waiting().await?;
+    assert!(
+        later.keys().eq(first.keys()) && later > first,
+        "{first:?} {later:?}"
+    );
+    assert_eq!(stored(&later)?, evaluated);
+
+    host.repair(home.home)?;
+    host.keeps(&["plums for Ada"]).await?;
+    host.waits_for_nothing().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<()> {
+    use crate::directory::catalog::EdgeKind;
+
+    let mut host = Host::with(FOLLOW, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    let follower = host.open(&client, 4, NAMED).await?;
+    let friend = std::mem::replace(&mut host.place, follower);
+    let follow = host.link("follow", friend.home, friend.people, 2);
+    host.commit(&mut client, follow).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    let friend_space = friend.home;
+    let follower = std::mem::replace(&mut host.place, friend);
+    let watches = [(friend_space, EdgeKind::RuleTrigger)].into();
+    for (name, id) in [("Ben", 3), ("Cleo", 4)] {
+        let shared = &host.directory.shared;
+        shared.catalog.replace_views(follower.home, &watches)?;
+        let rename = host.event("rename", Argument::Text(name.into()), id);
+        host.commit(&mut client, rename).await?;
+        // The rule runs for this change before the next one.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    host.place = follower;
+    host.repair(home.home)?;
+    host.keeps(&["seen by Ada"]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1802,6 +1943,8 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     let mut client = host.connect();
     let home = host.beside_home(&mut client).await?;
     assert_eq!(host.subscribe(&mut client, "shown").await?, ["Ada"]);
+    let made = host.void("make", 9);
+    host.commit(&mut client, made.clone()).await?;
     drop(client);
     host.obstruct(home.home).await?;
 
@@ -1813,6 +1956,8 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     let shown = host.show(&mut browser, host.page()).await?;
     assert!(shown.contains(&"empty".into()), "{shown:?}");
 
+    // An event that has its outcome does not wait for it again.
+    committed(host.settle(&mut host.connect(), made).await?);
     // Nothing is made while nobody knows what the Home offers.
     for (sender, make) in [
         (&mut viewer, host.void("make", 2)),
@@ -1842,13 +1987,13 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_page_that_shows_only_a_home_opens_after_the_home() -> HostResult<()> {
-    let mut host = Host::with(FRIENDS, RemoteLookup::Refused).await?;
+async fn a_page_that_needs_the_home_for_its_only_list_opens_after_the_home() -> HostResult<()> {
+    let mut host = Host::with(OWN, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let home = host.beside_home(&mut client).await?;
+    host.write(&mut client, "Ada", 2).await?;
     let mut browser = host.browse();
-    let page = host.reply(&mut browser, host.page()).await?;
-    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    assert_eq!(host.show(&mut browser, host.page()).await?, ["Ada"]);
     drop((client, browser));
     host.obstruct(home.home).await?;
 
@@ -1858,9 +2003,9 @@ async fn a_page_that_shows_only_a_home_opens_after_the_home() -> HostResult<()> 
         deferred(&browser.next().await);
     }
     host.repair(home.home)?;
-    let page = host.reply(&mut browser, host.page());
-    let page = tokio::time::timeout(Duration::from_secs(60), page).await??;
-    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    let shown = host.show(&mut browser, host.page());
+    let shown = tokio::time::timeout(Duration::from_secs(60), shown).await??;
+    assert_eq!(shown, ["Ada"]);
     Ok(())
 }
 

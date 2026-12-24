@@ -1843,8 +1843,12 @@ impl SpaceSlot {
         Ok(Some(live))
     }
 
-    /// Every path to a space's files passes here first, under its turn.
+    /// Every path to a space's files passes here first, under its turn. Only
+    /// [`Shared::reopen_fenced`] reads those of a fenced space.
     fn discover(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        if self.fenced() {
+            return Ok(());
+        }
         let found = directory.recover_deferred(id).and_then(|()| {
             if matches!(self.record, Registration::Unknown) {
                 self.record = read_registration(&directory.space_root(id), id)?;

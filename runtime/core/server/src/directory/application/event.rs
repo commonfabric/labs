@@ -1745,6 +1745,40 @@ impl Live {
         Ok(message)
     }
 
+    /// Whether an earlier attempt of the event has an outcome, which every
+    /// later attempt gets.
+    pub(in crate::directory) fn settled_event(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        branch: Option<u64>,
+    ) -> HostResult<bool> {
+        let actor = peer.session.principal;
+        let row = m.owning_row.as_deref().map(<[u8; 32]>::try_from);
+        let (Ok(instance), Ok(owning_row)) = (m.instance.as_slice().try_into(), row.transpose())
+        else {
+            return Ok(false);
+        };
+        let target = EventTarget {
+            instance,
+            handler: m.handler,
+            owning_row,
+        };
+        Ok(match branch {
+            Some(id) => {
+                let receipt = self
+                    .core
+                    .branch_receipt(actor, id, target, &m.client_event_id);
+                receipt.is_ok_and(|receipt| receipt.is_some())
+            }
+            None => {
+                let store = self.core.store();
+                let receipt = store.space_receipt(actor, target, &m.client_event_id)?;
+                receipt.is_some()
+            }
+        })
+    }
+
     /// Returns the outcome of an event that stopped before its admission.
     /// Both retry keys are still available then, so the client can send the
     /// event again, and `busy` asks it to. Only an admitted invocation can

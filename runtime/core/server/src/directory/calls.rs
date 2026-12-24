@@ -279,15 +279,15 @@ impl Shared {
         }
         let id = turn.id;
         let person = delivery.principal().0;
-        if person != id && live.call_reads_home(delivery)? {
-            if let Err(error) = self.load_home(person) {
-                return if error.is::<Unavailable>() || error.is::<GateRefusal>() {
-                    Ok(Delivered::Needs(person))
-                } else {
-                    Err(error)
-                };
-            }
-            if self.homes.waits(person) {
+        if person != id
+            && let Some(needed) = live.call_reads_home(delivery)?
+        {
+            let waits = match self.load_home(person) {
+                Ok(()) => self.homes.waits(person),
+                Err(error) if error.is::<Unavailable>() || error.is::<GateRefusal>() => true,
+                Err(error) => return Err(error),
+            };
+            if needed && waits {
                 return Ok(Delivered::Needs(person));
             }
         }

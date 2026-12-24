@@ -1067,10 +1067,9 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
     spaces.stop().await;
 }
 
-/// The call is delivered as soon as the Home opens again. The person need not
-/// call twice.
-#[tokio::test]
-async fn a_called_verb_waits_for_a_home_that_cannot_open() {
+/// A view that calls a [`board_that_reads_homes`], and the paths from and to
+/// which the database of the caller's Home was moved.
+async fn beside_a_closed_home() -> (Spaces, [std::path::PathBuf; 2]) {
     let mut spaces = Spaces::with(&board_that_reads_homes(), VIEW).await;
     let home = install_home(&spaces, HOME).await;
     let file = spaces.file((home, Default::default()));
@@ -1080,6 +1079,24 @@ async fn a_called_verb_waits_for_a_home_that_cannot_open() {
         std::fs::create_dir(&file).unwrap();
     };
     spaces.restart(obstruct).await;
+    (spaces, [file, aside])
+}
+
+#[tokio::test]
+async fn a_called_verb_that_reads_no_home_runs_while_the_home_is_closed() {
+    let (mut spaces, _) = beside_a_closed_home().await;
+    let event = spaces.exported("reset", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(100.0).await;
+    spaces.stop().await;
+}
+
+/// The call is delivered as soon as the Home opens again. The person need not
+/// call twice.
+#[tokio::test]
+async fn a_called_verb_waits_for_a_home_that_cannot_open() {
+    let (mut spaces, [file, aside]) = beside_a_closed_home().await;
     let event = spaces.exported("addOne", []);
     let called = {
         let mut called = std::pin::pin!(reply(&mut spaces.owner, event));

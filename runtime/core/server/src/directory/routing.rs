@@ -2477,8 +2477,6 @@ impl Shared {
             Request::View(ClientMessage::Event(m), _) => Some(&m.instance),
             _ => None,
         };
-        // How long a Home that this instance reads stays closed.
-        let mut closed_for = None;
         if let Some(instance) = instance.and_then(|v| v.as_slice().try_into().ok())
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
@@ -2488,6 +2486,8 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            // How long a Home that this instance reads stays closed.
+            let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
@@ -2523,6 +2523,7 @@ impl Shared {
             if let Some(wait) = closed_for
                 && let Request::View(ClientMessage::Event(m), _) = &request
                 && let Some(live) = slot.live.as_ref()
+                && !live.settled_event(peer, m, extensions.branch)?
                 && live.inspect_plan(peer, instance, |_, plan| {
                     super::application::event_reads_home(plan, m.handler)
                 }) == Some(true)
@@ -4049,6 +4050,13 @@ impl Shared {
         if live.is_none_or(|l| l.application.issue_deadlines.get(&ingress) != Some(&at)) {
             return Ok(HeldRetry::Done);
         }
+        // While a Home stays closed, a scan costs no evaluation and no write.
+        if let Some(live) = turn.slot.live.as_mut()
+            && let Some(next) = live.scan_waits(ingress)?
+        {
+            live.application.issue_deadlines.insert(ingress, next);
+            return Ok(HeldRetry::At(next));
+        }
         let _use = self.authority.read().expect("authority turn");
         turn.slot.update(|mut live| {
             live.application.writer = session.clone();
@@ -4693,8 +4701,13 @@ impl Shared {
                     else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
-                        if let Some(wait) = closed_for {
-                            peer.defer_for(&request, wait);
+                        let homes = [Some(actor), peer.verified.read_home()];
+                        let mut homes = homes.into_iter().flatten().map(|home| home.0);
+                        if let Some(space) = demand.unread()
+                            && homes.any(|home| home == space)
+                        {
+                            let wait = self.home_closed_for_ms(space);
+                            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
                             live.application.forget_reads();
                         } else if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());

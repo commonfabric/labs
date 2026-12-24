@@ -1140,6 +1140,12 @@ pub(super) struct DeferredScan {
     /// again as a whole, and `targets` and `failed` decide nothing.
     #[serde(default)]
     pub again: bool,
+    /// The Homes that rules of this scan need and that could not be read.
+    #[serde(default)]
+    pub homes: BTreeSet<super::SpaceId>,
+    /// When the scan runs again even if none of `homes` can be read.
+    #[serde(default)]
+    pub due: Option<u64>,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
