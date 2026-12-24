@@ -629,11 +629,14 @@ async fn a_handler_sets_a_field_that_another_instance_passed_to_it() {
         let rows = [("items", items(&list, "source"))];
         let a = instance(&mut owner, target, &list, 2, &rows).await;
         let page = r#"
-import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
-type State={title:string;count:Default<number,0>};
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={title:string;count:Default<number,0>;secret:PerUser<Confidential<Default<string,"hidden">,Own>>};
 const change=handler<{},State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
 const press=handler<void,State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
-export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<div>
+const copy=handler<{},State>((_,s)=>{s.title=s.secret;});
+const mark=handler<{},State>((_,s)=>{if(s.secret==="hidden") s.title="marked";});
+export const Page=pattern((s:PatternState<State>)=>({change:change(s),copy:copy(s),mark:mark(s),[UI]:<div>
     <button type="button" onClick={press(s)}>Change</button>
     <p>{s.title}{s.count}</p>
 </div>}));
@@ -664,6 +667,13 @@ export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<div>
         let input = page.exports.active["input:entry#Page.title"];
         bind_input(&mut owner, target, app.1, input, 5, link).await;
         titles(&server, (app, &page), &[("source", true)]).await;
+        // Everyone in the space reads the field, so it cannot hold what only
+        // the person can read, nor show that a private condition holds.
+        for (n, verb) in [(20, "copy"), (21, "mark")] {
+            let reason = refused_call(&mut owner, app, verb, n).await;
+            assert_eq!(reason, ReasonClass::Policy, "{verb}");
+            titles(&server, (a, &list), &[("source", true)]).await;
+        }
         if allowed {
             invoke_unit(&mut owner, app, "change", 6).await;
         } else {
