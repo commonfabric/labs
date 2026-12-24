@@ -230,9 +230,9 @@ pub(crate) struct SpacePlans {
     server: Arc<VerifiedPlans>,
     space: u64,
     used: RefCell<BTreeMap<PlanHash, Weak<PlanAsset>>>,
-    /// Plans that did not pass the checks. The hash of a plan fixes that,
+    /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
-    refused: RefCell<BTreeSet<PlanHash>>,
+    refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
     roots: RefCell<Roots>,
 }
 
@@ -274,12 +274,27 @@ impl SpacePlans {
         plan
     }
 
-    fn refuse(&self, hash: PlanHash, reason: &PlanRejection) {
-        crate::auth::log_error(
-            &format!("Plan {} refused", crate::auth::hex(&hash.0)),
-            reason,
-        );
-        self.refused.borrow_mut().insert(hash);
+    /// Returns why this build cannot run a plan that the space has tried.
+    pub(crate) fn refusal(&self, hash: PlanHash) -> Option<PlanRejection> {
+        self.refused.borrow().get(&hash).copied()
+    }
+
+    pub(crate) fn refuse(&self, hash: PlanHash, reason: PlanRejection) {
+        self.refuse_for(hash, reason, reason);
+    }
+
+    /// Refuses a plan because it links `import`, which is refused.
+    pub(crate) fn refuse_importer(&self, hash: PlanHash, import: PlanHash, reason: PlanRejection) {
+        let cause = format!("links plan {}: {reason}", crate::auth::hex(&import.0));
+        self.refuse_for(hash, reason, cause);
+    }
+
+    /// Names the plan and the check in the server's log, once for each space.
+    fn refuse_for(&self, hash: PlanHash, reason: PlanRejection, cause: impl std::fmt::Display) {
+        if self.refused.borrow_mut().insert(hash, reason).is_none() {
+            let plan = format!("Plan {} refused", crate::auth::hex(&hash.0));
+            crate::auth::log_error(&plan, cause);
+        }
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
@@ -288,10 +303,18 @@ impl SpacePlans {
         if let Some(plan) = self.verified(hash, bytes) {
             return Some(Declared::Verified(plan));
         }
-        if self.refused.borrow().contains(&hash) {
+        if self.refusal(hash).is_some() {
             return None;
         }
-        let plan = decode_executable(bytes).ok()?;
+        let plan = match decode_executable(bytes) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                if intact(hash, bytes) {
+                    self.refuse(hash, reason.into());
+                }
+                return None;
+            }
+        };
         if !plan.sub_plans.is_empty() {
             return Some(Declared::Decoded(plan.into()));
         }
@@ -302,7 +325,7 @@ impl SpacePlans {
             }
             Err(PlanRejection::HashMismatch) => None,
             Err(reason) => {
-                self.refuse(hash, &reason);
+                self.refuse(hash, reason);
                 None
             }
         }
@@ -358,13 +381,8 @@ impl SpacePlans {
                 }
                 Ok(plan)
             }
-            Err(error) => match error.downcast_ref::<PlanRejection>() {
-                None | Some(PlanRejection::HashMismatch) => Err(error),
-                Some(reason) => {
-                    self.refuse(hash, reason);
-                    Ok(None)
-                }
-            },
+            Err(_) if self.refusal(hash).is_some() => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -455,6 +473,7 @@ impl SpacePlans {
             order: imports.order.clone(),
             libraries: imports.libraries.clone(),
             registered: imports.registered.clone(),
+            ..Default::default()
         })
     }
 
@@ -490,6 +509,12 @@ pub(crate) fn configured(store: &Store) -> HostResult<Vec<Instance>> {
         .filter(|lineage| retained.contains(lineage))
         .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
         .collect()
+}
+
+/// Whether `bytes` are the ones that a plan's hash was made from. This build
+/// can still fail to decode them.
+pub(crate) fn intact(hash: PlanHash, bytes: &[u8]) -> bool {
+    commonfabric_core_ir::bundle::content_hash(bytes) == hash.0
 }
 
 /// Decodes a plan for its declarations, and checks its hash.

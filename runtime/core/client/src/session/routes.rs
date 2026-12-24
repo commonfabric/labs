@@ -78,6 +78,7 @@ impl Routes {
                 json!({"status":"busy","retry_after_ms":retry_after_ms})
             }
             Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
+            Refusal::Unavailable => json!({"status":"refused","class":"unavailable"}),
             Refusal::Limit { limit, value } => json!({
                 "status":"refused", "class":"budget",
                 "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
@@ -325,4 +326,33 @@ fn routes_burst_failures_and_receipts_without_padding() {
         .unwrap();
     assert!(rx.try_recv().unwrap().is_err());
     assert!(rx.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn a_refused_request_says_why() {
+    use commonfabric_core_protocol::protocol::RefusalMessage;
+    for (reason, expected) in [
+        (Refusal::Refused, json!({"status":"refused"})),
+        (
+            Refusal::NotFound,
+            json!({"status":"refused","class":"not-found"}),
+        ),
+        (
+            Refusal::Unavailable,
+            json!({"status":"refused","class":"unavailable"}),
+        ),
+    ] {
+        let routes = Routes::default();
+        let mut reply = routes.listen_for_close();
+        let refusal = RefusalMessage {
+            seq: 1,
+            sub_id: 0,
+            request_id: 1,
+            reason,
+        };
+        let message = ServerMessage::Refusal(refusal).encode().unwrap();
+        routes.dispatch(message.into(), &mut 0).unwrap();
+        let error = reply.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.downcast_ref::<Failure>().unwrap().0, expected);
+    }
 }
