@@ -374,6 +374,45 @@ fn regexp_split_stops_when_a_capture_fills_the_limit() {
 
 #[cfg(feature = "text")]
 #[test]
+fn regexp_groups_are_certain_when_every_match_has_them() {
+    for (source, expected) in [
+        ("a", ""),
+        ("(a)", "1+"),
+        ("(a)?", "1-"),
+        ("(a)*(b)+", "1- 2+"),
+        ("(a){0,3}(b){2}(c){0}", "1- 2+ 3-"),
+        ("(a)|(b)", "1- 2-"),
+        // Every alternative has a group of its own number.
+        ("(?:(a)|(b))(c)", "1- 2- 3+"),
+        ("((a)|b)", "1+ 2-"),
+        ("((a)(b)?)?", "1- 2- 3-"),
+        (r"(?<year>\d+)(?:-(?<month>\d+))?", "year+ month-"),
+        ("^(?:(a))$", "1+"),
+        ("(?:|(a))", "1-"),
+        ("()", "1+"),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let groups: Vec<_> = collections::regexp_groups(&units, &[])
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(index, group)| {
+                let name = group.name.map(|name| String::from_utf16(&name).unwrap());
+                let mark = if group.certain { "+" } else { "-" };
+                name.unwrap_or_else(|| (index + 1).to_string()) + mark
+            })
+            .collect();
+        assert_eq!(groups.join(" "), expected, "{source}");
+    }
+    let broken: Vec<_> = "(a".encode_utf16().collect();
+    assert_eq!(
+        collections::regexp_groups(&broken, &[]).err(),
+        Some(Fault::Syntax)
+    );
+}
+
+#[cfg(feature = "text")]
+#[test]
 fn regular_expression_validation_rejects_unsupported_syntax() {
     for source in [
         r"(a)\1",

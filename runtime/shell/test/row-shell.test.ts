@@ -1084,7 +1084,17 @@ describe("Row shell browser", () => {
   it("binds the signed Home approval to the decimal D52 action node", async () => {
     const identity = await linked(() => 1234n);
     const lease = directory(identity);
-    const verb = { id: 12, name: "approve" };
+    const text = { kind: "scalar" as const, name: "string" };
+    const field = { label: "", optional: false, type: text };
+    const verb = {
+      id: 12,
+      name: "approve",
+      event: {
+        kind: "record" as const,
+        fields: ["proposalId", "settlement"]
+          .map((name, id) => ({ ...field, id, name })),
+      },
+    };
     const settlement = "11".repeat(32);
     const proposal = {
       proposalId: "p",

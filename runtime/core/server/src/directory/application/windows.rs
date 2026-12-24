@@ -103,13 +103,15 @@ impl mounts::Source for DirectoryWindows<'_> {
         depth: usize,
     ) -> Option<mounts::Member> {
         let (live, peer) = (self.live, self.peer);
+        // The instance's row decides which plan it runs. The set at hand can
+        // hold that plan only as a sub-pattern of this page.
         let mut installed =
             live.instance_with_asset(peer, *id.as_bytes(), self.windows.branch, |hash| {
-                self.windows.assets.get(&hash)?.installed_plan(hash)
+                self.windows.assets.get(&hash)?.entries.get(&hash)
             })?;
         let hash = installed.hash;
         let assets = self.windows.assets(live, hash)?;
-        let asset = assets.installed_plan(hash)?;
+        let asset = assets.entries.get(&hash)?;
         installed.ui = Some(Ui::load(
             live.core.store(),
             &installed.plan,

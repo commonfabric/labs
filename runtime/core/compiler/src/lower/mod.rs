@@ -34,8 +34,10 @@ mod query;
 mod removal;
 mod schema;
 mod temporal;
+mod text;
 mod view;
 use crate::LinkedPlan;
+use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
@@ -80,6 +82,10 @@ struct Lower<'a, 'b> {
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
     variants: Map<TypeId, Vec<Ty>>,
+    /// The types of matches, with the groups of their regular expressions.
+    matches: Map<TypeId, Rc<[Group]>>,
+    /// Whether each field of the `groups` of a match is always present.
+    named_groups: Map<TypeId, Vec<bool>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
@@ -438,6 +444,8 @@ pub(crate) fn build(
             state: Map::new(),
             names: Map::new(),
             variants: Map::new(),
+            matches: Map::new(),
+            named_groups: Map::new(),
             row_types: Map::new(),
             handlers: Map::new(),
             events: Map::new(),

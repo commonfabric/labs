@@ -4,6 +4,7 @@ mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
 pub(crate) mod cursor;
+pub use cursor::reads_call;
 pub(crate) mod demand;
 mod editor;
 mod engine;
