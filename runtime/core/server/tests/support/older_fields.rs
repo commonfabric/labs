@@ -149,7 +149,8 @@ impl Older {
             other => panic!("{other:?}"),
         };
         for value in texts {
-            assert_value(&first.rows, text(value));
+            let shown = contains_value(&first.rows, text(value));
+            assert!(shown, "no {value:?} of {texts:?} in {:?}", first.rows);
         }
     }
 
