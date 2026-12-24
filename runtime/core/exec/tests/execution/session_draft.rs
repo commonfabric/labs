@@ -37,6 +37,8 @@ fn draft(
     let mut first = baseline(&plan);
     first.rows.clear();
     first.policy.partition = 41;
+    // Only an identifier of this length names an instance that can have rows.
+    first.subscription.instance = vec![7; 32];
     // A declared floor still excludes an omitted slot when it resolves to public.
     for &id in plan.policies.keys() {
         first.policy.bindings.insert(id, 0);
