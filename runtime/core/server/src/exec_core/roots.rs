@@ -1,7 +1,7 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
+use commonfabric_core_exec::{Datum, Refusal, RowKey, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -665,7 +665,7 @@ pub(crate) struct Snapshot {
     pub(super) refused: BTreeSet<Text>,
     assets: Arc<PlanAssets>,
     hash: PlanHash,
-    identity: SpaceIdentity,
+    identity: Arc<SpaceIdentity>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     externals: Arc<BTreeMap<Id, ExternalInstance>>,
@@ -713,10 +713,11 @@ impl Snapshot {
         if outside.is_empty() {
             return Some(self);
         }
+        let plan = wish::Root::plan(&*self);
         let mut others: BTreeSet<_> = self.policy.bindings.values().copied().collect();
         let mut states = BTreeMap::new();
         for ConfirmedRow { relation, row } in self.rows().ok()? {
-            if calls::caller(&self.plan(), relation).is_some() {
+            if calls::caller(&plan, relation).is_some() {
                 let id = Id::from_bytes(row.id);
                 states.insert(RowKey { relation, id }, calls::classes(&row));
             } else {
@@ -745,8 +746,9 @@ impl Snapshot {
                 defaults,
                 ..
             } => {
+                let plan = wish::Root::plan(self);
                 let relations = relations.iter().copied();
-                let mut rows = world::rows(root, &self.plan(), reader.clone(), relations)?;
+                let mut rows = world::rows(root, &plan, reader.clone(), relations)?;
                 rows.extend(defaults.iter().cloned());
                 Ok(rows)
             }
@@ -832,7 +834,7 @@ impl Snapshot {
                 .collect(),
             assets,
             hash: root.plan,
-            identity: store.space_identity()?,
+            identity: store.space_identity()?.into(),
             classes,
             externals,
             policy,
@@ -931,7 +933,7 @@ impl Snapshot {
             refused: self.refused.clone(),
             assets: self.assets.clone(),
             hash: self.hash,
-            identity: store.space_identity()?,
+            identity: store.space_identity()?.into(),
             classes: table(labels, &policy, &rows)?,
             externals: snapshot_externals_from_rows(store, plan, &rows)?,
             policy,
@@ -1547,7 +1549,7 @@ impl BrowserBindings {
                 refused: refused.clone(),
                 assets: self.assets.clone(),
                 hash,
-                identity: store.space_identity()?,
+                identity: store.space_identity()?.into(),
                 classes,
                 externals,
                 policy,
@@ -1626,6 +1628,97 @@ fn check_local_shapes<'a>(
     Ok(())
 }
 
+/// A session reads for a person whose Home has a call with a label outside the
+/// session's limit. Only that call is left out, unless a row needs the label.
+#[test]
+fn a_session_with_a_limit_keeps_a_home_whose_call_it_may_not_read() {
+    let plan = super::tests::compile(
+        r#"
+import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { name: Default<string, "">; told: Default<number, 0> }
+const tell = handler<{ by: number }, State>(({ by }, s) => { s.told += by; });
+export default pattern((s: PatternState<State>) => {
+  const telling = tell(s);
+  const call = once(telling, s.name === "" ? undefined : { by: 1 });
+  return { name: s.name, pending: call.pending, telling };
+});
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("home.plan");
+    std::fs::write(&path, &plan.plan_bytes).unwrap();
+    let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
+    let hash = PlanHash(plan.plan_hash);
+    let (calls, others): (Vec<_>, Vec<_>) = {
+        let plan = assets.entries[&hash].installed.verified();
+        let relations = plan.relations.keys().copied();
+        relations.partition(|&id| calls::caller(&plan, id).is_some())
+    };
+    let [call] = calls[..] else {
+        panic!("{calls:?}")
+    };
+    let row = |relation, existence, field, class| {
+        let mut row = image::Row {
+            id: [relation as u8; 32],
+            ..Default::default()
+        };
+        row.labels.existence = existence;
+        row.fields.insert(field, Stored::Bool(true));
+        row.field_labels.insert(field, class);
+        ConfirmedRow {
+            relation: RelationId(relation),
+            row,
+        }
+    };
+    let private = |id| Label {
+        confidentiality: vec![vec![Atom::User(format!("person {id}"))]],
+        ..Default::default()
+    };
+    // Classes 1 and 2 are of the state, and class 3 is of the other row.
+    let home = |bindings: PlanTable<PolicyId, u32>| {
+        Arc::new(Snapshot {
+            generation: 1,
+            role_revision: 0,
+            revisions: Default::default(),
+            loaded: 0,
+            refused: Default::default(),
+            assets: assets.clone(),
+            externals: Default::default(),
+            hash,
+            identity: SpaceIdentity::new(&[1; 32]).into(),
+            policy: BrowserPolicy {
+                bindings,
+                ..Default::default()
+            },
+            classes: [1, 2, 3].map(|id| (id, private(id))).into(),
+            rows: SnapshotRows::Dynamic {
+                rows: vec![row(call.0, 1, 11, 2), row(others[0].0, 0, 1, 3)],
+                lock: None,
+            },
+            unread: Default::default(),
+        })
+    };
+    let limited = |root: &Arc<Snapshot>, outside: &[u32]| {
+        let refused: Vec<_> = outside.iter().map(|&id| private(id)).collect();
+        root.clone().within(|label| !refused.contains(label))
+    };
+    let root = home(Default::default());
+    assert!(Arc::ptr_eq(&limited(&root, &[]).unwrap(), &root));
+    let key = RowKey {
+        relation: call,
+        id: Id::from_bytes([call.0 as u8; 32]),
+    };
+    for (outside, known) in [(&[2][..], true), (&[1], false), (&[1, 2], false)] {
+        let narrowed = limited(&root, outside).unwrap();
+        assert_eq!(narrowed.unread, [(key.clone(), known)].into());
+        assert!(root.unread.is_empty());
+    }
+    assert!(limited(&root, &[3]).is_none());
+    assert!(limited(&root, &[2, 3]).is_none());
+    // A policy of the Home needs the label too.
+    assert!(limited(&home([(PolicyId(0), 2)].into()), &[2]).is_none());
+}
+
 #[test]
 fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostResult<()> {
     let actor = ActingSession {
@@ -1669,7 +1762,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
             assets: Default::default(),
             externals: Default::default(),
             hash: plan.hash(),
-            identity: SpaceIdentity::new(&[1; 32]),
+            identity: SpaceIdentity::new(&[1; 32]).into(),
             policy: Default::default(),
             classes: Default::default(),
             rows: SnapshotRows::Dynamic {

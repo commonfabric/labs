@@ -4754,6 +4754,31 @@ const add ="#,
     app.shutdown().await;
 }
 
+/// An `agent` call stores its answer in the same kind of state. No agent works
+/// here, so the test stores the answer while the server is stopped.
+#[tokio::test]
+async fn a_page_shows_the_answer_of_an_agent() {
+    let source = page_with_call(
+        "",
+        r#"<i>{asked.pending ? "asking" : asked.result ?? "none"}</i>"#,
+        "",
+    )
+    .replace("import { handler,", "import { agent, handler,")
+    .replace(
+        "  return { marking,",
+        r#"  const asked = agent<string>(s.count > 0 ? { prompt: "Look" } : undefined);
+  return { marking,"#,
+    );
+    let plan = || compile(&source);
+    let mut app = Harness::install(plan(), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.wait(0, |view| view.one("p").text == "marked 1").await;
+    assert_eq!(app.view(0).one("i").text, "asking");
+    let app = app.answer(plan(), &[1, 2], "found").await;
+    assert_eq!(app.view(0).one("i").text, "found");
+    app.shutdown().await;
+}
+
 /// A page that was away while the calls finished gets their states with the
 /// rows that it missed.
 #[tokio::test]

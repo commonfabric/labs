@@ -391,6 +391,40 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
+    /// Stops the server, finishes the only call that waits with `answer`, and
+    /// serves the data again.
+    #[allow(dead_code)]
+    pub async fn answer(self, plan: CompiledPlan, signers: &[u8], answer: &str) -> Self {
+        use commonfabric_core_ir::plan::{RelationId, decode_executable};
+        use commonfabric_core_store::schema::{RelationKey, Value as Stored};
+        let dir = self.stop().await;
+        let executable = decode_executable(&plan.plan_bytes).unwrap();
+        let mut store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
+        let mut waiting = Vec::new();
+        for rule in executable.rules.keys() {
+            let relation = RelationKey {
+                lineage: executable.header.lineage,
+                relation: RelationId(rule.0),
+            };
+            let rows = store.read(|s| s.scan_relation(relation)).unwrap();
+            waiting.extend(rows.into_iter().filter_map(|mut row| {
+                let Some(Stored::Record(state)) = row.fields.get_mut(&11) else {
+                    return None;
+                };
+                let waits = state.insert(1, Stored::Bool(false)) == Some(Stored::Bool(true));
+                state.insert(2, Stored::text(&answer.into()));
+                row.fields.insert(8, Stored::Int(1));
+                waits.then_some((relation, row))
+            }));
+        }
+        let [(relation, row)] = &waiting[..] else {
+            panic!("Expected one call, got {}", waiting.len())
+        };
+        store.write(|w| w.upsert(*relation, row)).unwrap();
+        drop(store);
+        Self::start(dir, plan, signers).await
+    }
+
     /// Stops the server and returns the owner of each stored row of a relation.
     /// The name is the one in the plan's lock.
     pub async fn stored_owners(self, plan: &CompiledPlan, relation: &str) -> Vec<[u8; 32]> {
