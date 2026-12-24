@@ -4286,7 +4286,11 @@ impl Live {
         *deadline = dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let (mut replies, mut more) = Response::pending(&dispatcher)?;
+        let unsent = dispatcher.has_unsent();
+        let (mut replies, mut more) = match self.application.response_turns.only_sends(unsent) {
+            true => (vec![], true),
+            false => Response::pending(&dispatcher)?,
+        };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
         if replies.len() > 1

@@ -17,7 +17,7 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    connectors::{OutboxDispatcher, RESPONSE_SHARE, Registry},
+    connectors::{OutboxDispatcher, RESPONSE_SHARE, Registry, Turns},
     directory::SpaceId,
     exec_core::ExecSpaceCore,
     protocol::{FirstMessage, SubscribeMessage},
@@ -39,6 +39,7 @@ pub struct EffectWriter {
 pub(crate) struct Effects {
     dispatcher: Option<OutboxDispatcher>,
     admission: ReadAdmission,
+    turns: Turns,
     pub(crate) deferred_demand: bool,
 }
 
@@ -171,6 +172,7 @@ impl Effects {
         Ok(Self {
             dispatcher: Some(dispatcher),
             deferred_demand: false,
+            turns: Default::default(),
             admission,
         })
     }
@@ -280,6 +282,7 @@ impl Effects {
 
     /// Sends requests and records responses for a bounded time, and runs the
     /// event of at most one response, so queued browser work can interleave.
+    /// While requests wait to be sent, most turns run none (EFFECT-83).
     pub(crate) fn drive(
         &mut self,
         core: &mut ExecSpaceCore,
@@ -292,6 +295,11 @@ impl Effects {
         // Expiry uses wall time even between coarse sequencer ticks.
         let wall = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())?;
         let deadline = dispatcher.drive(registry, now.max(wall), wake, RESPONSE_SHARE)?;
+        let unsent = dispatcher.has_unsent();
+        if self.turns.only_sends(unsent) {
+            return Ok((None, deadline));
+        }
+        let dispatcher = self.dispatcher()?;
         let delivery = core.receive_effect(dispatcher, registry, sequencing, now)?;
         if delivery.is_some() {
             wake.wake_by_ref();

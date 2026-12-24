@@ -30,8 +30,30 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{HostResult, auth::did, queue::journal};
 
-/// How long a turn of a space sends requests and records responses (EFFECT-83).
+/// How long a turn of a space records responses, and then how long it runs their
+/// events. It sends requests for twice as long (EFFECT-83).
 pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
+
+/// Decides which turns of a space run the events of responses (EFFECT-83).
+#[derive(Default)]
+pub(crate) struct Turns {
+    /// How many turns in a row ran no event of a response.
+    sending: u8,
+}
+
+impl Turns {
+    /// One of this many turns runs an event although requests wait.
+    pub(crate) const RUNS: u8 = 10;
+
+    /// Whether this turn leaves the events of responses to a later one. While
+    /// requests wait to be sent, their deadlines come closer, and a response
+    /// that has arrived has none.
+    pub(crate) fn only_sends(&mut self, unsent: bool) -> bool {
+        self.sending = if unsent { self.sending + 1 } else { 0 };
+        self.sending %= Self::RUNS;
+        self.sending > 0
+    }
+}
 
 /// The complete connector input. Credentials belong to connector configuration.
 pub struct Delivery<'a> {
@@ -228,6 +250,7 @@ pub struct OutboxDispatcher {
     sinks: BTreeMap<SinkId, SinkSpec>,
     active: BTreeMap<RequestId, InFlight>,
     publications: std::collections::BTreeSet<[u8; 32]>,
+    unsent: bool,
 }
 
 impl OutboxDispatcher {
@@ -257,6 +280,7 @@ impl OutboxDispatcher {
             sinks,
             active: BTreeMap::new(),
             publications: Default::default(),
+            unsent: false,
         })
     }
 
@@ -269,12 +293,14 @@ impl OutboxDispatcher {
             sinks,
             active,
             publications,
+            unsent,
         } = self;
         let mut store = outbox.into_store();
         let block = crate::runtime::browser::ingress(&mut store)?;
         let mut dispatcher = Self::reopen(store, sinks)?;
         dispatcher.active = active;
         dispatcher.publications = publications;
+        dispatcher.unsent = unsent;
         Ok((dispatcher, block))
     }
 
@@ -322,32 +348,33 @@ impl OutboxDispatcher {
         now: i64,
         observe: impl FnMut(RequestId, Step),
     ) -> HostResult<()> {
-        self.send_ready(connector, now, observe, None)
+        self.send_ready(connector, now, observe, None).map(|_| ())
     }
 
     /// Advances the ready requests for this connector, at least one, until the
-    /// time `until`. The rest stay ready.
+    /// time `until`. Returns whether any is left. It stays ready.
     fn send_ready(
         &mut self,
         connector: &mut dyn Connector,
         now: i64,
         mut observe: impl FnMut(RequestId, Step),
         until: Option<Instant>,
-    ) -> HostResult<()> {
+    ) -> HostResult<bool> {
         let mut advanced = false;
         for (id, sink) in self.outbox.ready_sinks()? {
             if sink != connector.sink_id() {
                 continue;
             }
-            if advanced && until.is_some_and(|until| Instant::now() >= until) {
-                break;
-            }
+            let is_over = advanced && until.is_some_and(|until| Instant::now() >= until);
             if let Some(active) = self.active.get(&id) {
-                if now >= active.request.expires_at_ms {
+                if now >= active.request.expires_at_ms && !is_over {
                     self.poll_frame(id, connector, now, None)?;
                     advanced = true;
                 }
                 continue;
+            }
+            if is_over {
+                return Ok(true);
             }
             advanced = true;
             let Some(mut request) = recover(&mut self.outbox, id, &self.sinks)? else {
@@ -413,7 +440,7 @@ impl OutboxDispatcher {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Consumes at most one available frame without holding up the space
@@ -499,25 +526,33 @@ impl OutboxDispatcher {
 
     /// Starts recovered and newly committed attempts on the current Tokio
     /// runtime, at least one for each connector, until the time `until`.
+    /// Returns whether any is left.
     pub(crate) fn start_ready(
         &mut self,
         registry: &Registry,
         now: i64,
         until: Instant,
-    ) -> HostResult<()> {
+    ) -> HostResult<bool> {
         tokio::runtime::Handle::try_current()?;
+        let mut unsent = false;
         for connector in registry.connectors.values() {
             let mut connector = connector.lock().map_err(|_| "Connector fault")?;
-            self.send_ready(connector.as_mut(), now, |_, _| {}, Some(until))?;
+            unsent |= self.send_ready(connector.as_mut(), now, |_, _| {}, Some(until))?;
         }
-        Ok(())
+        Ok(unsent)
+    }
+
+    /// Whether the last call of `drive` left requests that a connector can send.
+    pub(crate) fn has_unsent(&self) -> bool {
+        self.unsent
     }
 
     /// Advances connector work on the writer. Channels wake the lane when
     /// data arrives. The caller also arms the earliest outstanding deadline.
     /// Each request that is sent or refused and each response that ends is
-    /// several durable writes. They stop once `limit` is over, after at least
-    /// one of each kind, and wake the lane for the rest (EFFECT-83).
+    /// several durable writes. The responses stop once `limit` is over and the
+    /// requests after twice that time, each after at least one, and wake the
+    /// lane for the rest (EFFECT-83).
     pub fn drive(
         &mut self,
         registry: &Registry,
@@ -525,8 +560,9 @@ impl OutboxDispatcher {
         wake: &Waker,
         limit: Duration,
     ) -> HostResult<Option<i64>> {
-        let until = Instant::now() + limit;
-        self.start_ready(registry, now, until)?;
+        let start = Instant::now();
+        self.unsent = self.start_ready(registry, now, start + 2 * limit)?;
+        let until = start + limit;
         let requests = self.active.values().map(|active| &active.request);
         let mut waiting: Vec<_> = requests
             .map(|request| (request.expires_at_ms, request.request_id, request.sink_id))

@@ -158,9 +158,11 @@ firings with no session-event ancestor).
 - **EFFECT-83.** A space sends its requests, records the responses that have
   arrived and runs their events in turns of about 50 ms, with at least one of
   each in a turn. An event that waits for the space runs before the next of
-  these turns, so it does not wait for all of them. A response counts until the
-  space has recorded its timeout, so none is lost because the space was busy at
-  its deadline.
+  these turns, so it does not wait for all of them. While more requests wait to
+  be sent than a turn has time for, only every tenth turn runs the event of a
+  response, because a request can expire and a recorded response cannot. A
+  response counts until the space has recorded its timeout, so none is lost
+  because the space was busy at its deadline.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -785,9 +787,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   turn has time for one. An event that waits for the space runs after the first
   and after the second. A delivery of 17 responses, more than one turn reads,
   goes on until all are stored. A turn with no time left sends or refuses one
-  request and records one response, and the next turns do the rest. A response
-  that arrived, with or without chunks in front of its end, is stored also when
-  its deadline passed before its turn.
+  request and records one response, and the next turns do the rest. With 23
+  requests to send and three responses, such turns run the events of the
+  responses in turn 10, 20 and 23. A response that arrived, with or without
+  chunks in front of its end, is stored also when its deadline passed before its
+  turn.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery
