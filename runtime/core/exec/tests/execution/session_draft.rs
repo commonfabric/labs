@@ -75,19 +75,21 @@ fn submit_with_plan(
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> Result<Submission, Refusal> {
     let (mut core, instance) = mount_draft(source, prepare);
-    core.submit_with(typed(instance, "Milk"), 2., Ok)
-}
-
-fn typed(instance: u32, text: &str) -> Gesture {
-    Gesture {
-        event_type: "cf-input".into(),
-        payload: [(
-            "detail".into(),
-            GesturePayload::Literal(Literal::String { value: text.into() }),
-        )]
-        .into(),
-        ..click(instance)
-    }
+    core.submit_with(
+        Gesture {
+            event_type: "cf-input".into(),
+            payload: [(
+                "detail".into(),
+                GesturePayload::Literal(Literal::String {
+                    value: "Milk".into(),
+                }),
+            )]
+            .into(),
+            ..click(instance)
+        },
+        2.,
+        Ok,
+    )
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -467,7 +469,15 @@ fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
         sent.collect::<Vec<_>>()
     };
     assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
-    core.submit(typed(instance, "Milk"), 3.).unwrap();
+    let value = Literal::String {
+        value: "Milk".into(),
+    };
+    let typed = Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    };
+    core.submit(typed, 3.).unwrap();
     assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
 }
 
