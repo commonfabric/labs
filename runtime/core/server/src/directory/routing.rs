@@ -14713,7 +14713,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ChangeInEndedSession,
         /// The board is free. The rule's handler reads another space.
         HandlerReads,
-        /// As above, and a second person changes the board.
+        /// As above. The rule's space is then sealed for a while, in which a
+        /// second person changes the board.
         HandlerReadsThenChange,
         /// The rule's space also refers to a space, which leaves the server.
         Departure,
@@ -14847,7 +14848,13 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                 drop(lease);
             }
             Meanwhile::HandlerReadsThenChange => {
-                let mut turn = shared.turn(board.id).await.unwrap();
+                // A second person can change the board only once the wave has
+                // ended, which it does when the space of the rule is sealed.
+                gate.table.seal(&crate::auth::did(&watcher.id));
+                drop(turn);
+                wave.cancelled().await;
+                turn = shared.turn(board.id).await.unwrap();
+                turn.slot.wake(shared, board.id)?;
                 wave = change(&mut turn, 8, &second)?;
             }
             Meanwhile::Departure | Meanwhile::Seal => {
@@ -14862,9 +14869,13 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         }
         drop(turn);
         wave.cancelled().await;
+        if case == Meanwhile::HandlerReadsThenChange {
+            gate.table.open(&crate::auth::did(&watcher.id), 2);
+        }
+        shared.tasks.close();
+        shared.tasks.wait().await;
         assert!(shared.catalog.pending_rules(None)?.is_empty());
         let after = writers()?;
-        directory.shutdown().await;
         Ok([before, after])
     }
 
