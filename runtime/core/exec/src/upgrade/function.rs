@@ -43,7 +43,60 @@ impl<'a> Runner<'a> {
         })
     }
 
-    pub fn transform(
+    /// Joins the rows of one identity into its row in `dest`. A label of the
+    /// new row is never below those of its sources, and what a function
+    /// computed has no evidence of its own (LIFE-7).
+    pub fn migrate(
+        &mut self,
+        input: &UpgradeCheckInput<'_>,
+        dest: RelationId,
+        sources: &BTreeMap<RelationId, Row>,
+        classes: &mut labels::Classes,
+        indexes: &[Index],
+    ) -> Result<Row> {
+        let mut row = sources
+            .get(&dest)
+            .or_else(|| sources.values().next())
+            .ok_or(Error::InvalidGeneration)?
+            .clone();
+        if !sources.contains_key(&dest) {
+            row.fields.clear();
+            row.field_labels.clear();
+            row.reference_labels.clear();
+            row.visibility.clear();
+            row.labels.derived = classes.restrict(0, row.labels.derived)?;
+            row.labels.existence = classes.restrict(0, row.labels.existence)?;
+            row.labels.link = classes.restrict(0, row.labels.link)?;
+        }
+        for (&source, other) in sources {
+            if (row.owner, row.partition, row.issuer, &row.occurrence)
+                != (
+                    other.owner,
+                    other.partition,
+                    other.issuer,
+                    &other.occurrence,
+                )
+            {
+                return Err(Error::IncompatibleRows(row.id));
+            }
+            row.expiry = row.expiry.into_iter().chain(other.expiry).min();
+            row.labels.existence =
+                classes.restrict(row.labels.existence, other.labels.existence)?;
+            row.labels.declared = classes.restrict(row.labels.declared, other.labels.declared)?;
+            if source != dest {
+                classes.keep_existence(input.current, source, &mut row)?;
+            }
+        }
+        for field in input.migrations.keys().filter(|f| f.relation == dest) {
+            // An attestation to the original bytes cannot certify the new row.
+            row.labels.integrity = classes.restrict(0, row.labels.integrity)?;
+            self.transform(input, field, sources, &mut row, classes)?;
+        }
+        classes.apply(input.candidate, dest, &mut row, indexes)?;
+        Ok(row)
+    }
+
+    fn transform(
         &mut self,
         input: &UpgradeCheckInput<'_>,
         dest: &FieldUse,

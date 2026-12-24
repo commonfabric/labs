@@ -365,53 +365,9 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         if sources.len() != job.sources.len() {
             return Err(Error::IncompatibleRows(id));
         }
-        let mut row = sources
-            .get(&dest)
-            .unwrap_or(sources.first_key_value().unwrap().1)
-            .clone();
-        if !sources.contains_key(&dest) {
-            row.fields.clear();
-            row.field_labels.clear();
-            row.reference_labels.clear();
-            row.visibility.clear();
-            row.labels.derived = self.classes.restrict(0, row.labels.derived)?;
-            row.labels.existence = self.classes.restrict(0, row.labels.existence)?;
-            row.labels.link = self.classes.restrict(0, row.labels.link)?;
-        }
-        for (&source, other) in &sources {
-            if (
-                row.owner,
-                row.partition,
-                row.issuer,
-                row.occurrence.as_ref(),
-            ) != (
-                other.owner,
-                other.partition,
-                other.issuer,
-                other.occurrence.as_ref(),
-            ) {
-                return Err(Error::IncompatibleRows(id));
-            }
-            row.expiry = row.expiry.into_iter().chain(other.expiry).min();
-            row.labels.existence = self
-                .classes
-                .restrict(row.labels.existence, other.labels.existence)?;
-            row.labels.declared = self
-                .classes
-                .restrict(row.labels.declared, other.labels.declared)?;
-            if source != dest {
-                self.classes
-                    .keep_existence(self.input.current, source, &mut row)?;
-            }
-        }
-        for field in self.input.migrations.keys().filter(|f| f.relation == dest) {
-            // An attestation to the original bytes cannot certify the new row.
-            row.labels.integrity = self.classes.restrict(0, row.labels.integrity)?;
+        let row =
             self.runner
-                .transform(&self.input, field, &sources, &mut row, &mut self.classes)?;
-        }
-        self.classes
-            .apply(self.input.candidate, dest, &mut row, &job.indexes)?;
+                .migrate(&self.input, dest, &sources, &mut self.classes, &job.indexes)?;
         if self.written.insert((dest, id)) && job.rewrite {
             self.rewritten += 1;
         }
