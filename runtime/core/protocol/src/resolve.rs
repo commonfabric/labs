@@ -316,6 +316,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
+            4 => ids.0.extend(session_rows(&mut r).ok()?),
             _ => return None,
         }
     }
@@ -326,6 +327,33 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
         tail.finish().ok()?;
     }
     Some(ids.0)
+}
+
+/// Reads the session values that an event left in its tab, and returns the rows
+/// that they name.
+pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+    let len = frame.u32()? as usize;
+    let mut r = Reader::payload(frame.take(len)?);
+    let mut ids = Identifiers::default();
+    crate::payload::identifier(&mut r)?;
+    r.take(32)?;
+    for _ in 0..r.count(65536, 9)? {
+        r.take(8)?;
+        if r.byte()? == 2 {
+            r.byte()?;
+        } else {
+            ids.optional(&mut r, 0)?;
+        }
+        for _ in 0..r.count(65536, 4)? {
+            skip_blob(&mut r)?;
+        }
+        for _ in 0..r.count(65536, 36)? {
+            ids.0.push(r.fixed()?);
+            r.u32()?;
+        }
+    }
+    r.finish()?;
+    Ok(ids.0)
 }
 
 #[derive(Default)]

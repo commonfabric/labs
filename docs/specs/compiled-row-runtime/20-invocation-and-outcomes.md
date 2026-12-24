@@ -80,7 +80,8 @@ gets.
 | Trimmed | Retention removed the record (STORE-64) | No | The response `rejected`, with the reason `expired` (STORE-17) |
 
 A crash moves an admitted or a run event back to "not known", because
-nothing of it was durable (STORE-20). A settled event stays settled through
+nothing of it was durable (STORE-20). An event that made a call into another
+space stays admitted, because the call is durable (CALL-8). A settled event stays settled through
 a restart and through a restore that the restore journal covers
 (SERVER-49).
 
@@ -95,13 +96,20 @@ a restart and through a restore that the restore journal covers
   An event that fails a check is not admitted. It gets a _response_ and no
   outcome, and nothing about it is recorded.
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
-  when to send again (SERVER-23, SERVER-24). `rejected` carries one reason
-  of the table in CALL-14 and says that this message will be rejected
-  again unless something it names changes. After either, the client event
-  identifier is unused, and a query for it (CALL-18) finds no record.
+  when to send again (SERVER-23, SERVER-24). An event also gets it if it read
+  another space of the same server while that space was in use or changed.
+  `rejected` carries one reason of the table in CALL-14 and says that this
+  message will be rejected again unless something it names changes. After
+  either, the client event identifier is unused, and a query for it
+  (CALL-18) finds no record.
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
+  An event that calls a verb in another space settles when that space has
+  answered (XSPACE-67). It stays admitted through a crash, because the call
+  is durable. A second sending waits for the same outcome, also after an
+  upgrade of the calling pattern. A refusal by the other space, `not-found`
+  included, is a recorded outcome of the event.
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
@@ -507,6 +515,12 @@ identifier and the step, and it keeps no journal.
   Apart from the positions CALL-13 lets the caller see, no byte of any
   outcome differs between two runs in which another principal sent a
   different number of events to the space.
+  A handler calls a verb of an instance that it finds in a field, a row of a
+  list, its event, or session-scope state. The event of a button that is
+  bound to the handler commits as the handler's exported verb does. The
+  called verb runs as the person who pressed, and the rows that it creates
+  belong to the called instance. A person who may not call that verb gets
+  `policy`, and it writes nothing.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran

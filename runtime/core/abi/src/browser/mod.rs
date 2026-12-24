@@ -38,12 +38,23 @@ impl Core {
 
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
-        reply(self.deliver_message(bytes))
+        let result = self.deliver_message(bytes);
+        self.page_reply(result)
+    }
+
+    /// Names the bound that refused a call of the page, as "fuel 1048576".
+    fn page_reply(&mut self, result: Result<Writer>) -> Vec<u8> {
+        match (result, self.browser.take_limit()) {
+            (Err(Error::Limit), Some((name, value))) => {
+                Writer::error("limit_exceeded", &format!("{name} {value}"))
+            }
+            (result, _) => reply(result),
+        }
     }
 
     /// Resolves and runs one browser gesture.
     pub fn submit(&mut self, bytes: &[u8]) -> Vec<u8> {
-        reply((|| {
+        let result = (|| {
             let mut read = Reader::new(bytes)?;
             if bytes[wire::HEADER.len()..].starts_with(&u64::MAX.to_le_bytes()) {
                 read.u64()?;
@@ -95,12 +106,13 @@ impl Core {
                 presence::append(self, &mut output, None);
             }
             Ok(output)
-        })())
+        })();
+        self.page_reply(result)
     }
 
     /// Flushes the browser's staged changes for the next frame.
     pub fn tick(&mut self, bytes: &[u8]) -> Vec<u8> {
-        reply((|| {
+        let result = (|| {
             let mut read = Reader::new(bytes)?;
             let now_ms = time(&mut read)?;
             read.finish()?;
@@ -127,7 +139,8 @@ impl Core {
                 .map_err(refusal)?;
             presence::append(self, &mut output, Some(deadline.is_some()));
             Ok(output)
-        })())
+        })();
+        self.page_reply(result)
     }
 
     /// Ends a subscription or the authenticated browser session.
@@ -297,6 +310,7 @@ impl Core {
                     let (space_position, user_position) = positions(read)?;
                     let bytes = blob(read)?;
                     let mut window = None;
+                    let mut session = Vec::new();
                     // The host reads exported projections separately. Only
                     // browser subscriptions have a snapshot in this core.
                     let edits = if bytes.is_empty() || bindings.contains_key(&subscription) {
@@ -309,6 +323,10 @@ impl Core {
                             edits.push(match read.byte()? {
                                 3 => {
                                     projected.push((subscription, views::read(read)?));
+                                    continue;
+                                }
+                                4 => {
+                                    session.push(views::read_session(read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -340,6 +358,7 @@ impl Core {
                         edits
                     };
                     Ok(ConfirmedDelta {
+                        session,
                         window,
                         policy: policies.get_mut(&subscription).and_then(Option::take),
                         request_id: (request != 0).then_some(request),
@@ -1438,6 +1457,58 @@ mod tests {
         ));
         let table = unique(vec![(3, 1), (1, 2)]).unwrap();
         assert!(table.into_iter().eq([(1, 2), (3, 1)]));
+    }
+
+    /// Returns a page that has just refused more plans than it can hold.
+    fn overfull() -> Core {
+        let plan = |i: u8| PlanBytes {
+            hash: PlanHash([i; 32]),
+            bytes: vec![],
+        };
+        let mut core = Core::default();
+        let refused = core.browser.first(First {
+            policy: Default::default(),
+            request_id: 1,
+            sequence: 1,
+            session: BrowserSession {
+                id: vec![1],
+                principal: "reader".into(),
+            },
+            subscription: BrowserSubscription {
+                id: 1,
+                space: vec![1],
+                instance: vec![2],
+                plan: PlanHash([0; 32]),
+                view: ViewId(0),
+                params: vec![],
+                window: Default::default(),
+            },
+            space_position: 1,
+            user_position: None,
+            rows: vec![],
+            plans: (0..33).map(plan).collect(),
+        });
+        assert_eq!(refused, Err(Refusal::Limit));
+        core
+    }
+
+    #[test]
+    fn a_refused_call_names_a_limit_of_the_page_once() {
+        let mut core = overfull();
+        assert_eq!(
+            core.page_reply(Err(Error::Limit)),
+            Writer::error("limit_exceeded", "plans 32")
+        );
+        assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+    }
+
+    #[test]
+    fn a_call_that_fails_for_another_reason_names_no_limit() {
+        for call in [Core::deliver, Core::submit, Core::tick] {
+            let mut core = overfull();
+            assert_eq!(call(&mut core, &[]), Error::Version.reply());
+            assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+        }
     }
 
     #[test]

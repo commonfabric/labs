@@ -325,6 +325,9 @@ struct Machine<'p, 'e, 'k> {
     // Supplied session inputs carry the actor's evidence for reads. They
     // are not prior committed values that a draft clear must preserve.
     snapshot: &'e super::World,
+    /// What the session sent with the event. `environment` already holds these
+    /// values in its rows.
+    supplied: Option<&'e PlanTable<(crate::RowKey, FieldId), Datum>>,
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     input: InputFuel,
@@ -432,6 +435,7 @@ pub(crate) fn execute(
         plan: evaluator.plan(),
         environment: &environment,
         snapshot: evaluator.world,
+        supplied: evaluator.session_inputs,
         labels,
         fuel: Fuel::new(budget),
         input: InputFuel::new(handler.and(args.first())),
