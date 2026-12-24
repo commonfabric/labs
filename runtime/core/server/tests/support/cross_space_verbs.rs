@@ -922,12 +922,20 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         // The board admits only its owner to this verb.
         let press = spaces.press("reset");
         let called = reply(&mut page, press).await;
-        assert_eq!(refused(&called), Some(ReasonClass::Role(Role::Owner)), "{called:?}");
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Role(Role::Owner)),
+            "{called:?}"
+        );
 
         spaces.role(Some(Role::Reader)).await;
         for press in [spaces.press("addOne"), spaces.button(1.0)] {
             let called = reply(&mut page, press).await;
-            assert_eq!(refused(&called), Some(ReasonClass::Role(Role::Writer)), "{called:?}");
+            assert_eq!(
+                refused(&called),
+                Some(ReasonClass::Role(Role::Writer)),
+                "{called:?}"
+            );
         }
         spaces.count(7.0).await;
         spaces.stop().await;
@@ -1915,7 +1923,11 @@ async fn a_handler_cannot_yet_combine_a_call_with_other_changes() {
     let mut spaces = Spaces::new(VIEW).await;
     for name in ["addTwice", "addAndSave"] {
         let called = spaces.verb(name, []).await;
-        assert_eq!(refused(&called), Some(ReasonClass::Unsupported(Unsupported::Call)), "{called:?}");
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Unsupported(Unsupported::Call)),
+            "{called:?}"
+        );
     }
     spaces.count(0.0).await;
     let saved = export(&spaces.view_shape, "saved").id;

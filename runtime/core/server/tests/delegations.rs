@@ -615,11 +615,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let Admission::Redelivery { outcome, .. } = submit(&mut journal, 1) else {
             panic!()
         };
-        let expected: &[u8] = if revoke_first {
-            b"ended"
-        } else {
-            b"committed"
-        };
+        let expected: &[u8] = if revoke_first { b"ended" } else { b"committed" };
         assert_eq!(outcome, expected);
         assert_eq!(check(11), Err(ReasonClass::ENDED));
         assert!(verify_open(&key(99), &m, b"c", Some(&policy), 11).is_err());

@@ -8,7 +8,7 @@ use crate::{
     protocol::{EventMessage, ReasonClass, Unsupported},
 };
 use commonfabric_core_abi::space::{decode_evidence, read_arguments};
-use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay};
+use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{InputId, LineageId},

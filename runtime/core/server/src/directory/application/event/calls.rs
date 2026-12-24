@@ -10,7 +10,6 @@ use crate::{
         application::{Controls, bindings},
         create::Shared,
         engine::{BrowserFrames, Engine},
-        follow,
         restore::Journal,
         routing::{RuleCause, RuleWriter},
         views::members_label,

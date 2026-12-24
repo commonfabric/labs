@@ -38,8 +38,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage, Unsupported,
-        SubscribeMessage, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
+        SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -2834,7 +2834,11 @@ async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
             Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
             _ => panic!("{outcome:?}"),
         };
-        assert_eq!(reason.class(), ReasonClass::Role(Role::Owner), "{outcome:?}");
+        assert_eq!(
+            reason.class(),
+            ReasonClass::Role(Role::Owner),
+            "{outcome:?}"
+        );
     }
     assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
     assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");

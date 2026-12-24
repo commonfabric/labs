@@ -784,7 +784,9 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(Unsupported::File)));
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        Unsupported::File,
+    )));
     let stored = EventOutcome::Accepted(vec![1]);
     assert_eq!(
         report.outcomes,

@@ -1093,14 +1093,17 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         }))
     ));
     needs(Role::Owner, s.save(session(WRITER), req, || panic!()));
-    needs(Role::Owner, s.save(
-        session(WRITER),
-        SaveRequest {
-            check: false,
-            ..req
-        },
-        || panic!(),
-    ));
+    needs(
+        Role::Owner,
+        s.save(
+            session(WRITER),
+            SaveRequest {
+                check: false,
+                ..req
+            },
+            || panic!(),
+        ),
+    );
     assert_eq!(
         before,
         (
@@ -1270,8 +1273,14 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
     let bindings = [(INPUT, binding(10))].into();
     let writer = session(WRITER);
     let owner = session(OWNER);
-    needs(Role::Writer, s.instantiate(session(READER), LINEAGE, &bindings, false, 100));
-    needs(Role::Owner, s.instantiate(writer, LINEAGE, &bindings, true, 100));
+    needs(
+        Role::Writer,
+        s.instantiate(session(READER), LINEAGE, &bindings, false, 100),
+    );
+    needs(
+        Role::Owner,
+        s.instantiate(writer, LINEAGE, &bindings, true, 100),
+    );
     needs(Role::Owner, s.instances(WRITER));
     needs(Role::Owner, s.lineages(READER));
     let instance = s
@@ -1285,7 +1294,10 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
         s.forget(owner, LINEAGE, 101),
         Err(AdminError::Refused(ReasonClass::Guard))
     ));
-    needs(Role::Owner, s.bind(session(OTHER), id, INPUT, &binding(11), 101));
+    needs(
+        Role::Owner,
+        s.bind(session(OTHER), id, INPUT, &binding(11), 101),
+    );
     needs(Role::Owner, s.remove(session(OTHER), id, 101));
     s.bind(writer, id, INPUT, &binding(12), 102).unwrap();
     assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), WRITER);
@@ -1481,7 +1493,10 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
         OWNER,
     );
-    needs(Role::Owner, s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110));
+    needs(
+        Role::Owner,
+        s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
+    );
     assert!(matches!(
         s.recover(&Crypto, agent, 5, Some(&proof), 110),
         Err(AdminError::Refused(ReasonClass::Evidence))
@@ -1563,7 +1578,10 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         principal: WRITER.0,
         expires_at_ms: 200,
     });
-    refused(ReasonClass::Invalid, s.branch_event(writer, id, event(30, OWNER), edit(40)));
+    refused(
+        ReasonClass::Invalid,
+        s.branch_event(writer, id, event(30, OWNER), edit(40)),
+    );
     s.branch_event(writer, id, event(30, WRITER), overlay)
         .unwrap();
     let req = SaveRequest {
@@ -1738,7 +1756,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    needs(Role::Owner, s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    needs(
+        Role::Owner,
+        s.undo(session(OTHER), WRITER, &[20; 16], 120, None),
+    );
     let report = s
         .undo(session(WRITER), WRITER, &[20; 16], 120, None)
         .unwrap();
@@ -1867,14 +1888,17 @@ fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
     let mut space = f.create();
     let first = install(&mut space, 1, &handler(1), "first");
     let req = request(&[2; 16], SaveCondition::Revision(first.revision));
-    refused(ReasonClass::ENDED, save_if_current(
-        &mut space,
-        session(OWNER),
-        req,
-        &handler(2),
-        "second",
-        || false,
-    ));
+    refused(
+        ReasonClass::ENDED,
+        save_if_current(
+            &mut space,
+            session(OWNER),
+            req,
+            &handler(2),
+            "second",
+            || false,
+        ),
+    );
     assert_eq!(space.running(LINEAGE), Some(first));
     assert!(
         space

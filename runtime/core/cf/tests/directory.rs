@@ -5140,7 +5140,10 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
             assert_eq!(agent("propose", offer(2), 4)["class"], "unsupported", "{n}");
         }
         let decision = json!({"proposalId":"order-1","settlement":"receipt"});
-        assert_eq!(agent("approve", decision.clone(), 4)["class"], "unsupported");
+        assert_eq!(
+            agent("approve", decision.clone(), 4)["class"],
+            "unsupported"
+        );
         // The owner's own call has no gesture.
         let approve = [&format!("{inbox}/approve"), &decision.to_string()];
         let (class, code) = if n == 0 {
