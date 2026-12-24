@@ -1002,18 +1002,18 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            if let Err(error) = views::check(
+            views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            ) {
-                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-                return Err(match refused_style(&plan, &delivered, view) {
-                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
-                    None => format!("display refused: {error:?}"),
-                });
+            )
+            .map_err(|error| format!("display refused: {error:?}"))?;
+            // A page goes on without such a style, and a test names it.
+            let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+            if let Some(declaration) = refused_style(&plan, &delivered, view) {
+                return Err(format!("{REFUSED_STYLE} `{declaration}`"));
             }
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;

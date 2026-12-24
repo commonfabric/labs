@@ -623,8 +623,8 @@ impl Runner<'_> {
 
     /// Renders the view of every instance that computes a style, for each
     /// session that can read it, and reports a declaration that no style can
-    /// hold. On a server, such a view shows nothing, which a test that reads
-    /// only outputs would miss. This runs no rule and starts no request.
+    /// hold. A page goes on without such a style, which a test that reads only
+    /// outputs would miss. This runs no rule and starts no request.
     pub(super) fn check_styles(&mut self) -> Result<()> {
         for index in 0..self.instances.len() {
             let computed = self.instances[index]

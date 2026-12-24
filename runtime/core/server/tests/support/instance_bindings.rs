@@ -1583,10 +1583,19 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
     let provider = instance(&mut owner, target, &card, 12, &[("name", text("Alice"))]).await;
     let (app, page) = direct(&mut owner, target, provider).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
-    assert!(matches!(
-        open(&server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    // The page opens for the reader without the title.
+    let ServerMessage::First(first) = open(&server, 2, app, &page).await else {
+        panic!("Bob's page is refused")
+    };
+    let title: Vec<_> = "Alice".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for part in [
+        &first.rows,
+        &first.support_rows,
+        &first.dictionaries.identifiers,
+    ] {
+        assert!(!part.windows(title.len()).any(|at| at == title));
+        assert!(!part.windows(5).any(|at| at == b"Alice"));
+    }
     server.stop().await;
 }
 
