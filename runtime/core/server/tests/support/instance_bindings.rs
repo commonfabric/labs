@@ -6781,7 +6781,7 @@ async fn nothing_that_is_read_of_a_protected_instance_becomes_public() {
     let titled = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{title:string;kept:{name:string}[]}>)=>({
-    title:s.title, items:[{name:s.title}], kept:s.kept, found:(q:{limit:number})=>[{name:s.title}].slice(0,q.limit)
+    title:s.title, items:[{name:s.title}], kept:s.kept.map(k=>({name:k.name})), found:(q:{limit:number})=>[{name:s.title}].slice(0,q.limit)
 }));
 "#;
     let between = r#"
