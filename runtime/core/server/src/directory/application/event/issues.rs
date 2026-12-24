@@ -531,7 +531,6 @@ impl Live {
         let mut unrun = !current;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
-        eprintln!("DBG cause {} at {} current {current} held {} instances {}", cause.id, cause.cut.position, held.len(), self.core.rule_instances().count());
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -577,7 +576,6 @@ impl Live {
                 ),
                 settings,
             )?;
-            eprintln!("DBG cause {} evaluated: changed {changed} deferred {:?} busy {}", cause.id, deferred.map(|at| at.saturating_sub(now())), busy.len());
             retry = retry.into_iter().chain(deferred).min();
             if changed {
                 self.publish_response(target)?;
@@ -861,7 +859,6 @@ impl Live {
                     continue;
                 }
                 let Some(runner) = runner(&rule.principal, creator, person) else {
-                    eprintln!("DBG rule {id:?} has no runner");
                     // The next commit finds the events of the instance again.
                     // Those of a person stay with the act that caused them.
                     *incomplete.entry(rule.handler).or_insert(0usize) +=
@@ -917,7 +914,6 @@ impl Live {
                     }
                     continue;
                 }
-                eprintln!("DBG rule {id:?} evaluates, from_home {from_home}");
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
@@ -966,7 +962,6 @@ impl Live {
                     }
                     continue;
                 }
-                eprintln!("DBG rule {id:?} sent {}", match &sent { Ok(s) => format!("{} events, {} failed", s.events.len(), s.failed.len()), Err(f) => format!("failure {f}") });
                 let requests = projected.requests.take();
                 if let Some(requests) = &requests {
                     let waiting = requests.take_waiting();
@@ -1105,7 +1100,6 @@ impl Live {
                 } else {
                     BTreeMap::new()
                 };
-                eprintln!("DBG rule {id:?} unmarked {} reads_home {reads_home} closed {}", unmarked.len(), closed.len());
                 let home = closed.values().max().copied();
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
@@ -1118,7 +1112,6 @@ impl Live {
                     unmarked.into_iter().zip(writers)
                 {
                     if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
-                        eprintln!("DBG rule {id:?} does not own the event: owns {owns}");
                         continue;
                     }
                     let depth = pinned.depth.max(1);
