@@ -377,11 +377,179 @@ impl<'a> Lower<'a, '_> {
         {
             return self.present(f, v);
         }
+        if source != payload && matches!(self.plan.types[source.0 as usize], TypeDef::Record { .. })
+        {
+            if payload != ty {
+                let checked = checked.map(Ty::without_absence);
+                let converted = self.map_optional(f, v, |this, arm, value| {
+                    this.convert_checked_value(arm, value, payload, checked.as_ref())
+                })?;
+                return self.convert_value(f, converted, ty);
+            }
+            if source != v.ty {
+                let present = self.present(f, v)?;
+                return self.convert_checked_value(f, present, ty, checked);
+            }
+            if let Some(value) = self.convert_record(f, &v, ty, checked)? {
+                return Ok(value);
+            }
+        }
         Err(f.fail(&format!(
             "Incompatible values. Expected `{}`, but received `{}`.",
             self.type_name(ty),
             self.type_name(v.ty)
         )))
+    }
+
+    /// Copies the record `v` into the record or the tagged union `ty`. Such a
+    /// value can lack optional fields of `ty`, and its fields can have narrower
+    /// types. Gives nothing if it lacks a field that `ty` needs.
+    fn convert_record(
+        &mut self,
+        f: &mut Frame,
+        v: &Value,
+        ty: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<Option<Value>> {
+        if let (TypeDef::Union { cases }, Some(variants)) =
+            (&self.plan.types[ty.0 as usize], self.variants.get(&ty))
+        {
+            let tag = checked.and_then(Ty::fields).and_then(|fields| {
+                fields.iter().find_map(|(name, field)| match &field.ty {
+                    Ty::Literal(tag) => Ty::tagged_case(variants, name, tag),
+                    _ => None,
+                })
+            });
+            let Some(tag) = tag.map(|tag| tag as u32) else {
+                return Ok(None);
+            };
+            let case = cases[&tag];
+            let value = self.convert_checked_value(f, v.clone(), case, checked)?;
+            return Ok(Some(f.union(ty, tag, value)));
+        }
+        let TypeDef::Record { fields } = self.plan.types[ty.0 as usize].clone() else {
+            return Ok(None);
+        };
+        let special = |id: TypeId| self.matches.contains_key(&id) || self.is_instance(id);
+        if special(ty) || special(v.ty) {
+            return Ok(None);
+        }
+        let (wanted, held) = match (self.names.get(&ty), self.names.get(&v.ty)) {
+            (Some(wanted), Some(held)) => (wanted.clone(), held.clone()),
+            (None, None) => return self.convert_tuple(f, v, ty, checked),
+            _ => return Ok(None),
+        };
+        self.graph.budget.charge(&f.file, 64 * wanted.len())?;
+        let given = checked.and_then(Ty::fields).cloned();
+        let mut values = vec![];
+        for (index, name) in (0..).zip(&wanted) {
+            let want = self.read_type(&fields[&index]);
+            if !held.contains(name) {
+                if !matches!(self.plan.types[want.0 as usize], TypeDef::Optional { .. }) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let value = self.member(f, v.clone(), name, Span::default())?;
+            let checked = given.as_ref().and_then(|given| given.get(name));
+            let checked = checked.map(|field| field.ty.clone());
+            values.push((
+                index,
+                self.convert_checked_value(f, value, want, checked.as_ref())?,
+            ));
+        }
+        Ok(Some(self.record_of(f, ty, values)))
+    }
+
+    fn convert_tuple(
+        &mut self,
+        f: &mut Frame,
+        v: &Value,
+        ty: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<Option<Value>> {
+        let (TypeDef::Record { fields: wanted }, TypeDef::Record { fields: held }) = (
+            self.plan.types[ty.0 as usize].clone(),
+            &self.plan.types[v.ty.0 as usize],
+        ) else {
+            return Ok(None);
+        };
+        if wanted.len() != held.len() {
+            return Ok(None);
+        }
+        self.graph.budget.charge(&f.file, 64 * wanted.len())?;
+        let mut values = vec![];
+        for (&index, field) in &wanted {
+            let value = self.tuple_field(f, v, index)?;
+            let checked = match checked {
+                Some(Ty::Tuple(items)) => items.get(index as usize).cloned(),
+                _ => None,
+            };
+            let want = self.read_type(field);
+            values.push((
+                index,
+                self.convert_checked_value(f, value, want, checked.as_ref())?,
+            ));
+        }
+        Ok(Some(self.record_of(f, ty, values)))
+    }
+
+    /// The argument `v` as the declared type of its parameter. A record can lack
+    /// optional fields that the parameter has.
+    pub(super) fn record_argument(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        declared: &Ty,
+        checked: Option<&Ty>,
+    ) -> Result<Value> {
+        let source = match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => v.ty,
+        };
+        if !matches!(self.plan.types[source.0 as usize], TypeDef::Record { .. })
+            || !matches!(
+                declared.present(),
+                Ty::Record(_) | Ty::Union(_) | Ty::Tuple(_)
+            )
+        {
+            return Ok(v);
+        }
+        let Ok(ty) = self.scalar(declared) else {
+            return Ok(v);
+        };
+        if ty == v.ty || self.has_fields(source, ty) {
+            return Ok(v);
+        }
+        let mut trial = f.clone_with_budget(self.graph.budget)?;
+        Ok(
+            match self.convert_checked_value(&mut trial, v.clone(), ty, checked) {
+                Ok(value) => {
+                    *f = trial;
+                    value
+                }
+                Err(_) => v,
+            },
+        )
+    }
+
+    /// Whether a record of type `source` has each field of the record `ty`,
+    /// with the same type.
+    fn has_fields(&self, source: TypeId, ty: TypeId) -> bool {
+        let (TypeDef::Record { fields: held }, TypeDef::Record { fields: wanted }) = (
+            &self.plan.types[source.0 as usize],
+            &self.plan.types[ty.0 as usize],
+        ) else {
+            return false;
+        };
+        let (Some(names), Some(wanted_names)) = (self.names.get(&source), self.names.get(&ty))
+        else {
+            return false;
+        };
+        (0..).zip(wanted_names).all(|(index, name)| {
+            let position = names.iter().position(|held| held == name);
+            position.is_some_and(|at| held.get(&(at as u32)) == wanted.get(&index))
+        })
     }
 
     /// Whether `ty` is a stored file, which can be absent.

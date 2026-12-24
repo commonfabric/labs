@@ -2735,7 +2735,17 @@ impl<'a> Lower<'a, '_> {
                             let ty = self.scalar(ty)?;
                             self.expected(f, arg, ty)?
                         }
-                        None => self.expr(f, arg)?,
+                        None => {
+                            let v = self.expr(f, arg)?;
+                            match parameter(values.len()) {
+                                Some(declared) => {
+                                    let place = arg.get_inner_expression().span();
+                                    let checked = self.graph.checked(&f.file, place).ok().cloned();
+                                    self.record_argument(f, v, declared, checked.as_ref())?
+                                }
+                                None => v,
+                            }
+                        }
                     };
                     values.push(self.helper_argument(f, v)?)
                 }
@@ -2797,17 +2807,18 @@ impl<'a> Lower<'a, '_> {
         mut values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
-        // The helper's body can read a `null` as the declared type.
+        // The helper's body reads a `null` and a record as the declared type.
         if let Ty::Function(params, ..) = signature {
             for (value, declared) in values.iter_mut().zip(params.iter()) {
-                if let Binding::Local(v) = value
-                    && declared.admits_null()
-                    && self.admits_null(v.ty)
-                {
+                let Binding::Local(v) = value else { continue };
+                let v = Rc::unwrap_or_clone(v.clone());
+                let v = if declared.admits_null() && self.admits_null(v.ty) {
                     let ty = self.scalar(declared)?;
-                    let v = Rc::unwrap_or_clone(v.clone());
-                    *value = Binding::Local(self.convert_value(f, v, ty)?.into());
-                }
+                    self.convert_value(f, v, ty)?
+                } else {
+                    self.record_argument(f, v, declared, None)?
+                };
+                *value = Binding::Local(v.into());
             }
         }
         inner.take_call_heap(f);

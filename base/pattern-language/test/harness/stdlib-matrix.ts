@@ -765,6 +765,47 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       "z",
     ],
   ),
+  "an argument without the optional fields": admitted(
+    `type Item = { name?: string; size: number; tags?: string[] };
+    type Shape = { kind: "dot"; label?: string } | { kind: "line"; from: Item; to?: Item };
+    function describe({ name, size }: Item) { return (name ?? "none") + size; }
+    function both(first: Item, second: Item | null, last?: Item) {
+      return describe(first) + (second ? describe(second) : "-") + (last?.name ?? "+");
+    }
+    function draw(shape: Shape) {
+      if (shape.kind === "dot") return "dot " + (shape.label ?? "none");
+      return describe(shape.from) + (shape.to ? describe(shape.to) : "open");
+    }
+    function pair([left, right]: [string | undefined, Item]) { return (left ?? "-") + describe(right); }
+    export function probe() {
+      const bare = { size: 2 }, more = { size: 3, color: "red" };
+      return [
+        describe({ size: 1 }), describe(bare), describe(more), describe({ name: "a", size: 4 }),
+        both(bare, null), both({ size: 1 }, bare, { size: 5 }), both(bare, { name: "b", size: 6 }, { name: "c", size: 7 }),
+        draw({ kind: "dot" }), draw({ kind: "line", from: bare }), draw({ kind: "line", from: { size: 8 }, to: more }),
+        pair([undefined, { size: 9 }]), pair(["x", bare]),
+        ...[bare, { size: 10 }].map(describe), ...[1, 2].map((size) => describe(size > 1 ? { size } : { name: "d", size })),
+      ];
+    }`,
+    [
+      "none1",
+      "none2",
+      "none3",
+      "a4",
+      "none2-+",
+      "none1none2+",
+      "none2b6c",
+      "dot none",
+      "none2open",
+      "none8none3",
+      "-none9",
+      "xnone2",
+      "none2",
+      "none10",
+      "d1",
+      "none2",
+    ],
+  ),
   "a call without a needed argument": rejected(
     "function pad(text: string, width = 3): string { return text.repeat(width); } export function probe() { return pad(); }",
   ),
