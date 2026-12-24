@@ -505,7 +505,7 @@ impl OutboxDispatcher {
     /// Starts recovered and newly committed attempts on the current Tokio
     /// runtime, at least one for each connector, until the time `until`.
     /// Returns whether any is left.
-    pub(crate) fn start_ready(
+    fn start_ready(
         &mut self,
         registry: &Registry,
         now: i64,

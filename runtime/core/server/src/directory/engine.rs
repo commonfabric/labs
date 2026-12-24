@@ -1920,7 +1920,7 @@ impl Engine {
             directory.homes.clone(),
         );
         let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
-        let (writer, paused) = running.pause()?;
+        let (writer, paused) = running.pause();
         directory.heads.insert(id, core.head_reader());
         if core
             .head_reader()
@@ -2302,7 +2302,7 @@ impl Engine {
                 break;
             }
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         self.paused = Some(paused);
         Ok(store)
     }
@@ -2456,7 +2456,7 @@ impl Live {
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         engine.paused = Some(paused);
         self.core = resume(Self::pump_with_permit(
             &mut self.engine,
@@ -2757,7 +2757,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
@@ -2856,7 +2856,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let instance_id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
