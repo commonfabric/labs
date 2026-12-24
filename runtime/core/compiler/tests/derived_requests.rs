@@ -637,7 +637,16 @@ export const Work = pattern((s: PatternState<State>) => {
         let plan = accepted(&source.replace("READ", read)).plan_bytes;
         let plan = decode_executable(&plan).unwrap();
         let rule = plan.rules.values().next().unwrap();
-        assert_eq!(plan.queries[&rule.query].guards.len(), 1, "{read}");
+        let query = &plan.queries[&rule.query];
+        // The guards are of the one wished input that the request reads.
+        let guarded = query.guards.iter().map(|guard| {
+            let mut parameters = query.parameters.iter();
+            let read = parameters.find(|p| p.id == guard.parameter).unwrap();
+            read.source.clone()
+        });
+        let mut guarded: Vec<_> = guarded.collect();
+        guarded.dedup();
+        assert_eq!(guarded.len(), 1, "{read}: {guarded:?}");
     }
     // The check can also stand in the request itself.
     let direct = source
