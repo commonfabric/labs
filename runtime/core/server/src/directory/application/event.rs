@@ -49,8 +49,8 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::RuleKey;
 pub(super) use issues::Settled;
+pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {

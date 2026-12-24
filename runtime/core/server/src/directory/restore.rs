@@ -1196,6 +1196,10 @@ pub(super) struct IssueWriter {
     /// The call, if no later act can send its event.
     #[serde(default)]
     pub call: Option<HeldCall>,
+    /// Whether a later change of the same space has replaced the one that caused
+    /// the event, which then can only be refused (VIEW-95).
+    #[serde(default)]
+    pub replaced: bool,
 }
 
 /// A call whose event can be refused after everybody who could evaluate the call
@@ -1229,6 +1233,11 @@ impl HeldCall {
     pub fn label(&self) -> HostResult<FactoredLabel> {
         Ok(decode_label(&self.label)?)
     }
+
+    /// What decides which allowance the event uses (VIEW-69).
+    pub fn charge(&self) -> (u32, &[u8]) {
+        (self.rule, &self.label)
+    }
 }
 
 impl IssueWriter {
@@ -1245,6 +1254,7 @@ impl IssueWriter {
             depth,
             creator,
             call,
+            replaced: false,
         }
     }
 
@@ -1282,60 +1292,124 @@ pub(super) enum Holder {
     Cause(i64),
 }
 
-/// Gives up the events that `holder` has not sent and that a later evaluation can
-/// send: those that run as the creator and, after a scan, those without a
-/// [`HeldCall`].
+impl Holder {
+    /// The events that this holds, each with the act that it waits for.
+    fn issues(&self, tx: &rusqlite::Transaction<'_>) -> HostResult<Vec<(Vec<u8>, IssueWriter)>> {
+        let (table, column, id) = match *self {
+            Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
+            Holder::Cause(cause) => ("queued_issues", "cause", cause),
+        };
+        let mut issues = Vec::new();
+        let mut query = tx.prepare(&format!(
+            "SELECT target,writer FROM {table} JOIN issue_writers USING(target)
+             WHERE {column}=? ORDER BY target"
+        ))?;
+        let mut rows = query.query([id])?;
+        while let Some(row) = rows.next()? {
+            let (target, writer): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let held = match self {
+                Holder::Batch(_, instance) => target.starts_with(instance),
+                Holder::Cause(_) => true,
+            };
+            if held {
+                issues.push((target, rmp_serde::from_slice(&writer)?));
+            }
+        }
+        Ok(issues)
+    }
+}
+
+/// Gives up the events that `holder` has not sent and that run as the creator of
+/// the instance, so that the next evaluation can send them.
 pub(super) fn release_issues(database: &Path, holder: Holder) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
-    let (table, column, id) = match holder {
-        Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
-        Holder::Cause(cause) => ("queued_issues", "cause", cause),
-    };
-    let held = tx
-        .prepare(&format!(
-            "SELECT target,writer FROM {table} JOIN issue_writers USING(target) WHERE {column}=?"
-        ))?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
-    for (target, writer) in held {
-        let pin: IssueWriter = rmp_serde::from_slice(&writer)?;
-        let releases = match holder {
-            Holder::Batch(_, instance) => target.starts_with(&instance) && pin.call.is_none(),
-            Holder::Cause(_) => pin.creator,
-        };
-        if !releases {
-            continue;
-        }
-        for table in [table, "issue_writers"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+    for (target, pin) in holder.issues(&tx)? {
+        if pin.creator {
+            for table in ["issue_sources", "queued_issues", "issue_writers"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+            }
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Whose act the event `target` waits for.
-pub(super) fn issue_pin(database: &Path, target: EventTarget) -> HostResult<Option<IssueWriter>> {
-    pin(&reader(database)?, &target.encode())
+/// Leaves the events that `batch` caused in `instance`, and that a read can send,
+/// to the next act or read of the same person. Nobody else can send them.
+pub(super) fn leave_issues(database: &Path, batch: u64, instance: [u8; 32]) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, pin) in Holder::Batch(batch, instance).issues(&tx)? {
+        if !pin.creator && pin.call.is_none() {
+            tx.execute("DELETE FROM issue_sources WHERE target=?", [&target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Leaves what `earlier` still holds to `later`, a change of the same space that
+/// has replaced it.
+pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, mut pin) in Holder::Cause(earlier).issues(&tx)? {
+        pin.replaced = true;
+        tx.execute(
+            "UPDATE issue_writers SET writer=? WHERE target=?",
+            params![rmp_serde::to_vec(&pin)?, target],
+        )?;
+    }
+    tx.execute(
+        "UPDATE queued_issues SET cause=? WHERE cause=?",
+        [later, earlier],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The events that `cause` holds for the changes that it has replaced, each with
+/// whose act it waits for.
+pub(super) fn replaced_issues(
+    database: &Path,
+    cause: i64,
+) -> HostResult<Vec<(EventTarget, super::routing::RuleWriter)>> {
+    let mut db = reader(database)?;
+    let mut issues = Holder::Cause(cause).issues(&db.transaction()?)?;
+    issues.retain(|(_, pin)| pin.replaced);
+    let replaced = issues.into_iter().map(|(target, pin)| {
+        let target = EventTarget::decode(ValueRef::Blob(&target))?;
+        Ok((target, pin.writer()))
+    });
+    replaced.collect()
+}
+
+/// Whose act each of the events `targets` waits for.
+pub(super) fn issue_pins(
+    database: &Path,
+    targets: &[EventTarget],
+) -> HostResult<Vec<Option<IssueWriter>>> {
+    let db = reader(database)?;
+    targets.iter().map(|t| pin(&db, &t.encode())).collect()
 }
 
 fn pin(db: &Connection, key: &[u8]) -> HostResult<Option<IssueWriter>> {
-    let query = "SELECT writer FROM issue_writers WHERE target=?";
-    let pin: Option<Vec<u8>> = db.query_row(query, [key], |r| r.get(0)).optional()?;
+    let mut query = db.prepare_cached("SELECT writer FROM issue_writers WHERE target=?")?;
+    let pin: Option<Vec<u8>> = query.query_row([key], |r| r.get(0)).optional()?;
     Ok(pin.map(|pin| rmp_serde::from_slice(&pin)).transpose()?)
 }
 
-/// Those of the events `held` that no later act can send, each with its rule.
+/// Those of the events `held` that no later act can send.
 pub(super) fn held_calls(
     database: &Path,
     held: &BTreeSet<Vec<u8>>,
-) -> HostResult<Vec<(EventTarget, u32)>> {
+) -> HostResult<Vec<EventTarget>> {
     let db = reader(database)?;
     let mut calls = Vec::new();
     for key in held {
-        if let Some(call) = pin(&db, key)?.and_then(|pin| pin.call) {
-            calls.push((EventTarget::decode(ValueRef::Blob(key))?, call.rule));
+        if pin(&db, key)?.is_some_and(|pin| pin.call.is_some()) {
+            calls.push(EventTarget::decode(ValueRef::Blob(key))?);
         }
     }
     Ok(calls)
@@ -1344,21 +1418,34 @@ pub(super) fn held_calls(
 /// Gives up the pin of an event that its writer does not send any more. A server
 /// that ran the events of a creator as the person who caused them stored such
 /// pins: only the scan of that person's act could send the event, and that scan
-/// can have ended. A read leaves such a pin too where its session ends before the
-/// event is sent, because it starts no scan. The next act or read of the same
-/// person then sends the event with the authority of its own session. `reads`
-/// tells whether an open session waits to send what its read left. Returns the
-/// depth of the event.
+/// can have ended. A scan leaves an event of a person too that a read can send,
+/// and so does a read whose session ends before the event is sent. The next act
+/// or read of the same person then sends the event with the authority of its own
+/// session. `reads` tells whether an open session waits to send what its read
+/// left. Returns the depth of the event.
 fn release_pin(
     tx: &rusqlite::Transaction<'_>,
     key: &[u8],
     (writer, creator): (&super::routing::RuleWriter, bool),
     reads: &impl Fn(&super::routing::RuleWriter) -> bool,
 ) -> HostResult<Option<u32>> {
-    let pin = pin(tx, key)?.filter(|pin| !pin.creator && (creator || !pin.is(writer)));
-    let Some(pin) = pin else {
+    let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator) else {
         return Ok(None);
     };
+    if pin.call.is_none() {
+        // An older server did not take the event from a scan that had ended.
+        let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
+        tx.execute(
+            "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
+               SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
+               AND substr(e.target,1,32)=substr(?1,1,32)
+               AND substr(e.target,33,4) IN (?2,?3))",
+            params![key, scans[0], scans[1]],
+        )?;
+    }
+    if !creator && pin.is(writer) {
+        return Ok(None);
+    }
     let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
         OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
     if !creator

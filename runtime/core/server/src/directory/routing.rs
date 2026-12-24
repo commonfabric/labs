@@ -3962,7 +3962,10 @@ impl Shared {
         let mut sessions = timers.range(first..=last).map(|(_, session)| session);
         sessions.any(|session| {
             session.upgrade().is_some_and(|peer| {
-                peer.active() && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
+                // Sending checks the authority itself. The provider can block, and
+                // this lock is that of all spaces.
+                peer.registry.registered(&peer.token)
+                    && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
             })
         })
     }
@@ -15434,8 +15437,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 _ => (7, false),
             };
             if held == Held::Replaced {
-                let replace =
-                    |live: Live| live.replace_causes(&[cause(7)], &cause(8), &shared.policy);
+                let replace = |live: Live| live.replace_causes(&[cause(7)], &cause(8));
                 turn.slot.update(replace)?;
             }
             assert!(fire(&mut turn, id, current, 1)?);

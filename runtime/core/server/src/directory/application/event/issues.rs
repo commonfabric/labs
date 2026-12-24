@@ -22,7 +22,7 @@ use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{
-    collections::{BTreeSet, btree_map::Entry},
+    collections::{BTreeSet, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -82,6 +82,9 @@ struct Refusals {
     instances: BTreeSet<[u8; 32]>,
     /// The greatest depth of these events (VIEW-70).
     depth: u32,
+    /// The events over the allowance of their rule, and when it renews.
+    waiting: BTreeSet<Vec<u8>>,
+    deadline: Option<u64>,
 }
 
 impl Refusals {
@@ -181,6 +184,7 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 // requires its live chain and can never recover as an unrestricted writer.
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+pub(in crate::directory) const ISSUE_SCANS: [u32; 2] = [ISSUE_SCAN, RESTRICTED_SCAN];
 
 impl Live {
     pub(super) fn stage_issues(
@@ -362,28 +366,11 @@ impl Live {
             let mut deadline = None;
             let mut waiting = BTreeSet::new();
             if !admitted && !held.is_empty() {
-                let time = self.issue_time()?;
-                let mut refused = BTreeMap::new();
-                let mut calls = Vec::new();
-                for (call, rule) in restore::held_calls(self.core.store().path(), &held)? {
-                    let installed = installed.as_ref();
-                    let rule = installed.and_then(|i| i.plan.rules.get_key_value(&RuleId(rule)));
-                    // A refusal uses the allowance of its rule as a run does
-                    // (VIEW-69), so no turn refuses more than that.
-                    if let Some((&id, rule)) = rule {
-                        let count = refused.entry(id).or_insert(0);
-                        if *count >= rule.budget.effects.max(1) {
-                            let renews = Allowance::at(&rule.budget, time).renews_at();
-                            deadline = deadline.into_iter().chain([renews]).min();
-                            waiting.insert(call.encode());
-                            continue;
-                        }
-                        *count += 1;
-                    }
-                    calls.push(call);
-                }
+                let calls = restore::held_calls(self.core.store().path(), &held)?;
                 let refusals;
                 (self, refusals) = self.refuse_issues(&scan.writer, calls, settings)?;
+                deadline = refusals.deadline;
+                waiting = refusals.waiting;
                 if !refusals.instances.is_empty() {
                     changed = true;
                     denied = true;
@@ -450,14 +437,20 @@ impl Live {
             if fired {
                 self.publish_for(&scan.writer, [target.instance])?;
             }
-            if deadline.is_some() {
-                continue;
-            }
             // What this act did not send, a later one can. Only a call whose rule
             // failed keeps its pin.
             if self.core.store().holds_issues(batch)? {
-                let holder = Holder::Batch(batch, target.instance);
-                restore::release_issues(self.core.store().path(), holder)?;
+                let path = self.core.store().path();
+                if !admitted || deadline.is_none() {
+                    restore::leave_issues(path, batch, target.instance)?;
+                }
+                if deadline.is_none() {
+                    let holder = Holder::Batch(batch, target.instance);
+                    restore::release_issues(path, holder)?;
+                }
+            }
+            if deadline.is_some() {
+                continue;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
@@ -531,6 +524,13 @@ impl Live {
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
+        let (depth, mut retry);
+        (self, depth, retry) = self.refuse_replaced(cause.id, settings)?;
+        // The calls of the creators can read the errors.
+        let cause = &PendingRule {
+            depth: cause.depth.max(depth),
+            ..cause.clone()
+        };
         let writer = &cause.writer;
         let actor = writer.actor;
         let may_write = self.core.role(actor).is_some_and(Role::can_write)
@@ -540,7 +540,6 @@ impl Live {
             });
         // The rows can hold a later change, which is not this person's.
         let admitted = current && may_write;
-        let mut retry = None;
         let mut unrun = !current;
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
@@ -612,6 +611,7 @@ impl Live {
             }
             let refusals;
             (self, refusals) = self.refuse_issues(writer, remaining, settings)?;
+            retry = refusals.deadline;
             if !refusals.instances.is_empty() {
                 for instance in refusals.instances {
                     self.publish_response(instance)?;
@@ -657,32 +657,54 @@ impl Live {
         })
     }
 
-    /// Settles what is left of `causes`, which a later change of the same space
-    /// has replaced (VIEW-95). The evaluation for that change sends the events of
-    /// the creators that they still held back.
+    /// Leaves what `causes` still hold to `later`, a change of the same space that
+    /// has replaced them (VIEW-95). The evaluation for that change sends the events
+    /// of the creators and refuses the others.
     pub(in crate::directory) fn replace_causes(
-        mut self,
+        self,
         causes: &[PendingRule],
-        _later: &PendingRule,
-        settings: &CreationPolicy,
+        later: &PendingRule,
     ) -> HostResult<Self> {
         for cause in causes {
             if self.core.store().queued_issues(cause.id)?.is_empty() {
                 continue;
             }
-            let holder = Holder::Cause(cause.id);
-            restore::release_issues(self.core.store().path(), holder)?;
-            let remaining = self.core.store().queued_issues(cause.id)?;
-            let refusals;
-            (self, refusals) = self.refuse_issues(&cause.writer, remaining, settings)?;
-            self.publish_for(&cause.writer, refusals.instances)?;
+            let path = self.core.store().path();
+            restore::release_issues(path, Holder::Cause(cause.id))?;
+            restore::replace_issues(path, cause.id, later.id)?;
         }
         Ok(self)
     }
 
+    /// Refuses the events of the changes that `cause` has replaced, as far as the
+    /// allowance of their rules permits. Returns the greatest depth of these
+    /// events, and when the allowance renews if some are left.
+    fn refuse_replaced(
+        mut self,
+        cause: i64,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, u32, Option<u64>)> {
+        let (mut depth, mut deadline) = (0, None);
+        if self.core.store().queued_issues(cause)?.is_empty() {
+            return Ok((self, depth, deadline));
+        }
+        let replaced = restore::replaced_issues(self.core.store().path(), cause)?;
+        for issues in replaced.chunk_by(|a, b| a.1 == b.1) {
+            let writer = &issues[0].1;
+            let targets = issues.iter().map(|(target, _)| *target).collect();
+            let refusals;
+            (self, refusals) = self.refuse_issues(writer, targets, settings)?;
+            self.publish_for(writer, refusals.instances)?;
+            depth = depth.max(refusals.depth);
+            deadline = deadline.into_iter().chain(refusals.deadline).min();
+        }
+        Ok((self, depth, deadline))
+    }
+
     /// Refuses `targets`, each for the person whose act it waited for. That is
     /// `writer` for those without a record. A call whose event is refused reads
-    /// as an error, and its event is not sent any more (LANG-136).
+    /// as an error, and its event is not sent any more (LANG-136). A refusal uses
+    /// the allowance of the rule as a run does, and waits for it too (VIEW-69).
     fn refuse_issues(
         mut self,
         writer: &RuleWriter,
@@ -690,8 +712,21 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Refusals)> {
         let mut refusals = Refusals::default();
-        for target in targets {
-            let pin = restore::issue_pin(self.core.store().path(), target)?;
+        // The events of this interval by rule, instance and label class, and the
+        // allowances that these have used up.
+        let mut used = BTreeMap::new();
+        let mut spent = HashSet::new();
+        let pins = restore::issue_pins(self.core.store().path(), &targets)?;
+        for (target, pin) in targets.into_iter().zip(pins) {
+            let charge = |call: &HeldCall| {
+                let (rule, label) = call.charge();
+                (target.instance, rule, label.to_vec())
+            };
+            let charge = pin.as_ref().and_then(|pin| pin.call.as_ref()).map(charge);
+            if charge.as_ref().is_some_and(|charge| spent.contains(charge)) {
+                refusals.waiting.insert(target.encode());
+                continue;
+            }
             let (writer, depth, call) = match pin {
                 Some(pin) => (pin.writer(), pin.depth.max(1), pin.call),
                 None => (writer.clone(), 1, None),
@@ -714,6 +749,24 @@ impl Live {
                 // this one.
                 refusals.add(target.instance, depth);
                 continue;
+            }
+            if let Some((refused, charge)) = call.as_ref().zip(charge) {
+                let rule = &refused.installed.plan.rules[&RuleId(refused.call.rule)];
+                let allowance = Allowance::at(&rule.budget, self.issue_time()?);
+                let usage = match used.entry((target.instance, refused.call.rule)) {
+                    Entry::Occupied(usage) => usage.into_mut(),
+                    Entry::Vacant(slot) => slot.insert(self.usage(refused, &target, allowance)?),
+                };
+                let class = LabelStore::open(self.core.store())?.find_class(&refused.call.label()?);
+                let count = class.map_or(0, |class| usage.get(&class).copied().unwrap_or(0));
+                // A rule that may send nothing can still refuse.
+                if count > 0 && !allowance.permits(count) {
+                    let renews = allowance.renews_at();
+                    refusals.deadline = refusals.deadline.into_iter().chain([renews]).min();
+                    refusals.waiting.insert(target.encode());
+                    spent.insert(charge);
+                    continue;
+                }
             }
             // If the person still has access, only the session that had it has
             // ended, or a later change took the place of theirs. The refusal of
@@ -759,6 +812,8 @@ impl Live {
                 let label = refused.call.label()?;
                 let class = LabelStore::open(&store)?
                     .write(&mut store, |tx| tx.intern_class_shape(&label))?;
+                let usage = used.entry((target.instance, refused.call.rule));
+                *usage.or_default().entry(class).or_insert(0) += 1;
                 let marker = Marker {
                     id: refused.marker,
                     instance: target.instance,
@@ -803,6 +858,28 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok((self, refusals))
+    }
+
+    /// How many events the rule of `refused` sent or refused in the interval of
+    /// `allowance` for the instance of `target`, for each label class of a trigger.
+    fn usage(
+        &self,
+        refused: &RefusedCall,
+        target: &EventTarget,
+        allowance: Allowance,
+    ) -> HostResult<BTreeMap<u32, usize>> {
+        let instance = Stored::Bytes(target.instance.to_vec());
+        let store = self.core.store();
+        let mut usage = BTreeMap::new();
+        for row in store.read(|s| s.scan_relation(refused.relation))? {
+            if row.fields.get(&0) == Some(&instance)
+                && let Some(&Stored::Int(at)) = row.fields.get(&6)
+                && allowance.covers(at)
+            {
+                *usage.entry(row.labels.existence).or_default() += 1;
+            }
+        }
+        Ok(usage)
     }
 
     /// Where to record that `call` was refused, or none if the plan of `instance`
@@ -1291,7 +1368,12 @@ impl Live {
                 for ((target, marker, owner, arg, shape), (pinned, owns)) in
                     unmarked.into_iter().zip(writers)
                 {
-                    if !owns || personal && !pinned.is(&writer) {
+                    if !owns || pinned.replaced || personal && !pinned.is(&writer) {
+                        // Another session or a commit of the person sends it. If
+                        // that has ended by the next interval, this read can.
+                        if view.is_some() {
+                            retry = retry.into_iter().chain([allowance.renews_at()]).min();
+                        }
                         continue;
                     }
                     let depth = pinned.depth.max(1);

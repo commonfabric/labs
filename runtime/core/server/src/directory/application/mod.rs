@@ -58,7 +58,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{RuleKey, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
