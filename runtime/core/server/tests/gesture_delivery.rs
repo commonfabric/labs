@@ -1443,7 +1443,7 @@ export const People = pattern((s: PatternState<State>) => ({{
 async fn pages_show_a_save(first: &str, second: &str, before: &str, after: [&str; 2]) {
     let compiled = compile(first);
     let lock = compiled.updated_lock.clone();
-    let app = Harness::install(compiled, &[1]).await;
+    let app = Harness::install(compiled, &[1, 2]).await;
     // The next save extends this one. The server starts again so that the
     // views open after it.
     let (revision, lock) = socket::save_pattern(app.addr, installed::id(7), &lock, 1, first).await;
