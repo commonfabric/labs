@@ -764,6 +764,8 @@ to them.
 | A generation runs again each time a view is opened or an event is retried | EFFECT-10, EFFECT-24, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
 | A long loop in a handler holds the space's sequencer | EFFECT-18, EFFECT-39 | T-EFFECT-12 | A-344 |
 | Many responses arrive together, and every event of the space waits until all are stored | EFFECT-83 | T-EFFECT-24 | None |
+| Two harnesses of a person carry out one request, or somebody else's harness takes it | EFFECT-84, EFFECT-85 | T-EFFECT-25, T-EFFECT-27 | None |
+| The state of a run shows a session something that it may not read | EFFECT-85 | T-EFFECT-26 | None |
 | A stream's clearance is checked when a viewer subscribes and never again | EFFECT-33 | T-EFFECT-10 | C-166 |
 | Streaming is specified against a model of a stream, with no connector, no network, and no frame | T-EFFECT-10, T-EFFECT-17 | T-EFFECT-10 | C-166 |
 | The timing of a request reveals data that does not flow to its sink | EFFECT-17, LABEL-55 | T-EFFECT-8 | A-115 |
@@ -956,6 +958,22 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   acting for the requester, another writer and that writer's agent are refused
   both verbs. A request that has not ended cannot be removed. After every
   request is removed the queue is empty and the responses remain.
+- **T-EFFECT-25. One harness of the person carries out a request.** A space has a
+  leased request of Ada. Ada reads it as waiting, with its prompt. Ben, who can
+  write in the space, and Ben's harness see no row, and their verbs are refused.
+  Two harnesses of Ada race for it. Only the holder of the lease can renew,
+  report and settle. After the lease ends, the other one claims the request, and
+  the first can do nothing more. Ada reads the milestone and the result. A lease
+  above 300,000 milliseconds is refused, and so is a removal before the pattern
+  has the answer.
+- **T-EFFECT-26. A delegation limits what a harness sees and does.** The answer of
+  a request is private to Ada. A harness that may read only public values sees
+  the prompt, and neither the state nor the result, and its verbs are refused. A
+  session whose delegation names no verb reads the state and claims nothing. A
+  harness that may read Ada's values settles the request.
+- **T-EFFECT-27. A canceled request takes no result.** Ada cancels a request that
+  a harness holds. The harness can neither settle nor claim it, and the view
+  shows it as canceled.
 
 ## Interfaces to other modules
 

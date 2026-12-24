@@ -37,7 +37,9 @@ impl Asked {
             drop(outbox);
             let mut store = Store::open(file).unwrap();
             store.write(|w| w.open_lease(id)).unwrap();
-            store.set_member(Subject::Everyone, Some(Role::Reader)).unwrap();
+            store
+                .set_member(Subject::Everyone, Some(Role::Reader))
+                .unwrap();
             store.park().unwrap();
         });
         Self {
@@ -49,7 +51,11 @@ impl Asked {
 
     /// The columns of the request as `client` reads them, if it sees any.
     async fn seen(&self, client: &Client) -> Option<Json> {
-        let view = at(&self.bench.requests, Entity::SpaceInstance, vec!["requests".into()]);
+        let view = at(
+            &self.bench.requests,
+            Entity::SpaceInstance,
+            vec!["requests".into()],
+        );
         let read = client.read_named(&view.unwrap(), Read::default()).await;
         row(&read.unwrap()).cloned()
     }
@@ -57,16 +63,33 @@ impl Asked {
     async fn send(&mut self, client: &mut Client, verb: &str, args: Json) -> bool {
         self.next += 1;
         let mut named = json!({"requestId": self.id});
-        named.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
-        let verb = at(&self.bench.requests, Entity::SpaceInstance, vec![verb.into()]);
+        named
+            .as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let verb = at(
+            &self.bench.requests,
+            Entity::SpaceInstance,
+            vec![verb.into()],
+        );
         let reply = call(client, verb.unwrap(), named, self.next).await;
         let status = reply["status"].as_str().unwrap();
-        assert!(["committed", "refused", "rejected"].contains(&status), "{reply}");
+        assert!(
+            ["committed", "refused", "rejected"].contains(&status),
+            "{reply}"
+        );
         status == "committed"
     }
 
     async fn worker(&self, signer: u8, issuer: u8, readers: &[u8]) -> Client {
-        connect(self.bench.dir.path(), self.bench.serving.addr, signer, issuer, readers).await
+        connect(
+            self.bench.dir.path(),
+            self.bench.serving.addr,
+            signer,
+            issuer,
+            readers,
+        )
+        .await
     }
 }
 
@@ -104,7 +127,11 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     let mut first = asked.worker(2, 1, &[]).await;
     let mut second = asked.worker(3, 1, &[]).await;
     let short = json!({"leaseMs": 1000});
-    assert!(!asked.send(&mut first, "claim-request", json!({"leaseMs": 300_001})).await);
+    assert!(
+        !asked
+            .send(&mut first, "claim-request", json!({"leaseMs": 300_001}))
+            .await
+    );
     assert!(asked.send(&mut first, "claim-request", short).await);
     assert!(!asked.send(&mut second, "claim-request", json!({})).await);
     sleep(Duration::from_millis(1100)).await;
@@ -120,7 +147,11 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert_eq!(claimed["milestone"], "half", "{claimed}");
 
     let result = r#"{"answer":"done"}"#;
-    assert!(asked.send(&mut second, "settle-request", json!({"result": result})).await);
+    assert!(
+        asked
+            .send(&mut second, "settle-request", json!({"result": result}))
+            .await
+    );
     let settled = asked.seen(&owner).await.unwrap();
     assert_eq!(settled["state"], "settled", "{settled}");
     assert_eq!(settled["result"], result, "{settled}");
@@ -135,15 +166,26 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
 /// values sees the prompt, and neither the state nor the result.
 #[tokio::test]
 async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
-    let change = ("agent<{ answer: string }>", "agent<PerUser<{ answer: string }>>");
+    let change = (
+        "agent<{ answer: string }>",
+        "agent<PerUser<{ answer: string }>>",
+    );
     let mut asked = Asked::new(&[change]).await;
     let mut public = asked.worker(2, 1, &[]).await;
     let seen = asked.seen(&public).await.unwrap();
-    assert!(seen["promptParts"].as_str().unwrap().contains("Order bread"));
+    assert!(
+        seen["promptParts"]
+            .as_str()
+            .unwrap()
+            .contains("Order bread")
+    );
     assert!(seen.get("state").is_none(), "{seen}");
 
     let verbs = Covered::Only(Default::default());
-    let scope = Scope { verbs, ..Scope::ALL };
+    let scope = Scope {
+        verbs,
+        ..Scope::ALL
+    };
     let (dir, addr) = (asked.bench.dir.path(), asked.bench.serving.addr);
     let mut reader = scoped(dir, addr, 5, 1, &[1], scope).await;
     assert!(!asked.send(&mut reader, "claim-request", json!({})).await);

@@ -34,11 +34,7 @@ pub(super) fn is_verb(handler: u32) -> bool {
 }
 
 /// Carries out one verb. The caller publishes the outcome.
-pub(super) fn settle(
-    live: &mut Live,
-    peer: &Peer,
-    message: &EventMessage,
-) -> HostResult<Outcome> {
+pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> HostResult<Outcome> {
     let invalid = || rejected(ReasonClass::Invalid);
     let verb = VERBS.iter().find(|v| v.1 as u32 == message.handler);
     let Some(&(name, verb, _)) = verb else {
