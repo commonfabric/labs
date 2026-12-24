@@ -151,6 +151,9 @@ impl Catalog {
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
                 UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
+            CREATE TABLE IF NOT EXISTS rule_cuts(
+                consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
+                position INTEGER NOT NULL, PRIMARY KEY(consumer,source)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS rule_watches (
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
@@ -321,6 +324,7 @@ impl Catalog {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM rule_queue WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM rule_intents WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM rule_cuts WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute("DELETE FROM export_consumers WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM view_sources WHERE consumer=?", [id])?;
@@ -348,6 +352,7 @@ impl Catalog {
             "DELETE FROM rule_intents WHERE consumer=?1 OR source=?1",
             [id],
         )?;
+        tx.execute("DELETE FROM rule_cuts WHERE consumer=?1 OR source=?1", [id])?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM export_consumers WHERE consumer=?1 OR source_space=?1",
@@ -984,6 +989,15 @@ impl Catalog {
         for target in targets {
             tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
                 ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
+            // The last cut of the source for which the rules were queued.
+            tx.execute(
+                "INSERT INTO rule_cuts(consumer,source,generation,position) VALUES(?,?,?,?)
+                 ON CONFLICT(consumer,source) DO UPDATE
+                 SET generation=excluded.generation,position=excluded.position
+                 WHERE (excluded.generation,excluded.position)
+                     >(rule_cuts.generation,rule_cuts.position)",
+                params![target, source, cut.0, cut.1],
+            )?;
         }
         // The intent survives a failed queue insertion. Keep the first
         // writer even if another notification retries the same cut.
@@ -1073,13 +1087,37 @@ impl Catalog {
             .exists(params![source, consumer])?)
     }
 
-    /// The spaces with a rule whose trigger query reads `source`.
-    pub(super) fn rule_readers(&self, source: SpaceId) -> HostResult<BTreeSet<SpaceId>> {
+    /// Records that the rules of `consumer` have read `source` at `cut`, unless
+    /// an evaluation was queued for that source before.
+    pub(super) fn first_rule_cut(
+        &self,
+        consumer: SpaceId,
+        source: SpaceId,
+        cut: (u64, u64),
+    ) -> HostResult<()> {
+        self.db().execute(
+            "INSERT OR IGNORE INTO rule_cuts(consumer,source,generation,position)
+             VALUES(?,?,?,?)",
+            params![consumer, source, cut.0, cut.1],
+        )?;
+        Ok(())
+    }
+
+    /// The spaces with a rule whose trigger query reads `source`, and for which
+    /// no evaluation was queued since `cut`.
+    pub(super) fn unqueued_rules(
+        &self,
+        source: SpaceId,
+        cut: (u64, u64),
+    ) -> HostResult<BTreeSet<SpaceId>> {
         let db = self.db();
-        let mut stmt =
-            db.prepare_cached("SELECT consumer FROM dep_edges WHERE source_space=? AND kind=1")?;
+        let mut stmt = db.prepare_cached(
+            "SELECT DISTINCT consumer FROM rule_sources WHERE source_space=?1 AND NOT EXISTS(
+                 SELECT 1 FROM rule_cuts WHERE rule_cuts.consumer=rule_sources.consumer
+                 AND source=?1 AND (generation,position)>=(?2,?3))",
+        )?;
         Ok(stmt
-            .query_map([source], |r| r.get(0))?
+            .query_map(params![source, cut.0, cut.1], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1376,6 +1414,34 @@ mod tests {
         catalog.clear_departed_consumer(space).unwrap();
         assert!(catalog.rule_sources(space).unwrap().is_empty());
         assert!(wakes(&catalog, board).is_empty());
+    }
+
+    /// After a restart the rules run for a change only if nothing evaluated them
+    /// since. A trigger that belongs to an open page is not a rule of its space.
+    #[test]
+    fn a_restart_queues_only_rules_that_did_not_see_the_last_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let [space, board, page] = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let rules = RuleSources::from([(([4; 32], RuleId(0), None), BTreeSet::from([board]))]);
+        catalog.replace_rule_sources(space, &rules).unwrap();
+        let trigger = BTreeMap::from([(board, EdgeKind::RuleTrigger)]);
+        catalog.replace_views(page, &trigger).unwrap();
+        let left = |position| catalog.unqueued_rules(board, (0, position)).unwrap();
+        assert_eq!(left(5), [space].into());
+
+        catalog.first_rule_cut(space, board, (0, 5)).unwrap();
+        assert!(left(5).is_empty());
+        assert_eq!(left(6), [space].into());
+
+        let writer = crate::directory::routing::RuleWriter::ended(PrincipalId([8; 32]));
+        catalog
+            .queue_rules(board, (0, 6), &writer, &[space].into())
+            .unwrap();
+        assert!(left(6).is_empty());
+        // Another rule of the space can start to read the board.
+        catalog.first_rule_cut(space, board, (0, 7)).unwrap();
+        assert_eq!(left(7), [space].into());
     }
 
     /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a

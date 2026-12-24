@@ -1457,12 +1457,9 @@ fn reconcile(
                 // the catalog had the rules in other spaces that it evaluates.
                 // The session that made the commit has ended.
                 let head = live.core.store().read(|s| s.image_positions())?;
-                catalog.queue_rules(
-                    id,
-                    (head.generation, head.space_position),
-                    &super::routing::RuleWriter::ended(PrincipalId(owner)),
-                    &catalog.rule_readers(id)?,
-                )?;
+                let cut = (head.generation, head.space_position);
+                let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
+                catalog.queue_rules(id, cut, &writer, &catalog.unqueued_rules(id, cut)?)?;
                 // A scan can read other spaces, which only an open directory has.
                 let scans = live.restore_scans()?;
                 if !live.core.store().list_follows()?.is_empty() {

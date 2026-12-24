@@ -125,7 +125,8 @@ impl Live {
     /// Queues another evaluation of the rules here for each space that a trigger
     /// query has to read again, as if that space had changed now. These are the
     /// `occupied` spaces, and those of the spaces `added` to the record that
-    /// changed after the query read them: that commit found no rule to run.
+    /// changed after the query read them: that commit found no rule to run. For
+    /// the others that were `added`, the catalog gets the cut that was read.
     pub(super) fn evaluate_later(
         &self,
         added: &BTreeSet<SpaceId>,
@@ -138,13 +139,17 @@ impl Live {
         let space = self.core.space_id();
         for &source in added.union(occupied).filter(|&&source| source != space) {
             let head = directory.heads.get(source);
-            let changed = self
-                .application
-                .observed
-                .borrow()
-                .get(&source)
-                .is_some_and(|read| !head.is_some_and(|head| read.cut.is_head(&head)));
-            if !changed && !occupied.contains(&source) {
+            let current = {
+                let observed = self.application.observed.borrow();
+                let read = observed.get(&source);
+                read.map(|read| head.filter(|head| read.cut.is_head(head)))
+            };
+            if !occupied.contains(&source) && !matches!(current, Some(None)) {
+                if let Some(Some(head)) = current {
+                    let p = head.root.positions();
+                    let cut = (p.generation, p.space_position);
+                    directory.catalog.first_rule_cut(space, source, cut)?;
+                }
                 continue;
             }
             // A rule does not wait for another space that is sealed or that has
