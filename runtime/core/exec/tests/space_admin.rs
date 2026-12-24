@@ -542,7 +542,7 @@ fn drawn(attribute: &str) -> ExecutablePlan {
 }
 
 #[test]
-fn t_client_38_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold() {
+fn t_client_39_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold() {
     let fixture = Fixture::new("unlisted-attribute");
     let mut space = fixture.create();
     let refused = drawn("popover");
