@@ -1426,7 +1426,7 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.effects = [REQUEST].into()),
         [(Sends, "handler", Some(5))]
     );
-    // A press on "Order" now tells an agent to act.
+    // A press on "Order" now leaves its evidence in a text.
     assert_eq!(
         changed(|plan| {
             let (relation, field) = (RELATION, FIELD);

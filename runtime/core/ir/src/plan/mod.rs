@@ -877,17 +877,9 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
-    /// The text fields in which a press on a control gives a command
+    /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
-}
-
-impl InterfaceDef {
-    /// Whether a press on this control gives a command in this field.
-    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
-        let columns = self.commands.get(control);
-        columns.is_some_and(|columns| columns.contains(column))
-    }
 }
 
 impl MinimumInterface {
@@ -934,16 +926,6 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
-    /// The policies that say who may write a field: its own, and the one of the
-    /// list that has it.
-    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
-        let relation = self.relations.get(&column.relation);
-        let field = relation.and_then(|relation| relation.fields.get(&column.field));
-        let own = field.and_then(|field| field.write_ceiling);
-        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
-        own.into_iter().chain(rows)
-    }
-
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();

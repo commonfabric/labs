@@ -47,25 +47,13 @@ pub struct UiContract {
 }
 
 record! {
-    /// A control whose press gives a command, with the handler that it sends to.
+    /// A control whose press leaves evidence, with the handler that it sends to.
     #[derive(Ord, PartialOrd)]
     CommandControl {
         handler: HandlerId,
         action: Text,
         surface: Text,
         integrity: Vec<Text>,
-    }
-}
-
-impl CommandControl {
-    pub fn new(handler: HandlerId, contract: &UiContract) -> Self {
-        let integrity = contract.required_event_integrity.iter();
-        Self {
-            handler,
-            action: contract.action.as_str().into(),
-            surface: contract.trusted_pattern.as_str().into(),
-            integrity: integrity.map(|name| name.as_str().into()).collect(),
-        }
     }
 }
 
@@ -114,27 +102,6 @@ impl PolicyDef {
         }
         let (id, contract) = clause.alternatives.first()?.writer()?;
         contract.is_none().then_some(id)
-    }
-
-    /// The controls whose presses this policy names for a write. Each can be a
-    /// condition of its own or belong to one of the writers.
-    pub fn actions(&self) -> impl Iterator<Item = UiContract> {
-        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
-        let atoms = clauses.flat_map(|clause| &clause.alternatives);
-        atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
-    }
-
-    /// Whether this policy lets a handler write after a press on this control.
-    pub fn admits_press(&self, control: &CommandControl) -> bool {
-        let handler = control.handler;
-        let is = |contract: &UiContract| CommandControl::new(handler, contract) == *control;
-        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
-        let mut atoms = clauses.flat_map(|clause| &clause.alternatives);
-        atoms.any(|atom| match atom.writer() {
-            Some((id, Some(contract))) => id == handler && is(&contract),
-            Some((id, None)) => id == handler && self.actions().any(|c| is(&c)),
-            None => false,
-        })
     }
 
     /// Returns a mandatory write condition independently of handler alternatives.

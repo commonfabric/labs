@@ -361,18 +361,18 @@ Checks run in four places:
 - **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
   that a person gave this text by a press. It names the person, the control, the
   event of the press and the digest of the text. The interface section of a plan
-  can list the text fields in which the press of a control gives this evidence
-  (`commands`). Every server stores, checks and passes on both forms, between
-  servers and to a harness too. None writes them yet: the compiler produces no
-  such list, and no press gives the evidence. A server cannot open a space with
-  a stored label that it cannot read, and refuses a plan that it cannot read, so
-  all servers read a new form before the first one writes it.
+  can list the text fields in which the press of a control leaves this evidence
+  (`commands`). A server opens a space that has such a text, and runs a plan
+  that has such a list. Neither is made yet: the compiler writes no list, and no
+  press leaves the evidence.
   The evidence is a claim about one value, as authorship is. An unchanged copy
   that a firing writes keeps it (LABEL-108), and any other value and a join do
-  not. It adds no reader of the text. A run takes a text with the evidence of
-  another person as quoted material, and no such text as a command.
-  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when it
-  becomes one.
+  not. It adds no reader of the text. It goes to another space or server with
+  the rest of the label. It does not go to a harness: a press counts only for
+  the run that it started, and the request of a run does not say which press
+  that is. A harness that gets it takes no text as a command because of it.
+  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
+  text of a press is a command.
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
