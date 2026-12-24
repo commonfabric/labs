@@ -17026,8 +17026,27 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let dir = tempfile::tempdir()?;
         let (directory, gate) = open_gated(dir.path())?;
         let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
-        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let board = BOARD
+            .replace("type Default}", "type Default,type PerUser}")
+            .replace(
+                "n:Default<number,0>",
+                "n:Default<number,0>; own:PerUser<Default<number,0>>",
+            )
+            .replace(
+                "export const",
+                "const note=handler<void,State>((_,s)=>{s.own+=1;});\nexport const",
+            )
+            .replace("add:add(s)", "add:add(s),note:note(s)");
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, &board, |_| {}).await?;
         let shared = &directory.shared;
+        // The changes that a person makes for themself do not count for a rule.
+        let mut turn = shared.turn(board.id).await.unwrap();
+        for n in [3, 4] {
+            board.act(shared, &mut turn, (n, &peer), "note", None)?;
+        }
+        drop(turn);
+        let read = shared.heads.get(board.id).unwrap().root.positions().clone();
+        assert!(read.batch > read.space_position + 1);
         let mut turn = shared.turn(watcher.id).await.unwrap();
         turn.slot.wake(shared, watcher.id)?;
         let file = super::super::sharded_path(&dir.path().join("data"), board.id);
@@ -17064,6 +17083,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
         if then != AfterChange::Nothing {
             shared.rules_rest(watcher.id).await;
             assert_eq!(watcher.sent(dir.path())?, 0);
+            // The server still has the head of a space whose files are open.
+            let changes = u64::from(then == AfterChange::Sealed);
+            let queued = shared.catalog.pending_rules(None)?;
+            let cuts = queued.iter().map(|rule| rule.cut.position);
+            assert!(cuts.eq([read.space_position + changes]));
             if then == AfterChange::Evicted {
                 std::fs::rename(aside, file)?;
             }
@@ -17152,6 +17176,23 @@ export const Relay=pattern((s:PatternState<State>)=>{
         drop(turn);
         rules_have_run(shared).await?;
         assert_eq!(sent()?, 3);
+        Ok(())
+    }
+
+    /// The rules stay in the queue for a restart. An effect that went out before
+    /// they have run would be ahead of them.
+    #[tokio::test]
+    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+        db.execute_batch("ALTER TABLE rule_queue RENAME TO away")?;
+        let [watcher, board] = [[1; 32], [2; 32]];
+        let attempt = runs::Attempt::new((watcher, board));
+        let settled = shared.settle_run(&attempt, Refreshed::Done);
+        assert!(matches!(settled, runs::Settled::Ended));
+        assert!(shared.failed_effects.lock().unwrap().contains(&watcher));
         Ok(())
     }
 

@@ -170,8 +170,16 @@ impl Shared {
     fn left(&self, waves: &Waves, key: Key) -> Vec<PendingRule> {
         self.unowned_rules(waves, key).unwrap_or_else(|error| {
             crate::auth::log_error("Cannot settle rules", error);
+            self.keep_queued(key.0);
             Vec::new()
         })
+    }
+
+    /// Leaves the rules of `consumer` in the queue, which keeps them until a
+    /// restart. The effects of the space wait until it is opened again, as after
+    /// a wave that failed.
+    fn keep_queued(&self, consumer: SpaceId) {
+        self.failed_effects.lock().unwrap().insert(consumer);
     }
 
     /// Starts the runs for `pending`, whose writer has the session `peer`. The
@@ -417,6 +425,7 @@ impl Shared {
             Ok(queued) => queued,
             Err(error) => {
                 crate::auth::log_error("Cannot settle rules", error);
+                self.keep_queued(consumer);
                 waves.runs.waiting.remove(&key);
                 return Settled::Ended;
             }
@@ -447,10 +456,8 @@ impl Shared {
             }
         }
         if failed {
-            // The queue keeps them until a restart. The effects of the space wait
-            // until it is opened again, as after a wave that failed.
             waves.owned.extend(done);
-            self.failed_effects.lock().unwrap().insert(consumer);
+            self.keep_queued(consumer);
         } else {
             #[cfg(test)]
             if matches!(refreshed, Refreshed::Done) {
