@@ -2,7 +2,7 @@
 //! addresses. A caller cannot supply an intern slot or a subplan number.
 
 use super::*;
-use crate::protocol::ReasonClass;
+use crate::{plans::verified::SpacePlans, protocol::ReasonClass};
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::{
@@ -135,6 +135,7 @@ pub(super) struct Loaded {
 
 pub(super) fn extract(
     store: &Store,
+    plans: &SpacePlans,
     plan: &ExecutablePlan,
     rows: &mut [ConfirmedRow],
 ) -> Option<Vec<Loaded>> {
@@ -172,8 +173,8 @@ pub(super) fn extract(
                 return None;
             }
             let source = store.read(|s| s.instance(origin)).ok()??;
-            let source_plan =
-                decode_executable(&store.read(|s| s.plan_bytes(source.plan)).ok()??).ok()?;
+            let bytes = store.read(|s| s.plan_bytes(source.plan)).ok()??;
+            let source_plan = plans.declared(store, source.plan, &bytes)?;
             if source.lineage.0 != reference.lineage
                 || source_plan.sub_plans.get(&site)?.target
                     != (SubPlanTarget::Plan {
