@@ -15746,8 +15746,8 @@ export const Pages=pattern((s:PatternState<State>)=>{
 
         let verified = commonfabric_core_verify::verify_plan(&space.plan)?;
         let (&effect, definition) = space.plan.effects.first_key_value().unwrap();
-        let name = definition.sink.to_string();
-        let site = Site::from_plan(&verified, space.instance, RuleId(effect.0), &name)?;
+        let name = std::str::from_utf8(definition.sink.index_key())?;
+        let site = Site::from_plan(&verified, space.instance, RuleId(effect.0), name)?;
         let asked = Arc::new(Mutex::new(0));
         let mut registry = Registry::default();
         registry.register(

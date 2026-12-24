@@ -365,7 +365,7 @@ fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
         ("x{3,9}y", "g"),
         ("(?:a|ab|abc)*!", "g"),
     ] {
-        let mut cost = |lines: usize| {
+        let cost = |lines: usize| {
             let text = line.repeat(lines);
             let args = vec![Data::text(pattern), Data::text(flags), Data::text(&text)];
             let mut fuel = Fuel::new(1 << 25);
