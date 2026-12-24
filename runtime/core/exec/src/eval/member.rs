@@ -420,14 +420,11 @@ impl Selection {
         remaining: &mut u64,
         window: Option<&Window<'_>>,
     ) -> Result<(), Refusal> {
-        if window.is_none() && output.rows.len() > MAX_ROWS {
-            for row in &output.rows {
-                self.observe(&row.record.label, labels)?;
-            }
-            return Err(Refusal::Limit);
-        }
-        for row in &output.rows {
+        for (index, row) in output.rows.iter().enumerate() {
             self.observe(&row.record.label, labels)?;
+            if window.is_none() && index == MAX_ROWS {
+                return Err(Refusal::Limit);
+            }
             *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
             let missing;
             let source = match shape.column {
@@ -458,8 +455,9 @@ impl Selection {
                     self.observe(&source.label, labels)?;
                     let (Value::Array(items), [_]) = (&*source.value, output.rows.as_slice())
                     else {
-                        for row in &output.rows {
-                            self.observe(&row.record.label, labels)?;
+                        // A second row decides this without its contents.
+                        if let Some(second) = output.rows.get(1) {
+                            self.observe(&second.record.label, labels)?;
                         }
                         return Err(Refusal::InvalidInput);
                     };
@@ -1060,8 +1058,10 @@ mod tests {
         let mut many = vec![row(&alice, text(&public)); MAX_ROWS];
         many.push(row(&carol, text(&public)));
         for (shape, rows, floor, window, fuel, expected) in [
-            // The number of rows decides this, so the last one counts too.
-            (&list, many, None, None, 0, &both),
+            // The first row above the limit decides this, so it counts too.
+            (&list, many.clone(), None, None, 1 << 20, &both),
+            // Without fuel for the rows before it, that row is not reached.
+            (&list, many, None, None, 9, &alice),
             (
                 &list,
                 vec![row(&alice, text(&public))],
