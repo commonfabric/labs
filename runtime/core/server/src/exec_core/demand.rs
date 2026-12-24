@@ -40,8 +40,10 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
-    /// Whether the page or one of its parts shows a value of another instance,
-    /// and none of them draws an instance.
+    /// Whether the page or one of its parts shows a value of another instance.
+    pub shows_exports: bool,
+    /// The same, for a page that itself reads the instances which its rows
+    /// name. A page that draws an instance does not.
     pub reads_members: bool,
     /// How many instances the last projection read for the ones that it shows.
     pub nested: usize,
@@ -339,6 +341,8 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        // The places in the page's own templates that draw a part.
+        let mut places = BTreeSet::new();
         // The patterns that a value in a row chooses.
         let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
@@ -435,6 +439,7 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
+                        places.insert(*sub_plan);
                         if plan.interface.ref_sites.contains_key(sub_plan) {
                             children_plans.extend(plan.sub_plans.values().filter_map(|s| {
                                 match s.target {
@@ -474,7 +479,6 @@ impl Demand {
                 }
             }
         }
-        let applied = children_plans.clone();
         // A child has its own view and template IDs. Resolve its imports
         // without adding its slots to the parent's view namespace.
         let mut pending = children_plans.iter().copied().collect::<Vec<_>>();
@@ -575,20 +579,19 @@ impl Demand {
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
         // A pattern that only a handler makes is no part of the page.
-        let drawn = drawn_parts(assets, applied)?;
+        let drawn = drawn_parts(assets, &verified, places)?;
         // A session draws no instance of its own space that a row names. A page
         // that reads such an instance and also draws one is refused, so that it
         // does not open with an empty place.
         let draws_members = !member_interfaces.is_empty()
-            || drawn.iter().any(|(hash, views)| {
+            || drawn.iter().any(|((hash, _), views)| {
                 sites(part(hash), views).any(|node| matches!(node, TemplateNode::MemberView { .. }))
             });
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        let reads_in_parts = !draws_members
-            && !keeps_field
-            && drawn
-                .iter()
-                .any(|(hash, views)| part(hash).shows_member_exports(views.iter().copied()));
+        let shows_in_parts = drawn
+            .iter()
+            .any(|((hash, _), views)| part(hash).shows_member_exports(views.iter().copied()));
+        let reads_in_parts = shows_in_parts && !draws_members && !keeps_field;
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || looks_up_in_parts && !keeps_field
             || reads_in_parts
@@ -604,7 +607,8 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        let reads_exports = !draws_members && plan.shows_member_exports(mounted.iter().copied());
+        let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
+        let reads_exports = shows_in_page && !draws_members;
         let reads_members = reads_exports || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
@@ -698,6 +702,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            shows_exports: shows_in_page || shows_in_parts,
             reads_members,
             nested: 0,
             path: Vec::new(),
@@ -717,43 +722,60 @@ impl Demand {
     }
 }
 
-/// The parts that a page draws and the parts that those draw, each with the
-/// views that its own page can show.
+/// The parts that a page draws at `places` and the parts that those draw. Each has
+/// the view that is drawn of it and all the views that this one can show.
 fn drawn_parts(
     assets: &PlanAssets,
-    applied: BTreeSet<PlanHash>,
-) -> HostResult<BTreeMap<PlanHash, BTreeSet<ViewId>>> {
+    page: &VerifiedPlan,
+    places: BTreeSet<SubPlanUseId>,
+) -> HostResult<BTreeMap<(PlanHash, ViewId), BTreeSet<ViewId>>> {
     let mut drawn = BTreeMap::new();
-    let mut pending = applied.into_iter().collect::<Vec<_>>();
-    while let Some(hash) = pending.pop() {
-        if drawn.contains_key(&hash) {
+    let mut pending = Vec::new();
+    for place in places {
+        pending.extend(drawn_at(assets, page, place)?);
+    }
+    while let Some((hash, root)) = pending.pop() {
+        if drawn.contains_key(&(hash, root)) {
             continue;
         }
-        let asset = assets.entries.get(&hash).ok_or("Missing child plan")?;
-        let plan = asset.installed.verified().executable();
-        let views = crate::http::root_view(plan).and_then(|root| {
-            let (mut views, _) = cursor::mounted(plan, root, false)?;
+        let part = assets.entries[&hash].installed.verified();
+        let plan = part.executable();
+        let views = cursor::mounted(plan, root, false).map(|(mut views, _)| {
             views.insert(root);
-            Some(views)
+            views
         });
         let views = views.unwrap_or_else(|| plan.views.keys().copied().collect());
         for node in sites(plan, &views) {
-            let TemplateNode::Application { sub_plan, .. } = node else {
-                continue;
-            };
-            // A value in a row chooses among all the patterns of such a site.
-            let chosen = plan.interface.ref_sites.contains_key(sub_plan);
-            for (id, sub) in &plan.sub_plans {
-                if !chosen && id != sub_plan {
-                    continue;
-                }
-                pending.extend(match sub.target {
-                    SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { interface } => assets.provider(interface),
-                });
+            if let TemplateNode::Application { sub_plan, .. } = node {
+                pending.extend(drawn_at(assets, &part, *sub_plan)?);
             }
         }
-        drawn.insert(hash, views);
+        drawn.insert((hash, root), views);
+    }
+    Ok(drawn)
+}
+
+/// The patterns that a page can draw at one place, each with its view there.
+fn drawn_at(
+    assets: &PlanAssets,
+    plan: &VerifiedPlan,
+    place: SubPlanUseId,
+) -> HostResult<Vec<(PlanHash, ViewId)>> {
+    let mut drawn = Vec::new();
+    // A value in a row chooses among all the patterns of such a place.
+    let chosen = plan.interface.ref_sites.contains_key(&place);
+    for (&id, sub) in &plan.sub_plans {
+        let hash = match sub.target {
+            _ if !chosen && id != place => None,
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { interface } => assets.provider(interface),
+        };
+        let Some(hash) = hash else {
+            continue;
+        };
+        let part = assets.entries.get(&hash).ok_or("Missing child plan")?;
+        let part = part.installed.verified();
+        drawn.extend(mounts::drawn_view(plan, place, &part).map(|view| (hash, view)));
     }
     Ok(drawn)
 }

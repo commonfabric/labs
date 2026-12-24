@@ -10,6 +10,18 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
+/// The view of `part` that a page of `host` draws at `place`, if it draws one.
+pub(super) fn drawn_view(
+    host: &VerifiedPlan,
+    place: SubPlanUseId,
+    part: &VerifiedPlan,
+) -> Option<ViewId> {
+    if host.interface.ref_outputs.contains_key(&place) {
+        return Some(host.slot_output(place, part)?.0);
+    }
+    web_view(part).or(part.interface.delegate_mount)
+}
+
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
 /// changes of the projection's label dictionary.
@@ -352,16 +364,8 @@ pub(crate) fn collect<'a>(
                     {
                         continue;
                     }
-                    let view = if host.interface.ref_outputs.contains_key(sub_plan) {
-                        let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
-                            continue;
-                        };
-                        view
-                    } else {
-                        let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
-                            continue;
-                        };
-                        view
+                    let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                        continue;
                     };
                     (
                         hash,
@@ -957,9 +961,10 @@ impl Source for Windows<'_, '_> {
         let mut handles = Handles::new();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
-        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, 0);
+        let mut neighbors = provider::Neighbors::new(read, self.worlds, self.demand, 0);
+        let stored = Handles::new();
         neighbors
-            .withhold(part, world, &mut handles, &Handles::new())
+            .withhold(part, world, page.session, labels, &mut handles, &stored)
             .ok()?;
         provider::project_handles(
             part,

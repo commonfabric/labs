@@ -391,6 +391,7 @@ impl Read<'_> {
         )?;
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
+            let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,
@@ -402,7 +403,7 @@ impl Read<'_> {
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
                 0,
-                Some(self),
+                read,
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
