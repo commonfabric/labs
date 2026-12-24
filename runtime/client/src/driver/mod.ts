@@ -34,10 +34,12 @@ import {
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
+  listItems,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
+  type ReadableExport,
   type Resolve,
   type ResultValue,
   type SavePattern,
@@ -936,6 +938,26 @@ export class RowDriver {
       }
       cursor = Uint8Array.fromHex(last.id);
     }
+  }
+
+  /**
+   * Reads every item of an exported list in its order. The result is the same
+   * whether the pattern delivers the list as one array or as a row per item.
+   */
+  async list(
+    view: ReadableExport,
+    options: { instance?: string } = {},
+    description?: Described,
+  ) {
+    if (view.kind === "query") throw new TypeError("Expected an exported list");
+    // One read sees one position. Pages could repeat or miss an item.
+    const count = this.#welcome?.limits.window;
+    const rows = await this.read(view.id, {
+      instance: options.instance ?? view.origin?.instance,
+      ...(count && { window: { count, cursor: new Uint8Array() } }),
+    }, description);
+    if (rows.hasMore) throw new Error("The list is longer than one window");
+    return listItems(view.name, view.rows, rows.edits);
   }
 
   /** Requires an acknowledged space operation before changing local state. */

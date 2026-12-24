@@ -181,7 +181,8 @@ impl SpaceInstance {
                 ),
                 Ok(outcome) => {
                     self.refresh_members()?;
-                    self.metadata.deleted = id == SpaceVerbId::Delete;
+                    self.metadata.deleted = id == SpaceVerbId::Delete
+                        && matches!(outcome.disposition, Disposition::Committed { .. });
                     Ok(outcome)
                 }
                 err => err,

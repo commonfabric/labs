@@ -156,10 +156,10 @@ export async function openDirectory(
   return personalDirectory({
     principal,
     description,
-    read: (view, field, provider) =>
-      driver.read(
+    list: (view) =>
+      driver.list(
         view,
-        { instance: provider ?? instance, projection: [field] },
+        { instance: view.origin?.instance ?? instance },
         description,
       ),
     invoke(name, args, eventId) {

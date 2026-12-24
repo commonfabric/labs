@@ -488,6 +488,31 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "Temporal" => {
+                    return Temporal::named(name)
+                        .map(T::Constructor)
+                        .ok_or_else(|| c.error(s, &temporal::missing(name)));
+                }
+                T::Constructor(kind) => {
+                    return match kind.member(&format!(".{name}")) {
+                        Some(_) if name != "new" => Ok(T::Method(obj.into(), name.into())),
+                        _ => Err(c.error(s, &kind.unknown(name))),
+                    };
+                }
+                T::Temporal(kind) => {
+                    let member = kind
+                        .member(name)
+                        .ok_or_else(|| c.error(s, &kind.unknown(name)))?;
+                    if member.parameters.is_some() {
+                        return Ok(T::Method(obj.into(), name.into()));
+                    }
+                    let result = member.result.clone();
+                    c.facts.dates.insert(
+                        (c.file.clone(), s.start, s.end),
+                        DateUse::property(obj, member),
+                    );
+                    return Ok(result);
+                }
                 T::Headers(_) if name == "get" => {
                     return Ok(T::Method(obj.into(), name.into()));
                 }
@@ -923,6 +948,9 @@ impl<'a> Checker<'a, '_> {
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
+        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
         match op {
             "===" | "!=="
                 if [&l, &r].iter().any(|t| t.present() == T::Opaque)
@@ -956,6 +984,14 @@ impl<'a> Checker<'a, '_> {
             "<<" | ">>" | "&" | "|" | "^" if a == T::Int && b == T::Int => Ok(a),
             _ => Err(invalid(self)),
         }
+    }
+    /// Checks an expression of which only the truth matters.
+    pub(super) fn condition(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+        let ty = self.expr(e, None)?;
+        if let T::Temporal(kind) = ty.present() {
+            return Err(self.error(e.span(), &kind.always_true()));
+        }
+        Ok(ty)
     }
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         let ty = self.step(|c| c.expression(e, expected))?;
@@ -1028,12 +1064,14 @@ impl<'a> Checker<'a, '_> {
                 for x in &l.expressions {
                     let ty = c.expr(x, None)?;
                     if !ty.printable() {
-                        let message = if ty.present() == T::Opaque {
-                            UNKNOWN
-                        } else {
-                            "expected printable scalar. Use cf-principal to display a principal"
-                        };
-                        return Err(c.error(x.span(), message));
+                        return Err(match ty.present() {
+                            T::Opaque => c.error(x.span(), UNKNOWN),
+                            T::Temporal(kind) => c.error(x.span(), &kind.text()),
+                            _ => c.error(
+                                x.span(),
+                                "expected printable scalar. Use cf-principal to display a principal",
+                            ),
+                        });
                     }
                 }
                 T::String
@@ -1096,7 +1134,11 @@ impl<'a> Checker<'a, '_> {
                 T::IntLiteral(i64::MIN)
             }
             UnaryExpression(u) => {
-                let argument = c.expr(&u.argument, None)?;
+                let argument = if u.operator.as_str() == "!" {
+                    c.condition(&u.argument)?
+                } else {
+                    c.expr(&u.argument, None)?
+                };
                 let t = argument.upper_bound().wide();
                 match u.operator.as_str() {
                     "!" => T::Bool,
@@ -1114,7 +1156,11 @@ impl<'a> Checker<'a, '_> {
             LogicalExpression(l) => {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
-                let a = c.expr(&l.left, None)?;
+                let a = if op == "??" {
+                    c.expr(&l.left, None)?
+                } else {
+                    c.condition(&l.left)?
+                };
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
@@ -1159,7 +1205,7 @@ impl<'a> Checker<'a, '_> {
             }
             ConditionalExpression(x) => {
                 let reads = c.session_reads;
-                c.expr(&x.test, None)?;
+                c.condition(&x.test)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
