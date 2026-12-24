@@ -1752,6 +1752,19 @@ async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) 
     assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
 }
 
+/// The message holds only the name in the pattern. It is the same for every
+/// cause, so it tells nothing about what the source of the wish offers.
+fn assert_wish_refused(reply: &FrameMessage, name: &str) {
+    use commonfabric_core_store::schema::outcome::Detail;
+    let message = format!("The wish \"{name}\" is not available.");
+    let expected = Detail::Handler(message.encode_utf16().collect());
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.detail() == Some(&expected)),
+        "{reply:?}"
+    );
+}
+
 async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
     assert!(matches!(
         read(socket, app, view, vec![], None).await,
@@ -2257,13 +2270,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     invoke_unit(&mut owner, app, "add", 5).await;
     let greet = unit_event(&mut owner, app, "greet", 6).await;
     let refused = invoke(&mut owner, greet).await;
-    let Outcome::Refused { reason } = &refused.outcomes[0].kind else {
-        panic!("{refused:?}")
-    };
-    let message = "The wish \"profile\" is not available.";
-    let detail =
-        commonfabric_core_store::schema::outcome::Detail::Handler(message.encode_utf16().collect());
-    assert_eq!(reason.detail(), Some(&detail));
+    assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
     server.stop().await;
@@ -2817,11 +2824,7 @@ export const Page = pattern((s: PatternState<State>) => ({
         invoke_unit(&mut sender, app, "reset", 12).await;
         let call = unit_event(&mut sender, app, "note", 13).await;
         let reply = invoke(&mut sender, call).await;
-        assert!(
-            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Policy),
-            "{reply:?}"
-        );
+        assert_wish_refused(&reply, "missing");
     }
     server.stop().await;
 }

@@ -52,14 +52,14 @@ impl Root for Source {
                 data.field_labels.insert((OFFER, KEY), labels.public());
             }
             let label = labels.intern(label.clone()).unwrap();
-            let mut fields = [(KEY, Datum::new(value, label.clone()))].into();
+            let fields = [(KEY, Datum::new(value, label.clone()))].into();
             #[cfg(not(target_arch = "wasm32"))]
-            if let Payload::Note(note) = self.payload {
+            let fields = if let Payload::Note(note) = self.payload {
                 data.field_labels.insert((OFFER, KEY), label);
-                if note.is_none() {
-                    fields = Default::default();
-                }
-            }
+                note.map_or_else(Default::default, |_| fields)
+            } else {
+                fields
+            };
             let existence = labels.public();
             data.rows.insert(row, Row { existence, fields });
         }
@@ -121,11 +121,12 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
         }
         _ => profile_type(plan),
     };
-    let mut ty = field(ty);
+    let ty = field(ty);
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(payload, Payload::Note(_)) {
-        ty.optional = true;
-    }
+    let ty = FieldType {
+        optional: matches!(payload, Payload::Note(_)),
+        ..ty
+    };
     root.payload = payload;
     let row_type = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Row {

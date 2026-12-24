@@ -898,11 +898,7 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     let mut sender = server.connect(2).await;
     let call = unit_event(&mut sender, app, "note", 8).await;
     let reply = invoke(&mut sender, call).await;
-    assert!(
-        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
-        "{reply:?}"
-    );
+    assert_wish_refused(&reply, "subtitle");
     server.stop().await;
 }
 
