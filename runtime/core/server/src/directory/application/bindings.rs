@@ -1623,11 +1623,14 @@ impl Browser {
         release: Release<'_>,
         positions: crate::protocol::Positions,
     ) -> Option<Vec<u8>> {
-        let session = self.take_results(&release)?;
+        let policy = self.policy.as_ref()?;
+        let mut session = self.take_results(&release)?;
+        // The browser checks them by the policy that it has.
+        let release = Release { policy, ..release };
+        session.retain(|result| matches!(release.may_hold(result), Ok(true)));
         if session.is_empty() {
             return None;
         }
-        let policy = self.policy.as_ref()?;
         let frame = client::Frame {
             sequence: 1,
             plans: vec![],
@@ -1643,7 +1646,6 @@ impl Browser {
                 edits: vec![],
             }],
         };
-        let release = Release { policy, ..release };
         encode_delta(
             &frame,
             &[],

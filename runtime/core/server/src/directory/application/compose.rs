@@ -3185,33 +3185,40 @@ enum Check {
     Diamond,
     Triangle,
     Between,
-    Press,
+    /// A press while the space of the title is in use, or one that makes a rule
+    /// of the page run.
+    Press {
+        rule: bool,
+    },
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
 // stays until both spaces can be read, so the first update has the new title.
 #[tokio::test]
 async fn a_busy_space_between_reader_and_source_does_not_withdraw_the_title() -> HostResult<()> {
-    let leaf = r#"
+    foreign_windows(RENAMED, Check::Between).await
+}
+
+#[cfg(test)]
+const RENAMED: &str = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Before">};
 const rename=handler<void,State>((_,s)=>{s.name="After";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#;
-    foreign_windows(leaf, Check::Between).await
-}
 
 // The browser uses the values that a press left in the tab only in the frame
 // with the outcome, so they do not wait with the title.
 #[tokio::test]
 async fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() -> HostResult<()> {
-    let leaf = r#"
-import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
-type State={name:Default<string,"Before">};
-const rename=handler<void,State>((_,s)=>{s.name="After";});
-export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
-"#;
-    foreign_windows(leaf, Check::Press).await
+    foreign_windows(RENAMED, Check::Press { rule: false }).await
+}
+
+// The event of the rule reaches the page before the outcome of the press.
+#[tokio::test]
+async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
+{
+    foreign_windows(RENAMED, Check::Press { rule: true }).await
 }
 
 #[tokio::test]
@@ -3627,7 +3634,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Press) {
+    if matches!(check, Check::Between | Check::Press { .. }) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -3648,15 +3655,12 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             Ok((instance, lock))
         }
 
-        if matches!(check, Check::Press) {
+        if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;
 
-            let (page, lock) = install_bound(
-                &mut client,
-                20,
-                r#"
-import {pattern, handler, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
+            let mut code = r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
 interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
 const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count}`;});
 const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
@@ -3664,10 +3668,23 @@ export const Page=pattern((s:PatternState<State>)=>({
     [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><p>{s.kept}</p>
         <button onClick={tally(s)}>Tally</button><button onClick={keep(s)}>Keep</button></div>
 }));
-"#,
-                &note,
-            )
-            .await?;
+"#
+            .to_string();
+            if rule {
+                code = code
+                    .replace("s.count=", "s.rows.push({name:\"Milk\"});s.count=")
+                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; kept:Default")
+                    .replace(
+                        "export const",
+                        "const mark=handler<{n:number},Pick<State,\"marks\">>(({n},s)=>{s.marks.push({n});});\nexport const",
+                    )
+                    .replace(
+                        "    [UI]:",
+                        "    mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
+                    )
+                    .replace("<p>{s.count}</p>", "<p>{s.count}</p><p>{s.marks.length}</p>");
+            }
+            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -3684,6 +3701,30 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert!(has_text(&first.rows, false, "Before"));
             let hash = client.describe_labeled(&page).await?.plan_hash;
             let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
+
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            let holds = |delta: &[u8], bytes: &[u8]| delta.windows(bytes.len()).any(|w| w == bytes);
+            if rule {
+                let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
+                reader.send(Message::Binary(bytes.into())).await?;
+                loop {
+                    let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                        panic!("Expected the outcome")
+                    };
+                    let left = |bytes: &[u8]| frame.deltas.iter().any(|d| holds(&d.delta, bytes));
+                    let settled = !frame.replies.is_empty();
+                    assert_eq!(left(&press.client_event_id), settled, "{frame:?}");
+                    if settled {
+                        assert!(left(&text("1 rows")));
+                        break;
+                    }
+                }
+                stop.cancel();
+                server.await??;
+                return Ok(());
+            }
 
             let consumer = shared.turn(id).await.unwrap();
             let rename = parse_lenient(&format!("{note}/rename"), None)?;
@@ -3702,12 +3743,9 @@ export const Page=pattern((s:PatternState<State>)=>({
             let [delta] = &settled.deltas[..] else {
                 panic!("Expected what the press left: {settled:?}")
             };
-            let holds = |bytes: &[u8]| delta.delta.windows(bytes.len()).any(|w| w == bytes);
-            let text = |text: &str| -> Vec<u8> {
-                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
-            };
-            assert!(holds(&press.client_event_id) && holds(&text("0 rows")));
-            assert!(!holds(&text("After")));
+            assert!(holds(&delta.delta, &press.client_event_id));
+            assert!(holds(&delta.delta, &text("0 rows")));
+            assert!(!holds(&delta.delta, &text("After")));
 
             // The next press sends that value under the tab's own row, while
             // the rows of the page still wait, and its handler stores it.

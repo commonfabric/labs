@@ -1052,6 +1052,7 @@ impl Live {
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut returned = None;
+        let mut left = None;
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1593,7 +1594,8 @@ impl Live {
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
-                    mount.returned.extend(returned);
+                    drop(mount);
+                    left = returned.map(|result| (controls, result));
                 }
                 outcome
             }
@@ -1605,6 +1607,12 @@ impl Live {
             if issued {
                 origin = DeliveryOrigin::Other;
             }
+        }
+        // The events of rules publish before this outcome, and the browser uses
+        // the values only in the frame with the outcome.
+        if let Some((controls, result)) = left {
+            let mut mount = controls.lock().expect("live controls");
+            mount.returned.push(result);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
