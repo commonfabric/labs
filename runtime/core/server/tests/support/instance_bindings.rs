@@ -580,13 +580,12 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
                 invoke_unit(&mut owner, app, name, nonce).await;
                 nonce += 1;
             }
-            let reply = resumed(&server, 1, app, &page, positions).await;
-            positions = match &reply {
-                ServerMessage::First(first) => first.positions,
-                ServerMessage::Frame(frame) => frame.deltas[0].positions,
-                other => panic!("{other:?}"),
+            let change = match resumed(&server, 1, app, &page, positions).await {
+                ServerMessage::Frame(mut frame) => frame.deltas.remove(0),
+                whole => panic!("{scope} {missed:?}: {whole:?}"),
             };
-            let rows = delivered(reply);
+            positions = change.positions;
+            let rows = change.delta;
             let absent: Vec<_> = expected
                 .iter()
                 .filter(|shown| !contains_value(&rows, text(shown)))
@@ -629,12 +628,63 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
     let page = shows(open(&server, 1, app, &card).await, "bound");
     bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
-    let reply = resumed(&server, 1, app, &card, page.positions).await;
-    let debug = format!("{reply:?}");
-    assert!(
-        contains_value(&delivered(reply), text("updated")),
-        "{debug}"
+    let page = shows(
+        resumed(&server, 1, app, &card, page.positions).await,
+        "updated",
     );
+    // Only a page from before that change gets everything again.
+    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
+    match resumed(&server, 1, app, &card, page.positions).await {
+        ServerMessage::Frame(frame) => assert!(frame.deltas[0].delta.is_empty(), "{frame:?}"),
+        whole => panic!("{whole:?}"),
+    }
+    server.stop().await;
+}
+
+/// A person has no row of their own in a root before their first change. Until
+/// then, they see the value that is bound to the input.
+#[tokio::test]
+async fn a_root_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
+    let source = CARD
+        .replace("type PatternState", "type PatternState,type PerUser")
+        .replace("title:string", "title:PerUser<string>");
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let bindings = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("bound"))].into()
+    };
+    let (frame, card, space) = set_up_home(&server, &[("main.tsx", &source)], bindings).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    let page = shows(open(&server, 1, home, &card).await, "bound");
+    let mut owner = server.connect(1).await;
+    bind_title(&mut owner, space, home.1, &card, 42, text("updated")).await;
+    shows(open(&server, 1, home, &card).await, "updated");
+    let reply = resumed(&server, 1, home, &card, page.positions).await;
+    assert_value(&delivered(reply), text("updated"));
+    server.stop().await;
+}
+
+/// Changes to rows belong to the version of the pattern that drew the page.
+#[tokio::test]
+async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 11).await;
+    let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
+    let page = shows(open(&server, 1, app, &card).await, "bound");
+    let source = CARD.replace("<p>{s.title}</p>", "<p>{`new ${s.title}`}</p>");
+    let updated = upgrade(&mut owner, target, &source, &card, 13, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    let reply = resumed(&server, 1, app, &card, page.positions).await;
+    shows(reply, "new bound");
     server.stop().await;
 }
 
