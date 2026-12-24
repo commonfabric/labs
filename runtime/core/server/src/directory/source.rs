@@ -469,7 +469,7 @@ pub(crate) struct Compilations {
 }
 
 pub(crate) enum Work {
-    Save(Result<Save, CompileError>),
+    Save(Box<Result<Save, CompileError>>),
     Merge(usize, Vec<commonfabric_core_ir::bundle::SourceBundle>),
 }
 
@@ -641,7 +641,7 @@ impl Work {
         let mut results = Compilations::default();
         match self {
             Self::Save(save) => {
-                results.save = Some(match save {
+                results.save = Some(match *save {
                     Ok(save) => save.compile(pool, peer).await,
                     Err(error) => Err(error),
                 });

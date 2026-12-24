@@ -2219,7 +2219,7 @@ impl Shared {
         let claim = expected_plan_hash.is_some();
         let save = super::source::Save::new(live, peer, bundle, *lock_mode, claim, options);
         drop(turn);
-        Ok(Some(Work::Save(save)))
+        Ok(Some(Work::Save(Box::new(save))))
     }
 
     pub(crate) fn dispatch(
