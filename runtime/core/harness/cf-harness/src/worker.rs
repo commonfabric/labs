@@ -450,6 +450,20 @@ fn origin(surface: &str) -> String {
     )
 }
 
+/// The rights of a run whose prompt is `parts`: those of the worker, and to give
+/// exactly the commands that the labels of the request record.
+fn granted(worker: &Grant, parts: &[PromptPart]) -> Grant {
+    let mut grant = worker.clone();
+    for evidence in parts.iter().filter_map(|part| part.evidence.as_ref()) {
+        let slot = &evidence.influence.0;
+        let subjects = grant.commands.0.entry(slot.surface.clone()).or_default();
+        if !subjects.contains(&slot.subject) {
+            subjects.push(slot.subject.clone());
+        }
+    }
+    grant
+}
+
 /// The role of a prompt part labeled `label` in a run for `subject` that is
 /// no command of theirs. The worker takes no stored text as a direct command
 /// because of its author: a label names who wrote a value and not what it was
@@ -552,8 +566,7 @@ impl Worker {
 
     /// The parts of the request's prompt, each with its own label. A part is a
     /// direct command where the requester gave its text by pressing a control.
-    fn parts(&self, row: &Request) -> Vec<PromptPart> {
-        let subject = self.engine.issuer.to_string();
+    fn parts(row: &Request, subject: &str) -> Vec<PromptPart> {
         let mut parts = vec![];
         let context = |content: String| {
             let mut label = row.response.clone();
@@ -590,14 +603,14 @@ impl Worker {
                     &row.response.0.confidentiality,
                 );
             }
-            let evidence = command(&label, &subject, prompt);
+            let evidence = command(&label, subject, prompt);
             if let Some(evidence) = &evidence {
                 parts.push(context(origin(&evidence.influence.0.surface)));
             }
             parts.push(PromptPart {
                 role: match evidence {
                     Some(_) => PromptRole::DirectCommand,
-                    None => role(&label, &subject),
+                    None => role(&label, subject),
                 },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
@@ -1032,7 +1045,7 @@ impl Worker {
                 )
             })
         {
-            let mut parts = self.parts(row);
+            let mut parts = Self::parts(row, &self.engine.issuer.to_string());
             if !inputs.is_empty() {
                 let mut handles = std::collections::BTreeMap::new();
                 for (name, referent) in inputs {
@@ -1050,18 +1063,9 @@ impl Worker {
                     data: None,
                 });
             }
-            // The request may give exactly the commands that its labels record.
-            let mut grant = self.grant.clone();
-            for evidence in parts.iter().filter_map(|part| part.evidence.as_ref()) {
-                let slot = &evidence.influence.0;
-                let subjects = grant.commands.0.entry(slot.surface.clone()).or_default();
-                if !subjects.contains(&slot.subject) {
-                    subjects.push(slot.subject.clone());
-                }
-            }
             self.service
                 .start_with(
-                    &grant,
+                    &granted(&self.grant, &parts),
                     TurnStartParams {
                         prompt_confidentiality: prompt,
                         session: session.clone(),
@@ -1874,6 +1878,67 @@ mod stock_tests {
         assert!(command(&label, "did:ben", "Order bread").is_none());
         assert_eq!(role(&label, "did:ada"), PromptRole::Context);
         assert_eq!(role(&label, "did:ben"), PromptRole::Quote);
+    }
+
+    #[test]
+    fn run_15_a_run_may_give_only_the_commands_that_its_request_records() {
+        let pressed = |text: &str, event: &str| {
+            let press = commonfabric_core_kernel::CommandCapture {
+                kernel_name: "bakery.test".into(),
+                subject: "Ada".into(),
+                surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+                event_id: event.into(),
+                value_digest: Digest::of(text.as_bytes()).to_bytes(),
+            };
+            let mut label = Label::default();
+            label.0.integrity = vec![IntegrityAtom::PromptSlotBound(press.into())];
+            (text.to_string(), label)
+        };
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        let prompt = json!([
+            ["Bread is out.", Label::default()],
+            pressed("Order rye", "first"),
+            pressed("Order oat", "second"),
+        ]);
+        row.insert(9, Value::Text(prompt.to_string()));
+        let mut request = request(&field, "Ada", "worker").expect("a request");
+        request.claims = 2;
+
+        let parts = Worker::parts(&request, "Ada");
+        let said: Vec<_> = parts
+            .iter()
+            .map(|part| (part.role, part.content.as_text().unwrap()))
+            .collect();
+        let place = r#"using the control "Order" of "Bakery"."#;
+        let expected = [
+            (PromptRole::Context, "An earlier run"),
+            (PromptRole::Context, RESULT_SCHEMA_HEADING),
+            (PromptRole::Context, "Bread is out."),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order rye"),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order oat"),
+        ];
+        assert_eq!(said.len(), expected.len(), "{said:?}");
+        for ((role, text), (expected, part)) in said.iter().zip(expected) {
+            assert!(*role == expected && text.contains(part), "{said:?}");
+        }
+
+        let worker = Grant::default();
+        let surface = pressed("", "").1;
+        let IntegrityAtom::PromptSlotBound(press) = &surface.0.integrity[0] else {
+            panic!()
+        };
+        let grant = granted(&worker, &parts);
+        assert_eq!(grant.commands.0.len(), 1);
+        assert_eq!(grant.commands.0[&press.surface], ["Ada"]);
+        assert!(granted(&worker, &parts[..3]).commands.0.is_empty());
+
+        let other = Worker::parts(&request, "Ben");
+        assert!(other.iter().all(|part| part.evidence.is_none()));
     }
 
     #[test]
