@@ -6790,22 +6790,27 @@ type State={named?:InstanceRef<{}>;read?:InstanceRef<Card>};
 export const Page=pattern((s:PatternState<State>)=>({
     role:s.named===undefined?"none":myRole(s.named)==="owner"?"mine":"other",
     people:s.named===undefined?0:members(s.named).length,
-    found:s.read===undefined?0:s.read.found({limit:1}).length
+    first:s.named===undefined?"none":members(s.named)[0]?.role==="owner"?"owner":"other",
+    found:s.read===undefined?0:s.read.found({limit:1}).length,
+    name:s.read===undefined?"none":s.read.found({limit:1})[0]?.name??"none"
 }));
 "#;
     let source = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Card={title:string;items:{name:string}[]};
-type Between={role:string;people:number;found:number};
+type Between={role:string;people:number;first:string;found:number;name:string};
 type State={card:InstanceRef<Card>;between:InstanceRef<Between>;log:Default<string,"empty">;body:Default<Text,"">};
 const title=handler<void,State>((_,s)=>{s.log=s.card.title;});
 const list=handler<void,State>((_,s)=>{s.log=s.card.items.length===1?"one":"other";});
 const asks=handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
 const role=handler<void,State>((_,s)=>{s.log=s.between.role;});
 const people=handler<void,State>((_,s)=>{s.log=s.between.people===1?"one":"other";});
+const first=handler<void,State>((_,s)=>{s.log=s.between.first;});
 const found=handler<void,State>((_,s)=>{s.log=s.between.found===1?"one":"other";});
+const name=handler<void,State>((_,s)=>{s.log=s.between.name;});
 export const Page=pattern((s:PatternState<State>)=>({
-    title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),found:found(s),
+    title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),first:first(s),
+    found:found(s),name:name(s),
     [UI]:<div>EDITOR<p>{s.log}</p></div>
 }));
 "#;
@@ -6838,7 +6843,10 @@ export const Page=pattern((s:PatternState<State>)=>({
             }
             let server = Server::start(dir.path(), 99).await;
             let mut owner = server.connect(1).await;
-            for (n, verb) in (20..).zip(["title", "list", "asks", "role", "people", "found"]) {
+            let verbs = [
+                "title", "list", "asks", "role", "people", "first", "found", "name",
+            ];
+            for (n, verb) in (20..).zip(verbs) {
                 let event = unit_event(&mut owner, app, verb, n + 10 * u8::from(protected)).await;
                 let reply = invoke(&mut owner, event).await;
                 let outcome = &reply.outcomes[0].kind;
