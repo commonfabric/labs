@@ -289,7 +289,12 @@ impl Supplied {
 
     /// Whether `run` read a session field whose value only the browser knows.
     /// `held` says that the browser holds every session field of the instance.
-    pub fn lacks(&self, plan: &ExecutablePlan, run: &Run, held: bool) -> bool {
+    pub fn lacks(
+        &self,
+        plan: &ExecutablePlan,
+        run: &commonfabric_core_exec::runtime::Run,
+        held: bool,
+    ) -> bool {
         run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession
                 && !self.fields.contains(key)

@@ -775,10 +775,11 @@ server's durable store (DATA-24).
   holds the session-scope values of every instance, by space, instance and
   plan, also of an instance that no page of the tab shows. Every view of the
   instance in the tab shows the value, including a view that opens later, no
-  other tab does, and a refused event changes nothing. The server keeps the session-scope fields of an instance that it
-  draws inside a page, or that a page calls, in memory for as long as the
-  session lasts. It drops what a call writes when no tab is behind it, and
-  what a called verb writes to a session-scope list.
+  other tab does, and a refused event changes nothing. The server keeps the
+  session-scope fields of an instance that it draws inside a page, or that a
+  page calls, in memory for as long as the session lasts. It drops what a call
+  writes when no tab is behind it, and what a called verb writes to a
+  session-scope list.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
