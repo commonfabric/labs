@@ -21256,6 +21256,14 @@ export const Work=pattern((s:PatternState<State>)=>{
                     Stage::Input(key, target, incoming, stamp),
                 )?;
             }
+            if deferred {
+                // The refusal waits for the next interval, as the event did. No
+                // task of the server has run yet.
+                let mut turn = reopened.shared.available(consumer).ok().unwrap();
+                turn.slot.wake(&reopened.shared, consumer)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                live.application.issue_time = Some(4_000_000_000_000);
+            }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
             let pending = reopened.shared.catalog.pending_rules(None)?;
@@ -21268,21 +21276,20 @@ export const Work=pattern((s:PatternState<State>)=>{
             let turn = reopened.shared.turn(consumer).await.unwrap();
             let live = turn.slot.live.as_ref().expect("startup scheduled consumer");
             if deferred {
-                let event = live
-                    .core
-                    .store()
-                    .read(|s| {
-                        let head = s.image_positions()?;
-                        commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
-                    })?
-                    .unwrap()
-                    .events
-                    .remove(0);
-                assert_eq!(event.principal, first.0);
-                assert!(matches!(
-                    event.outcome,
-                    commonfabric_core_store::log::EventOutcome::Refused(_)
-                ));
+                let rule = plan.rules.keys().next().unwrap().0;
+                let markers = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(rule),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                let error = [(0, Value::text(&"policy".into())), (1, Value::Bool(false))];
+                let error = Value::Record(error.into());
+                let refused = rows
+                    .iter()
+                    .filter(|row| row.fields.get(&11) == Some(&error));
+                let refused = refused.collect::<Vec<_>>();
+                assert_eq!((rows.len(), refused.len()), (2, 1));
+                assert_eq!(refused[0].fields[&7], Value::Bytes(first.0.to_vec()));
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],
