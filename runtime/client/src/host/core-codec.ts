@@ -55,8 +55,11 @@ export type SubmitResult =
  * A subscription unsubscribe returns the commands that unmount its instances.
  */
 export interface HostCoreCodec {
-  /** Encodes one gesture as a CRAB request. The bridge adds the host time. */
-  encodeGesture(event: RenderEvent): Bytes;
+  /**
+   * Encodes one gesture as a CRAB request. The bridge adds the host time.
+   * `behind` counts the `Baseline` changes applied since the person made it.
+   */
+  encodeGesture(event: RenderEvent, behind?: number): Bytes;
 
   /** Decodes a gesture's immediate changes and optional durable event. */
   decodeSubmit(payload: Bytes): SubmitResult;
