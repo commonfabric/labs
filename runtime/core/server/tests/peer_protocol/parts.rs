@@ -555,7 +555,16 @@ async fn made(source: &str) {
     pair.replace_home(&mut owner, 40, source).await;
     let home = pair.home.instance.to_string();
     call(&mut owner, &format!("{home}/make"), json!({}), 44).await;
-    let parts = parts(&pair.first(OWNER).await);
+    let mut page = tab(&pair.consumer, OWNER, &["base", PARTS]).await;
+    let at = (pair.home.space(), pair.home.row());
+    let shown = subscribe(&mut page, at, Ok(pair.page())).await;
+    let ServerMessage::First(shown) = shown else {
+        panic!("{shown:?}: {source}")
+    };
+    // The browser draws a part that keeps a field.
+    let drawn = mount_delivery(&shown.dictionaries.identifiers, false).unwrap();
+    assert!(drawn.windows.is_empty(), "{source}");
+    let parts = parts(&shown);
     let [(Opening::Public, path)] = parts.as_slice() else {
         panic!("{parts:?}: {source}")
     };
@@ -563,7 +572,11 @@ async fn made(source: &str) {
     let note = parse_lenient(&format!("{authority}{path}"), None).unwrap();
     let mut tab = tab(&pair.consumer, OWNER, &["base", PARTS]).await;
     let at = (pair.home.space(), row(&note));
-    first(subscribe(&mut tab, at, Err(Choice::Public)).await);
+    let opened = subscribe(&mut tab, at, Err(Choice::Public)).await;
+    assert!(
+        matches!(opened, ServerMessage::First(_)),
+        "{opened:?}: {source}"
+    );
     drop(owner);
     pair.stop().await;
 }

@@ -280,20 +280,52 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// Outside links require a checked projection even on a branch. Local
-/// composition could send the source row alongside a withheld destination.
-fn project_windows(
+/// How a page gets the slots that show another view.
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    /// The browser fills all of them from the rows of the page.
+    Browser,
+    /// The server names the instances. The browser draws the parts, because it
+    /// alone has the fields that one of them keeps.
+    Named,
+    /// The server draws the parts and names or draws the instances.
+    Drawn,
+}
+
+fn slots(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
     opens_parts: bool,
-) -> Option<bool> {
+) -> Option<Slots> {
+    if draws_parts(installed, assets)? {
+        return Some(Slots::Drawn);
+    }
     // Only the server has the address of an instance that a row names.
-    let names_part = |plan: &ExecutablePlan| {
+    let names = |plan: &ExecutablePlan| {
         let mut templates = plan.templates.values();
-        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
+        templates.any(|t| client::projected::member_holes(t).next().is_some())
     };
+    let mut named = opens_parts && names(&installed.plan);
+    let mut keep_field = false;
+    if let Some(assets) = assets {
+        keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
+        if opens_parts && !named {
+            for hash in assets.delivery_hashes([installed.hash]).ok()? {
+                named |= names(&assets.entries.get(&hash)?.installed.verified());
+            }
+        }
+    }
+    Some(match (named, keep_field) {
+        (false, _) => Slots::Browser,
+        (true, true) => Slots::Named,
+        (true, false) => Slots::Drawn,
+    })
+}
+
+/// Outside links require a checked projection even on a branch. Local
+/// composition could send the source row alongside a withheld destination.
+fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
     if is_directory(installed)
-        || names_part(&installed.plan)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
@@ -320,9 +352,7 @@ fn project_windows(
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
-        if hash != installed.hash
-            && (crate::exec_core::demand::needs_mounted_window(&child) || names_part(&child))
-        {
+        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
         plans.push(child.executable());
@@ -1362,11 +1392,17 @@ impl Subscription {
         let positions = projection.positions;
         let labels = &mut projection.labels;
         let world = &mut projection.world;
+        let slots = if browser {
+            slots(installed, assets, peer.verified.parts)?
+        } else {
+            Slots::Browser
+        };
         let project = if browser {
-            project_windows(installed, assets, peer.verified.parts)?
+            slots != Slots::Browser
         } else {
             plan.views[&request.view].template.is_some()
         };
+        windows.draws_parts = slots == Slots::Drawn;
         let mut parts = views::PartAddresses::default();
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
@@ -1590,7 +1626,8 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
+            let places = windows.draws_parts.then_some(windows.places);
+            crate::exec_core::mounts::Places::deliver(places, &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session

@@ -210,9 +210,7 @@ pub(crate) trait Source {
     /// Who may know what made a page show the instance of this subscription.
     fn choice(&self, subscription: u32) -> Choice;
     /// Whether the server draws the sub-patterns of the page.
-    fn draws_applications(&self) -> bool {
-        true
-    }
+    fn draws_applications(&self) -> bool;
     /// The address of an instance, wherever it is stored.
     fn part(&mut self, id: Id) -> Option<String>;
     /// Those who can see that a person opened `id`. `None` means nobody.
@@ -1448,6 +1446,10 @@ mod tests {
     impl Source for Host {
         fn opens_parts(&self) -> bool {
             false
+        }
+
+        fn draws_applications(&self) -> bool {
+            true
         }
 
         fn choice(&self, _: u32) -> Choice {

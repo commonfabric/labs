@@ -24,6 +24,8 @@ pub(super) struct Windows {
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub places: mounts::Places,
+    /// Whether the server draws the sub-patterns of the page.
+    pub draws_parts: bool,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
@@ -146,6 +148,10 @@ impl DirectoryWindows<'_> {
 impl mounts::Source for DirectoryWindows<'_> {
     fn opens_parts(&self) -> bool {
         self.peer.verified.parts
+    }
+
+    fn draws_applications(&self) -> bool {
+        self.windows.draws_parts
     }
 
     fn choice(&self, subscription: u32) -> Choice {
