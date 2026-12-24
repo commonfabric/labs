@@ -263,6 +263,13 @@ the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 projection readers. A line holds no content of the space. The setting has no
 field in the configuration file and is read once at startup.
 
+Each space decodes and verifies a plan before it first runs it, and keeps the
+verified plan in memory by its hash. Two spaces that run the same plan hold a
+copy each. A plan that a session or a request uses stays in memory. The server
+keeps up to an estimated 256 MiB of the plans that open spaces have used and
+nothing uses at the moment, and removes the least recently used first. The next
+use of a removed plan decodes and verifies it again.
+
 The space engine keeps a checked image for each subscription. Row exports use
 the declared output columns even on a browser connection. Indexed windows can
 read a bounded page from SQLite without promoting the collection into the

@@ -63,14 +63,14 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    /// Gives each issue that `frame` reads a query of its own. The rule of the
-    /// issue runs that query without arguments, so the query of an export with a
-    /// parameter cannot serve. The query of a page could, but its other holes
-    /// add session inputs and presence reads. `span` is where a scan of one of
-    /// the `collections` is reported.
-    pub(super) fn ui_issues(
+    /// Gives each `wanted` issue of `frame` a query of its own, which its rule
+    /// can run without arguments. The query of a page also has such issues, but
+    /// its other holes add session inputs and presence reads. `span` is the
+    /// pattern's body, where a scan of one of the `collections` is reported.
+    pub(super) fn issue_queries(
         &mut self,
         frame: &Frame,
+        wanted: impl Fn(RuleId) -> bool,
         (span, collections): (Span, &Map<InputId, RelationId>),
         parameters: &[Parameter],
         inputs: &Set<ViewInput>,
@@ -81,7 +81,8 @@ impl<'a> Lower<'a, '_> {
             let Some(ty) = ins.result else { continue };
             let value = ValueId(next);
             next += 1;
-            let issue = |op: &Operation| matches!(op, Operation::Issue { .. });
+            let issue =
+                |op: &Operation| matches!(op, Operation::Issue { rule, .. } if wanted(*rule));
             if !issue(&ins.operation)
                 && !matches!(&ins.operation,Operation::If{yes,no,..} if yes.body.contains_op(issue)||no.body.contains_op(issue))
             {

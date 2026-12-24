@@ -681,6 +681,38 @@ export const Work = pattern((s: PatternState<State>) => {
     }
 }
 
+/// The rule of a request cannot run the query of a function with a parameter.
+/// A query is added for it only if the pattern has no other.
+#[test]
+fn a_request_has_one_query_without_arguments() {
+    let waits = "waits: sent.pending";
+    let area = "area: (q: { text: string }) => `${q.text}${sent.pending}`";
+    let other = "other: (q: { text: string }) => sent.pending ? q.text : \"\"";
+    let unrelated = "unrelated: (q: { text: string }) => `${q.text}${s.order}`";
+    for exports in [
+        vec![area],
+        vec![area, waits],
+        vec![area, other, unrelated],
+        vec![area, other, unrelated, waits],
+    ] {
+        let source = r#"import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { order: Default<string, "">; got: Default<string, ""> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const sent = once(send, s.order === "" ? undefined : { text: s.order });
+    return { send, EXPORTS };
+});"#;
+        let compiled = accepted(&source.replace("EXPORTS", &exports.join(", ")));
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        let (&id, rule) = plan.rules.iter().next().unwrap();
+        let queries = plan.queries.iter();
+        let usable = queries.filter(|(_, q)| q.issues(&plan, id) && !q.takes_arguments());
+        let usable: Vec<_> = usable.map(|(&query, _)| query).collect();
+        assert_eq!(usable, [rule.query], "{exports:?}");
+    }
+}
+
 /// The request's own query has the inputs of the queries that its event runs.
 #[test]
 fn a_request_on_a_page_can_read_an_answer_and_instances() {

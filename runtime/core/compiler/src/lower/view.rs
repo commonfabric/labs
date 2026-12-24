@@ -2634,7 +2634,8 @@ impl<'a> Lower<'a, '_> {
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let lists = (body.body.span, &collections);
-                self.ui_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
+                let all = |_| true;
+                self.issue_queries(&f, all, lists, &parameters, &inputs, &guard_slots)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
@@ -2722,11 +2723,6 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             self.export_changes(&f, start, file, &name, e, &exports)?;
-            // Automated work must not wait until somebody opens a page.
-            if caller_slot.is_some() {
-                let lists = (e.span(), &collections);
-                self.ui_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
-            }
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
@@ -3105,6 +3101,19 @@ impl<'a> Lower<'a, '_> {
                     },
                 );
             }
+        }
+        // Automated work must not wait until somebody opens a page. The rule of
+        // a request has no arguments for a function that reads the request.
+        let unserved = self.plan.rules.keys().copied().filter(|&rule| {
+            let queries = self.plan.queries.values();
+            let mut queries = queries.filter(|q| q.issues(&self.plan, rule)).peekable();
+            queries.peek().is_some() && queries.all(QueryDef::takes_arguments)
+        });
+        let unserved: Set<RuleId> = unserved.collect();
+        if !unserved.is_empty() {
+            let lists = (body.body.span, &collections);
+            let wanted = |rule| unserved.contains(&rule);
+            self.issue_queries(&base, wanted, lists, &parameters, &inputs, &guard_slots)?;
         }
         if first {
             if !base.block.instructions.is_empty() {
