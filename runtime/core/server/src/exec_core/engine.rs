@@ -939,6 +939,21 @@ impl ExecSpaceCore {
             .flat_map(|d| &d.targets_read)
     }
 
+    /// The last second for which the session's last projections are current.
+    pub(crate) fn session_expiry(&self, id: SessionId) -> ProviderExpiry {
+        let mut expiry = ProviderExpiry::default();
+        for demand in self
+            .bindings
+            .peers
+            .get(&id)
+            .iter()
+            .flat_map(|p| p.demand.values())
+        {
+            expiry.include(demand.expiry);
+        }
+        expiry
+    }
+
     /// Drains coalesced first-acquire and last-release transitions for the directory.
     pub fn take_dependency_changes(&mut self) -> BTreeMap<Target, bool> {
         self.bindings

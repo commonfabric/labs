@@ -4,7 +4,7 @@ use crate::{
     Datum, Refusal, World,
     availability::Reason,
     cfc::Session,
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, types},
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
@@ -127,6 +127,7 @@ pub fn trigger(
         }
     };
     let (query, fuel) = (definition.query, definition.budget.fuel);
+    let argument = plan.handlers[&definition.handler].argument_row_type;
     let mut sent = Sent {
         events: Vec::new(),
         failed: Vec::new(),
@@ -136,6 +137,7 @@ pub fn trigger(
     let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
         let events = candidates.events.take().into_iter();
         let events = events.map(|(marker, (owner, mut value))| {
+            types::event(plan, argument, &mut value, labels).map_err(Failure::Refused)?;
             value.label = crate::outbox::native::disclosure(&value, labels)
                 .and_then(|label| labels.join_ids(read, &label).ok())
                 .ok_or(Failure::Refused(Refusal::Refused))?;

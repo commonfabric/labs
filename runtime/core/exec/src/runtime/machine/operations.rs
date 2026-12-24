@@ -2,10 +2,20 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
+
+/// Operations of the library that convert the text in their first argument. An
+/// event pays for that text if it carries it (CORE-111).
+const CONVERTS_TEXT: [u32; 4] = [
+    BootstrapLibraryOp::BytesFromBase64 as u32,
+    BootstrapLibraryOp::BytesFromHex as u32,
+    BootstrapLibraryOp::BytesFromText as u32,
+    BootstrapLibraryOp::HtmlToMarkdown as u32,
+];
 
 // The compiled member loop pairs each handle with its exported fields.
 // It copies even unused columns. Forward a refused leaf through that copy
@@ -148,9 +158,28 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Gives an optional field of a record the form that storage, an event and
+    /// decoded JSON have: the value itself, or no value. The label of its
+    /// presence moves to the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let plan = self.plan;
+        let ty = ty.and_then(|ty| plan.types.get(ty.0 as usize));
+        let Some(TypeDef::Record { fields }) = ty else {
+            return Ok(value);
+        };
+        let field = fields.get(&id).ok_or_else(Failure::invalid_plan)?;
+        let Some(content) = crate::eval::types::content(plan, field, &value) else {
+            return Ok(value);
+        };
+        let mut content = self.child(&value, content)?;
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn literal_fields(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         entries: &[RecordEntry],
         base: Option<ValueId>,
     ) -> Step<Value> {
@@ -173,7 +202,8 @@ impl Machine<'_, '_, '_> {
         let shape = self.operands.clone();
         for entry in entries {
             // A failed property leaves the others available (VIEW-79).
-            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
+            let value = self.datum(frame.slot(entry.value)?)?;
+            fields.push((entry.field, self.record_field(ty, entry.field, value)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -187,11 +217,9 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(Vec<Datum>, u64)> {
         let arguments = self.frozen_args(frame, ids)?;
         self.branch_on()?;
-        let unspent = match arguments.as_slice() {
-            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
-                self.parses(text)
-            }
-            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+        let unspent = match (op, arguments.first()) {
+            (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, Some(text)) => self.parses(text),
+            (_, Some(text)) if CONVERTS_TEXT.contains(&op.0) => {
                 self.parses(text);
                 0
             }
@@ -416,6 +444,15 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
+            // A comparison with a value that is not available has no answer. In
+            // a view it ends only its own expression (VIEW-79).
+            if left.reason().or(right.reason()).is_some() {
+                return Err(if self.isolated {
+                    Failure::unavailable()
+                } else {
+                    Failure::invalid_value()
+                });
+            }
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
@@ -653,23 +690,28 @@ impl Machine<'_, '_, '_> {
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         let member = (
                             handle,
                             interface,
-                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            (kind != LibraryOpId::VIEW_UNAVAILABLE).then_some(field),
                         );
                         world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
                             .get(&member)
                             .ok_or_else(Failure::read_refused)?;
-                        if !matches!(*status.value, Value::Bool(_)) {
-                            return Err(Failure::invalid_value());
-                        }
+                        let answer = match *status.value {
+                            Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
+                            Value::Reason(UnavailableReason::Syncing) => true,
+                            _ => return Err(Failure::invalid_value()),
+                        };
                         self.use_read_label(&status.label)?;
-                        return self.select(&arguments[0], status);
+                        let answer = Datum::new(Value::Bool(answer), status.label.clone());
+                        return self.select(&arguments[0], &answer);
                     }
                     let slot = (
                         handle,
@@ -826,7 +868,11 @@ impl Machine<'_, '_, '_> {
                     self.environment.session.clearance(),
                     fields.iter().map(|v| &v.label),
                     &observed,
-                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                    match *kind {
+                        atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
+                        atom_kind::AUTHORED_FOR => PrincipalClaim::AuthoredFor,
+                        _ => PrincipalClaim::AuthoredBy,
+                    },
                 )?;
                 let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
                     Value::Reason(r) => Some(r),
@@ -896,8 +942,10 @@ impl Machine<'_, '_, '_> {
             RowGet { row, field } => {
                 return self.project(frame, *row, *field);
             }
-            RecordNew { fields } => self.literal_fields(frame, fields, None)?,
-            RecordWith { record, fields } => self.literal_fields(frame, fields, Some(*record))?,
+            RecordNew { fields } => self.literal_fields(frame, instruction.result, fields, None)?,
+            RecordWith { record, fields } => {
+                self.literal_fields(frame, instruction.result, fields, Some(*record))?
+            }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
                 let shape = self.operands.clone();
@@ -1254,6 +1302,11 @@ impl Machine<'_, '_, '_> {
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => self.request(frame, *rule, arguments, *owner, calls)?,
             Embedding { sink, text } => {
                 let mut input = self.arg(frame, *text)?;
                 let binding = self
@@ -1351,6 +1404,135 @@ impl Machine<'_, '_, '_> {
 
     fn relational(&mut self, request: impl FnOnce() -> Read) -> Step<Option<Slot>> {
         Ok(Some(Slot::immutable(self.read(request)?)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn request(
+        &mut self,
+        _frame: &Frame<'_>,
+        _rule: RuleId,
+        _arguments: &[ValueId],
+        _owner: Option<ValueId>,
+        _calls: usize,
+    ) -> Step<Value> {
+        Err(Failure::policy_unavailable())
+    }
+
+    /// Computes a request from the rule's own query, then reads the stored
+    /// response under its key. The caller supplies only rows, never a payload.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request(
+        &mut self,
+        frame: &Frame<'_>,
+        rule: RuleId,
+        arguments: &[ValueId],
+        owner: Option<ValueId>,
+        calls: usize,
+    ) -> Step<Value> {
+        use crate::{
+            outbox::native::{self, Request},
+            requests::{Asked, Reply},
+        };
+        use commonfabric_core_ir::identity::Id;
+        let Some(host) = &self.environment.world.requests else {
+            return Err(Failure::policy_unavailable());
+        };
+        let output = self.plan.reply(rule).ok_or_else(Failure::invalid_plan)?;
+        let owner = match owner {
+            Some(slot) => {
+                let row = self.arg(frame, slot)?;
+                let Value::Reference(Reference::Row(key)) = &*row.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Some(key.id)
+            }
+            None => None,
+        };
+        let arguments = self.frozen_args(frame, arguments)?;
+        let selected = try_map(&arguments, |row| match &*row.value {
+            Value::Reference(Reference::Row(key)) => Ok(key.clone()),
+            _ => Err(Failure::invalid_value()),
+        })?;
+        let rows = self.query(
+            self.plan.rules[&rule].query,
+            arguments,
+            &Cardinality::Many,
+            calls,
+        )?;
+        let Value::Array(rows) = &*rows.value else {
+            return Err(Failure::invalid_value());
+        };
+        let [row] = rows.as_slice() else {
+            return Err(Failure::invalid_value());
+        };
+        let Value::Record(fields) = &*row.value else {
+            return Err(Failure::invalid_value());
+        };
+        let payload = fields.get(&0).ok_or_else(Failure::invalid_value)?;
+        let disclosure =
+            native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
+        self.operand(&disclosure)?;
+        // A prompt that could not be computed is not sent (VIEW-80).
+        if row.has_failure() {
+            return Err(Failure::unavailable());
+        }
+        let mut label = self.operation_label()?;
+        let reply = if Request::idle(payload) {
+            Reply::Idle
+        } else if label != self.labels.public() && !Request::is_generation(payload) {
+            Reply::Settled(Err("Denied".into()))
+        } else if let Some(mut request) = Request::encode(payload, self.labels) {
+            request.label = label.clone();
+            self.charge(request.bytes.len() as u64)?;
+            match host.key(rule, &request, self.labels) {
+                Err(error) => Reply::Settled(Err(error.into())),
+                Ok(key) => {
+                    let asked = Asked {
+                        rule,
+                        response: Id::from_bytes(key.row_id(self.environment.identity)),
+                        key,
+                        rows: selected,
+                        owner,
+                        label: label.clone(),
+                    };
+                    let stored = crate::RowKey {
+                        relation: RelationId(rule.0),
+                        id: asked.response,
+                    };
+                    if self.trace_reads {
+                        self.overlay.reads.rows.insert(stored.clone());
+                    }
+                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                        self.operand(&row.existence)?;
+                        for field in row.fields.values() {
+                            self.operand(&field.label)?;
+                        }
+                        label = self.operation_label()?;
+                        if !self
+                            .labels
+                            .can_access_id(self.environment.session.clearance(), &label)?
+                        {
+                            return Err(Failure::read_refused());
+                        }
+                        let reply = request
+                            .reply(row, &label)
+                            .ok_or_else(Failure::invalid_value)?;
+                        if !matches!(reply, Reply::Settled(Ok(_))) {
+                            host.unsettled(asked);
+                        }
+                        reply
+                    } else {
+                        match host.absent(asked, self.environment.world, self.labels) {
+                            Ok(()) => Reply::Pending,
+                            Err(error) => Reply::Settled(Err(error.into())),
+                        }
+                    }
+                }
+            }
+        } else {
+            Reply::Settled(Err("Destination".into()))
+        };
+        Ok(reply.record(self.plan, output, &label))
     }
 
     /// Pattern reference equality includes labels on bound inputs. Compare

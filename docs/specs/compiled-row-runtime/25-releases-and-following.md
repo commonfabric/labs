@@ -320,6 +320,8 @@ following space has none in the publisher's.
   ([LIFE-62](13-lifecycle-and-migration.md#saving-a-pattern)), and writes
   the upgrade record of FOLLOW-29. Where the follow keeps source and the
   statement names a bundle, the bundle is stored with its source record.
+  The server compares the two afterwards
+  ([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)).
   Otherwise the plan is installed with no bundle (LIFE-58), and its source
   is requested from the source space.
 
@@ -327,12 +329,12 @@ following space has none in the publisher's.
 
 - **FOLLOW-27.** The acting principal of an upgrade event that a follow
   admits is the follow's issuer. The owner ruled this. The decision of
-  LIFE-59 admits an upgrade in two cases and no other: its acting
-  principal is an owner, or it is the event of FOLLOW-21 and FOLLOW-22
-  holds. Both cases are decided in the one place LIFE-60 names. The issuer
-  is the acting principal also after it has left the space or holds a
-  lesser role there (FOLLOW-12). The follow admits the event, and the
-  acting principal says whose decision the follow was.
+  LIFE-59 admits an upgrade that brings new source in two cases and no
+  other: its acting principal is an owner, or it is the event of FOLLOW-21
+  and FOLLOW-22 holds. Both cases are decided in the one place LIFE-60
+  names. The issuer is the acting principal also after it has left the
+  space or holds a lesser role there (FOLLOW-12). The follow admits the
+  event, and the acting principal says whose decision the follow was.
 - **FOLLOW-28.** A follow conveys the admission of that event and nothing
   else. The event runs no handler. It writes rows only through migration
   functions and defaults, which carry no principal's integrity (LIFE-6,
@@ -355,11 +357,13 @@ following space has none in the publisher's.
   log is, and a server's signature admits nothing by itself.
 - **FOLLOW-30.** The inspector checks each link of a succession that a
   follow admitted: the server's signature, the release statement against
-  the follow's publisher, the plan's hash against the statement, and that
-  the space's log holds the follow, holding, before the link. It reports a
-  link that fails any of these. The session whose message was the occasion
-  is not recorded with the event, is sent no outcome for it, and is sent
-  what every subscriber is sent when a plan changes (LIFE-14).
+  the follow's publisher, the plan's hash against the statement, unless
+  the link records that the server compiled the release's bundle itself
+  (LIFE-90), and that the space's log holds the follow, holding, before
+  the link. It reports a link that fails any of these. The session whose
+  message was the occasion is not recorded with the event, is sent no
+  outcome for it, and is sent what every subscriber is sent when a plan
+  changes (LIFE-14).
 
 The table compares an upgrade under a follow with a session that acts for
 a principal
@@ -429,15 +433,17 @@ rows is computed, recorded, and shown, and none of it is held back.
   installer of each rule that the follow's releases installed. The owner
   ruled this.
 - **FOLLOW-35.** A `save` with `check`, and `publish`, report the
-  difference in reach between the release before and the plan offered. A
-  loosened label, an incompatible type, and a broken consumer are refused
-  for every upgrade (LIFE-12), an owner's included, and are not reach.
+  difference in reach between the release before and the plan offered. An
+  incompatible type and a broken consumer are refused for every upgrade
+  (LIFE-12), an owner's included, and so is a loosened label where the
+  upgrade brings new source. None of them is reach.
 
 ### What carries to a successor
 
 Whatever names a pattern names it by one of three things: a permanent
 identifier of the lineage, the space's own record, or the hash of a plan.
-The first two carry through every upgrade. The third carries only by a
+The first two carry through every upgrade. The third carries through a
+recompilation of the same bundle (LABEL-126), and otherwise only by a
 statement.
 
 - **FOLLOW-36.** What is kept by identifier or in the space's record
@@ -458,8 +464,9 @@ statement.
 - **FOLLOW-37.** A statement that names a plan by its hash, such as an
   endorsement ([CLIENT-70](09-client-and-rendering.md#trusted-actions))
   and a trust statement
-  ([PLAN-59](03-compiler-and-plan.md#plan-identity)), carries to a
-  successor only as
+  ([PLAN-59](03-compiler-and-plan.md#plan-identity)), carries through a
+  recompilation as [LABEL-126](08-labels-and-policy.md#observations) says,
+  and to any other successor only as
   [LABEL-97](08-labels-and-policy.md#observations) says. A release
   statement is a succession statement from the plan of the release before
   to its own, signed by the publisher. It links for a statement whose
@@ -467,15 +474,16 @@ statement.
   statement that an owner of the following space issued in that space,
   from the time a follow of the lineage names the publisher, for the
   releases installed while that follow holds. It never links for a
-  statement of any other principal: a follow speaks for the space's
-  owners and for nobody else.
+  statement of any other principal: a follow speaks for the space's owners
+  and for nobody else.
 - **FOLLOW-38.** Three things do not carry. Evidence of a gesture made
   against the plan replaced is refused after the cutover
   ([CLIENT-66](09-client-and-rendering.md#trusted-actions)), because the
   person reviewed the earlier surface. A statement by hash whose issuer
-  named nobody for successions holds for its plan alone, until its issuer
-  signs another. And no statement carries across two lineages except by a
-  replacement map (FOLLOW-58).
+  named nobody for successions holds for its plan and those that a
+  recompilation of the same bundle put in its place (LABEL-126), until its
+  issuer signs another. And no statement carries across two lineages
+  except by a replacement map (FOLLOW-58).
 
 ### Across spaces and servers
 

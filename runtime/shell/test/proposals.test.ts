@@ -1,0 +1,286 @@
+/** Home decides proposals only in an instance whose plan the server supplies. */
+
+import { expect } from "@std/expect";
+
+import type {
+  DeviceConnection,
+  DeviceIdentity,
+} from "@commonfabric/lib-shell/row";
+import {
+  type Bytes,
+  type EventMessage,
+  FrameWriter,
+  type ResultValue,
+} from "@commonfabric/client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
+import { writeValue } from "../../client/src/protocol/outcome.ts";
+import { proposalsPanel } from "../src/row/proposals.ts";
+import { installGlobals } from "./browser-globals.ts";
+
+const lineage =
+  "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
+const column = 2;
+const view = 7;
+const verbs = [{ id: 11, name: "approve" }, { id: 12, name: "reject" }];
+
+interface Installed {
+  instance: string;
+  lineage?: string;
+  planHash: string;
+  system?: true;
+  /** The instance is still listed, but the server has none. */
+  removed?: true;
+}
+
+/** An element that records its text, children and click handler. */
+class FakeElement {
+  children: FakeElement[] = [];
+  disabled = false;
+  onclick?: (event: { isTrusted: boolean }) => Promise<void>;
+  style = {};
+  textContent = "";
+
+  append(...children: FakeElement[]) {
+    this.children = [...this.children, ...children];
+  }
+
+  replaceChildren(...children: FakeElement[]) {
+    this.children = children;
+  }
+
+  /** Returns this element and everything below it. */
+  all(): FakeElement[] {
+    return [this, ...this.children.flatMap((child) => child.all())];
+  }
+}
+
+function hash(byte: string) {
+  return byte.repeat(32);
+}
+
+/** The delivery of one pending proposal, as the server encodes it. */
+function delivery(subId: number, { instance, planHash }: Installed) {
+  const identifiers = new FrameWriter("payload");
+  identifiers.u32(subId);
+  identifiers.bytes(Uint8Array.fromHex(instance));
+  identifiers.bytes(Uint8Array.fromHex(planHash));
+  identifiers.u32(view);
+  identifiers.bool(false);
+  const texts = [
+    "{}",
+    "agent",
+    "p1",
+    "",
+    "pending",
+    "Order rye",
+    "shop",
+    "order",
+  ];
+  const fields = new Map<number, ResultValue>(
+    texts.map((value, id) => [id, { kind: "text", value }]),
+  );
+  const rows = new FrameWriter("payload");
+  rows.u32(0); // no prediction rows
+  rows.u32(1); // one window
+  rows.u32(view);
+  rows.u32(0);
+  rows.u32(1); // one edit
+  rows.u8(2);
+  rows.bytes(Uint8Array.fromHex(instance));
+  rows.bool(false);
+  rows.u32(1); // one column
+  rows.u32(column);
+  rows.bool(true);
+  rows.bool(false);
+  rows.bool(true);
+  writeValue(rows, { kind: "array", items: [{ kind: "record", fields }] });
+  rows.u32(0);
+  rows.u32(0);
+  return {
+    kind: "first",
+    seq: 5n,
+    subId,
+    positions: { space: 9n },
+    identifiers: identifiers.finish(),
+    rows: rows.finish(),
+  };
+}
+
+/** Shows Home's proposals for the listed instances. */
+async function show(installed: Installed[]) {
+  const text = { kind: "scalar", name: "string" };
+  const signed: { plan_hash: string; instance: string }[] = [];
+  const sent: EventMessage[] = [];
+  const find = (instance?: string) => {
+    const found = installed.find((item) => item.instance === instance);
+    if (!found) throw new Error("Unknown instance");
+    return found;
+  };
+  const driver = {
+    spaceInstance: () => Promise.resolve("space"),
+    describe: async (instance: string) => {
+      if (instance !== "space" && find(instance).removed) {
+        throw new RowUnavailable("Request refused");
+      }
+      return await Promise.resolve(
+        instance === "space" ? {} : {
+          ...find(instance),
+          exports: [
+            {
+              kind: "output",
+              name: "proposals",
+              id: view,
+              rows: {
+                kind: "record",
+                fields: [{
+                  id: column,
+                  name: "proposals",
+                  type: {
+                    kind: "array",
+                    element: {
+                      kind: "record",
+                      fields: Array.from(
+                        { length: 8 },
+                        (_, id) => ({ id, name: String(id), type: text }),
+                      ),
+                    },
+                  },
+                }],
+              },
+            },
+            ...verbs.map((verb) => ({
+              ...verb,
+              kind: "verb",
+              needsPerson: true,
+              callable: "meets",
+            })),
+          ],
+        },
+      );
+    },
+    read: () =>
+      Promise.resolve({
+        edits: installed.map((item) => ({
+          kind: "update",
+          id: item.instance,
+          fields: new Map(
+            [item.instance, item.lineage ?? lineage].map((hex, i) => [
+              i + 1,
+              { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
+            ]),
+          ),
+        })),
+      }),
+    subscribe: (subId: number, _: unknown, options: { instance: string }) =>
+      Promise.resolve(delivery(subId, find(options.instance))),
+    onFrame: () => () => {},
+    event: (handler: number, args: Bytes, id: string, options: object) => ({
+      handler,
+      arguments: args,
+      clientEventId: id,
+      ...options,
+    }),
+    invoke(event: EventMessage) {
+      sent.push(event);
+      return Promise.resolve({ kind: "committed" });
+    },
+  };
+  const device = {
+    async reviewPattern(fetch: () => Promise<Record<string, unknown>>) {
+      const { decision, disclosed_bindings: _, inputs: __, ...review } =
+        await fetch() as {
+          decision: { values: Record<string, string> };
+          plan_hash: string;
+          instance: string;
+        } & Record<string, unknown>;
+      signed.push(review);
+      return {
+        payload: JSON.stringify({
+          ...review,
+          user_inputs: decision.values,
+          gesture_time: 1,
+        }),
+      };
+    },
+  };
+  const restore = installGlobals({
+    document: { createElement: () => new FakeElement() },
+  });
+  try {
+    const page = new FakeElement();
+    await proposalsPanel(
+      page as unknown as HTMLElement,
+      device as unknown as DeviceIdentity,
+      { driver, socket: new EventTarget() } as unknown as DeviceConnection,
+    );
+    const texts = () => page.all().map((node) => node.textContent);
+    return {
+      sent,
+      signed,
+      texts,
+      async press(label: string) {
+        const button = page.all().find((node) => node.textContent === label);
+        if (!button?.onclick) throw new Error("Missing button");
+        await button.onclick({ isTrusted: true });
+        expect(texts()).not.toContain("Action failed");
+      },
+    };
+  } finally {
+    // The panel creates no element after it is shown.
+    restore();
+  }
+}
+
+describe("proposalsPanel()", () => {
+  // The shell knows none of the plan hashes in these cases.
+  const supplied: Installed = {
+    instance: hash("a1"),
+    planHash: hash("b1"),
+    system: true,
+  };
+
+  it("sends a decision that names the plan the person saw", async () => {
+    const page = await show([supplied]);
+    expect(page.texts()).toContain("Order rye");
+    await page.press("Approve");
+    expect(page.signed).toMatchObject([{
+      plan_hash: supplied.planHash,
+      template_hash: supplied.planHash,
+      instance: supplied.instance,
+    }]);
+    expect(page.sent).toMatchObject([{
+      handler: 11,
+      instance: supplied.instance,
+      planHash: supplied.planHash,
+    }]);
+  });
+
+  it("shows nothing of a pattern with another lineage", async () => {
+    const page = await show([{ ...supplied, lineage: hash("c1") }]);
+    expect(page.texts().filter(Boolean)).toEqual([]);
+  });
+
+  it("offers no decision in a pattern that the server does not supply", async () => {
+    const page = await show([{
+      instance: hash("a2"),
+      planHash: hash("b2"),
+    }]);
+    expect(page.texts().filter(Boolean)).toEqual(["Proposals unavailable"]);
+  });
+
+  it("finds the server's pattern behind others of its lineage", async () => {
+    const page = await show([
+      { instance: hash("a2"), planHash: hash("b2") },
+      { instance: hash("a3"), planHash: hash("b3"), removed: true },
+      supplied,
+    ]);
+    await page.press("Reject");
+    expect(page.sent).toMatchObject([{
+      handler: 12,
+      instance: supplied.instance,
+      planHash: supplied.planHash,
+    }]);
+  });
+});

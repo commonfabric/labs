@@ -214,15 +214,7 @@ fn field_payload(
     value: &mut Datum,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    if ty.optional
-        && let Value::Some(inner) = &*value.value
-        && !matches!(
-            plan.types[ty.ty.0 as usize],
-            TypeDef::Optional { .. } | TypeDef::Available { .. }
-        )
-    {
-        let mut payload = inner.clone();
-        payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
+    if let Some(payload) = crate::eval::types::present(plan, ty, value, labels)? {
         *value = payload;
     }
     Ok(())
@@ -1612,9 +1604,19 @@ impl BrowserCore {
         Ok(reply)
     }
 
-    /// Earliest future deadline in the current subscription images, in seconds.
+    /// The second at which the current subscriptions next change with no message:
+    /// a row or label expires, or a period ends that a view reads (T-VIEW-20).
+    /// A plan that no subscription shows any more still counts. The wake then
+    /// paints nothing.
     pub fn next_deadline(&self, now_ms: f64) -> Option<i64> {
         let now = seconds(now_ms).ok()?;
+        let mut periods = PlanSet::new();
+        for plan in self.plans.values() {
+            for view in plan.verified().executable().views.values() {
+                let read = view.inputs.iter().filter_map(ViewInput::period);
+                periods.extend(read.filter_map(|period| i64::try_from(period).ok()));
+            }
+        }
         self.snapshots
             .values()
             .filter_map(|snapshot| {
@@ -1627,6 +1629,10 @@ impl BrowserCore {
                     .chain(&snapshot.deadlines.labels)
                     .filter_map(|end| end.checked_add(1))
                     .filter(|end| *end > time)
+                    .chain(periods.iter().filter_map(|period| {
+                        let start = time.checked_sub(time.checked_rem_euclid(*period)?)?;
+                        start.checked_add(*period)
+                    }))
                     .min()
             })
             .min()

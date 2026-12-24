@@ -323,7 +323,10 @@ fewer than ten minutes separate the step's anchor from its job's.
 shorter one for the steps that install tools and browsers. A publication holds
 back the next one until it ends, so a step that hangs there would otherwise stop
 every later build from reaching Watershed for the six hours that GitHub allows a
-job.
+job. `MIRROR_TIMEOUT_MINUTES` there is not a step's bound. The step that
+downloads WebKit's packages passes it to `timeout`, which stops `apt` when the
+runner's mirrors are slow. Only when that download fails or is stopped does the
+next step install from Ubuntu's own server.
 
 ## Serial Test Files
 

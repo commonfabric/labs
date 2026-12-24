@@ -340,28 +340,51 @@ fn create_and_edit(
     origin: EventOrigin,
     authors: &[IntegrityAtom],
 ) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
-    create_and_edit_with(plan, origin, authors, |_, text, _| text)
+    create_and_edit_with(plan, (origin, None), authors, |_, text, _| text)
 }
 
 fn create_and_edit_with(
     plan: &ExecutablePlan,
-    origin: EventOrigin,
+    (origin, delegate): (EventOrigin, Option<&str>),
     authors: &[IntegrityAtom],
     event_field: impl Fn(HandlerId, Datum, &LabelDictionary) -> Datum,
 ) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
+    create_and_edit_in(plan, (origin, delegate), authors, event_field).map(|(stored, ..)| stored)
+}
+
+/// Also returns the rows that the two writes left, and what their labels mean.
+fn create_and_edit_in(
+    plan: &ExecutablePlan,
+    (origin, delegate): (EventOrigin, Option<&str>),
+    authors: &[IntegrityAtom],
+    event_field: impl Fn(HandlerId, Datum, &LabelDictionary) -> Datum,
+) -> Result<([Vec<IntegrityAtom>; 2], World, LabelDictionary), Refusal> {
     let verified = verify_plan(plan).unwrap();
     let identity = SpaceIdentity::new(&[1; 32]);
     let mut labels = LabelDictionary::new();
+    let floor = |policy: &PolicyDef| match &policy.integrity {
+        IntegrityExpr::Atom { atom } if atom.kind == atom_kind::AUTHORED_FOR => {
+            IntegrityPattern::AuthoredFor {
+                principal: "requester".into(),
+            }
+        }
+        IntegrityExpr::Atom { atom } if atom.kind == atom_kind::REPRESENTS_PRINCIPAL => {
+            IntegrityPattern::RepresentsPrincipal {
+                subject: "requester".into(),
+            }
+        }
+        _ => IntegrityPattern::AuthoredBy {
+            sender: Some("requester".into()),
+            message_id: None,
+        },
+    };
     let policy = BrowserPolicy {
-        bindings: [(POLICY, 0)].into(),
-        floors: [(
-            POLICY,
-            vec![IntegrityPattern::AuthoredBy {
-                sender: Some("requester".into()),
-                message_id: None,
-            }],
-        )]
-        .into(),
+        bindings: plan.policies.keys().map(|id| (*id, 0)).collect(),
+        floors: plan
+            .policies
+            .iter()
+            .map(|(id, policy)| (*id, vec![floor(policy)]))
+            .collect(),
         ..Default::default()
     };
     let mut world = materialize(&policy, plan, [], &mut labels, &Default::default()).unwrap();
@@ -412,6 +435,7 @@ fn create_and_edit_with(
         let mut evaluator =
             Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
         evaluator.origin = origin;
+        evaluator.delegate = delegate;
         evaluator.trigger = Some(&trigger);
         let edits = evaluator.handler(handler, args, 1, &mut labels, 65536)?;
         if let Change::Create(key, _) = &edits[0].change {
@@ -428,7 +452,7 @@ fn create_and_edit_with(
         }
         stored[step] = stored_label.integrity().to_vec();
     }
-    Ok(stored)
+    Ok((stored, world, labels))
 }
 
 /// Declares authorship without requiring it, as `AuthoredByCurrentUser` with
@@ -450,6 +474,273 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
         create_and_edit(&plan, EventOrigin::Engine, &[]).unwrap(),
         [vec![], vec![]]
     );
+}
+
+fn written_for(principal: &str) -> IntegrityAtom {
+    IntegrityAtom::AuthoredFor {
+        principal: principal.into(),
+        delegate: "agent".into(),
+    }
+}
+
+/// Changes both the claim a field declares and the one it requires.
+fn accept_delegates(plan: &mut ExecutablePlan) {
+    let policy = plan.policies.get_mut(&POLICY).unwrap();
+    policy.authorship.as_mut().unwrap().kind = atom_kind::AUTHORED_FOR;
+    if let IntegrityExpr::Atom { atom } = &mut policy.integrity {
+        atom.kind = atom_kind::AUTHORED_FOR;
+    }
+}
+
+#[test]
+fn a_delegates_event_never_adds_its_principals_authorship() {
+    for accept in [false, true] {
+        let mut plan = attested_plan();
+        if accept {
+            accept_delegates(&mut plan);
+        }
+        let store = |delegate, authors: &[IntegrityAtom]| {
+            let origin = (EventOrigin::Delegate, delegate);
+            create_and_edit_with(&plan, origin, authors, |_, text, _| text).unwrap()
+        };
+        assert_eq!(store(None, &[]), [vec![], vec![]]);
+        // A delegate that sends the person's own words is still the writer.
+        for authors in [vec![], vec![author("requester")], vec![author("other")]] {
+            assert_eq!(
+                store(Some("agent"), &authors),
+                [
+                    vec![written_for("requester")],
+                    vec![written_for("requester")]
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_field_that_accepts_a_delegate_also_accepts_its_principal() {
+    let direct = authored_plan(&[POST, EDIT]);
+    let mut either = direct.clone();
+    accept_delegates(&mut either);
+    let write = |plan, origin, authors: &[IntegrityAtom]| {
+        create_and_edit_with(plan, origin, authors, |_, text, _| text)
+    };
+    let session = (EventOrigin::Session, None);
+    let delegate = (EventOrigin::Delegate, Some("agent"));
+    for plan in [&direct, &either] {
+        assert_eq!(
+            write(plan, session, &[]).unwrap(),
+            [vec![author("requester")], vec![author("requester")]]
+        );
+    }
+    assert_eq!(
+        write(&either, delegate, &[]).unwrap(),
+        [
+            vec![written_for("requester")],
+            vec![written_for("requester")]
+        ]
+    );
+    // Without the recorded claim, the delegate's write cannot show who made it.
+    assert_eq!(
+        write(&either, (EventOrigin::Delegate, None), &[]),
+        Err(Refusal::Refused)
+    );
+    assert_eq!(write(&direct, delegate, &[]), Err(Refusal::Refused));
+    // A rule passes on either claim and adds none.
+    let rule = (EventOrigin::Engine, None);
+    let written = [written_for("requester")];
+    assert_eq!(
+        write(&either, rule, &written).unwrap(),
+        [written.to_vec(), written.to_vec()]
+    );
+    assert_eq!(write(&direct, rule, &written), Err(Refusal::Refused));
+    assert_eq!(write(&either, rule, &[]), Err(Refusal::Refused));
+}
+
+#[test]
+fn a_pattern_reads_whom_a_text_was_written_for_and_can_require_it() {
+    const CLAIM: PolicyId = PolicyId(1);
+    let (by, for_them) = (author("requester"), written_for("requester"));
+    for (kind, evidence, found) in [
+        (atom_kind::AUTHORED_BY, &by, true),
+        (atom_kind::AUTHORED_BY, &for_them, false),
+        (atom_kind::AUTHORED_FOR, &by, true),
+        (atom_kind::AUTHORED_FOR, &for_them, true),
+        (atom_kind::REPRESENTS_PRINCIPAL, &by, false),
+        (atom_kind::REPRESENTS_PRINCIPAL, &for_them, false),
+    ] {
+        for require in [false, true] {
+            let mut plan = attested_plan();
+            let mut policy = plan.policies[&POLICY].clone();
+            let mut atom = policy.authorship.take().unwrap();
+            atom.kind = kind;
+            policy.authorized_writers = None;
+            policy.integrity = IntegrityExpr::Atom { atom };
+            plan.policies.insert(CLAIM, policy);
+            let principal = plan_type(&mut plan, TypeDef::Principal);
+            let optional = plan_type(&mut plan, TypeDef::Optional { value: principal });
+            let boolean = plan_type(&mut plan, TypeDef::Bool);
+            let edit = plan.handlers[&EDIT].function.0 as usize;
+            let body = &mut plan.functions[edit].body.instructions;
+            let string = body[0].result.unwrap();
+            let text = ValueId(2);
+            body.truncate(1);
+            body.extend([
+                instruction(
+                    Some(optional),
+                    Operation::PrincipalOf {
+                        kind,
+                        values: vec![text],
+                    },
+                ),
+                instruction(
+                    Some(boolean),
+                    Operation::LabelMeets {
+                        value: text,
+                        requirement: CLAIM,
+                    },
+                ),
+            ]);
+            if require {
+                body.push(instruction(
+                    Some(string),
+                    Operation::RequireIntegrity {
+                        value: text,
+                        meets: ValueId(4),
+                    },
+                ));
+            }
+            body.extend(
+                [
+                    (KEY, if require { ValueId(5) } else { text }),
+                    (COUNT, ValueId(3)),
+                ]
+                .map(|(field, value)| {
+                    instruction(
+                        None,
+                        Operation::RowSet {
+                            row: ValueId(1),
+                            field,
+                            value,
+                        },
+                    )
+                }),
+            );
+            let effects = &mut plan.functions[edit].effects;
+            effects
+                .writes_through_parameters
+                .insert(ParameterId(1), [KEY, COUNT].into());
+            plan.handlers.get_mut(&EDIT).unwrap().effects = effects.clone();
+
+            let result = create_and_edit_in(
+                &plan,
+                (EventOrigin::Engine, None),
+                std::slice::from_ref(evidence),
+                |_, text, _| text,
+            );
+            if require && !found {
+                assert_eq!(result.err(), Some(Refusal::Refused), "{kind} {evidence:?}");
+                continue;
+            }
+            let (_, world, labels) = result.unwrap();
+            let row = world.rows.values().next().unwrap();
+            let principal = match &*row.fields[&COUNT].value {
+                Value::Some(principal) => Some(principal),
+                Value::Undefined => None,
+                value => panic!("expected an optional principal, not {value:?}"),
+            };
+            let name = principal.map(|principal| (*principal.value).clone());
+            let expected = found.then(|| Value::Principal("requester".into()));
+            assert_eq!(name, expected, "{kind} {evidence:?}");
+            // The author wrote the text, not the name that was read from it.
+            if let Some(principal) = principal {
+                assert_eq!(labels.resolve(&principal.label).unwrap().integrity(), []);
+            }
+        }
+    }
+}
+
+/// The integrity a new row stores for its text and for the principal field,
+/// which declares `RepresentsCurrentUser`. Another person wrote the text.
+fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
+    let mut plan = attested_plan();
+    let represents = PolicyId(1);
+    let mut policy = plan.policies[&POLICY].clone();
+    let mut claim = policy.authorship.take().unwrap();
+    claim.kind = atom_kind::REPRESENTS_PRINCIPAL;
+    policy.represented_principal = Some(claim);
+    plan.policies.insert(represents, policy);
+    let column = plan
+        .relations
+        .get_mut(&RECORDS)
+        .unwrap()
+        .fields
+        .get_mut(&COUNT)
+        .unwrap();
+    column.floor = Some(represents);
+    column.write_ceiling = Some(represents);
+
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let mut labels = LabelDictionary::new();
+    let policy = BrowserPolicy {
+        bindings: [(POLICY, 0), (represents, 0)].into(),
+        ..Default::default()
+    };
+    let world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+    let viewer = session(&labels, "requester", 0);
+    let written = labels
+        .intern(Label {
+            integrity: vec![author("other")],
+            ..Default::default()
+        })
+        .unwrap();
+    let event = Value::Record(
+        [
+            (KEY.0, Datum::new(Value::Text("text".into()), written)),
+            (
+                COUNT.0,
+                Datum::new(Value::Principal("requester".into()), labels.public()),
+            ),
+        ]
+        .into(),
+    );
+    let trigger = labels.public();
+    let (bindings, authority) = (Default::default(), Default::default());
+    let mut evaluator =
+        Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    evaluator.origin = origin;
+    evaluator.trigger = Some(&trigger);
+    let event = Datum::new(event, labels.public());
+    let edits = evaluator
+        .handler(POST, vec![event], 1, &mut labels, 65536)
+        .unwrap();
+    let Change::Create(_, row) = &edits[0].change else {
+        panic!("expected a new row")
+    };
+    [KEY, COUNT].map(|field| {
+        labels
+            .resolve(&row.fields[&field].label)
+            .unwrap()
+            .integrity()
+            .to_vec()
+    })
+}
+
+#[test]
+fn only_a_sessions_event_attests_that_a_row_represents_its_principal() {
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: "requester".into(),
+    };
+    // A delegate acts for the principal, so its rows represent them too.
+    for origin in [EventOrigin::Session, EventOrigin::Delegate] {
+        let [_, principal] = create_represented_row(origin);
+        assert_eq!(principal, std::slice::from_ref(&represents), "{origin:?}");
+    }
+
+    let [text, principal] = create_represented_row(EventOrigin::Engine);
+    assert_eq!(text, [author("other")]);
+    assert_eq!(principal, []);
 }
 
 #[test]
@@ -637,7 +928,7 @@ fn a_nested_record_projection_keeps_the_leaf_author() {
     let authors = [author("other")];
     let stored = create_and_edit_with(
         &plan,
-        EventOrigin::Engine,
+        (EventOrigin::Engine, None),
         &authors,
         |handler, text, labels| {
             if handler == EDIT {
@@ -674,7 +965,7 @@ fn an_unchanged_stored_field_keeps_its_author() {
     let authors = [author("other")];
     let stored = create_and_edit_with(
         &plan,
-        EventOrigin::Engine,
+        (EventOrigin::Engine, None),
         &authors,
         |handler, text, labels| {
             if handler == EDIT {
@@ -1530,6 +1821,7 @@ fn check_intermediate(source: Source) {
         EDIT,
         inputs,
         &Environment {
+            delegate: None,
             origin: EventOrigin::Engine,
             world: &oracle,
             clearance: viewer.clearance(),
@@ -2155,9 +2447,16 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
     let mut plain = plan.clone();
     plain_text_destination(&mut plain);
     for plan in [&plan, &literal, &plain] {
-        for origin in [EventOrigin::Engine, EventOrigin::Session] {
-            for integrity in [vec![], vec![author("other")]] {
-                let expected = create_and_edit(plan, origin, &integrity).unwrap();
+        for (origin, delegate) in [
+            (EventOrigin::Engine, None),
+            (EventOrigin::Session, None),
+            (EventOrigin::Delegate, None),
+            (EventOrigin::Delegate, Some("agent")),
+        ] {
+            for integrity in [vec![], vec![author("other")], vec![written_for("other")]] {
+                let expected =
+                    create_and_edit_with(plan, (origin, delegate), &integrity, |_, text, _| text)
+                        .unwrap();
                 if origin == EventOrigin::Engine
                     && plan.relations[&RECORDS].fields[&KEY].floor.is_none()
                 {
@@ -2183,6 +2482,7 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
                         handler,
                         args.clone(),
                         &Environment {
+                            delegate,
                             origin,
                             world: &world,
                             clearance: viewer.clearance(),
@@ -2363,6 +2663,7 @@ fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linea
             function,
             vec![oracle_value(&event)],
             &Environment {
+                delegate: None,
                 origin: EventOrigin::Session,
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -2629,6 +2930,7 @@ fn freezing_selected_arrays_charges_the_same_fuel_for_shared_and_independent_val
     let (bindings, writers) = (Default::default(), Default::default());
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
@@ -2874,6 +3176,75 @@ fn guarded_map_replacement_and_set_enumeration_strip_inserted_keys_and_values() 
         assert!(labels.resolve(&key.label).unwrap().integrity().is_empty());
     }
     assert_selected_row(&labels, &pair[&1], "replacement");
+}
+
+// The label of the presence stays on a value that the field holds, and the
+// evidence about the value stays valid.
+#[test]
+fn an_optional_field_of_a_record_holds_its_value_with_the_label_of_its_presence() {
+    let mut plan = fixture();
+    let optional = plan_type(&mut plan, TypeDef::Optional { value: INT });
+    let sparse = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    let record = TypeDef::Record {
+        fields: [(0, sparse)].into(),
+    };
+    let record = plan_type(&mut plan, record);
+    let both = record_type(&mut plan, &[record, record]);
+    let mut body = PureBody::new(vec![optional, optional]);
+    let built = body.record(record, &[ValueId(0)]);
+    let changed = Operation::RecordWith {
+        record: built,
+        fields: vec![RecordEntry {
+            field: 0,
+            value: ValueId(1),
+        }],
+    };
+    let changed = body.add(record, changed);
+    let result = body.record(both, &[built, changed]);
+    let function = body.finish(&mut plan, both, result);
+
+    let mut labels = LabelDictionary::new();
+    let secret = vec![vec![Atom::User("alice".into())]];
+    let evidence = vec![IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    }];
+    let [presence, content, expected] = [
+        (secret.clone(), vec![]),
+        (vec![], evidence.clone()),
+        (secret, evidence),
+    ]
+    .map(|(confidentiality, integrity)| {
+        let label = Label {
+            confidentiality,
+            integrity,
+        };
+        labels.intern(label).unwrap()
+    });
+    let present = |n| {
+        let value = Datum::new(Value::Int(n), content.clone());
+        Datum::new(Value::Some(value), presence.clone())
+    };
+    let absent = Datum::new(Value::Undefined, presence.clone());
+    for (args, held) in [
+        ([present(1), present(2)], [Some(1), Some(2)]),
+        ([absent.clone(), present(2)], [None, Some(2)]),
+        ([present(1), absent.clone()], [Some(1), None]),
+    ] {
+        let result = differential_result(&plan, function, args.into(), &mut labels);
+        for (index, held) in held.into_iter().enumerate() {
+            let Value::Record(records) = &*result.value else {
+                panic!("expected both records")
+            };
+            let Value::Record(fields) = &*records[&(index as u32)].value else {
+                panic!("expected a record")
+            };
+            let held = held.map(|n| Datum::new(Value::Int(n), expected.clone()));
+            assert_eq!(fields[&0], held.unwrap_or_else(|| absent.clone()));
+        }
+    }
 }
 
 #[test]

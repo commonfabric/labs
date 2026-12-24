@@ -530,7 +530,7 @@ fn write(value: Data, names: Names, out: &mut Vec<u16>, fuel: &mut Fuel) -> Resu
                 ascii(out, "null", fuel)
             }
         }
-        Data::Scalar(ScalarValue::Int(_)) => Err(Error::InvalidOperands),
+        Data::Scalar(ScalarValue::Int(_)) | Data::Bytes(_) => Err(Error::InvalidOperands),
         Data::Scalar(ScalarValue::String(units)) => quote(out, &units, fuel),
         Data::Array(values) => {
             ascii(out, "[", fuel)?;

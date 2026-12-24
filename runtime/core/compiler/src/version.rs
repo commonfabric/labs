@@ -11,7 +11,15 @@
 ///
 /// When in doubt, add a line. That the plans of the patterns in this repository
 /// stay the same does not show that every plan does.
-const PLAN_CHANGES: &[&str] = &["The compiler has a version."];
+const PLAN_CHANGES: &[&str] = &[
+    "The compiler has a version.",
+    "A tuple has a type of its own beside a record with the same types.",
+    "A freshness interval of less than one minute is refused.",
+    "A private field can be exported under its own name.",
+    "`isSyncing` accepts a member of a referenced instance.",
+    "Dates are read and written by a module that also holds `Temporal`.",
+    "A lock keeps its number for the input of a response.",
+];
 
 /// The compiler's version. A higher one is a later compiler.
 pub const VERSION: u32 = PLAN_CHANGES.len() as u32;

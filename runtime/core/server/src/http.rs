@@ -1102,7 +1102,14 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
     match segments.next().unwrap_or_default() {
         "" | "join" => true,
         ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
-        target if target.starts_with("cf%3A%2F%2F") => true,
+        // The two forms of a space link (ADDR-21). A carrier can escape the
+        // colons of the second, in either case of the hexadecimal digit.
+        link if ["cf%3A%2F%2F", "did:", "did%3A", "did%3a"]
+            .iter()
+            .any(|start| link.starts_with(start)) =>
+        {
+            true
+        }
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"
@@ -1144,7 +1151,7 @@ pub(crate) struct HttpState {
 pub async fn serve_directory(
     listener: TcpListener,
     static_dir: PathBuf,
-    auth: Auth,
+    mut auth: Auth,
     data: PathBuf,
     policy: crate::directory::CreationPolicy,
     compile: CompileConfig,
@@ -1157,8 +1164,14 @@ pub async fn serve_directory(
         return Err("Space files must be private".into());
     }
     let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let remote = auth.remote_view.take();
     let directory = tokio::task::spawn_blocking(move || {
-        crate::directory::Directory::gated(&data, policy, gate)
+        use crate::directory::Directory;
+        match (gate, remote) {
+            (Some(gate), Some(remote)) => Directory::with_remote_view(&data, policy, gate, remote),
+            (None, Some(_)) => Err("A remote view needs a directory with a gate".into()),
+            (gate, None) => Directory::gated(&data, policy, gate),
+        }
     })
     .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
@@ -1177,8 +1190,9 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy)?;
+    let deployment = &mut auth.deployment;
+    if let Some(policy) = &mut deployment.config.delegations {
+        directory.install_revocations(policy, &deployment.sessions)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());
@@ -1221,11 +1235,11 @@ pub async fn serve(
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
-    state
-        .directory
-        .shared
-        .following
-        .start(&state.directory.shared, state.auth.deployment.key.clone())?;
+    state.directory.shared.following.start(
+        &state.directory.shared,
+        state.auth.deployment.key.clone(),
+        Arc::downgrade(&state.compiler),
+    )?;
     let router = Router::new()
         .route(
             "/operator/wake-followers",
@@ -1666,7 +1680,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();

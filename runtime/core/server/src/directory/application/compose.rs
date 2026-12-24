@@ -131,9 +131,13 @@ impl Drop for Display<'_> {
 }
 
 impl Worker {
-    /// Marks what this space evaluates next as shown to viewers alone.
-    pub(super) fn display(&self) -> Display<'_> {
-        self.remote.borrow_mut().display = true;
+    /// Marks what this space evaluates next as shown to `peer` alone.
+    pub(super) fn display(&self, peer: &Peer) -> Display<'_> {
+        if self.remote.borrow_mut().begin(peer, true) {
+            // Another viewer's images can be at other cuts of these spaces.
+            let mut observed = self.observed.borrow_mut();
+            observed.retain(|_, observation| observation.cut.image().is_none());
+        }
         Display(self)
     }
 
@@ -613,7 +617,10 @@ impl Live {
                 }
             },
         };
-        turn.slot.wake(&directory, space).ok()?;
+        if turn.slot.wake(&directory, space).is_err() {
+            worker.remote.borrow_mut().closed.insert(space);
+            return None;
+        }
         Some((turn, reserved))
     }
 
@@ -794,6 +801,13 @@ impl Live {
         }
     }
 
+    /// The spaces a read crosses before it leaves this server.
+    fn remote_path(&self) -> Vec<Space> {
+        let mut path = self.application.held.borrow().clone();
+        path.push(self.core.space_id());
+        path
+    }
+
     /// Returns the image that shows `peer` a remote instance an event names,
     /// or `None` while one can still arrive. A refusal and a mismatched
     /// interface look like an absent instance.
@@ -810,7 +824,8 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key = ImageKey::new(peer, target, reader.hash(), interface).ok_or(NotFound)?;
+        let key =
+            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -894,7 +909,7 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(ProviderExpiry(None));
         }
-        let key = ImageKey::new(peer, address, reader.hash(), interface)?;
+        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
             .remote
             .borrow_mut()
@@ -1062,7 +1077,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<HostResult<()>> {
+    ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let role = peer.access(self)?;
         if !role.can_read() {
@@ -1111,8 +1126,9 @@ impl Live {
             audience: audience.clone(),
             role,
         };
+        let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
-            if let Err(error) = self.project_inherited(
+            match self.project_inherited(
                 peer,
                 reader,
                 *address.instance.as_bytes(),
@@ -1122,7 +1138,8 @@ impl Live {
                 session,
                 labels,
             )? {
-                return Some(Err(error));
+                Ok(inherited) => expiry.include(inherited),
+                Err(error) => return Some(Err(error)),
             }
         } else if let Err(error) = frame.project_reference(
             reader,
@@ -1149,7 +1166,7 @@ impl Live {
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
         }
-        Some(Ok(()))
+        Some(Ok(expiry))
     }
 
     fn project_provider(
@@ -1503,7 +1520,13 @@ pub(crate) fn unavailable_instance(
     id: Id,
     interface: InterfaceId,
     mark: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
 ) {
+    let missing = match reason {
+        UnavailableReason::Syncing => Value::Reason(reason),
+        _ => Value::Bool(true),
+    };
+    let missing = commonfabric_core_exec::Datum::new(missing, mark);
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, _) if (*handle, *contract) == (id,interface)));
     for export in std::iter::once(None).chain(
@@ -1515,10 +1538,7 @@ pub(crate) fn unavailable_instance(
     ) {
         let slot = (id, interface, export);
         world.member_values.remove(&slot);
-        world.member_unavailable.insert(
-            slot,
-            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-        );
+        world.member_unavailable.insert(slot, missing.clone());
     }
 }
 
@@ -1540,6 +1560,20 @@ impl Live {
                 None
             }
         }
+    }
+
+    /// Why an instance that a view could not project has no values.
+    fn absence(
+        &self,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> UnavailableReason {
+        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
+        else {
+            return UnavailableReason::Refused;
+        };
+        let busy = self.application.busy_sources.borrow();
+        let remote = self.application.remote.borrow();
+        remote.absence(&directory, &target, &busy)
     }
 
     pub(super) fn compose_projection(
@@ -1671,7 +1705,8 @@ impl Live {
                 if let Some(expiry) = self.available(external, projected) {
                     current.provider_expiry.include(expiry);
                 } else {
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                 }
             }
         }
@@ -1699,7 +1734,8 @@ impl Live {
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
                     } else {
-                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                        let reason = self.absence(external);
+                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                     }
                     current.home_inputs.extend(
                         program
@@ -1711,7 +1747,8 @@ impl Live {
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
                 for (_, _, interface, mark) in edges {
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    let reason = UnavailableReason::Refused;
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                     program
                         .external_arguments(id, interface, &mut host.world)
                         .ok()?;
@@ -1859,7 +1896,7 @@ impl Live {
                                     String::from_utf16(&output.name.current.to_utf16()).ok()?;
                                 let shape = d
                                     .plan
-                                    .array_result(&contract.outputs[&export], &declaration.plan);
+                                    .field_result(&contract.outputs[&export], &declaration.plan);
                                 if let Ok(mut value) = owner_frame
                                     .export_member(
                                         &declaration,
@@ -1998,7 +2035,7 @@ impl Live {
                         host.world.member_unavailable.insert(slot, flag(false));
                         continue;
                     };
-                    let shape = d.plan.array_result(required, &pd.plan);
+                    let shape = d.plan.field_result(required, &pd.plan);
                     let export_value = frame
                         .export_member(
                             &pd,
@@ -2016,6 +2053,15 @@ impl Live {
                             host.world.member_unavailable.insert(
                                 (id, interface, Some(export)),
                                 commonfabric_core_exec::Datum::new(Value::Bool(true), label),
+                            );
+                            continue;
+                        }
+                        Err(Unreadable::Syncing(reason)) => {
+                            let label = current.labels.join_ids(&mark, &reason).ok()?;
+                            let reason = Value::Reason(UnavailableReason::Syncing);
+                            host.world.member_unavailable.insert(
+                                (id, interface, Some(export)),
+                                commonfabric_core_exec::Datum::new(reason, label),
                             );
                             continue;
                         }
@@ -2153,6 +2199,24 @@ impl Effects {
         let child = self.child.as_ref()?;
         let id = *child.instance.id.as_bytes();
         Some((id, (&child.plan, child.instance.plan)))
+    }
+
+    /// The values that [`Self::commit`] stores outside the row overlay.
+    pub(super) fn owned_values(
+        &self,
+    ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
+        let arguments = self
+            .child
+            .iter()
+            .flat_map(|child| child.bindings.values())
+            .filter_map(|binding| match &binding.source {
+                Source::Value(value) => Some(&value.value),
+                _ => None,
+            });
+        self.flags
+            .iter()
+            .map(|(.., value)| &value.value)
+            .chain(arguments)
     }
 
     pub(super) fn commit(
@@ -2649,18 +2713,32 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
+/// Reports that a test has to start again, because the freshness interval of
+/// its request ended too early.
+#[cfg(test)]
+const LATE: &str = "The interval ended before the page was open";
+
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
-    foreign_windows(
-        r#"
+    // The interval starts at time zero and ends a few seconds from now. A slow
+    // host can reach the end before the page is open, or while the page reads
+    // the answer again. The next attempt has more time for both.
+    for (seconds, margin) in [(10, 1000), (40, 4000), (160, 16_000)] {
+        let end = (now() / 1000 + seconds) * 1000;
+        let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
-    const answer=generateText({prompt:s.name,freshness_interval_ms:2000});
-    return {title:answer.result??s.name};
+    const answer=generateText({prompt:s.name,freshness_interval_ms:END});
+    return {title:answer.result??answer.error??s.name};
 });
-"#,
-        Check::Freshness,
-    ).await
+"#
+        .replace("END", &end.to_string());
+        match foreign_windows(&provider, Check::Freshness { end, margin }).await {
+            Err(error) if error.to_string() == LATE => {}
+            result => return result,
+        }
+    }
+    Err(LATE.into())
 }
 
 #[cfg(test)]
@@ -2729,6 +2807,18 @@ fn configure_demand(
     let plan = assets.entries[&hash].installed.verified();
     live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
     Ok(())
+}
+
+/// Lets the first key send to the sink of [`model_registry`].
+#[cfg(test)]
+fn send_grant() -> commonfabric_core_store::labels::Grant {
+    commonfabric_core_store::labels::Grant {
+        id: [8; 32],
+        kind: "send".into(),
+        resource: [7; 32],
+        grantee: commonfabric_core_kernel::Atom::User(socket::key(1).did().to_string()),
+        deadline: None,
+    }
 }
 
 #[cfg(test)]
@@ -2843,12 +2933,20 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 enum Check {
     Intersecting,
     WindowDemand,
-    Private { viewer: u8, admitted: bool },
+    Private {
+        viewer: u8,
+        admitted: bool,
+    },
     Sender,
     Wave,
     Windows,
     Clock,
-    Freshness,
+    /// A request whose freshness interval ends at `end`. The page reads the
+    /// answer again `margin` before that. Both are in milliseconds.
+    Freshness {
+        end: u64,
+        margin: u64,
+    },
     Basis,
     Transitive,
     Diamond,
@@ -3011,9 +3109,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     };
     if let Some((viewer, admitted)) = private {
         use commonfabric_core_kernel::Atom;
-        use commonfabric_core_store::{
-            events::PrincipalId, labels::Grant, members::Subject, schema::Role,
-        };
+        use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3051,13 +3147,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
                     confidentiality: vec![vec![who]],
                     ..Default::default()
                 })?;
-                tx.record_grant(Grant {
-                    id: [8; 32],
-                    kind: "send".into(),
-                    resource: [7; 32],
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })
+                tx.record_grant(send_grant())
             })?;
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
@@ -3309,20 +3399,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
         }
-        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
-            use commonfabric_core_protocol::payload::{Edit, decode_projection};
-            let expected = commonfabric_core_store::schema::Value::text(&text.into());
-            decode_projection(rows, delta)
-                .unwrap()
-                .values()
-                .flatten()
-                .filter_map(|edit| match edit {
-                    Edit::Update { fields, .. } => Some(fields),
-                    _ => None,
-                })
-                .flat_map(|fields| fields.values().flatten())
-                .any(|field| field.value.as_ref() == Some(&expected))
-        }
 
         let (between, _) = install_bound(
             &mut client,
@@ -3389,7 +3465,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Freshness) {
+    if matches!(check, Check::Freshness { .. }) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3558,6 +3634,21 @@ export const Book = pattern((s:PatternState<State>)=>({
     async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket::receive(socket).await
+    }
+
+    fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let expected = commonfabric_core_store::schema::Value::text(&text.into());
+        decode_projection(rows, delta)
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .any(|field| field.value.as_ref() == Some(&expected))
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
@@ -3826,48 +3917,110 @@ export default Page;
             }
         );
     };
-    if matches!(check, Check::Freshness) {
+    if let Check::Freshness { end, margin } = check {
         let source = space(&note)?;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
             let cache = live.application.foreign.borrow();
             let provider = cache.values().next().unwrap();
-            let end = provider.expiry.0.expect("configured demand deadline");
-            assert_eq!(end, (provider.policy.time / 2 * 2 + 1) as i64);
-            (end + 1) as u64 * 1000
+            let last = provider.expiry.0.expect("configured demand deadline");
+            (last + 1) as u64 * 1000
         };
-        // Start in the first second of the bucket so the warm window
-        // can use the cached projection with the source writer held.
-        let phase = now() % 2000;
-        if phase >= 1000 {
-            tokio::time::sleep(std::time::Duration::from_millis(2000 - phase)).await;
+        let left = |until: u64| std::time::Duration::from_millis(until.saturating_sub(now()));
+
+        // A page of the source shows the answer to its request.
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: source.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "title").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
         }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        shared.turn(source).await?.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+            Ok(live)
+        })?;
+        let mut asking = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        exchange(&mut asking, request.clone()).await;
+        shared.turn(source).await?.slot.update(|live| {
+            live.drive_connectors(
+                &shared.policy,
+                &mut None,
+                std::task::Waker::noop(),
+                &mut None,
+                &mut None,
+            )
+        })?;
+        drop(asking);
+        let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        let shown = titles(exchange(&mut reader, request).await);
+
         let reply = exchange(&mut socket, subscribe("headings", false, 1)).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         let expires = deadline(&shared.turn(consumer).await?);
         let held = shared.turn(source).await?;
-        // The last whole second in this bucket still uses the cached answer.
-        tokio::time::sleep(std::time::Duration::from_millis(
-            (expires - 1000).saturating_sub(now()),
-        ))
-        .await;
+        if expires > end || now() + margin >= end {
+            drop(held);
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
+        assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
+        // Shortly before the end, the page still uses the cached answer.
+        tokio::time::sleep(left(end - margin)).await;
         let warm = exchange(&mut socket, window.clone()).await;
+        let late = now() >= end;
+        drop(held);
+        if late {
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
         assert!(
             matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
             "{warm:?}"
         );
-        drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(
-            expires.saturating_sub(now()),
-        ))
-        .await;
-        let reply = exchange(&mut socket, window.clone()).await;
-        assert!(
-            matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
-            "{reply:?}"
-        );
-        assert!(deadline(&shared.turn(consumer).await?) > expires);
+
+        // At the end, both pages change with no message from a client. The
+        // source issues the request again (EFFECT-27), and its page shows the
+        // new answer.
+        for (page, text) in [(&mut reader, Some("second")), (&mut socket, None)] {
+            loop {
+                let wait = left(end) + std::time::Duration::from_secs(30);
+                let update = tokio::time::timeout(wait, socket::receive(page))
+                    .await
+                    .expect("an update with no message from a client");
+                assert!(now() >= end);
+                let ServerMessage::Frame(frame) = update else {
+                    panic!("{update:?}")
+                };
+                let shows = |text| frame.deltas.iter().any(|d| has_text(&d.delta, true, text));
+                if text.is_none_or(shows) {
+                    break;
+                }
+            }
+        }
         stop.cancel();
         server.await??;
         return Ok(());

@@ -71,6 +71,18 @@ async fn challenge(
     credentials: &Credentials,
     grant: Option<&ReadDelegation>,
 ) -> Result<(Open, interaction::Session)> {
+    challenge_for("localhost", peer, server, number, credentials, grant).await
+}
+
+/// Challenges a client whose `open` must be signed for `authority`.
+async fn challenge_for(
+    authority: &str,
+    peer: &mut Socket,
+    server: &SigningKey,
+    number: u8,
+    credentials: &Credentials,
+    grant: Option<&ReadDelegation>,
+) -> Result<(Open, interaction::Session)> {
     let identity = server.did().to_string();
     let nonce = [number; 16];
     let challenge = Control::Challenge {
@@ -94,7 +106,7 @@ async fn challenge(
                 && open.signing_key
                     == commonfabric_core_identity::key_thumbprint(signer.public_key()))
     );
-    let statement = cose::to_be_signed(&open_bytes(&nonce, &identity, "localhost"));
+    let statement = cose::to_be_signed(&open_bytes(&nonce, &identity, authority));
     commonfabric_core_identity::verify_signature(
         signer.public_key(),
         &statement,
@@ -927,6 +939,15 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
 
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    describe_export(peer, space, items_query()).await
+}
+
+/// Describes a target with `query` and a verb.
+async fn describe_export(
+    peer: &mut Socket,
+    space: Id,
+    query: commonfabric_core_protocol::describe::Export,
+) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
         describe::{Callable, Describe, Described, Export, ExportKind, Type},
@@ -947,7 +968,6 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     };
     send(peer, 0, resolved.encode().unwrap()).await?;
     let request = Describe::decode(&binary(peer).await?).unwrap();
-    let query = items_query();
     let verb = Export {
         id: 18,
         name: "reset".into(),
@@ -964,6 +984,7 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         request_id: request.request_id,
         lineage,
         plan_hash: plan,
+        system: false,
         exports: vec![query, verb],
         existence: None,
         indexes: vec![],
@@ -1005,6 +1026,73 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
         Ok(())
     };
     tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+/// Journals a call whose connection ends before the server answers it.
+async fn cut_off_call(journal: &Journal, id: Id) -> Result<()> {
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    client.manual_recovery();
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let space = client.principal().digest();
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        binary(&mut peer).await?;
+        drop(peer);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let call = async {
+        let result = client
+            .call(&target, json!({}), id, &mut |_| Ok(false))
+            .await;
+        assert!(result.is_err());
+        Ok(())
+    };
+    tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_proven_miss_can_be_retired() -> Result<()> {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled, SettledState};
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    cut_off_call(&journal, id).await?;
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    // The server has trimmed its history past the event, then has not.
+    for (seq, trimmed_before_ms, proven) in [(1, crate::now() as i64 + 60_000, false), (2, 0, true)]
+    {
+        let respond = async {
+            let query = OutcomeQuery::decode(&binary(&mut peer).await?).unwrap();
+            assert_eq!(query.client_event_id, id);
+            let reply = Settled {
+                seq,
+                request_id: query.request_id,
+                state: SettledState::NotRecorded { trimmed_before_ms },
+            };
+            send(&mut peer, 0, reply.encode().unwrap()).await
+        };
+        let (retirement, ()) = tokio::try_join!(client.retire(id), respond)?;
+        assert!(journal.holds(id)?);
+        match retirement {
+            crate::Retirement::Kept(outcome) => {
+                assert!(!proven);
+                assert_eq!(outcome.json["status"], "unknowable");
+                assert_eq!(journal.list(true)?.len(), 1);
+            }
+            crate::Retirement::Unrecorded(unrecorded) => {
+                assert!(proven);
+                unrecorded.remove()?;
+                assert!(!journal.holds(id)?);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1084,31 +1172,40 @@ async fn query_field_names_follow_the_bound_export_across_view_ids() -> Result<(
     Ok(())
 }
 
-#[tokio::test]
-async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
+/// Accepts one row socket, and returns it with the URL its client requested.
+async fn accept_socket(listener: &TcpListener) -> Result<(Socket, String)> {
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
+    let (stream, _) = listener.accept().await?;
+    let mut url = String::new();
+    let socket = tokio_tungstenite::accept_hdr_async(
+        MaybeTlsStream::Plain(stream),
+        |request: &Request, mut reply: Response| {
+            let host = request.headers()["host"].to_str().unwrap();
+            url = format!("ws://{host}{}", request.uri());
+            reply
+                .headers_mut()
+                .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+            Ok(reply)
+        },
+    )
+    .await?;
+    Ok((socket, url))
+}
+
+#[tokio::test]
+async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let discovery = discovery_stream("127.0.0.1", address.port()).await?;
     assert!(discovery.nodelay()?);
     let _discovery_peer = listener.accept().await?;
 
-    let peer = async {
-        let (stream, _) = listener.accept().await?;
-        let socket =
-            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut reply: Response| {
-                reply
-                    .headers_mut()
-                    .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-                Ok(reply)
-            })
-            .await?;
-        Result::Ok(socket)
-    };
     let url = format!("ws://{address}/ws");
-    let (socket, _peer) =
-        tokio::try_join!(connect_socket(&url, ClientConfig::default().tls()?), peer)?;
+    let (socket, _peer) = tokio::try_join!(
+        connect_socket(&url, ClientConfig::default().tls()?),
+        accept_socket(&listener)
+    )?;
     assert!(socket.get_ref().get_ref().nodelay()?);
     Ok(())
 }
@@ -1467,27 +1564,140 @@ async fn a_subscription_ended_as_busy_resumes_with_a_fresh_baseline() -> Result<
     Ok(())
 }
 
+/// A baseline of `ids`, whose rows have no value in their one column.
+fn listed(
+    seq: u64,
+    sub: &commonfabric_core_protocol::protocol::SubscribeMessage,
+    ids: &[u8],
+    more: bool,
+) -> Vec<u8> {
+    use commonfabric_core_protocol::{
+        protocol::{Dictionaries, FirstMessage},
+        wire::Writer,
+    };
+    let mut rows = Writer::payload();
+    for word in [0, 1, 17, 0, 2 * ids.len() as u32] {
+        rows.u32(word).unwrap();
+    }
+    for (id, at) in ids.iter().zip(0..) {
+        rows.byte(1).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.u32(at).unwrap();
+        rows.byte(2).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.byte(0).unwrap();
+        rows.u32(1).unwrap();
+        rows.u32(1).unwrap();
+        rows.bytes(&[1, 0, 0]).unwrap();
+        rows.u32(0).unwrap();
+        rows.u32(0).unwrap();
+    }
+    let mut dictionaries = Dictionaries::default();
+    dictionaries.identifiers.extend(sub.sub_id.to_le_bytes());
+    dictionaries.identifiers.extend([6; 32]);
+    dictionaries.identifiers.extend([5; 32]);
+    dictionaries.identifiers.extend(17u32.to_le_bytes());
+    dictionaries.identifiers.push(more.into());
+    let first = FirstMessage {
+        seq,
+        sub_id: sub.sub_id,
+        request_id: sub.request_id,
+        positions: Default::default(),
+        dictionaries,
+        rows: rows.finish(),
+        support_rows: vec![],
+        changes: None,
+    };
+    ServerMessage::First(first).encode().unwrap()
+}
+
+/// Reads, or follows, a list of `ids` that the simulated server describes as `export`.
+async fn listed_items(
+    export: commonfabric_core_protocol::describe::Export,
+    ids: &[u8],
+    more: bool,
+    follow: bool,
+) -> Result<crate::ClientResult<crate::Items>> {
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let list = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_export(&mut peer, client.principal().digest(), export).await?;
+        let sub = subscription(&mut peer).await?;
+        assert_eq!(sub.window.count, client.limits.window);
+        send(&mut peer, 0, listed(3, &sub, ids, more)).await
+    };
+    let read = async {
+        Ok(match follow {
+            true => client.follow_list(&list).await?.next().await,
+            false => client.read_list(&list).await,
+        })
+    };
+    let ((), items) = timeout(TIMEOUT, async { tokio::try_join!(respond, read) }).await??;
+    Ok(items)
+}
+
+#[tokio::test]
+async fn a_list_is_read_whole_or_refused() -> Result<()> {
+    use commonfabric_core_protocol::describe::ExportKind;
+    let output = commonfabric_core_protocol::describe::Export {
+        kind: ExportKind::Output,
+        ..items_query()
+    };
+    for follow in [false, true] {
+        for ids in [&[][..], &[8, 9]] {
+            let items = listed_items(output.clone(), ids, false, follow).await??;
+            let item = Some(crate::TypedValue::Record(Default::default()));
+            assert_eq!(items, vec![item; ids.len()]);
+        }
+        let longer = listed_items(output.clone(), &[8, 9], true, follow).await?;
+        assert!(
+            matches!(longer, Err(crate::ClientError::Usage(_))),
+            "{longer:?}"
+        );
+        // The columns of a query have no names.
+        let query = listed_items(items_query(), &[8], false, follow).await?;
+        assert!(
+            matches!(query, Err(crate::ClientError::Protocol(_))),
+            "{query:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Serves `description` to one request.
+async fn serve_description(listener: &TcpListener, description: &Json) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut stream, _) = listener.accept().await?;
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await?);
+    }
+    let text = description.to_string();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        text.len()
+    );
+    stream.write_all(reply.as_bytes()).await?;
+    Ok(())
+}
+
 /// Serves the description that `describe` makes for the listener's
 /// authority to one request, and returns what discovery makes of it.
 async fn discovered(describe: impl FnOnce(&str) -> Json) -> Result<Json> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let authority = listener.local_addr()?.to_string();
-    let text = describe(&authority).to_string();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await?;
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            request.push(stream.read_u8().await?);
-        }
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-            text.len()
-        );
-        stream.write_all(reply.as_bytes()).await
-    });
-    let result = discover(&authority, false, &ClientConfig::default()).await;
-    server.await??;
+    let description = describe(&authority);
+    let config = ClientConfig::default();
+    let (result, served) = tokio::join!(
+        discover(&authority, false, &config),
+        serve_description(&listener, &description)
+    );
+    served?;
     result
 }
 
@@ -1568,5 +1778,201 @@ async fn discovery_verifies_a_description_requiring_only_understood_features() -
     })
     .await?;
     assert_eq!(description["identity"], server.did().as_str());
+    Ok(())
+}
+
+fn resolved(origin: &str, location: &str, pinned: bool) -> Option<String> {
+    socket_url(&origin.parse().unwrap(), location, pinned)
+}
+
+#[test]
+fn a_socket_path_stays_on_the_deployment_origin() {
+    for pinned in [false, true] {
+        for (origin, expected) in [
+            ("wss://server.invalid", "wss://server.invalid/api/socket"),
+            ("ws://127.0.0.1:8090/ws", "ws://127.0.0.1:8090/api/socket"),
+            ("ws://[::1]:8090/", "ws://[::1]:8090/api/socket"),
+        ] {
+            assert_eq!(
+                resolved(origin, "/api/socket", pinned).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unpinned_socket_stays_on_the_deployment_host_or_its_subdomains() {
+    for (origin, location) in [
+        ("wss://server.invalid", "wss://ws.server.invalid/api/socket"),
+        ("wss://server.invalid", "wss://a.b.server.invalid/"),
+        ("wss://server.invalid", "wss://server.invalid:8443/ws"),
+        ("wss://Server.invalid", "wss://ws.sERVER.invalid/ws"),
+        ("ws://127.0.0.1:8090", "ws://127.0.0.1:8091/ws"),
+        ("ws://[::1]:8090", "ws://[::1]:8091/ws"),
+    ] {
+        assert_eq!(resolved(origin, location, false).as_deref(), Some(location));
+    }
+    for (origin, location) in [
+        ("wss://server.invalid", "wss://other.invalid/ws"),
+        ("wss://server.invalid", "wss://evilserver.invalid/ws"),
+        (
+            "wss://server.invalid",
+            "wss://server.invalid.other.invalid/ws",
+        ),
+        ("wss://ws.server.invalid", "wss://server.invalid/ws"),
+        ("ws://127.0.0.1:8090", "ws://127.0.0.2:8090/ws"),
+        ("ws://127.0.0.1:8090", "ws://ws.127.0.0.1:8090/ws"),
+    ] {
+        assert_eq!(resolved(origin, location, false), None, "{location}");
+        // The pin vouches for the deployment that signed the location.
+        assert_eq!(resolved(origin, location, true).as_deref(), Some(location));
+    }
+}
+
+#[test]
+fn a_socket_keeps_the_transport_security_of_the_deployment() {
+    for (location, secure, plain) in [
+        (
+            "wss://ws.server.invalid/ws",
+            true,
+            "wss://ws.server.invalid/ws",
+        ),
+        (
+            "https://ws.server.invalid/ws",
+            true,
+            "wss://ws.server.invalid/ws",
+        ),
+        (
+            "ws://ws.server.invalid/ws",
+            false,
+            "ws://ws.server.invalid/ws",
+        ),
+        (
+            "http://ws.server.invalid/ws",
+            false,
+            "ws://ws.server.invalid/ws",
+        ),
+    ] {
+        for pinned in [false, true] {
+            assert_eq!(
+                resolved("wss://server.invalid", location, pinned).as_deref(),
+                secure.then_some(plain)
+            );
+            assert_eq!(
+                resolved("ws://server.invalid", location, pinned).as_deref(),
+                Some(plain)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_malformed_or_decorated_socket_is_refused_even_when_pinned() {
+    for location in [
+        "",
+        "ws",
+        "ws.server.invalid",
+        "//ws.server.invalid/ws",
+        "//evil.test/ws",
+        "ftp://ws.server.invalid/ws",
+        "wss://",
+        "wss:///ws",
+        "wss://ws server.invalid/ws",
+        "wss://user@ws.server.invalid/ws",
+        "wss://user:pass@ws.server.invalid/ws",
+        "wss://ws.server.invalid@evil.test/ws",
+        "wss://ws.server.invalid:port/ws",
+        "wss://ws.server.invalid:0/ws",
+        "wss://ws.server.invalid:65536/ws",
+        "wss://ws.server.invalid/ws?token=1",
+        "wss://ws.server.invalid/ws#fragment",
+        "/ws?token=1",
+        "/ws#fragment",
+    ] {
+        for pinned in [false, true] {
+            assert_eq!(
+                resolved("wss://server.invalid", location, pinned),
+                None,
+                "{location}"
+            );
+        }
+    }
+    assert_eq!(resolved("https://server.invalid", "/ws", true), None);
+}
+
+/// Connects to a deployment whose signed description has `socket`, and
+/// returns the error of the refused attempt.
+async fn refused_socket(socket: Json) -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let authority = listener.local_addr()?.to_string();
+    let description = signed_description(&SigningKey::from_seed(&[2; 32]), &authority, socket)?;
+    let endpoint = format!("ws://{authority}");
+    let (client, served) = tokio::join!(
+        Client::connect(
+            &endpoint,
+            Arc::new(credentials(1)),
+            Journal(Default::default()),
+            None,
+        ),
+        serve_description(&listener, &description)
+    );
+    served?;
+    match client {
+        Ok(_) => Err("Expected a refused socket".into()),
+        Err(error) => Ok(error.to_string()),
+    }
+}
+
+fn signed_description(server: &SigningKey, authority: &str, socket: Json) -> Result<Json> {
+    let mut description = json!({
+        "identity": server.did().as_str(),
+        "requires": ["base"],
+        "socket": socket,
+    });
+    commonfabric_core_protocol::lifecycle::sign_description(server, authority, &mut description)?;
+    Ok(description)
+}
+
+#[tokio::test]
+async fn connecting_refuses_a_missing_or_unrelated_socket() -> Result<()> {
+    assert_eq!(
+        refused_socket(Json::Null).await?,
+        "Missing deployment socket"
+    );
+    assert_eq!(
+        refused_socket("ws://other.invalid/ws".into()).await?,
+        "Unexpected deployment socket"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_on_another_host_authenticates_the_deployment_authority() -> Result<()> {
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(Credentials {
+        deployment: Some(server.did().clone()),
+        ..credentials(1)
+    });
+    let discovery = TcpListener::bind("127.0.0.1:0").await?;
+    let sockets = TcpListener::bind("127.0.0.1:0").await?;
+    let authority = discovery.local_addr()?.to_string();
+    let url = format!("ws://localhost:{}/api/socket", sockets.local_addr()?.port());
+    let description = signed_description(&server, &authority, url.as_str().into())?;
+    let endpoint = format!("ws://{authority}");
+    let deployment = async {
+        serve_description(&discovery, &description).await?;
+        let (mut peer, requested) = accept_socket(&sockets).await?;
+        assert_eq!(requested, url);
+        let opened = challenge_for(&authority, &mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, opened, person.signer.did(), 0, 60000).await?;
+        Ok(peer)
+    };
+    let (client, _peer) = tokio::try_join!(
+        Client::connect(&endpoint, person.clone(), Journal(Default::default()), None),
+        deployment
+    )?;
+    assert_eq!(client.endpoint, endpoint);
+    assert_eq!(client.authority.to_string(), authority);
     Ok(())
 }
