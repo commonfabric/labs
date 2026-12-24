@@ -465,7 +465,8 @@ export const Board = pattern((state: PatternState<State>) => ({
 ```
 
 The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page.
+`[UI]`. Its controls work as on its own page, except for shared editors and
+`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
 
 If the instance was removed, the reader has no access to it, or its view fails,
 its place shows "This item is not available." and the rest of the page stays.
@@ -1133,6 +1134,12 @@ cannot change it there, and the editor says so. The address of an editor does
 not name an instance, so the server could store the change in a field of the
 page. Give the instance a page of its own, and link to it, so that people can
 edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+
+**Browser limitation for tab fields in a shown instance.**
+The `PerSession` fields of an instance do not work where a page shows it from a
+stored reference. If a person types a draft there, the text does not appear, and
+the instance's handlers do not save it. Keep the draft in a `PerUser` field if
+other pages show the instance.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
