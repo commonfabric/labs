@@ -2405,16 +2405,6 @@ pub(super) async fn bind_input(
     result(&invoke_when_free(owner, request).await);
 }
 
-/// Whether a delivery takes a row back.
-fn removes(delta: &[u8]) -> bool {
-    use commonfabric_core_protocol::payload::{Edit, decode_projection};
-    let edits = decode_projection(delta, true).unwrap();
-    edits
-        .values()
-        .flatten()
-        .any(|e| matches!(e, Edit::Remove(_)))
-}
-
 fn assert_removed(delta: &[u8]) {
     assert!(removes(delta));
 }
