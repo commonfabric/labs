@@ -139,12 +139,23 @@ not write in the space get a limit of 1 MiB in each instance. It protects the
 store of a space from people whom nobody can remove as writers. Above it the
 write is refused with `limit`.
 
+Two faults of people who may only send are repaired here. An instance that a
+sender's event creates has a creator who may not write. Today none of its `once`
+events is sent, and the next change of a member refuses them for good as
+`creator-lost-access`. After this change only a write that needs more than the
+creator's role stops such an event. The call then stays pending, and its event
+is sent once the creator has the role. Second, a session whose own limit is the
+role `sender` can call no verb, because `permits` in `session/chain.rs` asks for
+the right to write. It asks for the role of the verb instead.
+
 *Tests,* `engine_verb_routing.rs`: a reader unfolds a list whose handler reads a
 stored row; their shared write is refused and names the space; an event that
 names another person's `PerUser` row is refused; a reader changes a value that
 an `agent` call reads, the value is stored and no run starts; a reader at the
-limit does not stop another person. *A person notices:* unfolding and filtering
-work in a list that they may only read.
+limit does not stop another person; a `once` event of an instance that a sender
+created waits, and is sent after its creator becomes a writer; a session with
+the limit `sender` calls a verb that admits senders, and no other. *A person
+notices:* unfolding and filtering work in a list that they may only read.
 
 These pattern tests change. The other steps with `refused("policy")` write
 shared values, declare a role or ask for evidence, and stay.
