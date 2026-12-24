@@ -553,6 +553,72 @@ export default pattern((s: PatternState<State>) => ({
     }
 }
 
+/// A person edits a row that holds a price that only its owner may read. The
+/// row is written again as a whole, and the price stays as it was.
+#[tokio::test]
+async fn an_edit_beside_a_withheld_field_keeps_its_value_and_its_label() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Item { name: string; price: Confidential<string, Owner>; tip?: Confidential<string, Owner> }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<Confidential<Default<string, "">, Owner>>;
+  edits: PerSpace<Default<number, 0>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.items.push({ name: "Pear", price: "ninety", tip: "ripe" });
+  s.note = "dear";
+});
+const rename = handler<void, State>((_, s) => {
+  for (const item of s.items) item.name = "Plum";
+  s.edits = s.edits + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={rename(s)}>Rename</button>
+    <h2>{s.edits} edits</h2>
+    <p>{s.note}</p>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><code>{item.price}</code><i>{item.tip}</i>
+    </li>)}</ul>
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("span").text, "Pear");
+    let result = app.fire(1, click("Rename")).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    let withheld = "Not shown to you";
+    let places = [("code", "ninety"), ("i", "ripe"), ("p", "dear")];
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        let view = app.view(viewer);
+        assert_eq!(view.one("h2").text, "1 edits");
+        assert_eq!(view.one("span").text, "Plum");
+        for (tag, value) in places {
+            let shown = if viewer == 0 { value } else { withheld };
+            assert_eq!(view.one(tag).text, shown, "{tag}");
+        }
+    }
+    for (_, value) in places {
+        assert!(app.receives(1, value).await);
+        assert!(!app.receives(2, value).await);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn unions_reach_text_attributes_and_reviews_as_the_characters_they_name() {
     let source = r#"
