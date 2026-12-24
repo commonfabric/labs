@@ -26,6 +26,8 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can hold each form of loop, with `break` and `continue`.",
     "A row repeats nothing for a check that the rows of its list share.",
     "A match has the groups of its regular expression, and a condition takes operands of any type.",
+    "`src` takes only a stored file.",
+    "The lock names requests and applied references by what holds them.",
     "What an instance shows has the scope of the field that holds the instance.",
 ];
 
