@@ -36,7 +36,7 @@ const fn estimate(stored: usize) -> usize {
 /// A verified plan with the bytes it was decoded from.
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
-    pub(crate) installed: InstalledPlan,
+    pub(crate) installed: Arc<InstalledPlan>,
     windows: BTreeMap<QueryId, SortedWindow>,
     used: AtomicU64,
 }
@@ -46,7 +46,7 @@ impl PlanAsset {
         Self {
             bytes,
             windows: cursor::projected_windows(installed.verified().executable()),
-            installed,
+            installed: Arc::new(installed),
             used: Default::default(),
         }
     }

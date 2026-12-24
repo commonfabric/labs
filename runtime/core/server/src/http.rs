@@ -303,7 +303,7 @@ impl PlanAssets {
             imports.dedup();
             let imports: Vec<_> = imports
                 .iter()
-                .map(|hash| &assets.entries[hash].installed)
+                .map(|hash| &*assets.entries[hash].installed)
                 .collect();
             #[cfg(feature = "measure")]
             crate::directory::measurement::record(

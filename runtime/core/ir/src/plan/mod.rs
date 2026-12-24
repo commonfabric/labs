@@ -160,7 +160,7 @@ pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sor
 pub use policy::*;
 pub use query::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub use search::StoredTextSearch;
+pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
 
 identifiers!(u32;
