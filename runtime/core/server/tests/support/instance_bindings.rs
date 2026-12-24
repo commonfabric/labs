@@ -7356,9 +7356,9 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-// DATA-12. Private inputs that name an instance do not take it from a public
+// DATA-12. A private input that names an instance does not take it from a public
 // reference on the same page, bound with the page or stored by a handler. An empty
-// place would tell where the private inputs lead.
+// place would tell where the private input leads.
 #[tokio::test]
 async fn a_private_input_leaves_a_public_reference_alone() {
     let source = r#"
@@ -7420,6 +7420,90 @@ export const Page = pattern((s:PatternState<State>)=>({
                     let reply = format!("{reply:?}").chars().take(300).collect::<String>();
                     wrong.push((editing, elsewhere, stored, reply));
                 }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// DATA-12. A person cannot find out by a guess which instance a private input names.
+// The page and a call answer the same if the input names another instance.
+#[tokio::test]
+async fn a_guess_does_not_tell_which_instance_a_private_input_names() {
+    use commonfabric_core_client::{Entity, at, parse_lenient};
+    let note = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,[UI]:<p>{s.title}</p>}));
+"#;
+    let source = r#"
+import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Titled = {title:string};
+type Drawn = {[UI]:JSX.Element};
+type State = {a:Confidential<InstanceRef<Titled>,Owner>;b:Confidential<InstanceRef<Drawn>,Owner>;m:InstanceRef<Drawn>;log:Default<string,"empty">;body:Default<Text,"">};
+const guess = handler<{card:InstanceRef<Titled>},State>(({card},s)=>{s.log=isUnavailable(card.title)?"gone":card.title;});
+export const Page = pattern((s:PatternState<State>)=>({
+    guess:guess(s), [UI]:<div>EDITOR<p>{CONTENT}</p></div>
+}));
+"#;
+    let source = source.replace("OWNER", &did(&id(1)));
+    let (dir, server, mut owner, [near, _, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, near, 243, writer).await;
+    let lock = pattern(&mut owner, near, note, next()).await;
+    let mut notes = vec![];
+    for title in ["first", "other"] {
+        let title = [("title", text(title))];
+        notes.push(instance(&mut owner, near, &lock, next(), &title).await);
+    }
+    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&near.0)), None).unwrap();
+    let card = at(&base, Entity::Row(notes[0].1), vec![]).unwrap();
+    let mut client = client_of(&server, dir.path(), 2).await;
+    let mut wrong = vec![];
+    for editor in ["", "<cf-code-editor $value={s.body}/>"] {
+        for content in [
+            "s.log",
+            r#"isUnavailable(s.m[UI])?"gone "+s.log:"there "+s.log"#,
+        ] {
+            let page = source.replace("EDITOR", editor).replace("CONTENT", content);
+            let page = pattern(&mut owner, near, &page, next()).await;
+            let mut answers = std::collections::BTreeSet::new();
+            for named in &notes {
+                let bound = [
+                    ("a", Value::Ref(named.1)),
+                    ("b", Value::Ref(named.1)),
+                    ("m", Value::Ref(notes[0].1)),
+                ];
+                let app = instance(&mut owner, near, &page, next(), &bound).await;
+                let mut seen = vec![];
+                for called in [false, true] {
+                    if called {
+                        let verb = at(&base, Entity::Row(app.1), vec!["guess".into()]).unwrap();
+                        let args = serde_json::json!({"card": card.to_string()});
+                        let mut confirm = |_: &serde_json::Value| Ok(false);
+                        let reply = client.call(&verb, args, app.1, &mut confirm).await.unwrap();
+                        seen.push(format!("{} {}", reply["status"], reply["class"]));
+                    }
+                    seen.push(match open(&server, 2, app, &page).await {
+                        ServerMessage::First(first) => ["empty", "first", "gone"]
+                            .iter()
+                            .flat_map(|log| ["", "gone ", "there "].map(|m| format!("{m}{log}")))
+                            .filter(|shown| contains_value(&first.rows, text(shown)))
+                            .collect(),
+                        ServerMessage::Refusal(refusal) => format!("{:?}", refusal.reason),
+                        reply => panic!("{reply:?}"),
+                    });
+                }
+                answers.insert(seen);
+            }
+            if answers.len() != 1 {
+                wrong.push((editor, content, answers));
             }
         }
     }

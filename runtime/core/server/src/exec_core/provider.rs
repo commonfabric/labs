@@ -7,13 +7,13 @@ use crate::{
     resolve::Passed,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, Refusal, VerifiedPlan,
+    Datum, Reference, Refusal, RowKey, VerifiedPlan, World,
     across::transfer,
     eval::{OutputRow, QueryBindings, QueryOutput},
     members::Member,
     runtime::QueryOrder,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow};
 use std::rc::Rc;
 
@@ -744,6 +744,7 @@ impl BrowserBindings {
             return Ok(());
         }
         let mut handles = BTreeSet::new();
+        let (session, _) = checked(policy.session(reader, 0, &projection.dictionary))?;
         let labels = &mut projection.dictionary;
         let world = &mut projection.world;
         for (key, row) in &world.rows {
@@ -751,16 +752,22 @@ impl BrowserBindings {
                 continue;
             };
             for (field, value) in &row.fields {
+                let mut held = Vec::new();
                 checked(commonfabric_core_exec::instances::visit_handles(
                     plan,
                     relation.fields[field].ty.ty,
                     value,
                     &mut |id, _| {
                         if live.contains(&id) && !world.instance_roles.contains_key(&id) {
-                            handles.insert(id);
+                            held.push(id);
                         }
                     },
                 ))?;
+                if !held.is_empty()
+                    && readable_field(world, key, *field, session.clearance(), labels)?
+                {
+                    handles.extend(held);
+                }
             }
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
@@ -969,30 +976,14 @@ impl BrowserBindings {
                     .stored_label(key, *field, &mut parent.dictionary),
             )?
             .ok_or("Unlabeled input")?;
+            // Nothing on the page may tell where a reference leads that its reader
+            // may not read. The page is as if the reference were empty.
+            if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
+                continue;
+            }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
-            // Whether the page opens must not depend on where a reference leads
-            // that its reader may not read.
-            if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
-                crate::directory::application::withhold_instance(
-                    &mut parent.world,
-                    &consumer,
-                    id,
-                    interface,
-                    audience,
-                );
-                reader.declaration().input_arguments(
-                    name,
-                    id,
-                    interface,
-                    &mark,
-                    &mut parent.dictionary,
-                    &mut parent.world,
-                )?;
-                continue;
-            }
-            parent.world.unfollowed.remove(&(id, interface));
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));
             }
@@ -1312,6 +1303,41 @@ fn instance_existence(
     Ok(labels.intern(portable_class(classes, class)?)?)
 }
 
+/// Whether a reader may read a stored field. A page follows no other references.
+pub(crate) fn readable_field(
+    world: &World,
+    key: &RowKey,
+    field: FieldId,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> HostResult<bool> {
+    let label = checked(world.stored_label(key, field, labels))?;
+    Ok(match label {
+        Some(label) => labels.can_access_id(clearance, &label)?,
+        None => false,
+    })
+}
+
+/// Whether a plan declares an instance input that this reader may not read. The
+/// answer is the same while the input is empty.
+pub(super) fn hides_instance_input(
+    plan: &ExecutablePlan,
+    world: &World,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> HostResult<bool> {
+    for (id, slot) in &plan.inputs {
+        if commonfabric_core_exec::space_instance::instance_interface(plan, slot).is_some()
+            && let Some((key, field)) = world.inputs.get(id)
+            && let Some(declared) = world.field_labels.get(&(key.relation, *field))
+            && !labels.can_access_id(clearance, declared)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The contracts that a reader has for each instance.
 pub(crate) type Handles = BTreeMap<Id, BTreeSet<InterfaceId>>;
 
@@ -1379,7 +1405,6 @@ pub(super) fn resolve_external_handles(
         return Ok(Vec::new());
     }
     let mut handles = Handles::new();
-    let mut hidden = Vec::new();
     for (key, row) in &world.rows {
         let Some(relation) = plan.relations.get(&key.relation) else {
             continue;
@@ -1395,17 +1420,10 @@ pub(super) fn resolve_external_handles(
             if held.is_empty() {
                 continue;
             }
-            let mark = checked(world.stored_label(key, *field, labels))?;
-            let readable = match mark {
-                Some(mark) => labels.can_access_id(session.clearance(), &mark)?,
-                None => true,
-            };
-            if readable {
+            if readable_field(world, key, *field, session.clearance(), labels)? {
                 for (id, interface) in held {
                     handles.entry(id).or_default().insert(interface);
                 }
-            } else {
-                hidden.append(&mut held);
             }
         }
     }
@@ -1420,14 +1438,9 @@ pub(super) fn resolve_external_handles(
         selected,
         &mut handles,
     ))?;
-    let resolved = project_handles(
+    project_handles(
         verified, world, session, labels, handles, homes, resolver, external, read,
-    )?;
-    for (id, interface) in hidden {
-        let public = labels.public();
-        crate::directory::application::withhold_instance(world, plan, id, interface, public);
-    }
-    Ok(resolved)
+    )
 }
 
 /// Projects each instance that has no projection yet into the world of its reader.
@@ -1452,14 +1465,13 @@ pub(super) fn project_handles(
         for interface in contracts {
             // The readers of the instance's space, once they are known.
             let mut audience = labels.public();
-            if !world.unfollowed.remove(&(id, interface))
-                && (world
-                    .member_unavailable
-                    .contains_key(&(id, interface, None))
-                    || world
-                        .member_values
-                        .keys()
-                        .any(|(h, i, _)| *h == id && *i == interface))
+            if world
+                .member_unavailable
+                .contains_key(&(id, interface, None))
+                || world
+                    .member_values
+                    .keys()
+                    .any(|(h, i, _)| *h == id && *i == interface)
             {
                 continue;
             }
