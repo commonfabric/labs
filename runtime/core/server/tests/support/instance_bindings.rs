@@ -6554,9 +6554,11 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
         }
     }
     let state = "card:Confidential<InstanceRef<Titled>,Owner>";
+    // The last page holds the input and shows nothing of it, so it opens for everyone.
     let reads = [
         "<p>{s.card.title}</p>",
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
+        "",
     ];
     let mut wrong = vec![];
     for read in reads {
@@ -6571,17 +6573,22 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
                 };
                 let bound = [("card", named(0))];
                 let app = instance(&mut owner, near, &page, next(), &bound).await;
-                let mut open_page = watch(&server, 1, app, &page, "first").await;
+                let mut open_page = match read {
+                    "" => None,
+                    _ => Some(watch(&server, 1, app, &page, "first").await),
+                };
                 let case = (read, *elsewhere, editing);
                 let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
                 let view = page.views.active["entry#Page.[UI]"];
                 let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
                 let shown = matches!(&reply, ServerMessage::First(_));
-                eprintln!("OPEN {case:?} second person {shown}");
+                assert!(shown || !read.is_empty(), "{reply:?}");
 
                 let card = page.exports.active["input:entry#Page.card"];
                 bind_input(&mut owner, near, app.1, card, next(), named(1)).await;
-                updates(&mut open_page, "second").await;
+                if let Some(page) = &mut open_page {
+                    updates(page, "second").await;
+                }
                 invoke_unit(&mut owner, app, "copy", next()).await;
                 if !shown {
                     continue;
@@ -6589,7 +6596,6 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
                 loop {
                     let bytes = receive(&mut tab).await;
                     let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-                    eprintln!("FRAME {case:?} {} deltas", frame.deltas.len());
                     let mut deltas = frame.deltas.iter();
                     if deltas.any(|d| contains_value(&d.delta, text("none"))) {
                         break;
