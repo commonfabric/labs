@@ -4773,10 +4773,17 @@ fn commit_batch(
             .destination
             .as_ref()
             .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
+        &mut sequencing.checked,
         &overlay,
     )?;
     if let Some((event, edit)) = &paired {
-        text.include_setter(store, plan, PlanHash(event.plan_hash), edit)?;
+        text.include_setter(
+            store,
+            plan,
+            PlanHash(event.plan_hash),
+            &mut sequencing.checked,
+            edit,
+        )?;
     }
     // Progress updates only the reserved issue record, outside the queue's
     // application lineage. It has no searchable fields.
@@ -5292,7 +5299,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
     let mut sequencing = super::Sequencing::default();
     let mut ids = IngressReservations::open(&mut store, 16.try_into()?, 0, |_| Ok(()))?;
     ids.take_block(&mut store)?;
-    ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash)?;
+    ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Default::default())?;
     for n in [1u8, 2] {
         let key = SigningKey::from_seed(&[n; 32]);
         let actor = key.did().digest();

@@ -74,6 +74,80 @@ impl Operation {
         )
     }
 
+    /// Reports whether the result follows from the operands and the function's
+    /// variables alone. Control flow and calls depend on what they run, so
+    /// they do not count.
+    pub fn uses_operands_only(&self) -> bool {
+        use Operation::*;
+        match self {
+            // The host answers the operations with the highest numbers.
+            Library { op, .. } => {
+                op.0 < 0xf000_0000
+                    || matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
+            }
+            Constant { .. }
+            | Null
+            | Not { .. }
+            | BoolEq { .. }
+            | EnumEq { .. }
+            | RefEq { .. }
+            | Convert { .. }
+            | ContextNumber { .. }
+            | NumberArithmetic { .. }
+            | NumberCompare { .. }
+            | NumberNegate { .. }
+            | IntArithmetic { .. }
+            | IntCompare { .. }
+            | IntNegate { .. }
+            | DecimalArithmetic { .. }
+            | DecimalCompare { .. }
+            | DecimalNegate { .. }
+            | RecordNew { .. }
+            | RecordGet { .. }
+            | RecordWith { .. }
+            | OptionalNone
+            | OptionalSome { .. }
+            | OptionalIsSome { .. }
+            | OptionalGet { .. }
+            | UnionNew { .. }
+            | UnionTag { .. }
+            | UnionGet { .. }
+            | ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArraySplice { .. }
+            | ArrayConcat { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. }
+            | ToVector { .. }
+            | Distance { .. }
+            | Copy { .. }
+            | LocalGet { .. }
+            | LocalSet { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Reports whether reaching the next instruction depends on avoiding a
     /// function exit. A yield or a local branch stays inside the function.
     pub fn may_exit_function(&self) -> bool {

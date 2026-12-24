@@ -575,6 +575,7 @@ impl<'a> Projected<'a> {
             existence: self.row.existence,
             contribution: self.text.contribution,
             equality: &self.text.equality,
+            tested: &[],
         }
     }
 }
