@@ -44,8 +44,10 @@ export default pattern((state: PatternState<State>) => ({
 Keep views and derived values pure. Read fields directly and derive lists
 with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
 Sorting stored rows requires a comparator.
-Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
-`.splice()` or `.push()`.
+`.sort()`, `.reverse()`, `.splice()` and `.push()` change their array. Use them
+in a handler or in a function at module scope, on an array that this code made
+itself
+([Work with local arrays and records](#work-with-local-arrays-and-records)).
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -287,6 +289,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
+- An input that names the readers of the new instance, as `UserRole<"owner">`
+  uses it, must name at least one person. Otherwise the event is refused with
+  `invalid`.
 - A web address that a person typed opens as an outside link only from a row that
   their event added with `push`. An address in an argument or a first row does
   not open.
@@ -430,6 +435,53 @@ value.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
+
+## Show another instance's view
+
+Write the reference itself in JSX to show the instance's own view there. This
+board shows each card that a person added to it:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Entry = { card: InstanceRef<{ title: string }> };
+type State = { cards: Default<Entry[], []> };
+
+const add = handler<Entry, State>(({ card }, state) => {
+  state.cards.push({ card });
+});
+
+export const Board = pattern((state: PatternState<State>) => ({
+  add: add(state),
+  [UI]: (
+    <main>
+      {state.cards.map((entry) => <section>{entry.card}</section>)}
+    </main>
+  ),
+}));
+```
+
+The instance can use any pattern that exports the declared fields and a
+`[UI]`. Its controls work as on its own page, except for shared editors and
+`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+
+If the instance was removed, the reader has no access to it, or its view fails,
+its place shows "This item is not available." and the rest of the page stays.
+The pattern cannot tell that this happened. An instance is never drawn inside
+itself, so two boards that show each other end in the same text.
+
+An instance of another space, on this server or on another one, shows that text
+too, because only instances of the page's own space are drawn. Its exported
+fields can still be read, as
+[Read another instance's rows](#read-another-instances-rows) describes.
 
 ## Read another instance's query
 
@@ -744,6 +796,66 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Work with local arrays and records
+
+A function and a handler can change an array that they made. An array from the
+state or from an event stays as it is, so copy it first:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  next: Default<string, "">;
+  waiting: Default<string[], []>;
+  totals: Default<string[], []>;
+}
+
+const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  const queue = lines.slice();
+  queue.sort();
+  const next = queue.shift();
+  if (next !== undefined) state.next = next;
+  state.waiting = queue;
+
+  const counts = new Map<string, number>();
+  for (const line of lines) {
+    const [name = "none", ...items] = line.split(",");
+    counts.set(name, (counts.get(name) ?? 0) + items.length);
+  }
+  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  next: state.next,
+  waiting: state.waiting,
+  totals: state.totals,
+  load: load(state),
+}));
+```
+
+`list[i]` can be `undefined`, and the compiler asks for a check, as in
+`const row = list[i]; if (row !== undefined) …` or `list[i] ?? other`. An editor
+does not ask for it. `list[i]!` is refused, because nothing checks it.
+
+As in JavaScript, two names can hold the same array, and a change through one
+shows in the other. A function can change an array that its caller made and
+passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
+stores what the array holds at that moment.
+
+`pop` takes one element and leaves the rest where it is. `shift` moves the rest
+by one place, which costs a sixty-fourth of its length: taking all of 4,096
+entries, the most that an array holds, costs about 14% of the fuel of a handler.
+
+A local record is not changed. Write a new one, as in `{ ...record, count: 2 }`,
+and leave a field out with `const { count, ...others } = record`. For the state
+and for a stored row, `Object.assign(row, { title, done: true })` writes several
+fields at once.
+
 ## Take a text apart
 
 `match` gives the first match of a regular expression without the flag `g`, or
@@ -900,6 +1012,13 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+`PerUser` and `PerSession` do not make a value private. A value keeps the
+readers that it has. If a handler copies text that every member of the space may
+read into a `PerUser` draft, another handler can write the draft back for the
+members without a release. Text that only some members may read keeps that limit
+in the draft too. To keep a value from others, declare its readers with
+`Confidential`.
+
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
@@ -1023,15 +1142,18 @@ export default pattern((s: PatternState<State>) => {
 - A failed request is sent again only when the text changes, when the time in
   `freshness_interval_ms` has passed if you set it, or after the server has
   removed the stored answer. Store `answer.error` in the same way to show it.
+  The error is `Timeout` if the service did not answer in time. It is `Expired`
+  if the server did not send the request in time, for example because many others
+  waited in front of it, or if an update of the pattern replaced the request
+  before its answer was stored.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000
   reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
-  of processor time, 250 took 12, and 1,000 took 105. The other events of the
-  space wait while it stores the answers that have arrived. One more review in
-  a list of 1,000 took 0.4 seconds.
+  of processor time, 250 took 12, and 1,000 took 105. Other events of the space
+  run in between. One more review in a list of 1,000 took 0.4 seconds.
 - Write the instruction in `system` and pass the stored text as `prompt`. The
   rows of a long list share the work of one evaluation ("Send an event for each
   row" below). With 1,000 reviews, a review of up to about 7,800 characters is
@@ -1094,6 +1216,21 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
+**Browser limitation for shared editors in a shown instance.**
+A page can show another instance whose view has a
+[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
+cannot change it there, and the editor says so. The address of an editor does
+not name an instance, so the server could store the change in a field of the
+page. Give the instance a page of its own, and link to it, so that people can
+edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+
+**Browser limitation for tab fields in a shown instance.**
+The `PerSession` fields of an instance do not work where a page shows it from a
+stored reference. If a person types a draft there, the text does not appear, and
+the instance's handlers do not save it. Keep the draft in a `PerUser` field if
+other pages show the instance.
+
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
@@ -1108,6 +1245,12 @@ any other expression that uses it shows nothing. The rest of the page is shown.
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
 
+In a long list, also pass a plain value such as the viewer's name to the part of
+each row. If the part declares the wish itself, the server composes the part of
+every row and sends all of them again after each change to the list. For a value
+that is an instance, such as the viewer's profile, the server does this in both
+cases.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -1118,9 +1261,10 @@ A label on a field alone can leave the count visible.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
-Each listed principal can satisfy that clause. Use `AnyOf` for alternatives
-across several inputs. In a composed instance a committed change to the
-bound `participants: Principal[]` field changes the audience on the next
+Each listed principal can satisfy that clause. Everyone must be able to read who
+is listed, but it does not matter who chose the names. Use `AnyOf` for
+alternatives across several inputs. In a composed instance a committed change to
+the bound `participants: Principal[]` field changes the audience on the next
 snapshot. Restrict who can edit that field. A list inside an unrelated row
 cannot supply this binding. To manage access to a whole room, use a separate
 space and change its membership.
@@ -1456,11 +1600,16 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
-The call runs as the creator of the instance, whoever changed the row. Where the
-person who changed it may only send events to the space, the call waits, at the
-latest until the next change of somebody who may write. It reads what the
-creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one.
+Anybody who may change the row can make the call due, also a person who may only
+send events to the space. The call always runs as the creator of the instance.
+It reads what the creator may read, and its result has the readers of what it
+read. It is not a gesture of the creator, so it cannot call a verb that needs
+one.
+
+An `agent` call works for the person whose change made it due, with that
+person's access, and storing its result needs somebody who may write. If the
+person may only send events, the call therefore waits. The next change by
+somebody who may write starts it, and it works for whoever made that change.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
@@ -1473,8 +1622,9 @@ that instance's own page or changes something in it.
 
 A creator who can no longer write to the space, or read the instance, stops, for
 everyone, the calls that run as the creator. An event that becomes due then is
-not sent. Its call has the `error` `creator-lost-access` and keeps it, because
-an event that was refused is not tried again. Other events are sent once the
+not sent. If it is still due at the next change by somebody who may write, its
+call gets the `error` `creator-lost-access`. It keeps the error, because an
+event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
 the error `policy`. To go on without the creator, another person makes a new
@@ -1521,8 +1671,13 @@ or the list that it adds to. Adding, removing or moving one of these leaves the
 others with their stored state. After a new name for one, the save asks whether
 it is still the same one.
 
-A `fetch` in a handler is the exception. An update recognizes it by its order
-among the `fetch` calls of that handler.
+An update recognizes a `fetch` in a handler by its method, the function that it
+is in, and its address as you wrote it. After you change one of them, the save
+asks whether it is still the same call. A change elsewhere, such as in the body
+of a function that gives the address or in a field of a record, can change the
+address without that question. A handler that has a second call with the same
+method and address needs a function for it, such as
+`const again = () => { fetch({...}); };`, which you call as `again()`.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request,

@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod arrays;
 mod bytes;
 mod composition;
 mod data;
@@ -31,6 +32,7 @@ mod json;
 mod null;
 mod period;
 mod query;
+mod records;
 mod removal;
 mod schema;
 mod sites;
@@ -114,6 +116,9 @@ struct Lower<'a, 'b> {
     item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
+    /// Queries that only the rules of these requests run, although each can
+    /// also hold other requests that these depend on.
+    own_queries: Map<QueryId, Set<RuleId>>,
     active: Set<Key>,
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
@@ -493,6 +498,7 @@ pub(crate) fn build(
             item: None,
             private_texts: vec![],
             notices: vec![],
+            own_queries: Map::new(),
             active: Set::new(),
             ordering: None,
             loop_assignments: None,

@@ -3584,6 +3584,47 @@ fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields
 }
 
 #[test]
+fn an_element_that_can_be_absent_has_an_optional_type() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let maybe = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    for (out_of_range, result, other) in [
+        (OutOfRange::Fault, INT, maybe),
+        (OutOfRange::Absent, maybe, INT),
+    ] {
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(INT), Operation::Constant { constant }),
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(0)],
+                },
+            ),
+            instruction(
+                Some(result),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(0),
+                    out_of_range,
+                },
+            ),
+        ];
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[2].result = Some(other);
+        });
+    }
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
@@ -6000,6 +6041,101 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 }
 
 #[test]
+fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let principal = TypeId(plan.types.len() as u32);
+    let argument = TypeId(principal.0 + 1);
+    plan.types.extend([
+        TypeDef::Principal,
+        TypeDef::Row {
+            fields: [(FIELD, field(principal))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    let pick = |name: &str| EventBinding {
+        target: EventBindingTarget::Handler { handler: HANDLE },
+        argument_row_type: argument,
+        arguments: [(FIELD, EventArgument::Payload { name: name.into() })].into(),
+        lookups: vec![],
+        session_reads: Default::default(),
+        prediction: Prediction::ConfirmedOnly,
+    };
+    let finder = |tag: &str, event: &str, binding: EventBinding| TemplateNode::Component {
+        component: tag.into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [(event.into(), binding)].into(),
+    };
+    let root = |plan: &mut ExecutablePlan, node| {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = node;
+    };
+    // A finder's pick of a profile is the one principal the viewer chose,
+    // as a principal input's change is.
+    root(
+        &mut plan,
+        finder("cf-person-input", "cf-pick-principal", pick("value")),
+    );
+    verify_plan(&plan).unwrap();
+    let mut input = plan.clone();
+    root(
+        &mut input,
+        finder("cf-principal-input", "cf-change", pick("value")),
+    );
+    verify_plan(&input).unwrap();
+    // It is read from the pick and from nothing else the event could hold,
+    // and no other event of either control carries one.
+    for (tag, event, name) in [
+        ("cf-person-input", "cf-pick-principal", "address"),
+        ("cf-person-input", "cf-pick-address", "value"),
+        ("cf-person-input", "cf-change", "value"),
+        ("cf-principal-input", "cf-pick-principal", "value"),
+        ("cf-people", "cf-pick-principal", "value"),
+    ] {
+        mutation(&plan, InvalidEventBinding, |p| {
+            root(p, finder(tag, event, pick(name)));
+        });
+    }
+    // A finder and a group draw only what the viewer's host answers: neither
+    // holds children of the pattern's, and a principal input holds none.
+    let group = TemplateNode::Component {
+        component: "cf-people".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: Default::default(),
+    };
+    root(
+        &mut plan,
+        TemplateNode::Fragment {
+            children: vec![
+                finder("cf-person-input", "cf-pick-principal", pick("value")),
+                group,
+                finder("cf-principal-input", "cf-change", pick("value")),
+            ],
+        },
+    );
+    for index in 0..3 {
+        mutation(&plan, InvalidTemplate, |p| {
+            let TemplateNode::Fragment { children } =
+                &mut p.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            let TemplateNode::Component { children, .. } = &mut children[index] else {
+                unreachable!()
+            };
+            children.push(TemplateNode::Text {
+                value: "a name the pattern wrote".into(),
+            });
+        });
+    }
+}
+
+#[test]
 fn dynamic_style_accepts_a_string_attribute_only_for_exclusive_style_uses() {
     let mut plan = query_fixture();
     let style = FieldId(1);
@@ -6942,6 +7078,40 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
             properties: [(name.into(), Attribute::Constant { value: id })].into(),
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+#[test]
+fn concat_takes_an_optional_element_but_no_optional_list() {
+    for (nested, valid) in [(false, true), (true, false)] {
+        let mut plan = fixture();
+        let mut ty = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let value = if nested {
+            ty(TypeDef::Array { element: NUMBER })
+        } else {
+            NUMBER
+        };
+        let optional = ty(TypeDef::Optional { value });
+        let list = ty(TypeDef::Array { element: optional });
+        let body = &mut plan.functions[2].body;
+        let first = (body.parameters.len() + body.instructions.len()) as u32;
+        body.instructions
+            .push(instruction(Some(optional), Operation::OptionalNone));
+        let elements = vec![ValueId(first)];
+        body.instructions
+            .push(instruction(Some(list), Operation::ArrayNew { elements }));
+        body.instructions.push(instruction(
+            Some(list),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::ArrayConcat as u32),
+                arguments: vec![ValueId(first + 1), ValueId(first)],
+                regex: None,
+            },
+        ));
+        assert_eq!(verify_plan(&plan).err(), (!valid).then_some(OperandType));
     }
 }
 

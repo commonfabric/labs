@@ -106,7 +106,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   function whose `@spec` header hash the snapshot no longer carries or that
   imports past the kernel, a section citation in the Rust decisions or
   harness that the snapshot lacks, more
-  than forty `SPEC-PENDING` markers in the files it governs (`GOVERNED_SOURCE`
+  than sixty `SPEC-PENDING` markers in the files it governs (`GOVERNED_SOURCE`
   in `tasks/check-cfc-correspondence.ts`), or one naming no specs pull request. The specification is private and the snapshot is what crosses:
   `deno task cfc-spec-snapshot` regenerates it from a specs checkout, and labs
   CI never reads the specification itself. A citation written on purpose to

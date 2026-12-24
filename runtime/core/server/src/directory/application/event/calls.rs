@@ -77,7 +77,7 @@ pub(super) struct Edits {
     values: Controls,
     /// Whether the engine holds them. It has no state for a nested pattern.
     held: bool,
-    /// What the run leaves in the tab, if the browser cannot compute it.
+    /// What the run leaves in the tab (CLIENT-54).
     returned: Option<client::SessionResult>,
     plan: PlanHash,
 }
@@ -870,7 +870,7 @@ impl Live {
         source: Source,
     ) -> Option<Vec<Id>> {
         use commonfabric_core_abi::Core;
-        let labels = LabelDictionary::new();
+        let mut labels = LabelDictionary::new();
         let public = labels.public();
         if let Source::Event(field) = source {
             let arguments = Core::pending_arguments(&event.arguments, &public)?;
@@ -889,7 +889,7 @@ impl Live {
             instance,
             installed,
             false,
-            labels,
+            &mut labels,
             Some(super::super::cursor::Named::rows(relations)),
         )?;
         let column = match source {
@@ -1384,16 +1384,14 @@ impl Live {
             marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
         let person = (actor, maker.as_deref());
-        let mut issues = false;
-        if role.is_some_and(Role::can_write) {
-            issues = self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-            if let Some((target, plan)) = &effects.destination
-                && *target != call.instance
-            {
-                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
-            }
-            issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        let mut issues =
+            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        if let Some((target, plan)) = &effects.destination
+            && *target != call.instance
+        {
+            issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
+        issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),
