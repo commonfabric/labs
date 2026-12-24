@@ -700,8 +700,13 @@ impl render::Snapshot for Library<'_> {
                     .get(&field.relation)
                     .ok_or(Refusal::Missing)?;
                 let column = def.fields.get(&field.field).ok_or(Refusal::Missing)?;
-                let ty = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
-                if !matches!(ty.kind, InputKind::Reference { .. }) && column.ty.ty != ty.ty {
+                let declared = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
+                // A read of an optional column gives a value that can be absent.
+                let read = match plan.types[declared.ty.0 as usize] {
+                    TypeDef::Optional { value } if column.ty.optional => value,
+                    _ => declared.ty,
+                };
+                if !matches!(declared.kind, InputKind::Reference { .. }) && column.ty.ty != read {
                     return Err(Refusal::InvalidInput);
                 }
                 let row = session_key(
