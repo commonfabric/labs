@@ -96,8 +96,9 @@ named features.
   delegation is stopped by its own key. Until the stated time the deployment
   refuses such a session with `authentication`, and ends an open one with
   `closing` and `authority`. An event already admitted runs and settles. One
-  not yet admitted is not refused as IDENT-20 says, so the client keeps it. A server that lacks what the
-  handshake needs, such as the deployment's signing key, does not start. The
+  not yet admitted is not refused as IDENT-20 says, so the client keeps it. A
+  server that lacks what the handshake needs, such as the deployment's
+  signing key, does not start. The
   operator's own routes report the state of the process and stop it. None of
   them changes a member relation, a delegation, a revocation, or a row: an
   operator who must change one does it as a principal with a role, on a
