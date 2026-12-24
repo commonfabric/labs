@@ -5,6 +5,10 @@
 //! holds another keyword that constrains a value cannot be checked, and
 //! [`unsupported`] finds it, so that a session is not offered a tool whose
 //! inputs the loop could not hold to their schema.
+//!
+//! What a check costs depends on the value too. A check of a supported schema
+//! that reaches the bound on its steps ([`STEPS`]) or on the text it searches
+//! ([`SEARCHED_BYTES`]) refuses the value, and says which bound it reached.
 
 use std::{cell::Cell, cmp::Ordering, collections::HashSet};
 
@@ -61,6 +65,30 @@ const ANNOTATIONS: &[&str] = &[
 
 /// The keywords whose members are schemas that a `$ref` names.
 const DEFINITIONS: &[&str] = &["$defs", "definitions"];
+
+/// How many steps one check takes at most. A step is a value held to a
+/// schema, with the keywords that take the same time for each value. It is
+/// also a member of an object, a name in a `required` or a `type`, a pair of
+/// values that `enum` or `const` compares, or `STEP_BYTES` of a text that one
+/// of these reads.
+///
+/// References that branch lead to one place on many paths, so a short schema
+/// can ask for more steps than a check could ever take.
+const STEPS: usize = 1 << 20;
+const STEP_BYTES: usize = 1024;
+
+/// The steps that `value` takes by itself wherever it is held to a schema.
+fn size(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() / STEP_BYTES,
+        Value::Object(members) => members.keys().map(|name| 1 + name.len() / STEP_BYTES).sum(),
+        _ => 0,
+    }
+}
+
+/// How many of the places that do not match a check names: the first ones. A
+/// short schema can have more of them than there is memory for their texts.
+pub(crate) const NAMED: usize = 16;
 
 /// How many references the check follows without reading any of the value.
 /// A schema whose references lead back to themselves reaches it.
@@ -297,19 +325,31 @@ fn against_float(integer: i128, float: f64) -> Option<Ordering> {
     }
 }
 
-/// Checks `value` against `schema`, and returns what does not match, each
-/// with the JSON Pointer of the place. The texts hold names of the schema
-/// and none of the value's content.
+/// Checks `value` against `schema`, and returns the first [`NAMED`] of what
+/// does not match, each with the JSON Pointer of the place. A check that could
+/// not decide returns one text, which says why: it reached a bound, or it met
+/// a part of the schema that [`unsupported`] finds. The texts hold names of
+/// the schema and none of the value's content.
 pub(crate) fn check(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
-    let mut found = Vec::new();
+    check_within(STEPS, schema, value)
+}
+
+fn check_within(most_steps: usize, schema: &Value, value: &Value) -> Result<(), Vec<String>> {
+    let mut found = Found::default();
     let check = Check {
         root: schema,
         searched: Cell::new(0),
+        steps: Cell::new(0),
+        most_steps,
     };
     if let Err(Unchecked(why)) = check.walk(schema, value, "", 0, &mut found) {
-        found = vec![why];
+        return Err(vec![why]);
     }
-    if found.is_empty() { Ok(()) } else { Err(found) }
+    if found.0.is_empty() {
+        Ok(())
+    } else {
+        Err(found.0)
+    }
 }
 
 fn type_matches(name: &str, value: &Value) -> bool {
@@ -334,13 +374,72 @@ fn type_matches(name: &str, value: &Value) -> bool {
 /// match, so it ends the whole check and refuses the value.
 struct Unchecked(String);
 
+/// The first `NAMED` of what does not match.
+#[derive(Default)]
+struct Found(Vec<String>);
+
+impl Found {
+    fn push(&mut self, mismatch: std::fmt::Arguments) {
+        if self.0.len() < NAMED {
+            self.0.push(mismatch.to_string());
+        }
+    }
+}
+
 struct Check<'a> {
     root: &'a Value,
     /// How much text the patterns were searched for in, in bytes.
     searched: Cell<usize>,
+    /// How many steps the check took, and how many it may take.
+    steps: Cell<usize>,
+    most_steps: usize,
 }
 
 impl Check<'_> {
+    fn step(&self, steps: usize, place: &str) -> Result<(), Unchecked> {
+        self.steps.set(self.steps.get().saturating_add(steps));
+        if self.steps.get() > self.most_steps {
+            return Err(Unchecked(format!(
+                "{place}: needs more than {} steps to check",
+                self.most_steps
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether two JSON values are equal as JSON Schema compares them: a
+    /// number by its value, so that `1` and `1.0` are equal, an array by its
+    /// items in order, and an object by its members in any order.
+    fn equal(&self, a: &Value, b: &Value, place: &str) -> Result<bool, Unchecked> {
+        self.step(1, place)?;
+        match (a, b) {
+            (Value::String(a), Value::String(b)) if a.len() == b.len() => {
+                self.step(a.len() / STEP_BYTES, place)?;
+                Ok(a == b)
+            }
+            (Value::Number(a), Value::Number(b)) => Ok(compare(a, b) == Some(Ordering::Equal)),
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (a, b) in a.iter().zip(b) {
+                    if !self.equal(a, b, place)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
+                for (name, a) in a {
+                    self.step(name.len() / STEP_BYTES, place)?;
+                    match b.get(name) {
+                        Some(b) if self.equal(a, b, place)? => {}
+                        _ => return Ok(false),
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(a == b),
+        }
+    }
+
     fn matches(
         &self,
         schema: &Value,
@@ -348,9 +447,9 @@ impl Check<'_> {
         at: &str,
         depth: u32,
     ) -> Result<bool, Unchecked> {
-        let mut found = Vec::new();
+        let mut found = Found::default();
         self.walk(schema, value, at, depth, &mut found)?;
-        Ok(found.is_empty())
+        Ok(found.0.is_empty())
     }
 
     /// Adds to `found` what of `value` does not match `schema`. `depth`
@@ -362,20 +461,22 @@ impl Check<'_> {
         value: &Value,
         at: &str,
         depth: u32,
-        found: &mut Vec<String>,
+        found: &mut Found,
     ) -> Result<(), Unchecked> {
         let place = if at.is_empty() { "the value" } else { at };
         let unchecked = |why: &str| Err(Unchecked(format!("{place}: {why}")));
+        self.step(1 + size(value) + at.len() / STEP_BYTES, place)?;
         let object = match schema {
             Value::Bool(true) => return Ok(()),
             Value::Bool(false) => {
-                found.push(format!("{place}: nothing is allowed here"));
+                found.push(format_args!("{place}: nothing is allowed here"));
                 return Ok(());
             }
             Value::Object(object) => object,
             _ => return unchecked("the schema holds something else than a schema here"),
         };
         if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+            self.step(reference.len() / STEP_BYTES, place)?;
             match referenced(self.root, reference) {
                 Some(schema) if depth < REFERENCE_DEPTH => {
                     self.walk(schema, value, at, depth + 1, found)?;
@@ -383,9 +484,11 @@ impl Check<'_> {
                 _ => return unchecked("the schema's reference cannot be followed"),
             }
         }
+        let type_names = object.get("type").and_then(Value::as_array);
+        self.step(type_names.map_or(0, Vec::len), place)?;
         match object.get("type") {
             Some(Value::String(name)) if !type_matches(name, value) => {
-                found.push(format!("{place}: is not of the type `{name}`"));
+                found.push(format_args!("{place}: is not of the type `{name}`"));
                 return Ok(());
             }
             Some(Value::Array(names))
@@ -394,20 +497,27 @@ impl Check<'_> {
                     .filter_map(Value::as_str)
                     .any(|name| type_matches(name, value)) =>
             {
-                found.push(format!("{place}: is of none of the types allowed"));
+                found.push(format_args!("{place}: is of none of the types allowed"));
                 return Ok(());
             }
             _ => {}
         }
-        if let Some(allowed) = object.get("enum").and_then(Value::as_array)
-            && !allowed.contains(value)
-        {
-            found.push(format!("{place}: is not one of the values allowed"));
+        if let Some(allowed) = object.get("enum").and_then(Value::as_array) {
+            let mut listed = false;
+            for allowed in allowed {
+                if self.equal(allowed, value, place)? {
+                    listed = true;
+                    break;
+                }
+            }
+            if !listed {
+                found.push(format_args!("{place}: is not one of the values allowed"));
+            }
         }
         if let Some(constant) = object.get("const")
-            && constant != value
+            && !self.equal(constant, value, place)?
         {
-            found.push(format!("{place}: is not the one value allowed"));
+            found.push(format_args!("{place}: is not the one value allowed"));
         }
         if let Value::Number(number) = value {
             let order = |keyword: &str| {
@@ -419,12 +529,12 @@ impl Check<'_> {
             if order("minimum") == Some(Ordering::Less)
                 || order("exclusiveMinimum").is_some_and(|order| order != Ordering::Greater)
             {
-                found.push(format!("{place}: is below the minimum"));
+                found.push(format_args!("{place}: is below the minimum"));
             }
             if order("maximum") == Some(Ordering::Greater)
                 || order("exclusiveMaximum").is_some_and(|order| order != Ordering::Less)
             {
-                found.push(format!("{place}: is above the maximum"));
+                found.push(format_args!("{place}: is above the maximum"));
             }
         }
         // A count is compared as a whole number.
@@ -432,10 +542,10 @@ impl Check<'_> {
         if let Some(text) = value.as_str() {
             let length = text.chars().count() as u64;
             if bound("minLength").is_some_and(|minimum| length < minimum) {
-                found.push(format!("{place}: is shorter than the least length"));
+                found.push(format_args!("{place}: is shorter than the least length"));
             }
             if bound("maxLength").is_some_and(|maximum| length > maximum) {
-                found.push(format!("{place}: is longer than the greatest length"));
+                found.push(format_args!("{place}: is longer than the greatest length"));
             } else if let Some(pattern) = object.get("pattern") {
                 let searched = self.searched.get() + text.len().max(SEARCH_LEAST_BYTES);
                 if searched > SEARCHED_BYTES {
@@ -448,17 +558,21 @@ impl Check<'_> {
                     return unchecked("the schema's `pattern` cannot be searched for");
                 };
                 if !pattern.is_match(text) {
-                    found.push(format!("{place}: does not match the schema's `pattern`"));
+                    found.push(format_args!(
+                        "{place}: does not match the schema's `pattern`"
+                    ));
                 }
             }
         }
         if let Some(items) = value.as_array() {
             let length = items.len() as u64;
             if bound("minItems").is_some_and(|minimum| length < minimum) {
-                found.push(format!("{place}: holds fewer items than the least number"));
+                found.push(format_args!(
+                    "{place}: holds fewer items than the least number"
+                ));
             }
             if bound("maxItems").is_some_and(|maximum| length > maximum) {
-                found.push(format!(
+                found.push(format_args!(
                     "{place}: holds more items than the greatest number"
                 ));
             }
@@ -471,38 +585,36 @@ impl Check<'_> {
         if let Some(members) = value.as_object() {
             let length = members.len() as u64;
             if bound("minProperties").is_some_and(|minimum| length < minimum) {
-                found.push(format!(
+                found.push(format_args!(
                     "{place}: holds fewer members than the least number"
                 ));
             }
             if bound("maxProperties").is_some_and(|maximum| length > maximum) {
-                found.push(format!(
+                found.push(format_args!(
                     "{place}: holds more members than the greatest number"
                 ));
             }
             let properties = object.get("properties").and_then(Value::as_object);
-            for name in object
-                .get("required")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
+            let required = object.get("required").and_then(Value::as_array);
+            for name in required.into_iter().flatten().filter_map(Value::as_str) {
+                self.step(1 + name.len() / STEP_BYTES, place)?;
                 if !members.contains_key(name) {
-                    found.push(format!("{place}: lacks the member `{name}`"));
+                    found.push(format_args!("{place}: lacks the member `{name}`"));
                 }
             }
             for (name, member) in members {
-                let below = format!("{at}/{}", name.replace('~', "~0").replace('/', "~1"));
                 match properties.and_then(|properties| properties.get(name)) {
-                    Some(schema) => self.walk(schema, member, &below, 0, found)?,
+                    Some(schema) => {
+                        let name = name.replace('~', "~0").replace('/', "~1");
+                        self.walk(schema, member, &format!("{at}/{name}"), 0, found)?;
+                    }
                     // The member's name is the model's text, so the place
                     // is stated and the name is not.
                     None => match object.get("additionalProperties") {
                         None => {}
-                        Some(Value::Bool(false)) => {
-                            found.push(format!("{place}: holds a member the schema does not list"))
-                        }
+                        Some(Value::Bool(false)) => found.push(format_args!(
+                            "{place}: holds a member the schema does not list"
+                        )),
                         Some(schema) => self.walk(schema, member, &format!("{at}/*"), 0, found)?,
                     },
                 }
@@ -519,10 +631,13 @@ impl Check<'_> {
             for schema in any {
                 // What follows the first alternative that matches decides
                 // nothing, so it is not read.
-                matched = matched || self.matches(schema, value, at, depth)?;
+                if self.matches(schema, value, at, depth)? {
+                    matched = true;
+                    break;
+                }
             }
             if !matched {
-                found.push(format!("{place}: matches none of the alternatives"));
+                found.push(format_args!("{place}: matches none of the alternatives"));
             }
         }
         if let Some(one) = members("oneOf") {
@@ -531,13 +646,15 @@ impl Check<'_> {
                 matched += u32::from(self.matches(schema, value, at, depth)?);
             }
             if matched != 1 {
-                found.push(format!("{place}: does not match exactly one alternative"));
+                found.push(format_args!(
+                    "{place}: does not match exactly one alternative"
+                ));
             }
         }
         if let Some(not) = object.get("not")
             && self.matches(not, value, at, depth)?
         {
-            found.push(format!("{place}: matches what the schema excludes"));
+            found.push(format_args!("{place}: matches what the schema excludes"));
         }
         Ok(())
     }
@@ -856,6 +973,151 @@ mod tests {
             // follows it is not read.
             let schema = json!({ "anyOf": [true, part] });
             assert_eq!(check(&schema, value), Ok(()), "{part}");
+        }
+    }
+
+    /// A schema of `levels` definitions in which each refers twice to the
+    /// next, and the last matches nothing.
+    fn branching(levels: usize) -> Value {
+        let mut definitions = serde_json::Map::new();
+        for level in 0..levels {
+            let next = json!({ "$ref": format!("#/$defs/{}", level + 1) });
+            definitions.insert(level.to_string(), json!({ "anyOf": [next, next] }));
+        }
+        definitions.insert(levels.to_string(), json!(false));
+        json!({ "$defs": definitions, "$ref": "#/$defs/0" })
+    }
+
+    #[test]
+    fn a_check_takes_a_bounded_number_of_steps() {
+        // Each level doubles the steps, and the depth of the references is
+        // within its own bound.
+        assert_eq!(
+            check(&branching(10), &json!(1)).unwrap_err(),
+            ["the value: matches none of the alternatives"]
+        );
+        let schema = branching(REFERENCE_DEPTH as usize - 1);
+        assert_eq!(unsupported(&schema), None);
+        let excluded = json!({ "$defs": schema["$defs"], "not": schema });
+        for schema in [&schema, &excluded] {
+            assert_eq!(
+                check(schema, &json!(1)).unwrap_err(),
+                ["the value: needs more than 1048576 steps to check"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_counts_what_the_check_looks_at() {
+        let text = |bytes: usize| json!("a".repeat(bytes));
+        let long = "a".repeat(STEP_BYTES * 3);
+        let named = json!({ &long: 1 });
+        let members: serde_json::Map<_, _> = (0..5).map(|n| (n.to_string(), json!(n))).collect();
+        let required: Vec<_> = members.keys().cloned().collect();
+        let list = json!([1, 2, 3, 4]);
+        for (schema, value, steps) in [
+            (json!(true), json!(1), 1),
+            (
+                json!({ "$ref": "#/$defs/a", "$defs": { "a": true } }),
+                json!(1),
+                2,
+            ),
+            (
+                json!({ "$ref": format!("#/$defs/{long}"), "$defs": { &long: true } }),
+                json!(1),
+                5,
+            ),
+            (json!({ "items": true }), list.clone(), 5),
+            (json!({ "allOf": [true, true] }), json!(1), 3),
+            (json!({ "type": ["null", "number"] }), json!(1), 3),
+            (json!({ "maxLength": 9999 }), text(STEP_BYTES - 1), 1),
+            (json!({ "maxLength": 9999 }), text(STEP_BYTES * 3), 4),
+            (json!({}), json!(members), 6),
+            (json!({}), named.clone(), 5),
+            (json!({ "required": required }), json!(members), 11),
+            (json!({ "required": [&long] }), named.clone(), 9),
+            // The place of the member is as long as its name.
+            (json!({ "properties": { &long: true } }), named.clone(), 9),
+            (json!({ "const": 1 }), json!(1), 2),
+            (json!({ "const": &long }), json!(long), 8),
+            // Texts of different lengths differ at once.
+            (json!({ "not": { "const": &long } }), json!("b"), 3),
+            (json!({ "const": list }), list.clone(), 6),
+            (json!({ "const": members }), json!(members), 12),
+            (json!({ "const": named }), named.clone(), 10),
+            (json!({ "enum": ["x", "y", list] }), list.clone(), 8),
+            // What follows the first match is not read.
+            (json!({ "enum": ["x", "y", list, "z"] }), list.clone(), 8),
+            (json!({ "anyOf": [false, true, true] }), json!(1), 3),
+        ] {
+            assert_eq!(check_within(steps, &schema, &value), Ok(()), "{steps}");
+            assert_eq!(
+                check_within(steps - 1, &schema, &value).unwrap_err().len(),
+                1,
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_names_the_first_places_that_do_not_match() {
+        let schema = json!({ "items": false });
+        let value = json!(vec![0; 100]);
+        let places: Vec<_> = (0..NAMED)
+            .map(|index| format!("/{index}: nothing is allowed here"))
+            .collect();
+        assert_eq!(check(&schema, &value).unwrap_err(), places);
+
+        // Nor does it name more of one object's members.
+        let names: Vec<_> = (0..100).map(|name| name.to_string()).collect();
+        let lacking = check(&json!({ "required": names }), &json!({})).unwrap_err();
+        assert_eq!(lacking.len(), NAMED);
+
+        // What the check does not name is still a mismatch.
+        assert_eq!(check(&json!({ "not": schema }), &value), Ok(()));
+        assert_eq!(
+            check(&json!({ "anyOf": [schema] }), &value).unwrap_err(),
+            ["the value: matches none of the alternatives"]
+        );
+        let twice = json!({ "allOf": [schema, schema] });
+        assert_eq!(check(&twice, &value).unwrap_err(), places);
+        assert_eq!(check(&json!({ "not": twice }), &value), Ok(()));
+    }
+
+    #[test]
+    fn a_number_equals_another_of_its_value() {
+        let exact = 9_007_199_254_740_993_u64;
+        for (a, b, equal) in [
+            (json!(1), json!(1.0), true),
+            (json!(-0.0), json!(0), true),
+            (json!(1), json!(1.5), false),
+            (json!([1, { "a": 2.0 }]), json!([1.0, { "a": 2 }]), true),
+            (
+                json!({ "a": 1, "b": 2 }),
+                json!({ "b": 2.0, "a": 1.0 }),
+                true,
+            ),
+            (json!([1, 2]), json!([2.0, 1.0]), false),
+            (json!([1]), json!([1, 1]), false),
+            (json!({ "a": 1 }), json!({ "b": 1 }), false),
+            (json!({ "a": 1 }), json!({ "a": 1, "b": 1 }), false),
+            (json!(1), json!("1"), false),
+            (json!(1), json!(true), false),
+            (json!("a"), json!("a"), true),
+            (json!(null), json!(null), true),
+            // An integer is not rounded. A number written with a fraction is
+            // a float when it is read, so this one was rounded by then.
+            (json!(exact), json!(exact - 1), false),
+            (json!(exact), json!(9_007_199_254_740_992.0), false),
+            (json!(exact - 1), json!(9_007_199_254_740_992.0), true),
+        ] {
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                for schema in [json!({ "const": a }), json!({ "enum": ["x", a] })] {
+                    assert_eq!(check(&schema, b).is_ok(), equal, "{a} {b}");
+                    let not = json!({ "not": schema });
+                    assert_eq!(check(&not, b).is_ok(), !equal, "{a} {b}");
+                }
+            }
         }
     }
 
