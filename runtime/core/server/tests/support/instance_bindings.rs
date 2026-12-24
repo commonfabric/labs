@@ -270,6 +270,15 @@ pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
         .unwrap()
 }
 
+/// Labels the existence of an instance as Alice's, while no server runs.
+fn protect(dir: &Path, instance: Space) {
+    let class = intern(dir, instance.0, alice());
+    let data = sharded_path(&dir.join("directory/data"), instance.0);
+    let mut store = Store::open(data.join("space.sqlite")).unwrap();
+    let id = Id::from_bytes(instance.1);
+    store.write(|w| w.label_instance(id, class)).unwrap();
+}
+
 async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
@@ -6802,8 +6811,8 @@ export const Page"#,
     .await;
 }
 
-// The page opens while the note's own input leads nowhere. The next one that the
-// owner binds has rows that no open page has read.
+// The page opens while the note's own input leads nowhere. The instance that the
+// owner binds next has a pattern that the space did not have then.
 #[tokio::test]
 async fn a_root_shows_what_an_instance_reads_after_it_is_bound_again() {
     each_case("text editor", |rooted, editing| async move {
@@ -6825,8 +6834,6 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
         let mut owner = front.server.connect(1).await;
         let place = front.spaces[0];
-        let list = pattern(&mut owner, place, list, 30).await;
-        let next = instance(&mut owner, place, &list, 31, &[("title", text("next"))]).await;
         let lock = pattern(&mut owner, place, reading, 32).await;
         let card = [("card", Value::Ref(front.note.1))];
         let bound = instance(&mut owner, place, &lock, 33, &card).await;
@@ -6837,6 +6844,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         for expected in ["mine", "nothing"] {
             assert_value(&first.rows, text(expected));
         }
+        let list = pattern(&mut owner, place, list, 30).await;
+        let next = instance(&mut owner, place, &list, 31, &[("title", text("next"))]).await;
         let input = lock.exports.active["input:entry#Page.card"];
         bind_input(&mut owner, place, bound.1, input, 35, Value::Ref(next.1)).await;
         follows(&mut reader, "next kept").await;
@@ -7035,13 +7044,7 @@ async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() 
         drop(owner);
         front.show(front.app, passing, 20).await;
         shows(front.open(2).await, "first");
-        let protect = || {
-            let class = intern(dir.path(), place.0, alice());
-            let data = sharded_path(&dir.path().join("directory/data"), place.0);
-            let mut store = Store::open(data.join("space.sqlite")).unwrap();
-            let id = Id::from_bytes(note);
-            store.write(|w| w.label_instance(id, class)).unwrap();
-        };
+        let protect = || protect(dir.path(), (place.0, note));
         for page in front.restarted_after(dir.path(), [1, 2], protect).await {
             let page = shows(page, "gone");
             assert_value(&page.rows, text("mine"));
@@ -7051,6 +7054,62 @@ async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() 
         }
     })
     .await;
+}
+
+// The space's root names the instance, so the page has no handle in its own rows.
+// The handle that the wish returns is public, and must not tell of an instance
+// whose existence is not.
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_the_instance_that_a_wish_returns() {
+    let board = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>)=>({
+    shown:s.shown, [UI]:<p>board</p>
+}));
+"#;
+    for (editing, protected) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, place, 10, reader).await;
+        let lock = pattern(&mut owner, place, NOTE, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let lock = save_as(&mut owner, place, board, 13, true).await;
+        let shown = [("shown", Value::Ref(note.1))];
+        let root = instance(&mut owner, place, &lock, 14, &shown).await;
+        designate(&mut owner, root).await;
+        let source = guarded(front_page(editing));
+        let handler = source
+            .lines()
+            .find(|l| l.starts_with("const show"))
+            .unwrap();
+        let source = source
+            .replace(handler, "")
+            .replace("show:show(s),", "")
+            .replace("{handler,", "{type Wish,")
+            .replace(
+                "shown?:InstanceRef<Titled>",
+                "shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">",
+            );
+        let page = pattern(&mut owner, place, &source, 15).await;
+        let app = instance(&mut owner, place, &page, 16, &[]).await;
+        shows(open(&server, 2, app, &page).await, "first");
+        drop(owner);
+        server.stop().await;
+        if protected {
+            protect(dir.path(), note);
+        }
+        let server = Server::start(dir.path(), 99).await;
+        let expected = if protected { "gone" } else { "first" };
+        let opened = shows(open(&server, 2, app, &page).await, expected);
+        assert_value(&opened.rows, text("mine"));
+        for rows in [&opened.rows, &opened.support_rows] {
+            assert_eq!(contains_value(rows, text("first")), !protected, "{editing}");
+        }
+        server.stop().await;
+    }
 }
 
 // Collaborative text lives beside the rows.

@@ -374,6 +374,10 @@ another pattern from their own source, such as one that their handler made. Its
 members are unavailable there, while an ordinary page shows them. Save such a
 pattern as a lineage of its own to read it from a root.
 
+When the instances on such a page read further instances, the server makes at
+most 4,096 of these further reads for one update of the page. A value beyond
+that is unavailable, and only the server's log says why.
+
 ## Choose with a switch
 
 A `switch` can test the tag of a tagged union, a literal union, a string, a
