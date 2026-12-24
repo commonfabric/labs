@@ -59,7 +59,10 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
+pub use sections::{
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
+    safe_property, safe_url, url_parameter,
+};
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
@@ -824,6 +827,7 @@ mod kind {
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
     pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const DRAWN: u16 = BOOL | INDEX | STRING | DATE_TIME_ENUM;
     pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
 
     pub fn accepts(ty: &TypeDef, mask: u16) -> bool {

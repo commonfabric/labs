@@ -103,8 +103,7 @@ only a part of the change needs it.
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 3.3 | A press counts only if visible |  |  | A covered control stops working, and says why |
 | 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
-| 1.3a | `Denied` and the three checks, no caller |  |  |  |
-| 2.1 | The atom `Space` | 1.3a, or adopts it later |  |  |
+| 2.1 | The atom `Space` |  |  |  |
 | 2.5a | The store takes a copy of any size |  |  |  |
 | 7.5 | A dialog's approval is evidence |  |  |  |
 | 11.2 | Remove what no deployment sets |  |  |  |
@@ -132,8 +131,8 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 12.1 | A press names where the control was drawn | 3.3 |  |  |
 | 1.2 | A page says why it did not open | 1.1 |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | First a test that shows whether an update of a created pattern stops every undo in its space |
-| 1.3 | Only the kernel says `label` | 1.1, 1.3a |  | Watch the count of faults in the log |
-| 6.2a | The label decides; requests count per person | 6.1, 1.3a | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
+| 1.3 | Only the kernel says `label` | 1.1 |  | Watch the count of faults in the log |
+| 6.2a | The label decides; requests count per person | 6.1 | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, 14.1 deployed, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 2.5, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
@@ -169,7 +168,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 8.3 | Evidence decides, not the session | 1.1, 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
-| 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3, 1.3a | specs#172 | Open pages reload |
+| 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3 | specs#172 | Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 3.4, then 8.9. `views.rs`: 1.6, then 14.3.

@@ -1431,7 +1431,12 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        inputs::reference(snapshot, &mut store, binding, |id| {
+                        let plan = |hash| {
+                            let bytes = snapshot.plan_bytes(hash)?;
+                            let plans = &self.application.plans;
+                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                        };
+                        inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
                     })
@@ -1637,18 +1642,22 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
-        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
+        if configured || installed.branch.is_some() {
+            crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
+        } else if !plan.interface.field_scopes.is_empty() {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            if let Some(peer) = peer {
+            // The merge of a branch has no live space. It reads the defaults of
+            // the fields that belong to a session.
+            if let (Some(peer), Some(core)) = (peer, self.core) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
                             && let Some(value) = flags.get(&(
-                                self.core?.space_id(),
+                                core.space_id(),
                                 instance,
                                 installed.hash,
                                 row.row.id,

@@ -9,6 +9,7 @@ use crate::{
     protocol::{ReadOptions, SubscribeMessage},
     resolve::{Resolver, space_instance},
 };
+use commonfabric_core_exec::client::ConfirmedRow;
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
@@ -174,14 +175,34 @@ impl Resolver<'_> {
         {
             return None;
         }
+        // A session that may read for a person has its own personal values, as
+        // on a page.
+        let person = self
+            .verified
+            .map_or(self.actor, |verified| verified.access_principal());
         let mut labels = LabelStore::open(store).ok()?;
         let (key, row, hash, plan) = store
             .read(|snapshot| {
                 for key in snapshot.relations() {
-                    if let Some(row) = snapshot.get(key, &reference)?
+                    if let Some(mut row) = snapshot.get(key, &reference)?
                         && let Some((hash, plan)) =
                             crate::exec_core::plan_for_row(snapshot, key, &row)?
                     {
+                        if !plan.interface.field_scopes.is_empty() {
+                            let mut rows = [ConfirmedRow {
+                                relation: key.relation,
+                                row: row.clone().into(),
+                            }];
+                            crate::exec_core::columns::flags(
+                                snapshot, &plan, &person.0, &mut rows,
+                            )?;
+                            let [ConfirmedRow { row: own, .. }] = rows;
+                            row.fields = own.fields;
+                            row.field_labels = own.field_labels;
+                            let links = own.reference_labels;
+                            row.reference_labels
+                                .retain(|field, _| links.contains_key(field));
+                        }
                         return Ok(Some((key, row, hash, plan)));
                     }
                 }

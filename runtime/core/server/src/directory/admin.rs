@@ -120,7 +120,14 @@ impl Live {
                         lineage: installed.plan.header.lineage,
                         relation: commonfabric_core_ir::plan::RelationId(relation),
                     };
-                    if !installed.plan.relations.contains_key(&key.relation) {
+                    let column = commonfabric_core_ir::plan::FieldUse {
+                        relation: key.relation,
+                        field: commonfabric_core_ir::plan::FieldId(field),
+                    };
+                    let interface = &installed.plan.interface;
+                    if !installed.plan.relations.contains_key(&key.relation)
+                        || interface.field_scopes.contains_key(&column)
+                    {
                         return Err(ReasonClass::NotFound.into());
                     }
                     let stored = self
