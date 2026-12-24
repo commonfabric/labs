@@ -46,6 +46,7 @@ import {
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { untilSaved } from "./leaving.ts";
 import { notices } from "./notices.ts";
 import {
   type Deployment,
@@ -54,6 +55,7 @@ import {
   type VerifiedBuild,
 } from "./reload.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
+import { unsavedTexts } from "./unsaved-texts.ts";
 
 export type { HostTheme, PeopleProvider };
 export type {
@@ -62,6 +64,9 @@ export type {
   PersonResult,
   PersonState,
 } from "../../../client/src/bindings/people.ts";
+
+/** The reports of unsaved text at the end of the page, by person. */
+const reports = new Map<HTMLElement, string>();
 
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
@@ -95,6 +100,12 @@ type MountCallbacks =
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
     onCommit?: () => void;
+    /**
+     * Shows text that was not saved after its view had left the page. It
+     * belongs to the person who used the view, so show it to nobody else. By
+     * default it is at the end of the page until another person mounts a view.
+     */
+    onUnsavedText?: (notice: HTMLElement) => void;
   };
 
 /** The worker and core of a build, served from the page's own origin. */
@@ -164,7 +175,14 @@ export async function mountPattern(
   sub = { ...sub, subId: view.subId };
   const live = new WebSocketRowTransport();
   let current = connection;
+  // A view that was left is off the page, and still sends what was typed.
+  let left = false;
   let closed = false;
+  for (const [report, principal] of reports) {
+    if (principal === device.principal) continue;
+    report.remove();
+    reports.delete(report);
+  }
   const startWorker = () =>
     openWorkerCore(
       new URL(assets.wasm, location.origin),
@@ -247,22 +265,22 @@ export async function mountPattern(
         device.reviewPattern(() => Promise.resolve(review)),
       renderer: {
         onOpenAddress(address, newTab) {
-          if (!closed && root.isConnected) {
+          if (!left && root.isConnected) {
             callbacks.onOpenAddress?.(address, newTab);
           }
         },
         onOpenExternalUrl(url) {
-          if (!closed && root.isConnected) {
+          if (!left && root.isConnected) {
             callbacks.onOpenExternalUrl?.(url);
           }
         },
         onTitleChange(title) {
-          if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
+          if (!left && root.isConnected) callbacks.onTitleChange?.(title);
         },
         urlParameters: callbacks.urlParameters && {
           read: (name) => callbacks.urlParameters!.read(name),
           write(name, value) {
-            if (!closed && root.isConnected) {
+            if (!left && root.isConnected) {
               callbacks.urlParameters!.write(name, value);
             }
           },
@@ -326,6 +344,11 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
+      unsavedTexts: unsavedTexts(server.identity, device.principal),
+      dropEvent(id) {
+        issued.delete(id);
+        session.drop(id);
+      },
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
@@ -333,6 +356,7 @@ export async function mountPattern(
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
+        if (left) return;
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
@@ -341,7 +365,12 @@ export async function mountPattern(
         }
       },
       onUnsavedText(notice) {
-        if (!closed) shown.unsaved(notice);
+        if (closed) return;
+        if (!left) return shown.unsaved(notice);
+        const { onUnsavedText } = callbacks;
+        if (onUnsavedText) return onUnsavedText(notice);
+        document.body.append(notice);
+        reports.set(notice, device.principal);
       },
       onError: report,
       onRenderIssues: (issues) =>
@@ -353,9 +382,13 @@ export async function mountPattern(
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
+      const { onWithdrawn } = left ? {} : callbacks;
+      left = true;
       drawing.unmount(sub.subId);
-      callbacks.onWithdrawn?.();
+      onWithdrawn?.();
     };
+    let departure: Promise<void> | undefined;
+    let ending: Promise<void> | undefined;
     drawing.subscribe(sub);
     root.replaceChildren(provider);
     return {
@@ -368,17 +401,46 @@ export async function mountPattern(
       /** The history branch the view shows, or nothing for the space itself. */
       branch: sub.branch,
       setTheme,
-      whenSettled: () => drawing.whenSettled(),
-      close: () => {
-        closed = true;
+      whenSettled: () => left ? Promise.resolve() : drawing.whenSettled(),
+      /**
+       * Resolves once the server has what a person typed. Returns nothing when
+       * it has already, and while the session sends nothing.
+       */
+      textSaved: () =>
+        closed || session.paused ||
+          current.socket.readyState !== WebSocket.OPEN
+          ? undefined
+          : drawing.textSaved(),
+      /**
+       * Keeps in the tab what the server does not have yet, for the next page
+       * of the space. Returns whether nothing is missing there.
+       */
+      keepTexts: () => closed || drawing.keepTexts(),
+      /**
+       * Takes the view off the page. It stays open, also on another
+       * connection, until the server has what a person typed. Then close it.
+       */
+      leave() {
+        if (!departure) {
+          const saved = drawing.leave();
+          left = true;
+          shown.close();
+          provider.remove();
+          departure = saved ? untilSaved(saved) : Promise.resolve();
+        }
+        return departure;
+      },
+      close() {
+        if (ending) return ending;
+        left = closed = true;
         // The host gives its waiting events to the journal first.
-        const closing = drawing.close();
+        ending = drawing.close();
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         shown.close();
         provider.remove();
-        return closing;
+        return ending;
       },
       /** Removes what the view has drawn, and calls `onWithdrawn`. */
       withdraw,
@@ -511,7 +573,11 @@ export interface Mount {
   /** Replaces host defaults for the current view and future subscriptions. */
   setTheme(theme?: HostTheme): void;
 
-  /** Ends the mount's sessions and empties its element. */
+  /**
+   * Empties the mount's element, and ends its sessions once the server has
+   * what a person typed. After ten seconds without an answer the tab keeps the
+   * text, and the next mount of an address in the same space sends it.
+   */
   close(): Promise<void>;
 }
 
@@ -565,6 +631,8 @@ export async function mountAddress(
   let moving: Mounted | undefined;
   let done = false;
   let ending = false;
+  // The host has closed the mount, which can still send what was typed.
+  let closing = false;
   let restartDelay: number | undefined;
   let unconfirmed: readonly UnconfirmedAction[] = [];
   const backoff = new Backoff();
@@ -577,15 +645,22 @@ export async function mountAddress(
     return active?.close().catch(report);
   }
 
+  // The page of the host can go without closing the mount.
+  const keepTexts = () => void pattern?.keepTexts();
+  globalThis.addEventListener("pagehide", keepTexts);
+
   function finish(end: MountEnd) {
     if (done) return;
+    if (closing) end = { kind: "closed" };
     done = true;
+    globalThis.removeEventListener("pagehide", keepTexts);
     stopRenewals();
     session.close();
-    const closing = release();
-    element.replaceChildren();
+    const released = release();
+    // After `close` the host can already have drawn something else there.
+    if (!closing) element.replaceChildren();
     ended.resolve(end);
-    return closing;
+    return released;
   }
 
   function end(message: EndSession) {
@@ -668,6 +743,7 @@ export async function mountAddress(
   }
 
   function reopen() {
+    if (closing) return void finish({ kind: "closed" });
     release();
     open().catch((error) => finish({ kind: "failed", error }));
   }
@@ -761,7 +837,7 @@ export async function mountAddress(
     {
       connect: () => Promise.resolve(),
       async subscribeFresh() {
-        if (done || ending) return;
+        if (done || ending || closing) return;
         release();
         const renewal = renewals;
         const connection = await connect();
@@ -866,6 +942,11 @@ export async function mountAddress(
     whenSettled: () =>
       pattern?.whenSettled() ?? Promise.reject(new Error("Not mounted")),
     async close() {
+      if (done || closing) return void await ended.promise;
+      closing = true;
+      const departure = pattern?.leave();
+      element.replaceChildren();
+      await departure;
       await finish({ kind: "closed" });
     },
   };

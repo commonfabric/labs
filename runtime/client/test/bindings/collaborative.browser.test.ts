@@ -5,6 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { chrome, unitOnly } from "../../integration/browser.ts";
 import type {
   CollaborativeEditor,
+  EditorHost,
   editorProperty,
 } from "../../src/bindings/collaborative.ts";
 import { buildShell } from "../../src/boot/assets.ts";
@@ -32,6 +33,10 @@ interface Fixture {
   editor: CollaborativeEditor;
   readonly sent: EditorRequest[];
   readonly edits: TextEdit[];
+
+  /** The identifiers of the events that carry `edits`. */
+  readonly ids: string[];
+  host: EditorHost;
   readonly notices: string[];
   released: number;
 }
@@ -66,7 +71,7 @@ async function withEditor(run: (page: Page) => Promise<void>) {
           : route.fulfill({
             contentType: "text/html",
             body:
-              '<!doctype html><cf-code-editor></cf-code-editor><script type=module>import * as module from "/main.js";globalThis.fixture = { ...module, sent: [], edits: [], notices: [], released: 0 }</script>',
+              '<!doctype html><cf-code-editor></cf-code-editor><script type=module>import * as module from "/main.js";globalThis.fixture = { ...module, sent: [], edits: [], ids: [], notices: [], released: 0 }</script>',
           }),
     );
     await page.goto(origin);
@@ -76,7 +81,7 @@ async function withEditor(run: (page: Page) => Promise<void>) {
       const refuse = () => {
         throw new Error("These tests need no offsets from the core");
       };
-      f.editor = new f.CollaborativeEditor(element, {
+      f.host = {
         core: {
           deliver: refuse,
           submit: refuse,
@@ -84,9 +89,13 @@ async function withEditor(run: (page: Page) => Promise<void>) {
           unsubscribe: refuse,
         },
         send: (message) => !!f.sent.push(message),
-        submit: (edit) => "event" + f.edits.push(edit),
+        submit: (edit, id) => {
+          f.edits.push(edit);
+          f.ids.push(id);
+        },
         unsaved: (notice) => f.notices.push(notice.textContent!),
-      });
+      };
+      f.editor = new f.CollaborativeEditor(element, f.host);
       f.editorProperty(element, "value")!("Bring plates");
       f.editorProperty(element, "title")!("Picnic");
     });
@@ -225,10 +234,10 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
       await open(page);
       await type(page);
       await page.evaluate(() => {
-        const { editor }: Fixture = Reflect.get(globalThis, "fixture");
+        const { editor, ids }: Fixture = Reflect.get(globalThis, "fixture");
         editor.settle({
           kind: "refused",
-          clientEventId: "event1",
+          clientEventId: ids[0]!,
           reason: { class: "policy" },
           generation: 0n,
         });
@@ -279,13 +288,13 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           ]);
         f.editor.dispose(() => f.released++);
         step();
-        for (const [version, id] of [[5n, "event1"], [6n, "event2"]] as const) {
+        for (const version of [5n, 6n]) {
           await f.editor.receive({
             kind: "edit",
             seq: 2n,
             ...address,
             version,
-            clientEventId: id,
+            clientEventId: f.ids.at(-1),
             changes: version === 5n
               ? [{ from: 10, to: 10, insert: " " }]
               : [{ from: 11, to: 11, insert: "and" }],
@@ -297,6 +306,127 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
       expect(steps).toEqual([[1, [], 0], [2, [], 0], [2, ["leave"], 1]]);
     }));
 
+  it("sends the letters that an earlier page could not send", () =>
+    withEditor(async (page) => {
+      await open(page);
+      await type(page);
+      const result = await page.evaluate(async (address) => {
+        const f: Fixture = Reflect.get(globalThis, "fixture");
+        const typed = structuredClone(f.editor.unsaved()!);
+        f.editor.drop();
+        for (const list of [f.sent, f.edits]) list.length = 0;
+        const [first] = f.ids.splice(0);
+        const later = new f.CollaborativeEditor(
+          document.createElement("div"),
+          f.host,
+        );
+        later.finish(typed, address, () => f.released++);
+        const opened = f.sent.map((m) => [
+          m.action,
+          m.action === "resume" && m.clientEventId === first &&
+          Number(m.base),
+        ]);
+        const edits = [
+          { version: 5n, clientEventId: first, insert: " " },
+          { version: 6n, clientEventId: typed.next, insert: "and" },
+        ];
+        for (const { insert, ...edit } of edits) {
+          const { from } = f.edits.at(-1)!.changes[0]!;
+          await later.receive({
+            kind: "edit",
+            seq: 2n,
+            ...address,
+            ...edit,
+            changes: [{ from, to: from, insert }],
+          });
+        }
+        return {
+          opened,
+          same: f.ids[0] === first && f.ids[1] === typed.next,
+          edits: f.edits.map((e) => [Number(e.base), ...e.changes]),
+          released: f.released,
+          notices: f.notices,
+        };
+      }, address);
+      expect(result).toEqual({
+        // Nobody sees this editor, so it shows no caret to others.
+        opened: [["resume", 4]],
+        same: true,
+        edits: [
+          [4, { from: 10, to: 10, insert: " " }],
+          [5, { from: 11, to: 11, insert: "and" }],
+        ],
+        released: 1,
+        notices: [],
+      });
+    }));
+
+  it("shows letters of an earlier page that the server refuses", () =>
+    withEditor(async (page) => {
+      await open(page);
+      await type(page);
+      const result = await page.evaluate((address) => {
+        const f: Fixture = Reflect.get(globalThis, "fixture");
+        const typed = f.editor.unsaved()!;
+        f.editor.drop();
+        const later = new f.CollaborativeEditor(
+          document.createElement("div"),
+          f.host,
+        );
+        later.finish(typed, address, () => f.released++);
+        // The person has lost the right to edit the text in between.
+        later.settle({
+          kind: "refused",
+          clientEventId: f.ids[0]!,
+          reason: { class: "policy" },
+          generation: 0n,
+        });
+        return [f.notices, f.released];
+      }, address);
+      expect(result).toEqual([["This text was not saved: and"], 1]);
+    }));
+
+  it("stops waiting when an input method inserts nothing", () =>
+    withEditor(async (page) => {
+      await open(page);
+      const result = await page.evaluate(() => {
+        const f: Fixture = Reflect.get(globalThis, "fixture");
+        let settled = 0;
+        f.host.settled = () => settled++;
+        const input = document.querySelector("cf-code-editor")!.shadowRoot!
+          .querySelector("textarea")!;
+        input.dispatchEvent(new CompositionEvent("compositionstart"));
+        const composing = f.editor.waits;
+        input.dispatchEvent(new CompositionEvent("compositionend"));
+        return [composing, f.editor.waits, settled];
+      });
+      expect(result).toEqual([true, false, 1]);
+    }));
+
+  it("shows letters of an earlier page that belong to a former history", () =>
+    withEditor(async (page) => {
+      await open(page);
+      await type(page);
+      const result = await page.evaluate(() => {
+        const f: Fixture = Reflect.get(globalThis, "fixture");
+        const typed = f.editor.unsaved()!;
+        f.editor.drop();
+        for (const list of [f.sent, f.edits]) list.length = 0;
+        const later = new f.CollaborativeEditor(
+          document.createElement("div"),
+          f.host,
+        );
+        later.lose(typed, () => f.released++);
+        return [f.sent.length, f.edits.length, f.notices, f.released];
+      });
+      expect(result).toEqual([
+        0,
+        0,
+        ["This text may not have been saved: and"],
+        1,
+      ]);
+    }));
+
   it("reports lost letters of an editor that the page has removed", () =>
     withEditor(async (page) => {
       await open(page);
@@ -306,7 +436,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         f.editor.dispose(() => f.released++);
         f.editor.settle({
           kind: "refused",
-          clientEventId: "event1",
+          clientEventId: f.ids[0]!,
           reason: { class: "policy" },
           generation: 0n,
         });
@@ -327,13 +457,13 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           seq: 2n,
           ...address,
           version: 5n,
-          clientEventId: "event1",
+          clientEventId: f.ids[0],
           changes: [{ from: 10, to: 10, insert: " " }],
         });
         const before = f.released;
         f.editor.settle({
           kind: "committed",
-          clientEventId: "event2",
+          clientEventId: f.ids[1]!,
           generation: 0n,
           positions: { space: 1n },
           result: { kind: "withheld" },
@@ -344,20 +474,24 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
       expect(result).toEqual([0, 1, []]);
     }));
 
-  it("does not keep a person on the page after its editor is gone", () =>
+  it("asks a person to stay while the page holds letters it has not sent", () =>
     withEditor(async (page) => {
       await open(page);
-      await type(page);
+      await page.locator("textarea").focus();
+      await page.keyboard.type("!");
       const asks = await page.evaluate(() => {
         const f: Fixture = Reflect.get(globalThis, "fixture");
         const asks = () => {
           const leave = new Event("beforeunload", { cancelable: true });
           return !globalThis.dispatchEvent(leave);
         };
-        const typing = asks();
+        // The only letter is on its way, until the connection drops.
+        const sent = asks();
+        f.editor.disconnect();
+        const offline = asks();
         f.editor.dispose();
-        return [typing, asks()];
+        return [sent, offline, asks()];
       });
-      expect(asks).toEqual([true, false]);
+      expect(asks).toEqual([false, true, false]);
     }));
 });

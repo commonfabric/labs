@@ -41,6 +41,22 @@ interface InFlight {
   readonly changes: readonly Replacement[];
 }
 
+/** What a person typed into an editor that the server has not confirmed. */
+export interface UnsavedText {
+  /** The last confirmed version, and the length of its text. */
+  readonly version: bigint;
+  readonly length: number;
+
+  /** The edit whose answer has not arrived. */
+  readonly sent?: InFlight;
+
+  /** What was typed after `sent`, relative to the text with that edit. */
+  readonly waiting: readonly Replacement[];
+
+  /** Identifies the event of `waiting`, so that two pages store it once. */
+  readonly next: string;
+}
+
 /** Actions on the two independent host paths used by an editor. */
 export interface EditorHost {
   /** Shared DATA-82 mapping in the browser worker. */
@@ -52,12 +68,18 @@ export interface EditorHost {
   /** Sends a transient control message. */
   send(message: EditorRequest): boolean;
 
-  /** Queues a durable edit and returns its event identifier. */
-  submit(edit: TextEdit): string;
+  /** Queues a durable edit as the event `id`. */
+  submit(edit: TextEdit, id: string): void;
+
+  /** Called when nothing that a person typed waits any more. */
+  settled?(): void;
 
   /** Shows a notice of unsaved text after the page has removed its editor. */
   unsaved?(notice: HTMLElement): void;
 }
+
+/** Names an event that can be sent again. */
+const eventId = () => crypto.getRandomValues(new Uint8Array(32)).toHex();
 
 /** Takes the values that the template gives to an editor's element. */
 type Properties = Pick<CollaborativeEditor, "property">;
@@ -117,8 +139,11 @@ export class CollaborativeEditor {
   #marks: readonly Highlight[] = [];
   #paint = 0;
   #closed = false;
+  #offline = false;
   /** Called when nothing that a person typed waits for the server any more. */
   #released?: () => void;
+  /** The event of the next edit, once a kept text has named it. */
+  #next?: string;
   /** The text that the template passes. */
   #value = "";
   /** The last report of unsaved text, which outlives the editor. */
@@ -210,6 +235,8 @@ export class CollaborativeEditor {
    */
   connect(address: EditorAddress) {
     if (this.#closed) return;
+    this.#offline = false;
+    this.#guardBuffer();
     this.#address = address;
     const target = { kind: "editor", ...address } as const;
     this.#host.send(
@@ -222,11 +249,19 @@ export class CollaborativeEditor {
         }
         : { ...target, action: "snapshot" },
     );
-    this.#room({ ...target, action: "join" });
+    // An editor that nobody sees has no caret to show to others.
+    if (!this.#released) this.#room({ ...target, action: "join" });
+  }
+
+  /** Keeps pending edits for the next connection. */
+  disconnect() {
+    this.#offline = true;
+    this.#guardBuffer();
+    this.#leaveRoom();
   }
 
   /** Removes all ephemeral records without disturbing pending edits. */
-  disconnect() {
+  #leaveRoom() {
     this.#peers = [];
     this.#admitted = false;
     this.#lastPresence = undefined;
@@ -256,7 +291,7 @@ export class CollaborativeEditor {
     this.#label();
     delete this.#element.dataset.version;
     delete this.#element.dataset.pending;
-    this.disconnect();
+    this.#leaveRoom();
     this.#released?.();
   }
 
@@ -269,16 +304,77 @@ export class CollaborativeEditor {
       "selectionchange",
       this.#focusSelection,
     );
-    if (this.#composition) {
-      this.#composition.resolve();
-      this.#composition = undefined;
-      this.#input();
-    }
+    this.#endComposition();
     mounted.delete(this.#element);
     this.#surface.dispose();
     if (this.#notice) this.#host.unsaved?.(this.#notice);
     this.#released = released;
     if (!released || !this.#sent && !this.#waiting.length) this.#leave();
+  }
+
+  /** Takes the letters that an input method has not finished. */
+  #endComposition() {
+    if (!this.#composition) return;
+    this.#composition.resolve();
+    this.#composition = undefined;
+    this.#input();
+  }
+
+  /** Whether anything that a person typed waits for the server. */
+  get waits(): boolean {
+    return !!(this.#sent || this.#waiting.length || this.#composition);
+  }
+
+  /** Returns what a later page has to send, or nothing if all is saved. */
+  unsaved(): UnsavedText | undefined {
+    this.#endComposition();
+    const confirmed = this.#confirmed;
+    if (!confirmed || !this.waits) return;
+    return {
+      version: confirmed.version,
+      length: confirmed.text.length,
+      sent: this.#sent,
+      waiting: this.#waiting,
+      next: this.#next ??= eventId(),
+    };
+  }
+
+  /**
+   * Sends what a person typed into an editor that no page shows any more, and
+   * calls `released` when the server has confirmed it.
+   */
+  finish(typed: UnsavedText, address: EditorAddress, released: () => void) {
+    const { version, sent } = typed;
+    this.#take(typed);
+    this.dispose(released);
+    this.connect(address);
+    if (sent) {
+      const { id, changes } = sent;
+      this.#host.submit({ ...address, base: version, changes }, id);
+    } else this.#advance();
+  }
+
+  /** Reports typed text that belongs to another history of the space. */
+  lose(typed: UnsavedText, released: () => void) {
+    this.#take(typed);
+    this.dispose(released);
+    this.#report();
+    this.#leave();
+  }
+
+  #take({ version, length, sent, waiting, next }: UnsavedText) {
+    // Only the positions count, because nobody sees this editor.
+    const text = " ".repeat(length);
+    this.#confirmed = { version, text };
+    this.#sent = sent;
+    this.#waiting = waiting;
+    this.#next = next;
+    this.#display = apply(apply(text, sent?.changes ?? []), waiting);
+  }
+
+  /** Ends the editor of a host that closes, with all that it still holds. */
+  drop() {
+    this.#leave();
   }
 
   /** Ends the record of an editor that nobody sees. */
@@ -341,7 +437,7 @@ export class CollaborativeEditor {
   /** Applies membership changes immediately, including during composition. */
   presence(message: Extract<EditorDelivery, { kind: "presence" }>) {
     if (this.#closed) return;
-    if (!message.admitted) return this.disconnect();
+    if (!message.admitted) return this.#leaveRoom();
     this.#admitted = true;
     const current = this.#confirmed;
     const prior = new Map(this.#peers.map((p) => [p.member, p]));
@@ -459,7 +555,7 @@ export class CollaborativeEditor {
     if (
       !this.#confirmed || this.#composition || input.readOnly ||
       input.value === this.#display
-    ) return;
+    ) return this.#guardBuffer();
     const change = splice(this.#display, input.value, input.selectionEnd);
     this.#waiting = batch(this.#waiting, change);
     this.#display = input.value;
@@ -472,10 +568,10 @@ export class CollaborativeEditor {
     if (!this.#sent && this.#waiting.length) {
       const changes = this.#waiting;
       this.#waiting = [];
-      this.#sent = {
-        changes,
-        id: this.#host.submit({ ...this.#address!, base: version, changes }),
-      };
+      const id = this.#next ?? eventId();
+      this.#next = undefined;
+      this.#sent = { changes, id };
+      this.#host.submit({ ...this.#address!, base: version, changes }, id);
     }
     if (this.#released && !this.#sent) return this.#leave();
     this.#guardBuffer();
@@ -485,13 +581,17 @@ export class CollaborativeEditor {
     this.#publish();
   }
 
-  /** The retry journal can save only submitted events. Warn before losing
-   * more recent input that still needs its predecessor's confirmed version. */
+  /**
+   * Asks a person who leaves the page to stay while it holds text that it has
+   * not sent: input after an edit whose answer has not arrived, and that edit
+   * too while there is no connection.
+   */
   #guardBuffer() {
     const page = this.#element.ownerDocument.defaultView;
-    if (this.#waiting.length) {
+    if (this.#waiting.length || this.#sent && this.#offline) {
       page?.addEventListener("beforeunload", this.#warn);
     } else page?.removeEventListener("beforeunload", this.#warn);
+    if (!this.#sent && !this.#waiting.length) this.#host.settled?.();
   }
 
   /** Carries the committed edit across both local batches in the core. */
@@ -601,7 +701,7 @@ export class CollaborativeEditor {
     } catch {
       // Losing the room is independent of the version stream.
     }
-    this.disconnect();
+    this.#leaveRoom();
   }
 
   /** Projects authoritative ranges over local or committed edits in the core. */

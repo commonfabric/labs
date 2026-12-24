@@ -18,10 +18,7 @@ import {
   type Page,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
-import {
-  createSpace,
-  instantiate,
-} from "../../client/integration/directory.ts";
+import { createSpace } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
@@ -29,6 +26,7 @@ import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
   invite,
+  saveInstance,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -224,31 +222,7 @@ async function exerciseInstance(
         space,
       );
       try {
-        const entry = "main.tsx";
-        const { result } = await driver.save(
-          {
-            entry,
-            modules: new Map([
-              [entry, await Deno.readFile(source)],
-              ...await Promise.all(
-                imports.map(async (name) =>
-                  [name, await Deno.readFile(new URL(name, source))] as const
-                ),
-              ),
-            ]),
-          },
-          "init",
-          undefined,
-          {
-            condition: { kind: "first" },
-            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          },
-        );
-        if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed"
-        ) throw new Error("Save failed");
-        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
-        const instance = await instantiate(driver, lineage, false);
+        const instance = await saveInstance(driver, source, imports);
         const base = new URL(url);
         const did = didFromDigest(Uint8Array.fromHex(space));
         const route = rowLocation(base, {
@@ -454,6 +428,129 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await draft.inputValue()).toBe("");
       },
     );
+  });
+  describe("a person who leaves a note", () => {
+    const note = new URL(
+      "../../../patterns/system/notes/note.tsx",
+      import.meta.url,
+    );
+    const open = (page: Page) =>
+      page.locator("cf-code-editor[data-version] textarea:not([readonly])");
+    const text = "Milk and honey";
+
+    /** Waits until the page shows the text, saved. */
+    const saved = (page: Page) =>
+      page.locator("cf-code-editor").evaluate(
+        async (editor: HTMLElement, text) => {
+          const end = performance.now() + 30_000;
+          while (true) {
+            const value = editor.shadowRoot?.querySelector("textarea")?.value;
+            const { pending } = editor.dataset;
+            if (value === text && pending === "false") return;
+            if (performance.now() > end) {
+              const state = JSON.stringify({ value, pending });
+              throw new Error(`The editor has to show "${text}", has ${state}`);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        },
+        text,
+      );
+
+    /** Records each question whether to leave the page, and agrees. */
+    const questions = (page: Page) => {
+      const asked: string[] = [];
+      page.on("dialog", async (dialog) => {
+        asked.push(dialog.type());
+        await dialog.accept();
+      });
+      return asked;
+    };
+
+    it("finds all letters that they typed just before on a slow connection", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        // A second letter waits this long for the answer to the first.
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        await page.getByRole("link", { name: "Members" }).click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        await page.goto(address);
+        await saved(page);
+      }, true);
+    });
+
+    it("goes at once when they press again, and finds all letters", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        const sockets = new Set<WebSocketRoute>();
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          sockets.add(socket);
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            if (sockets.has(socket)) socket.send(message);
+          });
+        });
+        await page.reload();
+        await open(page).waitFor();
+        // The server stores the first letter, and the page never learns it.
+        sockets.clear();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        const members = page.getByRole("link", { name: "Members" });
+        await members.click();
+        await page.getByText("Saving what you typed").waitFor();
+        expect(page.url()).toBe(address);
+        await members.click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        await page.goto(address);
+        await saved(page);
+        await page.reload();
+        await saved(page);
+      }, true);
+    });
+
+    it("finds all letters that they typed without a connection", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await open(page).waitFor();
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        await Promise.all(sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        await page.getByRole("link", { name: "Members" }).click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        back.resolve();
+        await page.goto(address);
+        await saved(page);
+        // The text is stored, and stored once.
+        await page.reload();
+        await saved(page);
+      }, true);
+    });
   });
   it("keeps a separate session count for repeated static tabs", async () => {
     await exerciseInstance(

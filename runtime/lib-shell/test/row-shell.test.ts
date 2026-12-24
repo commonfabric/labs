@@ -1326,6 +1326,23 @@ describe("Compiled-row shell", () => {
     );
   }
 
+  it("leaves an event that another sender takes over out of the journal", async () => {
+    const test = run(disk());
+    await test.original.boot();
+    test.submit();
+    let settled = false;
+    test.original.hasPendingReplay(() => settled = true);
+    test.original.drop("e3");
+    await test.original.end(updates[0]);
+    expect(test.snapshots[0][0].map((r) => r.clientEventId))
+      .toEqual(["e1", "e2"]);
+    for (const id of ["e1", "e2"]) {
+      expect(settled).toBe(false);
+      test.original.drop(id);
+    }
+    expect(settled).toBe(true);
+  });
+
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);
     test.submit();

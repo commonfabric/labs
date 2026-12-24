@@ -6,10 +6,12 @@ export type {
   TemplateRegistration,
 } from "./core-codec.ts";
 export {
+  type KeptText,
   type PatternSave,
   type PatternSaveResult,
   RowClientHost,
   type RowClientHostOptions,
+  type UnsavedTexts,
   type ViewSubscription,
 } from "./row-client-host.ts";
 export {

@@ -18,6 +18,7 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
+  unsavedTexts,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
@@ -39,6 +40,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { holdNavigation } from "./hold-navigation.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   openExternalUrl,
@@ -62,6 +64,7 @@ import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
   type Runtime,
+  showUnsaved,
   startSession,
 } from "./update-controller.ts";
 
@@ -244,8 +247,11 @@ async function browserRuntime(
     // An untouched preview needs its discard sent before the socket closes.
     const drawn = panels;
     panels = undefined;
-    drawn?.close().catch(report);
+    const inline = [...inlinePatterns];
     inlinePatterns.clear();
+    drawn?.close().catch(report);
+    // This includes the views that were left and still wait for an answer.
+    for (const active of inline) active.close().catch(report);
     closePattern()?.catch(report);
   }
   function closePattern() {
@@ -624,8 +630,31 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const views = () => [pattern, ...inlinePatterns];
+      const stopHolding = holdNavigation({
+        saved() {
+          const waiting = views().flatMap((view) => view?.textSaved() ?? []);
+          return waiting.length
+            ? Promise.all(waiting).then(() => {})
+            : undefined;
+        },
+        keep: () => views().every((view) => view?.keepTexts() ?? true),
+        unsent: () =>
+          !!unsavedTexts(server.identity, device.principal)?.waiting,
+        waiting() {
+          const notice = element(
+            "p",
+            "Saving what you typed… Press again to leave now.",
+          );
+          notice.setAttribute("role", "status");
+          (document.querySelector(".row-shell") ?? document.body)
+            .append(notice);
+          return () => notice.remove();
+        },
+      });
       return () => {
         stopped = true;
+        stopHolding();
         release();
         server.channels?.close();
       };
@@ -680,6 +709,7 @@ async function browserRuntime(
           onOpenExternalUrl(url: string) {
             openExternalUrl(url, globalThis);
           },
+          onUnsavedText: showUnsaved,
         });
 
         panels = await displayPanels(
@@ -858,6 +888,8 @@ async function browserRuntime(
             if (!active) return undefined;
             inlinePatterns.add(active);
             return async () => {
+              // While it waits, it moves to another connection as others do.
+              if (inlinePatterns.has(active)) await active.leave();
               inlinePatterns.delete(active);
               await active.close();
             };

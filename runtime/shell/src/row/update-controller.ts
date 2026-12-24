@@ -41,6 +41,19 @@ export function showUnconfirmed(
   notice.showModal();
 }
 
+/** Shows text that was not saved, whatever the page shows behind it. */
+export function showUnsaved(notice: HTMLElement) {
+  const dialog = document.createElement("dialog");
+  const done = document.createElement("button");
+  done.textContent = "Close";
+  done.onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.append(notice, done);
+  // The page can replace its body, for example when it says why it ended.
+  document.documentElement.append(dialog);
+  dialog.showModal();
+}
+
 /** Shell services constructed only for ordinary, authenticated navigation. */
 export interface Runtime {
   device: DeviceIdentity;

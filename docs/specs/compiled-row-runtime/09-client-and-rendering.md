@@ -711,6 +711,31 @@ tracking still follow CLIENT-42 through CLIENT-51.
   When the part of
   the page with an editor closes, the client still sends what the person
   typed there. It shows a report with the text if the server refuses it.
+
+  The same holds when the whole page goes:
+  - A page that an application shows in an element of its own document
+    leaves the element at once, and keeps its session until the server has
+    the text, for at most ten seconds and for at most four such pages of a
+    document.
+  - The shell holds a link, a reload or an address that a pattern opens until
+    the server has the text, for at most five seconds, and not without a
+    connection. After 300 milliseconds it says that it saves the text. When
+    the person asks for a page again, it goes at once. Back, Forward and a
+    page of another site are not held.
+  - What is still unsaved stays in the browser tab (CONN-22). The next page
+    of the same person that shows the space sends it to the field where it
+    was typed, under the identifiers of its events, so it is stored once. It
+    is an ordinary edit, which the server checks as any other. When the
+    server refuses it, the page shows the person the text. The page shows the
+    text and does not send it when the space was restored from a backup, or
+    when the text is older than a day, for which a server recognizes a
+    repeated event.
+  - The browser asks the person whether to leave only when the next page
+    cannot send the text: when the tab closes or goes to another site, or
+    when the tab has no room for the text. The shell asks also on a later
+    page, as long as the tab has a text whose space was not opened again.
+  - When the person may not see the page any more, it shows the text that was
+    not saved.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -2007,7 +2032,9 @@ run in a native application in place of a browser.
   two parts of one condition, of a list item, and of one instance that the
   page shows in two places reaches its own field, and both places show it.
   Letters typed just before a part closes are in the field when it opens
-  again.
+  again. So are letters typed just before the person follows a link, before
+  an application closes the page, and without a connection before a reload,
+  and each is there once.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.

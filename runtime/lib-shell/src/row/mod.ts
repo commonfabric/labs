@@ -10,3 +10,4 @@ export * from "./reload.ts";
 export * from "./settle.ts";
 export type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 export * from "./space-run.ts";
+export { unsavedTexts } from "./unsaved-texts.ts";
