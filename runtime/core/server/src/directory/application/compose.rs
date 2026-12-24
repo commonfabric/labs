@@ -4095,7 +4095,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
             // The page reads the new title and asks again, or asks for the first
-            // time. Then another user takes the space of the title.
+            // time. Then the title that the page has kept is lost, and another
+            // user takes its space.
             let leaf = space(&note)?;
             let source = shared.turn(leaf).await.unwrap();
             let mut held = None;
@@ -4107,8 +4108,10 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
                 held = live.application.sources.get_mut().remove(&leaf);
                 shared.finish_sources(&mut live)?;
+                live.application.foreign.get_mut().clear();
                 Ok(live)
             })?;
+            assert!(held.is_some());
             consumer.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert_eq!(live.held_demand().is_some(), reads);
@@ -4116,8 +4119,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 shared.finish_sources(&mut live)?;
                 Ok(live)
             })?;
-            assert!(held.is_some());
-            drop((held, consumer));
+            drop(held);
+            shared.deliver(consumer);
             let (answer, count) = if reads { ("renamed", 2) } else { ("done", 1) };
             answered(&mut reader, answer).await;
             let mut turn = shared.turn(space(&page)?).await.unwrap();
