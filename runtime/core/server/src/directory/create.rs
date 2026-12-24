@@ -2943,7 +2943,7 @@ impl Shared {
         Ok(())
     }
 
-    fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
+    pub(super) fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
         self.revocations_read.lock().unwrap().remove(&id);
         let slot = &mut turn.slot;
