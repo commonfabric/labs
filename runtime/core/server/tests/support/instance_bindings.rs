@@ -4762,6 +4762,102 @@ async fn follows(server: &Server, live: &mut Socket, app: Space, page: &PlanLock
     }
 }
 
+// VIEW-84. A rule and a handler do not take a missing value for one that is
+// there. Both ask whether an optional value is present, and the provider lacks
+// another one that the reader requires.
+#[tokio::test]
+async fn nothing_runs_on_the_value_of_a_provider_that_drops_an_export() {
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let task = r#"
+import {handler,pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;ended?:string};
+const end = handler<void,Pick<State,"ended">>((_,s)=>{s.ended="now";});
+export const Page = pattern((s:PatternState<State>)=>({name:s.title, ended:s.ended, end:end(s)}));
+"#;
+    let list = r#"
+import {handler,once,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Task = {name:string;ended?:string};
+type State = {entries:Default<{task:InstanceRef<Task>}[],[]>; saved:Default<{note:string}[],[]>; stamp:Default<number,0>};
+const connect = handler<{card:InstanceRef<Task>},Pick<State,"entries">>(({card},s)=>{s.entries.push({task:card});});
+const touch = handler<void,Pick<State,"stamp">>((_,s)=>{s.stamp+=1;});
+const count = handler<void,State>((_,s)=>{s.stamp=s.entries.filter(e=>e.task.ended!==undefined).length;});
+const save = handler<{note:string},Pick<State,"saved">>(({note},s)=>{s.saved.push({note});});
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = save(s);
+    const one = once(send, s.stamp===1 ? {note:"one"} : undefined);
+    const two = once(send, s.stamp===2 ? {note:"two"} : undefined);
+    return {connect:connect(s), touch:touch(s), count:count(s), send, one:one.pending, two:two.pending,
+        entries:s.entries.map(e=>({pending:once(send, e.task.ended!==undefined ? {note:"ended"} : undefined).pending})),
+        [UI]:<ul>{s.saved.map(row=><li>{row.note}</li>)}</ul>};
+});
+"#;
+    let tasks = pattern(&mut owner, near, task, 1).await;
+    let app = instance(&mut owner, near, &tasks, 2, &[("title", text("Tea"))]).await;
+    let mut lists = vec![];
+    for (n, space) in [(3, near), (5, far)] {
+        let lock = pattern(&mut owner, space, list, n).await;
+        let reader = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call_connect(&server, dir.path(), space, reader, app).await;
+        lists.push(((space, reader.1), reader, lock));
+    }
+    let without = task.replace("name:s.title, ", "");
+    let updated = upgrade(&mut owner, near, &without, &tasks, 7, 1).await;
+    let SaveResult::Accepted { lock, .. } = updated else {
+        panic!("{updated:?}")
+    };
+    let tasks = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut event = 10;
+    let mut wrong = vec![];
+    for (target, reader, lock) in &lists {
+        let mut call = async |verb| {
+            event += 1;
+            let argument = serde_json::json!({});
+            call_verb(&server, dir.path(), *target, verb, argument, [event; 32]).await
+        };
+        let place = if target.0 == near { "near" } else { "far" };
+        if call("count").await["status"] == "committed" {
+            wrong.push((place, "handler"));
+        }
+        // Each step shows that the rules have run since the one before it.
+        assert_eq!(call("touch").await["status"], "committed");
+        drop(watch(&server, 1, *reader, lock, "one").await);
+        assert_eq!(call("touch").await["status"], "committed");
+        drop(watch(&server, 1, *reader, lock, "two").await);
+        let ServerMessage::First(first) = open(&server, 1, *reader, lock).await else {
+            panic!("no page")
+        };
+        let table = [first.rows, first.dictionaries.identifiers].concat();
+        if contains_value(&table, text("ended")) {
+            wrong.push((place, "rule"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // The rule runs at the list's next event after the provider fits again and
+    // has the value.
+    let updated = upgrade(&mut owner, near, task, &tasks, 30, 2).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    let target = (near, app.1);
+    let reply = call_verb(
+        &server,
+        dir.path(),
+        target,
+        "end",
+        serde_json::json!({}),
+        [31; 32],
+    )
+    .await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let (target, reader, lock) = &lists[0];
+    let argument = serde_json::json!({});
+    let reply = call_verb(&server, dir.path(), *target, "touch", argument, [32; 32]).await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    drop(watch(&server, 1, *reader, lock, "ended").await);
+    server.stop().await;
+}
+
 async fn drops_an_export(kind: Provider) {
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let mut n = 0;
