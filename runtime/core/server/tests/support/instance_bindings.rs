@@ -24,7 +24,7 @@ fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
-async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
+pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
     save_as(owner, target, source, n, source == CARD).await
 }
 
@@ -64,7 +64,7 @@ async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: b
     PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
 }
 
-async fn instance(
+pub(super) async fn instance(
     owner: &mut Socket,
     target: Space,
     lock: &PlanLock,

@@ -2,6 +2,8 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+pub(crate) mod verified;
+
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
 use commonfabric_core_identity::{MlDsa65Did, cose, verify_cose, verify_signature};
 use commonfabric_core_ir::plan::PlanHash;

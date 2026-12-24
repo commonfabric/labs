@@ -158,8 +158,8 @@ PLAN_LABELS = {
         "Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, "
         "ordered by a field of the interface",
     "Adding a topic of a plan the space does not hold":
-        "Adding a topic of a plan the space does not hold, where the process holds the verified "
-        "plan by its hash, through the shape check and the durable commit",
+        "Adding a topic of a plan that no topic of the board uses yet, where the space holds the "
+        "verified plan by its hash, through the shape check and the durable commit",
     "Shared edit of a topic of a plan the second viewer's client does not hold":
         "Shared edit of a topic of a plan the second viewer's client does not hold, from the "
         "author's gesture to the second viewer seeing the board's row change",
