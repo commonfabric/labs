@@ -117,6 +117,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
     /// The exported verbs that need a reviewed press in this deployment.
     pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
@@ -414,6 +415,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
@@ -675,10 +677,10 @@ impl Live {
             .reader
             .borrow_mut()
             .read(|s| s.bindings(Id::from_bytes(instance)))?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings) else {
+        let mut labels = LabelStore::open(self.core.store())?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
             return Ok(self);
         };
-        let mut labels = LabelStore::open(self.core.store())?;
         let mut missing = Vec::new();
         for def in plan.plan.policies.values() {
             let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
@@ -776,7 +778,7 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
@@ -1261,6 +1263,7 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
+                            Some(&store),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
                         if let Some(id) = collection {
@@ -1482,7 +1485,7 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references)?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
         } else {
             BTreeMap::new()
         };
