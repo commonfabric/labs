@@ -2,6 +2,7 @@
 //! (SERVER-18).
 
 use super::*;
+use commonfabric_core_server::protocol::ServerMessage;
 
 const PAGE: &str = r#"
 import {
@@ -9,7 +10,7 @@ import {
 } from "@commonfabric/pattern-language";
 interface Line { note?: string; done: Default<boolean, false> }
 interface State { DECLARE }
-const Label = pattern((s: PatternState<{ text: string }>) => ({ [UI]: <i>{s.text}</i> }));
+PART
 const start = handler<void, State>((_, s) => { START });
 const set = handler<void, State>((_, s) => { SET });
 const clear = handler<void, State>((_, s) => { CLEAR });
@@ -19,6 +20,9 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={set(s)}>Set</button>
   <button onClick={clear(s)}>Clear</button>
 </main> }));"#;
+
+const PART: &str = "const Label = pattern((s: PatternState<{ text: string }>) => \
+    ({ [UI]: <i>{s.text}</i> }));";
 
 /// A field that begins with its default or without a value. `set` gives it
 /// another value, and `clear` restores the beginning.
@@ -109,7 +113,13 @@ impl Field {
         } else {
             self.start
         };
+        let part = if self.show.contains("<Label") {
+            PART
+        } else {
+            ""
+        };
         let source = PAGE
+            .replace("PART", part)
             .replace("DECLARE", self.declare)
             .replace("SCOPE", scope)
             .replace("START", start)
@@ -126,22 +136,35 @@ async fn press(app: &mut Harness, viewer: usize, button: &str) {
     assert!(committed, "{button}: {:?}", pressed.outcome);
 }
 
-/// Changes each field twice while the first page has no connection. Checks that
-/// the page shows the change afterwards, and that it received nothing else.
+/// Changes each field while the first page has no connection. Checks what the
+/// page shows afterwards, and that it received only what changed.
 async fn shows_what_it_missed(scope: &str, viewers: [u8; 2]) {
     let mut wrong = Vec::new();
     for field in &FIELDS {
         let mut app = Harness::install(field.page(scope), &viewers).await;
         press(&mut app, 1, "Start").await;
-        for (button, expected) in [("Set", field.shown_set), ("Clear", field.shown_clear)] {
+        for (missed, expected) in [
+            (&["Set"][..], field.shown_set),
+            (&["Clear"][..], field.shown_clear),
+            (&["Set", "Clear"][..], field.shown_clear),
+        ] {
             app.disconnect(0).await;
-            press(&mut app, 1, button).await;
+            for button in missed {
+                press(&mut app, 1, button).await;
+            }
             assert_eq!(app.view(1).one("p").text, expected);
-            let only_changes = app.reconnect(0).await;
+            let answer = app.reconnect(0).await;
             let shown = &app.view(0).one("p").text;
-            if shown != expected || !only_changes {
+            let as_expected = match &answer {
+                ServerMessage::Frame(frame) => {
+                    // The value is the same again after two changes.
+                    missed.len() == 1 || frame.deltas[0].delta.is_empty()
+                }
+                _ => false,
+            };
+            if shown != expected || !as_expected {
                 wrong.push(format!(
-                    "{} {} {button}: shows {shown}, only changes: {only_changes}",
+                    "{} {} {missed:?}: shows {shown}, received {answer:?}",
                     field.declare, field.show
                 ));
             }
@@ -173,6 +196,45 @@ async fn a_page_that_reconnects_shows_what_changed_in_an_instance_on_it() {
             let text = format!("{shown}NotePollPoll");
             assert_eq!(app.view(viewer).one("nav").text, text, "viewer {viewer}");
         }
+    }
+    app.shutdown().await;
+}
+
+/// Only the person who wrote the text last can read it.
+const NOTE: &str = r#"
+import {
+  type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+type Private = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}];
+interface State { note: Confidential<Default<string, "none">, Private> }
+const write = handler<void, State>((_, s) => { s.note = "hello"; });
+const clear = handler<void, State>((_, s) => { s.note = "none"; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <p>{s.note}</p>
+  <button onClick={write(s)}>Write</button>
+  <button onClick={clear(s)}>Clear</button>
+</main> }));"#;
+
+#[tokio::test]
+async fn a_page_that_reconnects_follows_who_can_read_a_text() {
+    // The first page and the last one belong to the same person.
+    let mut app = Harness::install(compile(NOTE), &[1, 2, 1]).await;
+    for (writer, button, text) in [
+        (2, "Write", "hello"),
+        (1, "Write", "hello"),
+        (2, "Clear", "none"),
+        (1, "Clear", "none"),
+        (2, "Write", "hello"),
+    ] {
+        app.disconnect(0).await;
+        press(&mut app, writer, button).await;
+        let answer = app.reconnect(0).await;
+        let shown = texts(app.view(0), "p");
+        assert_eq!(shown, texts(app.view(2), "p"), "{writer} {button}");
+        assert_eq!(shown == [text], writer == 2, "{writer} {button}: {shown:?}");
+        assert_eq!(carries(&answer, text), writer == 2, "{writer} {button}");
     }
     app.shutdown().await;
 }

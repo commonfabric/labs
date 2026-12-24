@@ -512,26 +512,99 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.server.stop().await;
 }
 
+/// What the server sends to a new session that continues a page.
+async fn resumed(
+    server: &Server,
+    viewer: u8,
+    app: Space,
+    lock: &PlanLock,
+    page: &FirstMessage,
+) -> ServerMessage {
+    let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+    let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
+        panic!("Expected a subscribe")
+    };
+    request.positions = Some(page.positions);
+    let request = ClientMessage::Subscribe(request).encode().unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    open_view(&mut tab, request).await
+}
+
+/// The rows of a whole page, or the changes to them.
+fn delivered(reply: ServerMessage) -> Vec<u8> {
+    match reply {
+        ServerMessage::First(first) => first.rows,
+        ServerMessage::Frame(mut frame) => frame.deltas.remove(0).delta,
+        reply => panic!("{reply:?}"),
+    }
+}
+
 /// SERVER-18: the history of the page's own rows does not hold the old value of
 /// a field that belongs to another instance.
 #[tokio::test]
 async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
-    let dir = tempfile::tempdir().unwrap();
-    let link = field_reference(dir.path(), alice(), None).await;
-    let held = shows(link.read(1).await, "bound").positions;
-    let mut writer = link.writer().await;
-    link.write(&mut writer, 8, "entry#rename").await;
+    for label in [alice(), Label::default()] {
+        let dir = tempfile::tempdir().unwrap();
+        let link = field_reference(dir.path(), label.clone(), None).await;
+        let page = shows(link.read(1).await, "bound");
+        let mut writer = link.writer().await;
+        link.write(&mut writer, 8, "entry#rename").await;
+        let reply = resumed(&link.server, 1, link.consumer, &link.page, &page).await;
+        let debug = format!("{label:?}: {reply:?}");
+        assert!(
+            contains_value(&delivered(reply), text("updated")),
+            "{debug}"
+        );
+        link.server.stop().await;
+    }
+}
 
-    let view = link.page.views.active["entry#Page.[UI]"];
-    let request = subscription(link.consumer.0, link.consumer.1, view);
-    let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
-        panic!("Expected a subscribe")
-    };
-    request.positions = Some(held);
-    let request = ClientMessage::Subscribe(request).encode().unwrap();
-    let mut tab = socket::authenticate_url(format!("ws://{}/ws", link.server.addr), 1).await;
-    shows(open_view(&mut tab, request).await, "updated");
-    link.server.stop().await;
+#[tokio::test]
+async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 11).await;
+    let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
+    let page = shows(open(&server, 1, app, &card).await, "bound");
+    bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
+    let reply = resumed(&server, 1, app, &card, &page).await;
+    let debug = format!("{reply:?}");
+    assert!(
+        contains_value(&delivered(reply), text("updated")),
+        "{debug}"
+    );
+    server.stop().await;
+}
+
+/// A page holds a text from before its person left the team. It gets nothing
+/// that was written while they were away from it.
+#[tokio::test]
+async fn a_page_that_reconnects_follows_who_is_in_the_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, reader).await;
+    let card = pattern(&mut owner, target, TEAM_CARD, 11).await;
+    let bindings = [("team", team(2)), ("title", text("protected"))];
+    let app = instance(&mut owner, target, &card, 12, &bindings).await;
+    let page = shows(open(&server, 2, app, &card).await, "protected");
+
+    let roster = card.exports.active["input:entry#Page.team"];
+    bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
+    bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
+    assert!(matches!(
+        resumed(&server, 2, app, &card, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+
+    bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
+    bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
+    let rows = delivered(resumed(&server, 2, app, &card, &page).await);
+    assert_value(&rows, text("new title"));
+    assert!(!contains_value(&rows, text("secret")));
+    server.stop().await;
 }
 
 fn bound_labels(first: &FirstMessage) -> Vec<Label> {

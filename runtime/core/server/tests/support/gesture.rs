@@ -95,6 +95,13 @@ pub struct Element {
     events: Vec<String>,
 }
 
+/// Whether the bytes of a message contain a text.
+pub fn carries(message: &ServerMessage, text: &str) -> bool {
+    let bytes = message.encode().unwrap();
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
+}
+
 /// A snapshot in DOM order, including any refusal in this render batch.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
@@ -875,16 +882,16 @@ impl Harness {
         viewer.connected = false;
     }
 
-    /// Continues the same page on a new session of its person. Returns whether
-    /// the server sent only what changed, and not the whole page.
+    /// Continues the same page on a new session of its person. Returns the
+    /// answer: a frame has only what changed, and a first image the whole page.
     #[allow(dead_code)]
-    pub async fn reconnect(&mut self, index: usize) -> bool {
+    pub async fn reconnect(&mut self, index: usize) -> ServerMessage {
         self.reconnect_holding(index, vec![self.hash.0]).await
     }
 
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
-    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> bool {
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let values = self.resumed_values(index);
         if self.viewers[index].connected {
             self.disconnect(index).await;
@@ -928,15 +935,13 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.deliver(&message, mode);
-        mode == 2
+        message
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
         let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
-        let bytes = ServerMessage::First(first).encode().unwrap();
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(text.len()).any(|part| part == text)
+        carries(&ServerMessage::First(first), text)
     }
 
     /// Closes the last viewer's connection.
