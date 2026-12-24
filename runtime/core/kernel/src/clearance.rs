@@ -23,15 +23,54 @@ pub struct Clearance {
     derive(Ord, PartialOrd)
 )]
 pub(crate) struct AccessRequirements {
-    pub(crate) facts: Vec<Atom>,
+    /// The persons as whom the session reads. A clause that one of them may read
+    /// is met. There is at least one.
+    readers: Vec<Reader>,
     required_integrity: Vec<IntegrityPattern>,
     #[cfg(not(target_arch = "wasm32"))]
     hash: u64,
 }
 
+/// A person as whom a session reads, and the limit that the session has on it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(Hash))]
+#[cfg_attr(target_arch = "wasm32", derive(Hash))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(feature = "serde")),
+    derive(Ord, PartialOrd)
+)]
+struct Reader {
+    /// Sorted and unique.
+    facts: Vec<Atom>,
+    /// The facts of each person whom the limit names.
+    limit: Option<ReadLimit>,
+}
+
+impl Reader {
+    fn new(facts: &[Atom], limit: Option<&ReadLimit>) -> Self {
+        let mut facts = facts.to_vec();
+        crate::sort_unique(&mut facts);
+        let mut limit = limit.cloned();
+        if let Some(limit) = &mut limit {
+            limit.iter_mut().for_each(crate::sort_unique);
+            crate::sort_unique(limit);
+        }
+        Self { facts, limit }
+    }
+
+    /// Whether the person may read the label, and one person whom the limit names
+    /// may read it too. A limit that names nobody admits public data.
+    fn may_read(&self, may_read: &impl Fn(&[Atom]) -> bool, public: bool) -> bool {
+        may_read(&self.facts)
+            && self
+                .limit
+                .as_ref()
+                .is_none_or(|limit| public || limit.iter().any(|facts| may_read(facts)))
+    }
+}
+
 impl AccessRequirements {
-    /// `facts` are sorted and unique.
-    fn new(facts: Vec<Atom>, required_integrity: &[IntegrityPattern]) -> Arc<Self> {
+    fn new(readers: Vec<Reader>, required_integrity: &[IntegrityPattern]) -> Arc<Self> {
         let mut required_integrity = required_integrity.to_vec();
         crate::sort_unique(&mut required_integrity);
         Arc::new(Self {
@@ -39,17 +78,17 @@ impl AccessRequirements {
             hash: {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut state = DefaultHasher::new();
-                (&facts, &required_integrity).hash(&mut state);
+                (&readers, &required_integrity).hash(&mut state);
                 state.finish()
             },
-            facts,
+            readers,
             required_integrity,
         })
     }
 }
 
 // One clearance can serve thousands of reads. Hash the immutable requirements
-// once. The memo still compares every fact and floor on a hash collision.
+// once. The memo still compares every fact, limit and floor on a hash collision.
 #[cfg(not(target_arch = "wasm32"))]
 impl std::hash::Hash for AccessRequirements {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -58,33 +97,44 @@ impl std::hash::Hash for AccessRequirements {
 }
 
 impl Clearance {
-    /// Captures the authenticated principal and the read's declared floor
-    /// from the given policy and grant snapshots.
+    /// Captures the authenticated principal, the read's declared floor and the
+    /// limit of the session from the given policy and grant snapshots.
     pub fn new(
         principal: &Principal<'_>,
         required_integrity: &[IntegrityPattern],
         position: MemoPosition,
+        limit: Option<&ReadLimit>,
     ) -> Self {
-        let mut facts = principal.facts.to_vec();
-        crate::sort_unique(&mut facts);
+        let readers = vec![Reader::new(principal.facts, limit)];
         Self {
             now: principal.now,
             derivations: Arc::default(),
             position,
-            requirements: AccessRequirements::new(facts, required_integrity),
+            requirements: AccessRequirements::new(readers, required_integrity),
+        }
+    }
+
+    /// The same session, which another person lets read as that person too,
+    /// within the limit of that grant.
+    pub fn or_as(&self, facts: &[Atom], limit: Option<&ReadLimit>) -> Self {
+        let mut readers = self.requirements.readers.clone();
+        readers.push(Reader::new(facts, limit));
+        Self {
+            requirements: AccessRequirements::new(readers, &self.requirements.required_integrity),
+            ..self.clone()
         }
     }
 
     /// The same reader at the same time, held to another declared floor.
     pub fn requiring(&self, required_integrity: &[IntegrityPattern]) -> Self {
-        let facts = self.requirements.facts.clone();
+        let readers = self.requirements.readers.clone();
         Self {
-            requirements: AccessRequirements::new(facts, required_integrity),
+            requirements: AccessRequirements::new(readers, required_integrity),
             ..self.clone()
         }
     }
 
-    /// Compares authenticated facts, floors and derivations only. Any
+    /// Compares authenticated facts, limits, floors and derivations only. Any
     /// decision still needs the current clock and dictionary position.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn same_requirements(&self, other: &Self) -> bool {
@@ -127,9 +177,47 @@ impl Clearance {
         label: &FactoredLabel,
         value_digest: Option<&str>,
     ) -> bool {
-        let principal = make_principal(self.now, &self.requirements.facts);
-        // RULING-PENDING(LABEL-92)
-        label.allows(&principal) && self.satisfies_integrity(label, value_digest)
+        self.may_read(label, |label, facts| {
+            // RULING-PENDING(LABEL-92)
+            label.allows(&make_principal(self.now, facts))
+        }) && self.satisfies_integrity(label, value_digest)
+    }
+
+    /// The same for a label that names policies of `records`. Each person's own
+    /// facts decide what the policies release to that person.
+    pub(crate) fn allows_with_policies(
+        &self,
+        label: &FactoredLabel,
+        records: &[crate::ModulePolicy],
+        value_digest: Option<&str>,
+    ) -> bool {
+        self.may_read(label, |label, facts| {
+            label
+                .exchange(records, facts)
+                .is_some_and(|label| label.allows(&make_principal(self.now, facts)))
+        }) && self.satisfies_integrity(label, value_digest)
+    }
+
+    /// Whether the session may read each part of the label as one of its readers,
+    /// where `allows` says what a person with the given facts may read.
+    fn may_read(
+        &self,
+        label: &FactoredLabel,
+        allows: impl Fn(&FactoredLabel, &[Atom]) -> bool,
+    ) -> bool {
+        let readers = &self.requirements.readers;
+        let one = |label: &FactoredLabel| {
+            let public = label.is_public();
+            readers
+                .iter()
+                .any(|reader| reader.may_read(&|facts| allows(label, facts), public))
+        };
+        // Different persons can meet different parts of a label.
+        let several = readers.len() > 1
+            || readers
+                .iter()
+                .any(|reader| reader.limit.as_ref().is_some_and(|limit| limit.len() > 1));
+        one(label) || several && label.parts().all(|part| one(&part))
     }
 
     /// Matches the label's integrity against the floor and its trust closure.
