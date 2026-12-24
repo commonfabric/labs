@@ -169,7 +169,7 @@ impl Evaluator<'_> {
                 .map_or(definition.result, |id| plan.interface.verbs[&id].result);
             let result = if cfc::readable(result, viewer, labels) == Ok(true) {
                 Shown::Value(
-                    client::encode_field(plan, ty, result).map_err(|_| Disposition::Fault)?,
+                    client::encode_result(plan, ty, result).map_err(|_| Disposition::Fault)?,
                 )
             } else {
                 Shown::Withheld
