@@ -32,8 +32,15 @@ use futures_util::{
     future::{BoxFuture, MaybeDone, maybe_done},
 };
 use tokio::sync::{mpsc, watch};
-pub(super) async fn alive() -> Response {
-    Json(serde_json::json!({"status":"ready"})).into_response()
+
+/// Reports that the server runs, and names each system pattern whose installed
+/// version stays in use because this server's update of it was refused.
+pub(super) async fn alive(State(state): State<Arc<HttpState>>) -> Response {
+    let mut body = serde_json::json!({"status":"ready"});
+    if let Some(refused) = state.directory.shared.policy.supplied.refused() {
+        body["refused_updates"] = serde_json::json!(refused);
+    }
+    Json(body).into_response()
 }
 
 /// The authority a session from these headers binds, for the session socket
@@ -647,12 +654,16 @@ impl Routing {
                         .ok()?
                         .resolve(&event, r, now, auth.validity)
                 });
+                // A review is judged by the delivery it names. An act on a space
+                // names none, so the time that the device signed bounds it.
+                // Admission refuses a time too far ahead (CALL-6).
                 let stale = !recorded
-                    && event.evidence.is_some()
-                    && (now
-                        .checked_sub(event.created_at_ms as u64)
-                        .is_none_or(|age| age > auth.validity)
-                        || verified.review.is_some() && render.is_none());
+                    && if verified.review.is_some() {
+                        render.is_none()
+                    } else {
+                        event.evidence.is_some()
+                            && now.saturating_sub(event.created_at_ms as u64) > auth.validity
+                    };
                 if stale || error == Some(BurstError::Expired) {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;

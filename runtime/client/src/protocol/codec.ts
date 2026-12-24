@@ -246,6 +246,10 @@ export function encodeMessage(message: RowMessage): Bytes {
         writer.u8(message.subId === 0 ? 2 : 3);
         break;
       }
+      if (message.reason === "refused" && message.code === "unavailable") {
+        writer.u8(5);
+        break;
+      }
       if (message.reason === "refused" && message.code === "budget") {
         writer.u8(4);
         writer.u8(limits.indexOf(message.bound.limit));
@@ -717,6 +721,16 @@ function readMessage(
             code: "budget",
             bound: { limit, value },
           };
+      }
+      if (reason === 5) {
+        return {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "unavailable",
+        };
       }
       if (reason > 1) throw new TypeError("Invalid refusal reason");
       return reason === 1
