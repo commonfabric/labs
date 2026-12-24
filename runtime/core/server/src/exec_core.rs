@@ -1216,7 +1216,7 @@ impl BrowserBindings {
             return decline(ReasonClass::Policy);
         }
         let message = &request.message;
-        let mut resolved = BTreeMap::new();
+        let mut created = commonfabric_core_abi::NewRows::default();
         for dependency in &message.dependencies {
             let Some(EventOutcome::Invocation { receipt, .. }) =
                 overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
@@ -1226,12 +1226,7 @@ impl BrowserBindings {
             let Disposition::Committed { minted, .. } = receipt.disposition else {
                 return decline(ReasonClass::Dependency);
             };
-            for item in minted {
-                resolved.insert(
-                    (dependency.clone(), SiteId(item.site), item.ordinal),
-                    item.id,
-                );
-            }
+            created.insert(dependency, minted);
         }
         let policy = self.policy(
             request.target.instance,
@@ -1388,13 +1383,21 @@ impl BrowserBindings {
             &|_| true,
             None,
         )?;
+        // The sender has to look again before it acts on a row that the run of
+        // an earlier event did not create where the sender expected it.
+        let unnamed = |class| {
+            decline(if created.missed() {
+                ReasonClass::Evidence
+            } else {
+                class
+            })
+        };
         let owner = if let Some(bytes) = &message.owning_row {
-            let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
-                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
-                resolved.get(&(cause.event, cause.site, cause.ordinal))
-            });
+            let owner = <[u8; 32]>::try_from(bytes.as_slice())
+                .ok()
+                .or_else(|| created.get(&commonfabric_core_abi::Core::allocation_cause(bytes)?));
             let Some(owner) = owner else {
-                return decline(ReasonClass::NotFound);
+                return unnamed(ReasonClass::NotFound);
             };
             Some(owner)
         } else {
@@ -1409,10 +1412,10 @@ impl BrowserBindings {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
                 &supplied,
-                &resolved,
+                &created,
             )
             .filter(crate::resolve::valid_principals) else {
-                return decline(ReasonClass::Invalid);
+                return unnamed(ReasonClass::Invalid);
             };
             Some(event)
         } else {
@@ -1421,9 +1424,9 @@ impl BrowserBindings {
         let Some(values) = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,
             &supplied,
-            &resolved,
+            &created,
         ) else {
-            return decline(ReasonClass::Invalid);
+            return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
         let declared = client::session_reads(plan, definition, &policy);
@@ -1462,7 +1465,7 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(id, dictionary)) {
+        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {

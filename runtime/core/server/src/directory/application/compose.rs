@@ -19,6 +19,74 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
+/// A provider that could be read itself, but not the spaces behind it.
+#[derive(Debug, Default, PartialEq)]
+pub(in crate::directory) struct Blocked {
+    /// Every space the provider asked for, also through another one.
+    pub asked: std::collections::BTreeSet<Space>,
+    /// The spaces that could not be read.
+    pub obstacles: std::collections::BTreeSet<Space>,
+}
+
+/// The spaces that the reads of a turn asked for.
+#[derive(Default)]
+pub(in crate::directory) struct Attempt {
+    pub asked: std::collections::BTreeSet<Space>,
+    /// The spaces that could not be read, and the blocked providers.
+    pub busy: std::collections::BTreeSet<Space>,
+    pub blocked: BTreeMap<Space, Blocked>,
+}
+
+impl Attempt {
+    /// Exchanges this with what the current turn of `worker` has recorded.
+    pub fn swap(&mut self, worker: &Worker) {
+        std::mem::swap(
+            &mut self.asked,
+            &mut worker.remote_dependencies.borrow_mut(),
+        );
+        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        std::mem::swap(&mut self.blocked, &mut worker.blocked.borrow_mut());
+    }
+
+    /// Every space asked for, also by a blocked provider.
+    pub fn all(&self) -> impl Iterator<Item = Space> + '_ {
+        let behind = self.blocked.values().flat_map(|b| &b.asked);
+        self.asked.iter().chain(behind).copied()
+    }
+
+    /// The spaces that could not be read, also behind a provider.
+    pub fn obstacles(&self) -> impl Iterator<Item = Space> + '_ {
+        let own = self
+            .busy
+            .iter()
+            .filter(|space| !self.blocked.contains_key(*space));
+        let behind = self.blocked.values().flat_map(|b| &b.obstacles);
+        own.chain(behind).copied()
+    }
+
+    /// Adds what `provider` asked for while `reader` read it. Returns whether
+    /// an obstacle blocked the provider. The obstacles are busy for the reader
+    /// too, because whether an event can wait depends on them.
+    fn add(&mut self, reader: Space, provider: Space, read: &Attempt) -> bool {
+        if read.busy.is_empty() {
+            return false;
+        }
+        let found = self.busy.contains(&provider) && !self.blocked.contains_key(&provider);
+        let blocked = self.blocked.entry(provider).or_default();
+        // An earlier read of this turn could not use the provider itself.
+        if found {
+            blocked.obstacles.insert(provider);
+        }
+        blocked.asked.extend(read.all().filter(|&s| s != reader));
+        blocked
+            .obstacles
+            .extend(read.obstacles().filter(|&s| s != reader));
+        self.busy.insert(provider);
+        self.busy.extend(&self.blocked[&provider].obstacles);
+        true
+    }
+}
+
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
 struct SourceLoan<'a> {
@@ -27,6 +95,8 @@ struct SourceLoan<'a> {
     held: Vec<Space>,
     /// The remote spaces the consumer refers to by other edges.
     touched: std::collections::BTreeSet<Space>,
+    /// What the provider's own reads asked for.
+    attempt: Attempt,
 }
 
 impl<'a> SourceLoan<'a> {
@@ -36,12 +106,22 @@ impl<'a> SourceLoan<'a> {
         consumer.remote.swap(&provider.remote);
         let mut held = consumer.held.borrow().clone();
         held.push(space);
+        let mut attempt = Attempt::default();
+        attempt.swap(provider);
         Self {
             consumer,
             provider,
             held: provider.held.replace(held),
             touched,
+            attempt,
         }
+    }
+
+    /// Takes what the provider has asked for.
+    fn attempt(&self) -> Attempt {
+        let mut attempt = Attempt::default();
+        attempt.swap(self.provider);
+        attempt
     }
 
     /// Returns the remote spaces the provider has referred to.
@@ -60,6 +140,7 @@ impl Drop for SourceLoan<'_> {
             .touched
             .append(&mut self.touched);
         self.provider.held.replace(std::mem::take(&mut self.held));
+        self.attempt.swap(self.provider);
     }
 }
 
@@ -133,6 +214,14 @@ impl Drop for Display<'_> {
 }
 
 impl Worker {
+    /// Forgets the reads of a request that is answered `busy`. The turn would
+    /// otherwise refresh the open views for them. A client repeats the request,
+    /// and it would find its source in use by that refresh each time.
+    pub(in crate::directory) fn forget_reads(&self) {
+        Attempt::default().swap(self);
+        self.observed.take();
+    }
+
     /// Marks what this space evaluates next as shown to `peer` alone.
     pub(super) fn display(&self, peer: &Peer) -> Display<'_> {
         if self.remote.borrow_mut().begin(peer, true) {
@@ -644,6 +733,10 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
+                    // An earlier read of this turn could still use it.
+                    if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
+                        blocked.obstacles.insert(space);
+                    }
                     worker.remote.borrow_mut().lacking.insert(space);
                     return None;
                 }
@@ -657,6 +750,16 @@ impl Live {
             turn: Some(turn),
             lender: reserved.then_some(worker),
         })
+    }
+
+    /// Marks a provider as busy if a space it asked for could not be read, and
+    /// returns whether it did.
+    fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
+        let mut attempt = Attempt::default();
+        attempt.swap(&self.application);
+        let blocked = attempt.add(self.core.space_id(), provider, read);
+        attempt.swap(&self.application);
+        blocked
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -1306,15 +1409,14 @@ impl Live {
             )?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
-            let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
             let height = live.application.height.take();
-            let projection = {
+            let (projection, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 let projection = live.compose_projection(peer, &target, true, current, &trail);
                 exports.remote = loan.touched();
-                projection
+                (projection, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
@@ -1323,11 +1425,7 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            let mut waits = live.application.busy_sources.replace(busy);
-            if !waits.is_empty() {
-                waits.insert(address.space);
-                let mut busy = self.application.busy_sources.borrow_mut();
-                busy.append(&mut waits);
+            if self.blocked_by(address.space, &attempt) {
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1387,10 +1485,9 @@ impl Live {
             }
         } else if spread {
             let previous = live.application.observed.take();
-            let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
             let height = live.application.height.take();
-            let result = {
+            let (result, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 let inherited = live.project_inherited(
@@ -1405,7 +1502,7 @@ impl Live {
                     &trail,
                 );
                 exports.remote.append(&mut loan.touched());
-                inherited
+                (inherited, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             self.application.absorb_cuts(self.core.space_id(), cuts);
@@ -1415,11 +1512,7 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            let mut waits = live.application.busy_sources.replace(busy);
-            if !waits.is_empty() {
-                waits.insert(live.core.space_id());
-                let mut busy = self.application.busy_sources.borrow_mut();
-                busy.append(&mut waits);
+            if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;
@@ -3360,6 +3453,44 @@ async fn foreign_commits_record_transitive_positions_on_cold_and_warm_reads() ->
     foreign_windows(SHELF, Check::Transitive).await
 }
 
+#[test]
+fn a_blocked_provider_names_only_the_spaces_that_could_not_be_read() {
+    let [page, provider, middle, leaf, other] = [1, 2, 3, 4, 5].map(|n| [n; 32]);
+    let unread = |space: Space| Attempt {
+        asked: [space].into(),
+        busy: [space].into(),
+        ..Default::default()
+    };
+    let read = |space: Space| Attempt {
+        asked: [space].into(),
+        ..Default::default()
+    };
+
+    // The page reads the provider, which reads the leaf through another one.
+    let mut inner = read(middle);
+    assert!(inner.add(provider, middle, &unread(leaf)));
+    let mut outer = read(provider);
+    assert!(!outer.add(page, other, &read(leaf)));
+    assert!(outer.add(page, provider, &inner));
+    let blocked = Blocked {
+        asked: [middle, leaf].into(),
+        obstacles: [leaf].into(),
+    };
+    assert_eq!(outer.blocked, [(provider, blocked)].into());
+    assert_eq!(outer.busy, [provider, leaf].into());
+
+    // A provider that an earlier read could not use is an obstacle as well.
+    let mut turn = unread(provider);
+    assert!(turn.add(page, provider, &unread(leaf)));
+    assert_eq!(turn.blocked[&provider].obstacles, [provider, leaf].into());
+
+    // The page never waits for itself.
+    let mut turn = read(provider);
+    assert!(turn.add(page, provider, &unread(page)));
+    assert_eq!(turn.blocked[&provider], Blocked::default());
+    assert_eq!(turn.busy, [provider].into());
+}
+
 // Run a real leaf commit synchronously between the two shelf reads. The
 // directory can run with a single worker, so a second socket could deadlock.
 #[cfg(test)]
@@ -3416,6 +3547,7 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    Home,
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3464,8 +3596,58 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 }
 
 #[tokio::test]
+async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
+    let page = include_str!("../../../tests/fixtures/home-title.tsx");
+    foreign_windows(page, Check::Home).await
+}
+
+#[tokio::test]
 async fn live_diamond_releases_both_updated_titles_in_one_frame() -> HostResult<()> {
     foreign_windows(SHELF, Check::Wave).await
+}
+
+/// Serves each space from its first use until a test withdraws it.
+#[cfg(test)]
+#[derive(Default)]
+struct Served {
+    table: crate::interconnect::GateTable,
+    seen: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+#[cfg(test)]
+impl Served {
+    fn table(&self, space: &str) -> &crate::interconnect::GateTable {
+        if self.seen.lock().unwrap().insert(space.into()) {
+            self.table.open(space, 1);
+        }
+        &self.table
+    }
+}
+
+#[cfg(test)]
+impl crate::interconnect::InterconnectGate for Served {
+    fn check(&self, space: &str, epoch: u64) -> Result<(), crate::interconnect::GateRefusal> {
+        self.table(space).check(space, epoch)
+    }
+    fn admit_write(
+        &self,
+        space: &str,
+        epoch: u64,
+    ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+        self.table(space).admit_write(space, epoch)
+    }
+    fn admit_local(
+        &self,
+        space: &str,
+    ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+        self.table(space).admit_local(space)
+    }
+    fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+        self.table(space).changes(space)
+    }
+    fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+        self.table(space).drained(space)
+    }
 }
 
 #[cfg(test)]
@@ -3475,8 +3657,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         compile::{CompileConfig, CompileMode},
         directory::Directory,
         protocol::{
-            ClientMessage, ReadOptions, Refusal, ServerMessage, SubscribeMessage, ViewWindow,
-            WindowMessage,
+            ClientMessage, FrameMessage, Outcome, ReadOptions, Refusal, ServerMessage,
+            SubscribeMessage, ViewWindow, WindowMessage,
         },
     };
     use commonfabric_core_abi::session::ClientKind;
@@ -3493,24 +3675,27 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         install_with_bindings(client, n, text, false).await
     }
 
-    // Saves a source in a space of its own. Returns the space's
-    // `instantiate` verb and the saved reply.
+    // Saves a source in a space of its own, or as the root of the person's
+    // home. Returns the space's `instantiate` verb and the saved reply.
     async fn save_source(
         client: &mut Client,
+        home: bool,
         n: u8,
         text: &str,
     ) -> HostResult<(Address, serde_json::Value)> {
-        let created = client.create(false, None, [n; 32]).await?;
+        let lineage = home.then_some([n; 32]);
+        let lock = lineage.map(|id| PlanLock::new(crate::auth::hex(&id)).unwrap());
+        let created = client.create(home, lineage, [n; 32]).await?;
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
         let save = Save {
             bundle: SourceBundle {
                 entry: "main.tsx".into(),
                 modules: [("main.tsx".into(), text.into())].into(),
-                lock: None,
+                lock: lock.map(|lock| lock.to_json().unwrap().into_bytes()),
             },
             condition: Condition::First,
             check: false,
-            update_lock: false,
+            update_lock: home,
             edits: vec![],
             event_id: [n + 1; 32],
         };
@@ -3526,7 +3711,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         text: &str,
         intersecting: bool,
     ) -> HostResult<Address> {
-        let (verb, saved) = save_source(client, n, text).await?;
+        let (verb, saved) = save_source(client, false, n, text).await?;
         let bindings = if intersecting {
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input =
@@ -3558,13 +3743,16 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let directory = Directory::open(
+    let gate = matches!(check, Check::Diamond).then(|| Arc::new(Served::default()));
+    let directory = Directory::gated(
         root.path(),
         CreationPolicy {
             default: Some(5),
             sender_role: matches!(check, Check::Sender),
             ..Default::default()
         },
+        gate.clone()
+            .map(|gate| gate as Arc<dyn crate::interconnect::InterconnectGate>),
     )?;
     let shared = directory.shared.clone();
     let public = tempfile::tempdir()?;
@@ -3598,6 +3786,101 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    if matches!(check, Check::Home) {
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let export = |name| desc.exports.iter().find(|e| e.name == name).unwrap().id;
+        let consumer = space(&note)?;
+        let subscribe = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: consumer.to_vec(),
+            instance: id.to_vec(),
+            view: export("title"),
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        let press = |nonce| {
+            ClientMessage::Event(event(consumer, *id, export("add"), desc.plan_hash, nonce))
+        };
+        let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
+        let before = batch();
+        let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+
+        const TITLED: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({title:s.title}));
+"#;
+        let (create, saved) = save_source(&mut client, true, 20, TITLED).await?;
+        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":true});
+        let made = client
+            .call(&create, args, [22; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(made["status"], "committed", "{made}");
+        let home = space(&parse_lenient(made["instance"].as_str().unwrap(), None)?)?;
+
+        // The page must load the home, which another request is using. The home
+        // is in memory once the request that made it has left. A sweep skips a
+        // space that a request has not left yet.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            drop(shared.turn(home).await?);
+            shared.sweep(std::time::Duration::ZERO)?;
+            if shared.homes.get(home).is_none() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "home not parked");
+        }
+        let held = shared.turn(home).await?;
+        let reply = exchange(&mut socket, subscribe.clone()).await;
+        assert!(
+            matches!(&reply, ServerMessage::Refusal(m)
+                if (m.sub_id, m.request_id) == (1, 41)
+                    && matches!(m.reason, Refusal::Busy { .. })),
+            "{reply:?}"
+        );
+        let first = answer(&mut socket, &press(33)).await;
+        assert!(
+            matches!(first.outcomes[0].kind, Outcome::Busy { .. }),
+            "{first:?}"
+        );
+        drop(held);
+
+        // The home is free, but the later press must not pass the first one.
+        let second = answer(&mut socket, &press(34)).await;
+        assert!(
+            matches!(second.outcomes[0].kind, Outcome::Busy { .. }),
+            "{second:?}"
+        );
+        assert_eq!(batch(), before);
+
+        // The same messages succeed on the same connection.
+        assert_eq!(titles(exchange(&mut socket, subscribe).await), ["Ada"]);
+        for (nonce, commits) in [(33, 1), (33, 1), (34, 2)] {
+            let frame = settle(&mut socket, &press(nonce)).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            assert_eq!(batch(), before + commits);
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     let private = match check {
         Check::Private { viewer, admitted } => Some((viewer, admitted)),
         Check::Intersecting | Check::WindowDemand => Some((1, true)),
@@ -3883,7 +4166,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             text: &str,
             card: &Address,
         ) -> HostResult<(Address, PlanLock)> {
-            let (create, saved) = save_source(client, n, text).await?;
+            let (create, saved) = save_source(client, false, n, text).await?;
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input = lock.exports.active["input:entry#Page.card"].to_string();
             let args = json!({
@@ -4333,6 +4616,34 @@ export const Book = pattern((s:PatternState<State>)=>({
         socket::receive(socket).await
     }
 
+    /// Sends an event once. A refresh of a live subscription can precede the
+    /// frame that answers it.
+    async fn answer(socket: &mut socket::Socket, event: &ClientMessage) -> FrameMessage {
+        let mut reply = exchange(socket, event.encode().unwrap()).await;
+        loop {
+            let ServerMessage::Frame(frame) = reply else {
+                panic!("{reply:?}")
+            };
+            if !frame.outcomes.is_empty() {
+                return frame;
+            }
+            reply = socket::receive(socket).await;
+        }
+    }
+
+    /// Sends an event as a client does, again for as long as it is `busy`.
+    async fn settle(socket: &mut socket::Socket, event: &ClientMessage) -> FrameMessage {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let frame = answer(socket, event).await;
+            let Outcome::Busy { retry_after_ms } = frame.outcomes[0].kind else {
+                return frame;
+            };
+            assert!(tokio::time::Instant::now() < deadline, "still busy");
+            tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        }
+    }
+
     fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
         let expected = commonfabric_core_store::schema::Value::text(&text.into());
@@ -4547,6 +4858,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         // event creates the instance once the provider is free.
         let (create, saved) = save_source(
             &mut client,
+            false,
             60,
             r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
@@ -4839,14 +5151,11 @@ export default Page;
                 assert!(shared.heads.get(source).unwrap().root.positions().batch > before);
                 assert_eq!(batch(), initial);
             }
-            let mut reply = exchange(&mut socket, message.encode()?).await;
-            // A refresh of the live subscription can precede the retry receipt.
-            while matches!(&reply, ServerMessage::Frame(f) if f.outcomes.is_empty()) {
-                reply = socket::receive(&mut socket).await;
-            }
+            // A refresh of the page can hold a shelf for a moment.
+            let frame = settle(&mut socket, &message).await;
             assert!(
-                matches!(&reply,ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Committed{..})),
-                "{reply:?}"
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
             );
             let turn = shared.turn(space(&book)?).await.unwrap();
             let store = turn.slot.live.as_ref().unwrap().core.store();
@@ -4877,6 +5186,219 @@ export default Page;
             }
         }
         drop(writers);
+        if let Some(gate) = &gate {
+            const LABEL: &str = r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)=>({
+    title:s.piece.title
+}));
+"#;
+            let (create, saved) = save_source(&mut client, false, 50, LABEL).await?;
+            let consumer = space(&book)?;
+            let leaf = space(&replacement)?;
+            let duplicate = |nonce| {
+                ClientMessage::Event(event(
+                    consumer,
+                    *instance,
+                    view("duplicate"),
+                    description.plan_hash,
+                    nonce,
+                ))
+            };
+            let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
+            // Makes the page read both shelves, and the shelves the leaf. The
+            // page forgets that it read the leaf before.
+            let clear = async || -> HostResult<()> {
+                for page in providers.iter().chain([&book]) {
+                    let mut turn = shared.turn(space(page)?).await.unwrap();
+                    let live = turn.slot.live.as_mut().unwrap();
+                    live.application.foreign.get_mut().clear();
+                    let demands = live.subscribers.values_mut().flat_map(|s| &mut s.demands);
+                    for read in demands.filter_map(|(_, d)| d.application.as_mut()) {
+                        read.upstream.clear();
+                    }
+                }
+                Ok(())
+            };
+            // Reads some shelves for the page, as after a read that found them
+            // in use.
+            let refresh = async |shelves: &[Address]| -> HostResult<()> {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                for page in shelves {
+                    let shelf = space(page)?;
+                    let worker = &mut live.application;
+                    worker.remote_dependencies.get_mut().insert(shelf);
+                    worker.busy_sources.get_mut().insert(shelf);
+                }
+                shared.finish_sources(live)
+            };
+            // Waits until no refresh runs, and returns how many the page had.
+            // One that repeats would never let this end. Each space that a
+            // view reads has one more task, which follows the gate for it.
+            let idle = || shared.followed.lock().unwrap().len();
+            let tasks = shared.tasks.len() - idle();
+            let quiet = async || {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                while shared.tasks.len() > tasks + idle() {
+                    assert!(tokio::time::Instant::now() < deadline, "still refreshing");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                shared.refreshes.lock().unwrap().get(&consumer).copied()
+            };
+            // Waits for the refresh that follows a change of the gate, and
+            // expects no other one.
+            let refreshed = async |before: Option<usize>| {
+                let next = Some(before.unwrap_or(0) + 1);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                while quiet().await < next {
+                    assert!(tokio::time::Instant::now() < deadline, "no refresh");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert_eq!(quiet().await, next);
+            };
+
+            // Checks that the page has read both shelves.
+            let shown = async || {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(live.application.foreign.get_mut().len(), 2);
+            };
+
+            // A request that finds the leaf in use does not refresh the page.
+            // Such a refresh would now wait for the leaf. The turn of the last
+            // request has ended once the next one starts.
+            let before = batch();
+            clear().await?;
+            let held = shared.turn(leaf).await.unwrap();
+            let frame = answer(&mut socket, &duplicate(35)).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                "{frame:?}"
+            );
+            for (message, sub_id, request_id) in [
+                (subscribe("available", true, 2), 2, 41),
+                (window.clone(), 1, 42),
+            ] {
+                let limit = std::time::Duration::from_secs(20);
+                let reply = tokio::time::timeout(limit, async {
+                    let mut reply = exchange(&mut socket, message).await;
+                    // A frame of an earlier refresh can still be on its way.
+                    while matches!(reply, ServerMessage::Frame(_)) {
+                        reply = socket::receive(&mut socket).await;
+                    }
+                    reply
+                });
+                busy(reply.await.expect("no refusal"), sub_id, request_id);
+            }
+            drop(shared.turn(consumer).await.unwrap());
+            quiet().await;
+            drop(held);
+
+            // An event waits while the host serves the leaf behind the shelves,
+            // even with the gate sealed.
+            gate.table.seal(&did(&leaf));
+            let frame = answer(&mut socket, &duplicate(35)).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                "{frame:?}"
+            );
+
+            // The page waits for the gate, but no refresh of it does.
+            refresh(&providers).await?;
+            let waiting = quiet().await;
+            assert!(
+                shared.watchers.lock().unwrap()[&leaf]
+                    .keys()
+                    .any(|&(reader, _)| reader == consumer)
+            );
+
+            // The page reads the shelves again once the gate admits the leaf.
+            gate.table.open(&did(&leaf), 2);
+            refreshed(waiting).await;
+            shown().await;
+
+            // It waits in the same way for a shelf that it has not shown yet,
+            // also after another request of the page.
+            let shelf = space(&providers[0])?;
+            clear().await?;
+            gate.table.seal(&did(&shelf));
+            let leases = {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                let leases = live.application.leases.clone();
+                live.application.leases.retain(|_, source| *source != shelf);
+                leases
+            };
+            refresh(&providers[..1]).await?;
+            refresh(&[]).await?;
+            let waiting = quiet().await;
+            gate.table.open(&did(&shelf), 2);
+            refreshed(waiting).await;
+            shown().await;
+            {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                turn.slot.live.as_mut().unwrap().application.leases = leases;
+            }
+
+            // A change of the gate also reaches the page if the gate refuses
+            // the page's own space at that time.
+            gate.table.seal(&did(&leaf));
+            clear().await?;
+            refresh(&providers).await?;
+            quiet().await;
+            gate.table.seal(&did(&consumer));
+            gate.table.open(&did(&leaf), 3);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            let awaits = || {
+                let waiting = shared.awaiting_gate.lock().unwrap();
+                waiting.iter().any(|&(reader, _)| reader == consumer)
+            };
+            while !awaits() {
+                assert!(tokio::time::Instant::now() < deadline, "the page forgot");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            gate.table.open(&did(&consumer), 2);
+            quiet().await;
+            shown().await;
+
+            // An event is refused after the leaf has left. A later one waits
+            // until the first has its answer.
+            clear().await?;
+            gate.table.seal(&did(&leaf));
+            for nonce in [35, 36] {
+                let frame = answer(&mut socket, &duplicate(nonce)).await;
+                assert!(
+                    matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                    "{frame:?}"
+                );
+                gate.table.forget(&did(&leaf));
+            }
+            for nonce in [35, 36] {
+                let frame = settle(&mut socket, &duplicate(nonce)).await;
+                assert!(
+                    matches!(&frame.outcomes[0].kind, Outcome::Refused { reason }
+                        if reason.class() == crate::protocol::ReasonClass::Unavailable),
+                    "{frame:?}"
+                );
+                // Nothing records a rejected event.
+                assert!(matches!(frame.replies[0].kind, Outcome::Rejected { .. }));
+            }
+            assert_eq!(batch(), before);
+            refresh(&providers).await?;
+            quiet().await;
+
+            // Making an instance that is bound to the leaf follows the same rule.
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let input = lock.exports.active["input:entry#Label.piece"].to_string();
+            let args = json!({
+                "lineage":saved["lineage"], "bindings":{(input):replacement.to_string()}, "root":false
+            });
+            let refused = client
+                .call(&create, args, [52; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(refused["class"], "unavailable", "{refused}");
+        }
         stop.cancel();
         server.await??;
         return Ok(());
