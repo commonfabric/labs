@@ -2361,7 +2361,7 @@ impl Live {
                     current.dependencies.insert(owner);
                     crate::http::web_view(&installed.plan).is_some()
                 });
-                Frame::project_view(&mut host.world, id, interface, &existence, available);
+                Frame::project_view(&mut host.world, id, interface, existence, available);
                 for (owner, (installed, fields)) in groups {
                     current.dependencies.insert(owner);
                     let itself = owner == *id.as_bytes();
@@ -2423,7 +2423,7 @@ impl Live {
                             )? {
                                 value.occurrence = id;
                                 let label = &mut value.datum.label;
-                                *label = current.labels.observe(label, &existence)?;
+                                *label = current.labels.observe(label, existence)?;
                                 exports.insert((id, interface, export), value);
                             }
                         }
@@ -2560,7 +2560,7 @@ impl Live {
                 let mut value = match export_value {
                     Ok(value) => value,
                     Err(Unreadable::Refused(reason)) => {
-                        let reason = current.labels.join_ids(&existence, &reason)?;
+                        let reason = current.labels.join_ids(existence, &reason)?;
                         host.world.member_unavailable.insert(
                             (id, interface, Some(export)),
                             commonfabric_core_exec::Datum::new(Value::Bool(true), reason),
@@ -2568,7 +2568,7 @@ impl Live {
                         continue;
                     }
                     Err(Unreadable::Syncing(label)) => {
-                        let label = current.labels.join_ids(&existence, &label)?;
+                        let label = current.labels.join_ids(existence, &label)?;
                         let reason = Value::Reason(UnavailableReason::Syncing);
                         host.world.member_unavailable.insert(
                             (id, interface, Some(export)),
@@ -2584,7 +2584,7 @@ impl Live {
                     }
                 };
                 let label = &mut value.datum.label;
-                *label = current.labels.observe(label, &existence)?;
+                *label = current.labels.observe(label, existence)?;
                 match host.project(d, row, field, &pd, &value, &mut current.labels) {
                     Ok(true) => {
                         exports.insert((id, interface, export), value);

@@ -416,25 +416,6 @@ impl Tab {
         render
     }
 
-    /// Waits until the server ends the subscription or the connection.
-    pub(super) async fn ends(&mut self, page: &str) {
-        let mut messages = vec![];
-        loop {
-            let update = timeout(std::time::Duration::from_secs(20), self.socket.next());
-            let Ok(message) = update.await else {
-                panic!("{page} stayed open after {messages:?}")
-            };
-            match message {
-                Some(Ok(Message::Binary(message))) => match ServerMessage::decode(&message) {
-                    Ok(ServerMessage::Refusal(_)) => return,
-                    message => messages.push(message),
-                },
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    }
-
     /// Waits until the open page has painted each text.
     pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {

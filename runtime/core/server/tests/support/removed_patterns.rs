@@ -261,11 +261,6 @@ async fn keeps_its_card(source: String, decide: impl Fn(&PlanLock, &str, &str) -
     board.call(card, "note", ("text", "later")).await;
     let title = first.views.active["entry#Card.title"];
     assert_eq!(board.view(card, title, &["one"]).await, [1]);
-    let mut its_page = first.clone();
-    let view = first.views.active["entry#Card.[UI]"];
-    its_page.views.active.insert("entry#Page.[UI]".into(), view);
-    let texts = ["one", "hello", "later"];
-    assert_eq!(board.page(card, &its_page, &texts).await, [1, 2, 2]);
     board.add("two").await;
     let mut board = board.restart().await;
     board.shows_the_card().await;
@@ -300,6 +295,20 @@ async fn an_application_keeps_a_card_whose_pattern_was_replaced() {
 #[tokio::test]
 async fn an_application_keeps_a_card_whose_pattern_was_renamed() {
     keeps_its_card(with_note(), |lock, from, to| edits(lock, from, to, true)).await;
+}
+
+/// Opens the page that an instance has of its own.
+#[tokio::test]
+async fn a_card_whose_pattern_was_removed_keeps_its_own_page() {
+    let mut board = Board::new().await;
+    let card = board.card().await;
+    let mut lock = board.lock.clone();
+    let view = lock.views.active["entry#Card.[UI]"];
+    lock.views.active.insert("entry#Page.[UI]".into(), view);
+    let texts = ["one", "hello"];
+    assert_eq!(board.page(card, &lock, &texts).await, [1, 2]);
+    board.save(&without_card(), vec![]).await;
+    assert_eq!(board.page(card, &lock, &texts).await, [1, 2]);
 }
 
 /// The version of a card can be damaged in the store. Then the card says so,
@@ -363,11 +372,9 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
     board.save(&without_card(), vec![]).await;
     board.call(board.app, "rename", ("title", "Later")).await;
-    // The save ends the open pages of its own space only.
-    open[0].ends("the host in the same space").await;
-    open[1]
-        .follow("the host in another space", vec!["Later"])
-        .await;
+    for (tab, place) in open.iter_mut().zip(["the same space", "another space"]) {
+        tab.follow(place, vec!["Later"]).await;
+    }
     for restart in [false, true] {
         if restart {
             board = board.restart().await;
@@ -384,14 +391,15 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
 }
 
-/// The save ends the page's subscription, and the browser opens it again.
+/// A page that is open during the save goes on, and shows what the card writes.
 #[tokio::test]
 async fn an_open_page_keeps_a_card_whose_pattern_was_removed() {
     let mut board = Board::new().await;
-    board.card().await;
+    let card = board.card().await;
     let (mut tab, render) = Tab::open(&board.server, "the page", board.app, &board.lock).await;
     assert_eq!(times(&render, "hello"), 2);
     board.save(&without_card(), vec![]).await;
-    tab.ends("the page").await;
+    board.call(card, "note", ("text", "later")).await;
+    tab.follow("the page", vec!["later"]).await;
     board.shows_the_card().await;
 }

@@ -451,6 +451,17 @@ impl SpaceInstance {
             .write(|writer| projection::publish(writer, COMPILERS, rows))
     }
 
+    /// Returns an instance that a release of its lineage moves to the new plan.
+    /// An instance that a handler created keeps the plan it has.
+    fn anchor(&self, lineage: LineageId) -> binding::Result<Option<Id>> {
+        let moving = self.store.read(|s| s.moving_instances(lineage))?;
+        let mut views = self.admin.instances.values();
+        let anchor = views.find(|i| {
+            i.lineage == lineage && i.owning_row.is_none() && moving.contains(&i.instance_id)
+        });
+        Ok(anchor.map(|view| view.instance_id))
+    }
+
     /// The owner uses a distinct ingress and receipt even if the automatic
     /// installation of this release already settled as refused.
     pub fn cutover_release(
@@ -518,12 +529,7 @@ impl SpaceInstance {
         } else {
             None
         };
-        let anchor = self
-            .admin
-            .instances
-            .values()
-            .find(|i| i.lineage == lineage && i.owning_row.is_none())
-            .map(|v| v.instance_id);
+        let anchor = self.anchor(lineage)?;
         let mut maps = if offer.replacement.is_some() {
             Some(projection::load(&self.store, MAPS)?)
         } else {
@@ -697,6 +703,41 @@ mod tests {
         // The third release no longer has the card.
         let after = release(3, third, &[]);
         assert_eq!(after, [2, 1, 2, 3].map(lock));
+    }
+
+    #[test]
+    fn a_release_moves_no_instance_that_a_handler_created() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [card, app] = [4, 5].map(|n| Id::from_bytes([n; 32]));
+        for instance_id in [card, app] {
+            assert_eq!(space.anchor(lineage).unwrap(), None);
+            let instance = Instance {
+                id: instance_id,
+                plan: PlanHash([6; 32]),
+                owner: None,
+                lineage,
+            };
+            let create = |w: &binding::Writer<'_>| {
+                if instance_id == card {
+                    w.create_linked(instance, &BTreeMap::new())
+                } else {
+                    w.create_instance(instance, &BTreeMap::new())
+                }
+            };
+            space.store.write(create).unwrap();
+            let view = crate::space_instance::InstanceView {
+                instance_id,
+                lineage,
+                owning_row: None,
+                created_by: OWNER,
+                delegate: None,
+                created_at_position: 1,
+                is_root: false,
+            };
+            space.admin.instances.insert(instance_id, view);
+        }
+        assert_eq!(space.anchor(lineage).unwrap(), Some(app));
     }
 
     #[test]
