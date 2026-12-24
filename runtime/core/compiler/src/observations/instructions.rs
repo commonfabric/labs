@@ -328,8 +328,7 @@ impl Recorder<'_> {
             Issue {
                 event,
                 key,
-                owner,
-                at,
+                options: IssueOptions { owner, at },
                 ..
             } => {
                 self.observe(Slot, Value(key))?;

@@ -639,7 +639,7 @@ fn write_event(
             ));
         }
         if event.outcome.applied() {
-            crate::binding::event_sent(db, &event.target, retry_key)?;
+            crate::binding::event_sent(db, &event.target)?;
         }
         Ok(())
     })

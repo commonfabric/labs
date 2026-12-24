@@ -443,8 +443,9 @@ fn t_lang_30() {
     ] {
         let timed = decode_executable(&accepted(&timed(options)).plan_bytes).unwrap();
         assert!(timed.functions.iter().any(|f| {
-            f.body
-                .contains_op(|op| matches!(op, Operation::Issue { at: Some(_), .. }))
+            f.body.contains_op(
+                |op| matches!(op, Operation::Issue { options, .. } if options.at.is_some()),
+            )
         }));
     }
     // The verifier checks the link even if the plan did not come from

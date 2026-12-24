@@ -71,9 +71,12 @@ impl Live {
             owning_row: Some(*marker.as_bytes()),
         };
         let recorded = self.core.store().due_events(instance, id.0)?;
+        // A later time was stored while the clock was ahead.
+        let latest = now.saturating_add(period);
         if let [due] = &recorded[..]
             && due.period == Some(period)
             && due.target == target
+            && due.at <= latest
         {
             let at = due.at;
             return Ok((self, (at <= now).then_some(at)));
@@ -82,7 +85,7 @@ impl Live {
         // An upgrade that changes only the verb keeps the time.
         let at = (recorded.iter())
             .find(|due| due.period == Some(period) && due.target.owning_row == target.owning_row)
-            .map_or(now.saturating_add(period), |due| due.at);
+            .map_or(latest, |due| due.at.min(latest));
         let due = DueEvent {
             target,
             owner: None,
@@ -158,32 +161,37 @@ impl Live {
                 event.arg.label = labels.join_ids(&event.arg.label, &earlier)?;
                 event.shape = labels.resolve(&event.arg.label)?.clone();
             }
-            match event.at {
-                // A wake follows for an event that this evaluation leaves out
-                // after its time was moved into the past.
-                Some(at) if at > found.time || event.excluded && due.is_some() => {
-                    let other = due.filter(|due| due.target != event.target);
-                    replaced.extend(other.map(|due| due.target));
-                    let same = |due: &&DueEvent| {
-                        due.at == at
-                            && due.target == event.target
-                            && classes.class_shape(due.class) == Some(&event.shape)
+            let other = due.filter(|due| due.target != event.target);
+            // A wake follows for an event that this evaluation leaves out after
+            // its time was moved into the past.
+            let waits = (event.at).is_some_and(|at| at > found.time)
+                || event.at.is_some() && event.excluded && due.is_some();
+            if event.excluded && !waits {
+                continue;
+            }
+            replaced.extend(other.map(|due| due.target));
+            // The transaction that sends an event removes the time of its target.
+            if let Some(at) = event.at.filter(|_| waits || other.is_some()) {
+                let same = |due: &&DueEvent| {
+                    due.at == at
+                        && due.target == event.target
+                        && classes.class_shape(due.class) == Some(&event.shape)
+                };
+                if !due.is_some_and(same) {
+                    let due = DueEvent {
+                        target: event.target,
+                        owner: event.owner.map(|row| *row.as_bytes()),
+                        user,
+                        rule: found.rule.0,
+                        at,
+                        period: None,
+                        class: 0,
                     };
-                    if !due.is_some_and(same) {
-                        let due = DueEvent {
-                            target: event.target,
-                            owner: event.owner.map(|row| *row.as_bytes()),
-                            user,
-                            rule: found.rule.0,
-                            at,
-                            period: None,
-                            class: 0,
-                        };
-                        set.push((due, event.shape));
-                    }
+                    set.push((due, event.shape.clone()));
                 }
-                _ if event.excluded => {}
-                _ => send.push(event),
+            }
+            if !waits {
+                send.push(event);
             }
         }
         let gone: Vec<_> = recorded
@@ -244,9 +252,21 @@ impl Live {
         Ok(self)
     }
 
+    /// When to look again for an evaluation that no person's act started, if
+    /// another turn holds one of the `busy` spaces that it has to read. What a
+    /// person's act started runs without that space (VIEW-95).
+    pub(super) fn after_busy(&self, busy: &BTreeSet<SpaceId>) -> Option<i64> {
+        let directory = self.application.directory.upgrade()?;
+        let occupied =
+            |space: &SpaceId| !directory.elsewhere(*space) && directory.admit_local(*space).is_ok();
+        (busy.iter().any(occupied))
+            .then(|| (now() as i64).saturating_add(crate::directory::create::RESEND_MS))
+    }
+
     /// Sends the events whose time has come by `time`. Returns the time at
     /// which to look again. An event that could not be sent is tried again
-    /// after the next commit or when the space next opens.
+    /// after the next commit or when the space next opens, or in a moment where
+    /// it needs a space that is occupied.
     pub(in crate::directory) fn send_due_events(
         mut self,
         time: i64,
@@ -263,7 +283,11 @@ impl Live {
             let user = user.map(PrincipalId);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
-                Some(row) => self.installed_plan(id, row.plan)?,
+                Some(row) => match self.installed_plan(id, row.plan)? {
+                    Some(installed) => Some(installed),
+                    // This server refuses the plan. A later one can accept it.
+                    None => continue,
+                },
                 None => None,
             };
             // An upgrade can leave out a call or change its scope, and an

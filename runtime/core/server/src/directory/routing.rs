@@ -17483,6 +17483,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         store.park()?;
         let mut turn = shared.turn(id).await.unwrap();
         turn.slot.wake(shared, id)?;
+        drop(turn);
+        // So does the change of the members, which would take the turn later.
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        directory.park_idle(std::time::Duration::ZERO)?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
         // Hold the writer and fix the first interval across all three commits.
         let start = crate::lifecycle::now();
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);

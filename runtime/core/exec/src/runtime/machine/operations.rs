@@ -1265,8 +1265,7 @@ impl Machine<'_, '_, '_> {
                 rule,
                 event,
                 key,
-                owner,
-                at,
+                options: IssueOptions { owner, at },
             } => {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;

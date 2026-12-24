@@ -839,6 +839,14 @@ impl Live {
         }
         if !done.is_empty() {
             self = self.change_store(settings, |store| Ok(store.evaluated_instances(&done)?))?;
+            // A person can have the access again that an event of theirs needs.
+            let time = self.issue_time();
+            let overdue = self.core.store().events_due_by(time)?;
+            if overdue.iter().any(|due| due.user.is_some())
+                && let Some(directory) = self.application.directory.upgrade()
+            {
+                directory.wake_by(self.core.space_id(), time)?;
+            }
         }
         Ok((self, next))
     }
@@ -992,6 +1000,8 @@ impl Live {
         let source = local.as_ref().and_then(|scan| scan.batch);
         let time = local.as_ref().and_then(|scan| scan.time.as_ref());
         let due_by = time.map(|time| time.0);
+        // Whether a time, or a change of the instance itself, asked for this.
+        let unasked = due_by.is_some() || began.by_time && local.is_none() && remote.is_none();
         let clock = |live: &Self| due_by.map_or(live.issue_time(), |by| by.max(live.issue_time()));
         let mut retry = None;
         let plan = &installed.plan;
@@ -1115,6 +1125,10 @@ impl Live {
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
                 {
+                    continue;
+                }
+                if unasked && let Some(at) = self.after_busy(&busy) {
+                    retry = retry.into_iter().chain([at as u64]).min();
                     continue;
                 }
                 self.application.busy_sources.get_mut().extend(busy);
@@ -1462,6 +1476,16 @@ impl Live {
                             self.application.reserved()?.release(&entry);
                             let store = self.core.store();
                             restore::unpin_issue(store.path(), remote.cause, target)?;
+                            *used -= 1;
+                            left = true;
+                            break;
+                        }
+                        if unasked
+                            && first
+                            && let Some(at) = self.after_busy(&busy)
+                        {
+                            self.application.reserved()?.release(&entry);
+                            retry = retry.into_iter().chain([at as u64]).min();
                             *used -= 1;
                             left = true;
                             break;

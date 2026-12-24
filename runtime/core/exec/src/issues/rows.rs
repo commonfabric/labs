@@ -131,9 +131,9 @@ fn owned(block: &Block, row: &[ValueId], rule: RuleId) -> bool {
     block.instructions.iter().all(|step| {
         let arm = |arm: &Arm| owned(&arm.body, &passed(row, &arm.arguments), rule);
         match &step.operation {
-            Operation::Issue { rule: r, owner, .. } => {
-                *r != rule || owner.is_some_and(|owner| row.contains(&owner))
-            }
+            Operation::Issue {
+                rule: r, options, ..
+            } => *r != rule || options.owner.is_some_and(|owner| row.contains(&owner)),
             Operation::Block { arm: inner } => arm(inner),
             Operation::If { yes, no, .. } => arm(yes) && arm(no),
             Operation::Switch { arms, default, .. } => {
@@ -213,8 +213,10 @@ mod tests {
             rule: RULE,
             event: ValueId(0),
             key: ValueId(0),
-            owner: owner.map(ValueId),
-            at: None,
+            options: IssueOptions {
+                owner: owner.map(ValueId),
+                at: None,
+            },
         }
     }
 
@@ -273,8 +275,7 @@ mod tests {
             rule: RuleId(2),
             event: ValueId(0),
             key: ValueId(0),
-            owner: None,
-            at: None,
+            options: IssueOptions::default(),
         };
         assert!(belongs(other));
     }

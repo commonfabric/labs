@@ -3,7 +3,7 @@
 
 use super::{Error, PlanHash, Result, Store, Writer, connection::Database, decode_retained_plan};
 use crate::events::EventTarget;
-use commonfabric_core_ir::plan::{ExecutablePlan, RulePrincipal};
+use commonfabric_core_ir::plan::{ExecutablePlan, Operation, RulePrincipal, RuleTrigger};
 use rusqlite::{Connection, OpenFlags, Row, params};
 use std::path::Path;
 
@@ -177,12 +177,11 @@ pub(crate) fn note_calls(db: &Database, hash: PlanHash, plan: &ExecutablePlan) -
     Ok(())
 }
 
-/// Removes the time of an event in the transaction that sends it, so a restart
-/// neither loses nor repeats it. The retry key of a call's event is its marker,
-/// which a refused event does not have yet. An event with a period has a retry key
-/// for each of its times, and the server moves its time after sending it.
-pub(crate) fn event_sent(db: &Database, target: &[u8], retry_key: Option<&[u8]>) -> Result<()> {
-    if target.len() == 68 && retry_key == Some(&target[36..]) && installed(db)? {
+/// Removes the time of an event in the transaction that writes its marker, so a
+/// restart neither loses nor repeats it. An event with a period keeps its row,
+/// and the server moves its time after sending it.
+pub(crate) fn event_sent(db: &Database, target: &[u8]) -> Result<()> {
+    if target.len() == 68 && installed(db)? {
         let sql = "DELETE FROM due_events WHERE target=? AND period IS NULL";
         db.execute(sql, [target])?;
     }
@@ -194,20 +193,27 @@ impl Writer<'_> {
     /// writes rows that no event of the instance wrote.
     pub(crate) fn note_restored(&self) -> Result<()> {
         self.write_op(|db| match installed(db)? {
-            true => note_all(db),
+            true => {
+                db.execute(
+                    "INSERT INTO unevaluated_instances SELECT id,1 FROM instances
+                     WHERE plan IN (SELECT hash FROM issue_plans)
+                     ON CONFLICT(id) DO UPDATE SET changes=changes+1",
+                    [],
+                )?;
+                Ok(())
+            }
             false => Ok(()),
         })
     }
 }
 
-fn note_all(db: &Database) -> Result<()> {
-    db.execute(
-        "INSERT INTO unevaluated_instances SELECT id,1 FROM instances
-         WHERE plan IN (SELECT hash FROM issue_plans)
-         ON CONFLICT(id) DO UPDATE SET changes=changes+1",
-        [],
-    )?;
-    Ok(())
+/// Whether a call of `plan` waits for a time.
+fn waits(plan: &ExecutablePlan) -> bool {
+    let timed =
+        |op: &Operation| matches!(op, Operation::Issue { options, .. } if options.at.is_some());
+    let mut rules = plan.rules.values();
+    rules.any(|rule| matches!(rule.trigger, RuleTrigger::Schedule { .. }))
+        || plan.functions.iter().any(|f| f.body.contains_op(timed))
 }
 
 fn installed(db: &Database) -> Result<bool> {
@@ -216,7 +222,8 @@ fn installed(db: &Database) -> Result<bool> {
 }
 
 /// Installs the tables. A store that had plans before them notes those with
-/// calls, and has their instances evaluated.
+/// calls, and has the instances evaluated that can wait for a time. A plan that
+/// this server cannot read has no instance that it can run.
 pub(super) fn install(db: &Database) -> Result<()> {
     let first = !installed(db)?;
     db.batch(DUE_EVENTS)?;
@@ -228,11 +235,19 @@ pub(super) fn install(db: &Database) -> Result<()> {
         let sql = "SELECT executable FROM plans WHERE hash=?";
         let plans: Vec<Vec<u8>> = db.query(sql, [hash], |r| r.get(0))?;
         for bytes in plans {
-            let hash = PlanHash(hash);
-            note_calls(db, hash, &decode_retained_plan(hash, &bytes)?)?;
+            let Ok(plan) = decode_retained_plan(PlanHash(hash), &bytes) else {
+                continue;
+            };
+            note_calls(db, PlanHash(hash), &plan)?;
+            if waits(&plan) {
+                db.execute(
+                    "INSERT INTO unevaluated_instances SELECT id,1 FROM instances WHERE plan=?",
+                    [hash],
+                )?;
+            }
         }
     }
-    note_all(db)
+    Ok(())
 }
 
 /// A commit leaves a scan for its own instance only. The triggers note, in the
@@ -340,14 +355,12 @@ mod tests {
         let target = due(1, 50).target;
         let target = target.encode();
         let stopped: Result<()> = store.transact(|db, _| {
-            event_sent(db, &target, Some(&[1; 32]))?;
+            event_sent(db, &target)?;
             Err(super::super::Error::WalBudgetExceeded)
         });
         assert!(stopped.is_err());
         assert_eq!(store.due_events([1; 32], 3)?.len(), 2);
-        store.transact(|db, _| event_sent(db, &target, Some(&[2; 32])))?;
-        assert_eq!(store.due_events([1; 32], 3)?.len(), 2);
-        store.transact(|db, _| event_sent(db, &target, Some(&[1; 32])))?;
+        store.transact(|db, _| event_sent(db, &target))?;
         assert_eq!(store.due_events([1; 32], 3)?, [due(2, 50)]);
         Ok(())
     }
@@ -361,15 +374,17 @@ mod tests {
             sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
         };
         let refused = EventOutcome::Refused(RefusalReason::CommitPages);
-        for (outcome, left) in [(refused, 1), (EventOutcome::Accepted(vec![]), 0)] {
-            let mut store = Store::open_in_memory()?;
-            store.install_origins()?;
-            store.set_due_events(&[due(1, 50)], &[])?;
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        store.set_due_events(&[due(1, 50)], &[])?;
+        // The event that records the refusal has no retry key.
+        let recorded = EventOutcome::Accepted(vec![]);
+        for (ingress, outcome, key) in [(1, refused, Some(vec![1; 32])), (2, recorded, None)] {
             let event = QueuedEvent {
-                ingress: 1,
+                ingress,
                 principal: [9; 32],
                 target: due(1, 50).target.encode(),
-                retry_key: Some(vec![1; 32]),
+                retry_key: key,
                 plan_hash: [2; 32],
                 arguments: vec![],
                 evidence: None,
@@ -383,7 +398,7 @@ mod tests {
                 },
                 BatchOptions::default(),
             )?;
-            assert_eq!(store.due_events([1; 32], 3)?.len(), left);
+            assert_eq!(store.due_events([1; 32], 3)?.len(), 2 - ingress as usize);
         }
         Ok(())
     }
@@ -484,7 +499,8 @@ mod tests {
         Ok(())
     }
 
-    /// A store that a server opened before it had these tables.
+    /// A store that a server opened before it had these tables. An instance whose
+    /// calls cannot wait for a time is evaluated with its next event.
     #[test]
     fn the_tables_note_the_instances_that_were_there_before_them() -> Result<()> {
         let mut store = Store::open_in_memory()?;
@@ -498,7 +514,12 @@ mod tests {
             }
         }
         assert!(!installed(&store.db)?);
-        for (id, call) in [([1u8; 32], true), ([2; 32], false)] {
+        let calls = [
+            ([1u8; 32], Some(RuleTrigger::Schedule { minutes: 1 })),
+            ([2; 32], None),
+            ([3; 32], Some(RuleTrigger::Change)),
+        ];
+        for (id, call) in calls {
             let plan = plan(call);
             store.install_plan(&plan)?;
             let hash = commonfabric_core_ir::plan::executable_hash(&plan)
@@ -514,19 +535,21 @@ mod tests {
         // A second opening notes nothing, and an installed plan is known.
         evaluated(&mut store)?;
         store.install_origins()?;
-        store.install_plan(&plan(true))?;
+        store.install_plan(&plan(Some(RuleTrigger::Change)))?;
         assert!(!store.has_unevaluated()?);
+        let noted = "SELECT count(*) FROM issue_plans";
+        assert_eq!(store.db.query(noted, [], |r| r.get::<_, u32>(0))?, [2]);
         Ok(())
     }
 
-    fn plan(call: bool) -> ExecutablePlan {
+    fn plan(call: Option<RuleTrigger>) -> ExecutablePlan {
         use commonfabric_core_ir::plan::{
             HandlerId, Header, LineageId, ProfileHash, QueryId, RuleBudget, RuleDef, RuleId,
-            RuleMode, RuleTrigger, Scope, SiteId, TypeId,
+            RuleMode, Scope, SiteId, TypeId,
         };
-        let rule = RuleDef {
+        let rule = call.map(|trigger| RuleDef {
             query: QueryId(0),
-            trigger: RuleTrigger::Change,
+            trigger,
             handler: HandlerId(0),
             principal: RulePrincipal::Writer {
                 site: SiteId([0; 32]),
@@ -541,7 +564,7 @@ mod tests {
                 effects: 0,
                 interval_seconds: 1,
             },
-        };
+        });
         ExecutablePlan {
             header: Header {
                 format_version: 1,
@@ -557,7 +580,7 @@ mod tests {
             constants: vec![],
             functions: vec![],
             handlers: Default::default(),
-            rules: call.then_some((RuleId(0), rule)).into_iter().collect(),
+            rules: rule.map(|rule| (RuleId(0), rule)).into_iter().collect(),
             effects: Default::default(),
             templates: Default::default(),
             sub_plans: Default::default(),

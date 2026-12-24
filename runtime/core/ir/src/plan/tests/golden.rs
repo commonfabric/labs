@@ -114,6 +114,26 @@ fn extended() -> Plan {
             values: vec![value, ValueId(1)],
             first: true,
         },
+        Operation::Issue {
+            rule: RuleId(0),
+            event: value,
+            key: ValueId(1),
+            options: IssueOptions::default(),
+        },
+        Operation::Issue {
+            rule: RuleId(0),
+            event: value,
+            key: ValueId(1),
+            options: IssueOptions {
+                owner: Some(value),
+                at: Some(ValueId(1)),
+            },
+        },
+        Operation::Request {
+            rule: RuleId(0),
+            arguments: vec![value, ValueId(1)],
+            owner: Some(value),
+        },
     ];
     executable.functions[0]
         .body

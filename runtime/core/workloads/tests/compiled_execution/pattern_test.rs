@@ -1042,10 +1042,11 @@ export const events=test("events",t=>{
  const a=t.owner("ada");
  const p=P({text:"rye"});
  return [
+  a.sees(p.got,"rye 0;"),
   a.sends(p.count,{by:1}),
-  a.sees(p.got,"rye 1;"),
+  a.sees(p.got,"rye 0;rye 1;"),
   a.sends(p.count,{by:1}),
-  a.sees(p.got,"rye 1;rye 2;"),
+  a.sees(p.got,"rye 0;rye 1;rye 2;"),
  ];
 });"#,
         1,

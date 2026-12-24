@@ -848,18 +848,20 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   not a failure: the rule waits for it. Where a change of another space asked
   for the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
-  once that space is free. If the changed space has by then a later change that
-  asks for the same evaluation, the earlier one no longer sends an event that
-  has the principal of a person. It is as if the later change had come before
-  the evaluation began: the next evaluation that somebody who may write causes
-  sends what is due, for that person (VIEW-90). An event of a person that the
-  budget still holds back (VIEW-69) is refused then. A rule that still has to
-  read the changed space waits too while that space is sealed for a move. If
-  that space leaves the server, the next evaluation with another cause sends
-  what is due. Any other space that is sealed, or that has left the server, is
-  unavailable to the rule, which runs without it: a trigger query that reads
-  that space sends nothing yet, and the event of a handler that reads it fails
-  and is not sent again.
+  once that space is free. Where a time (VIEW-71) or an act of the fourth kind
+  of VIEW-63 asked for the evaluation, such a space is no failure as well. The
+  event stays due, and the server tries it again after a second. If the changed
+  space has by then a later change that asks for the same evaluation, the
+  earlier one no longer sends an event that has the principal of a person. It is
+  as if the later change had come before the evaluation began: the next
+  evaluation that somebody who may write causes sends what is due, for that
+  person (VIEW-90). An event of a person that the budget still holds back
+  (VIEW-69) is refused then. A rule that still has to read the changed space
+  waits too while that space is sealed for a move. If that space leaves the
+  server, the next evaluation with another cause sends what is due. Any other
+  space that is sealed, or that has left the server, is unavailable to the rule,
+  which runs without it: a trigger query that reads that space sends nothing
+  yet, and the event of a handler that reads it fails and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
@@ -920,14 +922,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   the marker, so a restart loses and repeats nothing, also where the event is
   refused. A period has one marker, which holds its latest event, and admits an
   event once for each of its times. Its row is moved to the next time after the
-  event is recorded, or after the query failed or had no event. Where the query
+  event is recorded, or after the query failed or had no event. A time that is
+  more than one period away was stored while the server's clock was ahead. The
+  next evaluation moves it to one period from then. Where the query
   of another issue fails, or the principal may not write to the space at the
   time, the row stays. It is tried again after the next commit of an event of
   its instance, which refuses the event of a creator without access (VIEW-90),
   after a change of the space's members, or the next time the space opens
   (VIEW-95). An upgrade that gives a call another handler keeps the time and
   sends the event to that handler. The row of a call that an upgrade removed,
-  or moved to another scope, is removed. When its space parks, that time and
+  or moved to another scope, is removed. That of a plan that this server refuses
+  stays, for a server that accepts it. When its space parks, that time and
   the spaces its trigger watches are written to the directory of parked spaces
   (STORE-60), so the rule fires in a space that has nothing in memory.
 - **VIEW-72.** A trigger query can read another space, as

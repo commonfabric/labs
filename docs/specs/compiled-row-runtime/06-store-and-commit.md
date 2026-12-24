@@ -752,7 +752,11 @@ rule due within a grace period.
   (VIEW-71), and the entry holds the earliest of them. An entry that is missing
   or out of date is written again from the store when the space next opens. A
   host that takes over a space writes the entry from the store that it
-  received, and the host that the space left removes its own.
+  received, and a directory that is made again reads the entries from the
+  stores of its spaces. A space can also leave a host and return there without
+  a takeover, and another host can store an earlier time in between. The host
+  that such a space left therefore keeps an entry for it. While it may not open
+  the space, it looks again once a minute.
 - **STORE-90.** When a parked space is opened solely to serve a read or an
   upstream probe/catch-up read ([XSPACE-60](12-across-spaces-and-servers.md))
   and has no queued write or dirty watermark of its own, `open_space` opens

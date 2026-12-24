@@ -398,8 +398,20 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
 
-/// How long events that are due wait after a failure of the space.
-const RESEND_MS: i64 = 1_000;
+/// How long events that are due wait after a failure of the space, or for
+/// another space that is occupied.
+pub(super) const RESEND_MS: i64 = 1_000;
+
+/// How long a wake waits where this host may not open the space at its time. The
+/// space can come back, and nothing else tells the host that its events are due.
+const REFUSED_WAIT: Duration = Duration::from_secs(60);
+
+/// How many spaces the timer opens before the other work of its thread goes on.
+const WAKES_PER_ROUND: usize = 32;
+
+/// The longest wait for a time. The clock can be set, and a machine can sleep,
+/// while a wait counts only the time that the machine runs.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// The milliseconds since the start of 1970.
 fn millis(time: SystemTime) -> i64 {
@@ -772,7 +784,7 @@ impl Sweeper {
                     let mut delay = None;
                     match shared.next_timer() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = Some(wait),
+                            Ok(wait) => delay = Some(wait.min(LONGEST_WAIT)),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
                                 result => {
@@ -2258,9 +2270,19 @@ impl Shared {
     fn wake_due(self: &Arc<Self>, now: SystemTime) -> HostResult<usize> {
         let mut count = 0;
         let mut failure = None;
+        let mut refused = vec![];
         for id in self.catalog.due(now)? {
-            let Ok(mut turn) = self.available(id) else {
-                continue;
+            // The timer of the others stays due.
+            if count == WAKES_PER_ROUND {
+                break;
+            }
+            let mut turn = match self.available(id) {
+                Ok(turn) => turn,
+                Err(Unavailable::Busy) => continue,
+                Err(Unavailable::Refused(_)) => {
+                    refused.push(id);
+                    continue;
+                }
             };
             // The timer stays due until the space reopens.
             if turn.slot.fenced() || !self.catalog.is_due(id, now)? {
@@ -2278,6 +2300,9 @@ impl Shared {
                     failure.get_or_insert(error);
                 }
             }
+        }
+        if !refused.is_empty() {
+            self.catalog.postpone(&refused, now + REFUSED_WAIT)?;
         }
         failure.map_or(Ok(count), Err)
     }
@@ -2933,23 +2958,19 @@ impl Shared {
             }
             current => current.is_some(),
         };
+        let mut due = None;
         if !turn.slot.holds_files() {
             // The home can bring revocations that another host recorded. They
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
             self.revocations_read.lock().unwrap().insert(id);
+            // Another host can also have stored the time of an event.
+            due = super::catalog::stored_due(&root, id)?;
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
-        let mut due = None;
         if !mounted {
-            // An event can wait here for a time. If that cannot be read, the
-            // space opens once.
-            let file = layout::locate(&root.join("data"), id)?.join("space.sqlite");
-            if file.try_exists()? {
-                due = commonfabric_core_store::binding::next_due_at(&file).unwrap_or(Some(0));
-            }
             // Read again from the new root.
             turn.slot.record = Registration::Unknown;
             self.space_roots.write().unwrap().insert(id, root);
@@ -2979,6 +3000,8 @@ impl Shared {
         }
         self.catalog.clear_departed_consumer(id)?;
         self.catalog.credit(id)?;
+        // A mount reads the time of the next event again.
+        self.catalog.schedule(id, None)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
         self.revocations_read.lock().unwrap().remove(&id);
@@ -3049,6 +3072,8 @@ impl Shared {
         ) && !self.space_roots.read().unwrap().contains_key(&id)
         {
             self.catalog.clear_departed_consumer(id)?;
+            // Another host can store an earlier time before the space returns.
+            self.wake_by(id, 0)?;
             self.mark_departed(id);
         }
         if let Some(active) = self.catalog.active(id)? {

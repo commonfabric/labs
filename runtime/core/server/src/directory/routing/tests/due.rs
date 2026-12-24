@@ -28,6 +28,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  tasks:s.tasks.map(task=>({pending:once(send,{task,list:task.list},{at:task.due}).pending}))};
 });"#;
 
+/// The same with a call in the user scope.
+fn personal() -> String {
+    let code = REMINDERS.replace("import {pattern,", "import {type PerUser,pattern,");
+    let personal = code.replace("once(send,", "once<PerUser<void>>(send,");
+    assert_ne!(personal, code);
+    personal
+}
+
 /// `check` runs once in each hour while `on` is true.
 const CHECKS: &str = r#"
 import {pattern,handler,every,type PatternState,type Default} from "@commonfabric/pattern-language";
@@ -116,14 +124,17 @@ impl Reminders {
         Ok(this)
     }
 
-    fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
-        let policy = super::super::super::CreationPolicy {
-            default: Some(1),
+    fn policy() -> super::super::super::CreationPolicy {
+        super::super::super::CreationPolicy {
+            default: Some(2),
             sender_role: true,
             stopped_timer: true,
             ..Default::default()
-        };
-        super::super::super::Directory::open(path, policy)
+        }
+    }
+
+    fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
+        super::super::super::Directory::open(path, Self::policy())
     }
 
     fn directory(&self) -> &super::super::super::Directory {
@@ -154,6 +165,35 @@ impl Reminders {
             .submit(shared, &mut turn, self.submitted.get(), peer, verb)?;
         drop(turn);
         self.settle().await
+    }
+
+    /// Installs a space that everybody can read, and stores a reference to its
+    /// instance here.
+    async fn connect(&self, code: &str) -> HostResult<RuleSpace> {
+        use commonfabric_core_protocol::argument::Argument;
+        let to = RuleSpace::install_seeded(self.directory(), &self.first, 9, code, |_| ()).await?;
+        self.settle().await?;
+        let data = self._dir.path().join("data");
+        let path = super::super::super::sharded_path(&data, to.id).join("space.sqlite");
+        let mut store = Store::open(path)?;
+        store.set_member(Subject::Everyone, Some(Role::Reader))?;
+        store.park()?;
+        // A session can pass on only what the server has shown to it.
+        self.first.ids.lock().unwrap().sent(to.id, to.instance);
+        let reference = Argument::ExternalInstance {
+            space: to.id,
+            instance: to.instance,
+        };
+        let shared = &self.directory().shared;
+        self.submitted.set(self.submitted.get() + 1);
+        let event = (self.submitted.get(), &self.first);
+        let mut turn = shared.turn(self.space.id).await.unwrap();
+        turn.slot.wake(shared, self.space.id)?;
+        self.space
+            .submit_with(shared, &mut turn, event, "connect", Some(reference))?;
+        drop(turn);
+        self.settle().await?;
+        Ok(to)
     }
 
     /// Calls a verb of the space as the first person, as a request does.
@@ -659,6 +699,29 @@ fn an_overdue_event_is_sent_once_its_creator_has_access_again() {
     });
 }
 
+/// The same for an event of a person, which waits for that person's access. The
+/// change that another person makes in between does not send it.
+#[test]
+fn an_overdue_event_of_a_person_is_sent_once_they_have_access_again() {
+    on_worker_stack(|| async {
+        let r = Reminders::with(&personal().replace("4000000001000", "1000")).await?;
+        r.call(&r.second, "add").await?;
+        r.set_role(&r.second, None)?;
+        r.call(&r.first, "later").await?;
+        r.move_time(|due| due.at = 1_000)?;
+        r.open_space().await?;
+        r.wake(crate::lifecycle::now()).await?;
+        assert!(r.told()?.is_empty());
+        r.set_role(&r.second, Some(Role::Writer))?;
+        r.open_space().await?;
+        r.wake(crate::lifecycle::now()).await?;
+        assert_eq!(r.told()?, ["garden a"]);
+        let second = r.second.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(second, false)]);
+        Ok(())
+    });
+}
+
 #[test]
 fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() {
     on_worker_stack(|| async {
@@ -819,6 +882,143 @@ fn a_space_that_moves_to_another_host_keeps_its_times() {
         assert_eq!(other.shared.catalog.earliest()?, None);
         other.shared.mount(r.space.id, root.path()).await?;
         assert_eq!(other.shared.catalog.earliest()?, Some(time(AT)));
+        Ok(())
+    });
+}
+
+/// The times are in the files of the spaces, so a lost catalog loses none.
+#[test]
+fn a_catalog_that_is_made_again_has_the_times_of_the_spaces() {
+    on_worker_stack(|| async {
+        let mut r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        r.directory().shutdown().await;
+        r.directory = None;
+        std::fs::remove_file(r._dir.path().join("catalog.sqlite"))?;
+        r.directory = Some(Reminders::open(r._dir.path())?);
+        assert_eq!(r.earliest()?, Some(time(AT)));
+        Ok(())
+    });
+}
+
+/// A space can leave a host and return without a mount. Another host can store
+/// an earlier time in between.
+#[test]
+fn a_space_that_returns_to_its_host_is_opened_for_its_times() {
+    on_worker_stack(|| async {
+        let (mut r, _) = checks().await?;
+        r.directory().shutdown().await;
+        r.directory = None;
+        let gate = Arc::new(LocationGate::default());
+        let name = crate::auth::did(&r.space.id);
+        gate.table.open(&name, 1);
+        let path = r._dir.path();
+        let gated =
+            super::super::super::Directory::gated(path, Reminders::policy(), Some(gate.clone()))?;
+        r.directory = Some(gated);
+        r.open_space().await?;
+        gate.table.seal(&name);
+        gate.table.forget(&name);
+        r.directory().shared.evict(r.space.id).await?;
+        // The host looks again after a minute.
+        let now = crate::lifecycle::now();
+        r.wake(now).await?;
+        assert_eq!(r.earliest()?, Some(time(now + 60_000)));
+        r.move_time(|due| due.at = 1)?;
+        gate.table.open(&name, 2);
+        r.wake(now + 60_000).await?;
+        assert_eq!(r.told()?, ["checked"]);
+        Ok(())
+    });
+}
+
+/// The clock was ahead when the time was stored.
+#[test]
+fn a_time_that_is_more_than_a_period_away_is_moved_back() {
+    on_worker_stack(|| async {
+        let (r, _) = checks().await?;
+        let ahead = crate::lifecycle::now() + 240 * HOUR;
+        r.move_time(|due| due.at = ahead as i64)?;
+        r.call(&r.second, "turn").await?;
+        r.call(&r.second, "turn").await?;
+        let latest = crate::lifecycle::now() + HOUR;
+        r.move_time(|due| assert!(due.at as u64 <= latest))?;
+        Ok(())
+    });
+}
+
+/// The call in the user scope belongs to the person whose act set its time.
+#[test]
+fn an_event_of_a_person_is_sent_at_its_time_as_that_person() {
+    on_worker_stack(|| async {
+        let r = Reminders::with(&personal()).await?;
+        r.call(&r.second, "add").await?;
+        r.wake(AT).await?;
+        assert_eq!(r.told()?, ["garden a"]);
+        let second = r.second.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(second, false)]);
+        Ok(())
+    });
+}
+
+const BOARD: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+
+/// EVENT and AT stand for the event and the time, and READ for what the handler
+/// reads.
+const ABROAD: &str = r#"
+import {pattern,handler,once,every,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; told:Default<{note:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const remind=handler<{n:number},State>((_,s)=>{if(READ) s.told.push({note:"reminded"});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=remind(s);
+ return {connect:connect(s),send,sent:CALL.pending};
+});"#;
+
+/// Other work has the turn of the space that the call or its handler reads.
+#[test]
+fn an_event_waits_for_a_space_that_is_occupied_at_its_time() {
+    on_worker_stack(|| async {
+        let once = "once(send,EVENT,{at:4000000000000})";
+        let every = "every({hours:1},send,EVENT)";
+        let reads = ("board!==undefined&&board.n>=0?{n:1}:undefined", "true");
+        let stored = (
+            "board!==undefined?{n:1}:undefined",
+            "s.board!==undefined&&s.board.n>=0",
+        );
+        for (call, (event, read)) in [
+            (once, reads),
+            (once, stored),
+            (every, reads),
+            (every, stored),
+        ] {
+            let code = ABROAD
+                .replace("CALL", call)
+                .replace("EVENT", event)
+                .replace("READ", read);
+            let r = Reminders::with(&code).await?;
+            let board = r.connect(BOARD).await?;
+            let at = r.earliest()?.expect("the event waits for its time");
+            let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+            let occupied = r.directory().shared.turn(board.id).await.unwrap();
+            r.wake(at).await?;
+            assert!(r.told()?.is_empty(), "{call} {event}");
+            assert_eq!(r.sent_by()?, [], "{call} {event}");
+            // The server tries again in a moment.
+            let next = r.earliest()?.expect("the event still waits");
+            assert!(next <= time(crate::lifecycle::now() + 1_000));
+            drop(occupied);
+            r.wake(at + 1).await?;
+            assert_eq!(r.told()?, ["reminded"], "{call} {event}");
+            let next = r.earliest()?;
+            assert_eq!(next, (call == every).then(|| time(at + HOUR)));
+        }
         Ok(())
     });
 }

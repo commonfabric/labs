@@ -480,8 +480,10 @@ impl<'a> Lower<'a, '_> {
                 rule,
                 event: event.id,
                 key: key.id,
-                owner,
-                at: at.as_ref().map(|at| at.id),
+                options: IssueOptions {
+                    owner,
+                    at: at.as_ref().map(|at| at.id),
+                },
             },
             event
                 .trace

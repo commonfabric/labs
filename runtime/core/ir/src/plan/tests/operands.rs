@@ -406,8 +406,10 @@ fn operations() -> Vec<Operation> {
             rule: RuleId(0),
             event: v(),
             key: v(),
-            owner: Some(v()),
-            at: Some(v()),
+            options: IssueOptions {
+                owner: Some(v()),
+                at: Some(v()),
+            },
         },
         Operation::Request {
             rule: RuleId(0),

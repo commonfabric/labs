@@ -879,7 +879,8 @@ impl Runner<'_> {
             *used += 1;
             self.rules.held.remove(&(index, marker));
             self.rules.timed.remove(&(index, marker));
-            self.rules.fired += 1;
+            // The time between the events of a period bounds their number.
+            self.rules.fired += usize::from(!repeats);
             if self.rules.fired > FIRINGS_PER_STEP {
                 return Err(format!(
                     "{name} sent more than {FIRINGS_PER_STEP} events in one step, so it may cause itself"
@@ -967,7 +968,8 @@ impl Runner<'_> {
             event.value.label = label.map_err(debug)?;
         }
         let waits = at > self.time || excluded && recorded.is_some();
-        if waits && recorded.is_none_or(|timed| timed.at != at) {
+        let same = |timed: &Timed| timed.at == at && timed.label == event.value.label;
+        if waits && !recorded.is_some_and(same) {
             let timed = Timed {
                 rule,
                 owner: event.owner.map(|row| *row.as_bytes()),

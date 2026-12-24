@@ -122,8 +122,7 @@ impl InstructionCheck<'_, '_, '_> {
                 rule,
                 event,
                 key,
-                owner,
-                at,
+                options: IssueOptions { owner, at },
             } => {
                 require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
                 let rule = s.plan.rules.get(rule).ok_or(InvalidRule)?;

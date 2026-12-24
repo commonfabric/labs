@@ -268,3 +268,35 @@ fn the_executable_and_debug_frames_share_one_entry_budget() {
     let combined = [&bytes[..bytes.len() - 1], &suffix].concat();
     assert_eq!(decode_plan(&combined), Err(CodecError::LimitExceeded));
 }
+
+/// A call without a time has the bytes that it had before a call could wait for
+/// one, so a server still reads the plans that it stored.
+#[test]
+fn the_options_of_a_call_are_one_tag_and_the_values_that_it_names() {
+    let (row, time) = (Some(ValueId(80)), Some(ValueId(81)));
+    let forms = [
+        (None, None, &[0][..]),
+        (row, None, &[1, 80]),
+        (None, time, &[2, 81]),
+        (row, time, &[3, 80, 81]),
+    ];
+    for (owner, at, options) in forms {
+        let mut plan = generated_plan(0).executable;
+        plan.functions[0].body.instructions.push(Instruction {
+            result: Some(TypeId(0)),
+            operation: Operation::Issue {
+                rule: RuleId(77),
+                event: ValueId(78),
+                key: ValueId(79),
+                options: IssueOptions { owner, at },
+            },
+        });
+        let mut bytes = encode_executable(&plan).unwrap();
+        assert_eq!(decode_executable(&bytes).unwrap(), plan);
+        let call = [109, 77, 78, 79];
+        let start = bytes.windows(4).position(|part| part == call).unwrap() + 4;
+        assert!(bytes[start..].starts_with(options), "{owner:?} {at:?}");
+        bytes[start] = 4;
+        assert_eq!(decode_executable(&bytes), Err(CodecError::UnknownTag(4)));
+    }
+}
