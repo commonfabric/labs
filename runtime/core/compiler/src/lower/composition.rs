@@ -835,7 +835,14 @@ pub(super) fn declarations<'a>(
                 {
                     let Some(Expression::CallExpression(declaration)) = graph.initializer(target)
                     else {
-                        return Err(error("PLAN-4", "missing pattern declaration".into()));
+                        return Err(graph.error(
+                            module,
+                            site.span,
+                            "PLAN-4",
+                            "The compiler cannot tell which pattern this name holds. Use the \
+                             pattern's own name, or a field that holds a reference, such as \
+                             `s.make`.",
+                        ));
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
@@ -1134,6 +1141,14 @@ pub(super) fn output_policies(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Removes each application that has an entry in `pending`. No code used the
+    /// others.
+    pub(super) fn drop_used_applications(&mut self) {
+        let sites = &self.lock.derived_sites.active;
+        self.applications
+            .retain(|_, app| !self.pending.contains_key(&SubPlanUseId(sites[&app.site])));
+    }
+
     /// Projects a pure library result in the caller's query. The library plan
     /// remains independently installed, and the caller retains the arguments'
     /// source influences while evaluating the result.
@@ -1445,10 +1460,20 @@ impl<'a> Lower<'a, '_> {
                 trace,
             ));
         }
+        // Each call of a function in the handler lowers its body again.
         let app = self
             .applications
-            .remove(&(f.file.clone(), c.span.start))
-            .ok_or_else(|| f.fail("expected a static pattern target"))?;
+            .get(&(f.file.clone(), c.span.start))
+            .cloned()
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    c.span,
+                    "PLAN-61",
+                    "A function outside a handler cannot create an instance or bind a pattern. \
+                     Declare the function in the handler.",
+                )
+            })?;
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
