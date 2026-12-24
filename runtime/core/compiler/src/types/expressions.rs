@@ -1562,7 +1562,7 @@ impl<'a> Checker<'a, '_> {
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        T::Optional(value) => c.either((*value).clone(), b, expected, s)?,
                         // The fallback is never used.
                         value => value,
                     }
@@ -1586,7 +1586,7 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.join(value, b, s)?,
+                        value => c.either(value, b, expected, s)?,
                     }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
@@ -1619,25 +1619,7 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                // Preserve optional members when the other arm supplies
-                // only the required fields of a wider record.
-                if let (T::Record(left), T::Record(right)) = (&a, &b)
-                    && left.len() > right.len()
-                    && c.assignable(&b, &a)?
-                    && c.assignable(&a, &b)?
-                {
-                    return Ok(a);
-                }
-                // Two records can differ in a field that the declared type
-                // allows both to have, such as one that can be `null`.
-                match (c.join(a.clone(), b.clone(), s), expected) {
-                    (Err(_), Some(declared))
-                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
-                    {
-                        declared.clone()
-                    }
-                    (joined, _) => joined?,
-                }
+                c.either(a, b, expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a

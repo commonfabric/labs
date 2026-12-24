@@ -26,7 +26,7 @@ interface State {
 }
 
 function name(title: string, size = 10, unit?: string): string {
-  return title + " " + size + (unit ?? "");
+  return `${title} ${size}${unit ?? ""}`;
 }
 
 interface Added {
@@ -50,12 +50,12 @@ function next(s: PatternState<State>): number {
 
 /** The default changes the state in each call that needs it. */
 function ticket(s: PatternState<State>, id = next(s)): string {
-  return "#" + id;
+  return `#${id}`;
 }
 
 const issue = handler<void, State>((_, s) => {
-  s.tickets = [1, 2, 3].map(() => ticket(s) + "/" + s.tens).join(" ") +
-    " " + ticket(s, 0);
+  const own = [1, 2, 3].map(() => `${ticket(s)}/${s.tens}`);
+  s.tickets = `${own.join(" ")} ${ticket(s, 0)}`;
 });
 
 /** A size that is left out counts as ten everywhere. */
@@ -63,7 +63,7 @@ export default pattern((s: PatternState<State>) => ({
   [TITLE]: "Sizes",
   names: s.items.map(({ title, size }) => name(title, size)).join(", "),
   units: s.items.map(({ title }) => name(title, undefined, "kg")).join(", "),
-  lines: s.items.map(({ title, size = 10 }) => title + ": " + size),
+  lines: s.items.map(({ title, size = 10 }) => `${title}: ${size}`),
   shown: s.items.filter(({ size = 10 }) => size === 10).length,
   tens: s.tens,
   tickets: s.tickets,

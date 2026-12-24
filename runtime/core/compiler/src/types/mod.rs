@@ -1322,6 +1322,47 @@ impl<'a> Checker<'a, '_> {
             })
         })
     }
+    /// The type of an expression that gives `a` or `b`. One of two records can
+    /// leave out optional fields of the other, or of the record that `expected`
+    /// declares.
+    fn either(&mut self, a: Ty, b: Ty, expected: Option<&Ty>, s: Span) -> Result<Ty> {
+        for (all, some) in [(&a, &b), (&b, &a)] {
+            if let (T::Record(fields), T::Record(fewer)) = (all, some)
+                && fields.len() > fewer.len()
+                && self.assignable(some, all)?
+                && self.assignable(all, some)?
+            {
+                return Ok(all.clone());
+            }
+        }
+        let joined = self.join(a.clone(), b.clone(), s);
+        let Some(declared) = expected else {
+            return joined;
+        };
+        // Without a declared type, a field that only one record has is lost.
+        let loses = |joined: &Ty| {
+            let named = |ty: &Ty, name: &String| ty.fields().is_some_and(|f| f.contains_key(name));
+            let fields = declared.present();
+            fields.fields().is_some_and(|fields| {
+                let mut names = fields.keys();
+                names.any(|name| !named(joined, name) && (named(&a, name) || named(&b, name)))
+            })
+        };
+        let reads_declared = match &joined {
+            Ok(joined) => matches!(joined, T::Record(_)) && loses(joined),
+            // Two records can differ in a field that the declared type allows
+            // both to have, such as one that can be `null`.
+            Err(_) => true,
+        };
+        if reads_declared && self.assignable(&a, declared)? && self.assignable(&b, declared)? {
+            return Ok(match joined {
+                Ok(_) => declared.present(),
+                Err(_) => declared.clone(),
+            });
+        }
+        joined
+    }
+
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
         if self.assignable(&a, &b)? {
             return Ok(b);

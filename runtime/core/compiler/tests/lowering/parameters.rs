@@ -26,7 +26,7 @@ fn problem(declarations: &str, body: &str) -> Diagnostic {
 fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
     for (declarations, body) in [
         (
-            "const name = (t: string, size = 10, unit?: string) => t + size + (unit ?? \"\");",
+            "const name = (t: string, size = 10, unit?: string) => `${t}${size}${unit ?? \"\"}`;",
             "s.text = name(t) + name(t, i) + name(t, undefined, o);",
         ),
         (
@@ -53,6 +53,19 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
             "s.size = side({ kind: \"dot\" }) + side({ kind: \"box\", side: 2 });",
         ),
         (
+            "type Row = { note?: string; size?: number }; \
+             const size = (row?: Row) => { const r = row ?? {}; return r.size ?? 0; }; \
+             const note = (row: Row = {}) => row.note ?? \"\"; \
+             const both = (row?: Row) => { const r: Row = row || { size: 3 }; return `${r.note ?? \"\"}${r.size ?? 0}`; };",
+            "s.size = size() + size({ note: t }); s.text = `${note()}${note({ size: 1 })}${both()}${both({ note: t })}`;",
+        ),
+        (
+            "type Row = { note?: string; size: number }; \
+             const note = (row: Row) => row.note ?? \"\";",
+            "const plain = { size: 2 }; const noted = { note: t, size: 1 }; \
+             s.text = note(i > 1 ? { size: i } : { note: t, size: 1 }) + note(i > 1 ? plain : noted);",
+        ),
+        (
             "type Box = { nums: number[]; note?: string }; \
              const grow = (box: Box): number => box.nums.push(4);",
             "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
@@ -67,7 +80,7 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
 #[test]
 fn what_a_default_changes_or_calls_belongs_to_the_function() {
     let next = "function next(s: PatternState<State>): number { s.size += 1; return s.size; } \
-                function tag(s: PatternState<State>, id = next(s)): string { return \"#\" + id; }";
+                function tag(s: PatternState<State>, id = next(s)): string { return `#${id}`; }";
     let found = problem(next, "s.text = ns.reduce((all, n) => all + tag(s), \"\");");
     assert!(found.message.contains("read-only callback"), "{found:?}");
     let (compiled, _) = accepted(&source(
@@ -112,12 +125,12 @@ fn a_record_without_a_field_keeps_the_label_of_the_choice() {
 fn a_call_or_a_default_that_cannot_work_says_why() {
     for (declarations, body, reason) in [
         (
-            "const name = (t: string, size = 10) => t + size;",
+            "const name = (t: string, size = 10) => `${t}${size}`;",
             "s.text = name();",
             "the function takes 1 to 2, not 0",
         ),
         (
-            "const name = (t: string, size = 10) => t + size;",
+            "const name = (t: string, size = 10) => `${t}${size}`;",
             "s.text = name(t, 1, 2);",
             "the function takes 1 to 2, not 3",
         ),
