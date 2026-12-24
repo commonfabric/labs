@@ -340,14 +340,14 @@ pub(crate) fn membership(
     membership_bound(world, relation, labels)
 }
 
-/// The label of a read of one row. The read is refused if the world withholds
+/// The label of a read of one row. The read is refused if the host left out
 /// that row. Other rows do not matter.
 pub(crate) fn row_membership(
     world: &World,
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.withholds(key) {
+    if world.omitted.contains_key(key) {
         return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)

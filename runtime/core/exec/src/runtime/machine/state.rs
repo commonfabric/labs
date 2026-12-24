@@ -81,7 +81,7 @@ impl Machine<'_, '_, '_> {
 
     /// Resolves the existence label shared by a present and an absent row.
     pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
-        if self.environment.world.withholds(key) {
+        if self.environment.world.omitted.contains_key(key) {
             return Err(Failure::read_refused());
         }
         crate::cfc::row_membership(self.environment.world, key, self.labels)
@@ -102,10 +102,14 @@ impl Machine<'_, '_, '_> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
         }
-        let row = self.row_existence(key)?;
+        // A row that the host left out has the label of a row that is gone.
+        let row = crate::cfc::membership_bound(self.environment.world, key.relation, self.labels)
+            .map_err(|_| Failure::policy_unavailable())?;
         Self::join(self.labels, &row, &link.label)
     }
 
+    /// Observes whether the row exists. A row that this reader may not know of
+    /// gives the failure of a row that is gone, under the same label (DATA-15).
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
         let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
@@ -136,6 +140,10 @@ impl Machine<'_, '_, '_> {
             });
         if let Some(actual) = last_existence.cloned() {
             let label = Self::join(self.labels, &label, &actual)?;
+            let clearance = self.environment.session.clearance();
+            if !self.labels.can_access_id(clearance, &label)? {
+                return Err(Failure::removed_row());
+            }
             self.use_read_label(&label)?;
         }
         Ok(())
@@ -295,8 +303,10 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
-        self.observe_existence(key, link)?;
-        Ok(self.row(key).is_some())
+        match self.observe_existence(key, link) {
+            Err(failure) if failure.is_removed_row() => Ok(false),
+            observed => observed.map(|()| self.row(key).is_some()),
+        }
     }
 
     /// Reads the field from the current overlay.

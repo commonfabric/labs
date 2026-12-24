@@ -972,13 +972,11 @@ impl wish::Root for Snapshot {
                 rows
             }
         };
-        let extent = |relation| match &self.rows {
-            SnapshotRows::Dynamic { .. } => client::Extent::Whole,
-            SnapshotRows::Resident { relations, .. } => {
-                client::Extent::whole_if(relations.contains(&relation))
-            }
+        let complete = |relation| match &self.rows {
+            SnapshotRows::Dynamic { .. } => true,
+            SnapshotRows::Resident { relations, .. } => relations.contains(&relation),
         };
-        let missing = client::MissingTarget::Gone(&extent);
+        let missing = client::MissingTarget::Gone(&complete);
         let plan = self.plan();
         let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)?;
         if let SnapshotRows::Resident { reader, .. } = &self.rows

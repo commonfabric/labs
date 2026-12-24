@@ -722,7 +722,8 @@ pub(super) struct Page {
 
 pub(crate) struct Inputs {
     pub rows: Vec<client::ConfirmedRow>,
-    pub extents: crate::directory::application::Extents,
+    /// The relations of which `rows` has every row that the reader can have.
+    pub complete: BTreeSet<RelationId>,
     pub classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
@@ -745,7 +746,7 @@ impl super::Worlds {
         let plan = verified.executable();
         let Inputs {
             mut rows,
-            extents,
+            complete,
             classes,
         } = inputs;
         // Only public scalar pages with no time-sensitive facts can
@@ -836,7 +837,7 @@ impl super::Worlds {
             } else {
                 std::mem::take(&mut rows)
             };
-            let missing = client::MissingTarget::Gone(&|r| extents.of(r));
+            let missing = client::MissingTarget::Gone(&|r| complete.contains(&r));
             client::materialize_with(&policy, plan, input, &mut labels, &classes, missing).ok()?
         };
         crate::directory::application::inputs::attach(plan, &policy, &mut world)?;

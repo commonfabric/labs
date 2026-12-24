@@ -339,25 +339,8 @@ pub enum MissingTarget<'a> {
     /// The row can exist. A computation that needs it cannot run on this image.
     Unknown,
     /// The row is gone (DATA-15) if the image has every relation of its type.
-    /// The function tells which rows of a relation the image has.
-    Gone(&'a dyn Fn(RelationId) -> Extent),
-}
-
-/// Which of a relation's rows an image has.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Extent {
-    /// Some of the rows. The image has to be loaded again to find another one.
-    Part,
-    /// The rows that the reader may see.
-    Visible,
-    /// Every row, with its label.
-    Whole,
-}
-
-impl Extent {
-    pub fn whole_if(loaded: bool) -> Self {
-        if loaded { Self::Whole } else { Self::Part }
-    }
+    /// The function tells whether a relation was loaded.
+    Gone(&'a dyn Fn(RelationId) -> bool),
 }
 
 /// Where an image finds the rows that its stored references name.
@@ -740,7 +723,6 @@ fn decode_rows(
             targets,
             image: dictionary.as_deref_mut().map(|labels| DecodedImage {
                 world,
-                policy,
                 labels,
                 scope: definition.scope,
             }),
@@ -785,14 +767,8 @@ fn decode_rows(
                 let partition = policy.partition.to_le_bytes().to_vec();
                 world.partitions.insert(key.clone(), partition);
             }
-            match label {
-                Some(label) if !world.tombstones.contains_key(&key) => {
-                    world.tombstones.insert(key, label);
-                }
-                None if !world.hidden.contains_key(&key) => {
-                    world.hidden.insert(key, ());
-                }
-                _ => {}
+            if !world.tombstones.contains_key(&key) {
+                world.tombstones.insert(key, label);
             }
         }
     }
@@ -1042,27 +1018,24 @@ struct Decoder<'a> {
     targets: Targets<'a>,
     image: Option<DecodedImage<'a>>,
     /// The missing rows that the value refers to, each with the label of a read
-    /// that finds nothing. A read of a row without one is refused.
-    gone: Vec<(RowKey, Option<TimedLabel>)>,
+    /// that finds nothing.
+    gone: Vec<(RowKey, TimedLabel)>,
 }
 
-/// What an image knows about a row that a stored reference names.
+/// What an image knows about a row that a stored reference names. A read that
+/// finds nothing has the label that is given.
 enum Found {
     /// The image has the row, or cannot tell.
     Held,
-    /// Whoever reads the reference may know that the row is gone. A read that
-    /// finds nothing has this label.
+    /// Whoever reads the reference may know that the row is gone.
     Gone(TimedLabel),
-    /// The row is gone. A read finds that out under this label.
-    Labeled(TimedLabel),
     /// The row is gone, or this reader may not see it.
-    Hidden,
+    Missing(TimedLabel),
 }
 
 /// The image that receives a decoded row.
 struct DecodedImage<'a> {
     world: &'a World,
-    policy: &'a super::BrowserPolicy,
     labels: &'a mut LabelDictionary,
     /// The scope of the row.
     scope: Scope,
@@ -1072,11 +1045,9 @@ impl Decoder<'_> {
     /// Finds the row that a reference names. Nothing tells which relation held a
     /// row that is gone, so its label covers every relation of its type.
     ///
-    /// A missing row can also be one that this reader may not see. Then nothing
-    /// may tell it from a row that is gone, and a read has the outcome that it
-    /// had before a removal. `label` is the one of the reference. If it covers
-    /// the label of the row's relations, whoever reads the reference may know
-    /// about the row.
+    /// A missing row can also be one that this reader may not see. Only if
+    /// `label`, the one of the reference, covers the label of those relations may
+    /// whoever reads the reference know of the row.
     fn target(
         &mut self,
         row_type: TypeId,
@@ -1100,45 +1071,34 @@ impl Decoder<'_> {
                 && def.scope != Scope::PerSession
         });
         let (&first, _) = homes.clone().next().ok_or(Refusal::Refused)?;
-        let extent = match self.targets.missing {
+        let loaded = match self.targets.missing {
             MissingTarget::Refused => return Err(Refusal::Refused),
             MissingTarget::Unknown => return Ok((key(first), Found::Held)),
-            MissingTarget::Gone(extent) => extent,
+            MissingTarget::Gone(loaded) => loaded,
         };
         let image = self.image.as_mut().ok_or(Refusal::Refused)?;
-        let mut whole = true;
-        let mut shared = true;
+        // The image has no rows of other people, and their rows are not gone.
+        let mut known = true;
         let mut bound = image.labels.public();
         for (&relation, def) in homes {
-            // The image has no rows of other people, and their rows are not gone.
-            if extent(relation) == Extent::Part
-                || (def.scope != Scope::PerSpace && def.scope != image.scope)
-            {
+            if !loaded(relation) {
                 return Err(Refusal::Refused);
             }
-            whole &= extent(relation) == Extent::Whole;
-            // A policy that differs from person to person says only what this
-            // reader may see.
-            let p = &def.policies;
-            shared &= ![p.existence, p.write_ceiling, p.declared_floor]
-                .into_iter()
-                .flatten()
-                .any(|id| image.policy.bindings.contains_key(&id));
+            known &= def.scope == Scope::PerSpace || def.scope == image.scope;
             let membership = crate::cfc::membership_bound(image.world, relation, image.labels)?;
             bound = crate::cfc::join(image.labels, &bound, &membership)?;
         }
-        let covered = {
+        known &= {
             let shape = |label| image.labels.resolve(label).map_err(|_| Refusal::Refused);
             let (outer, inner) = (shape(label)?, shape(&bound)?);
             let mut clauses = inner.confidentiality().iter();
             inner.exchange_units().is_empty()
                 && clauses.all(|clause| outer.confidentiality().contains(clause))
         };
-        let found = match (covered, whole) {
-            (true, _) => Found::Gone(bound),
-            (false, true) if shared => Found::Labeled(bound),
-            (false, true) => Found::Hidden,
-            (false, false) => return Err(Refusal::Refused),
+        let found = if known {
+            Found::Gone(bound)
+        } else {
+            Found::Missing(bound)
         };
         Ok((key(first), found))
     }
@@ -1150,24 +1110,20 @@ impl Decoder<'_> {
         label: &TimedLabel,
     ) -> Result<RowKey, Refusal> {
         let (key, found) = self.target(row_type, id, label)?;
-        match found {
-            Found::Held => {}
-            Found::Gone(label) | Found::Labeled(label) => {
-                self.gone.push((key.clone(), Some(label)));
-            }
-            Found::Hidden => self.gone.push((key.clone(), None)),
+        if let Found::Gone(label) | Found::Missing(label) = found {
+            self.gone.push((key.clone(), label));
         }
         Ok(key)
     }
 
-    /// Whether an optional value reads as absent. It does if it refers to a row
-    /// that is gone and whoever reads the reference may know that.
+    /// The label of an optional value that reads as absent. It does if it refers
+    /// to a row that is gone and whoever reads the reference may know that.
     fn absent(
         &mut self,
         ty: TypeId,
         value: &schema::Value,
         label: &TimedLabel,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Option<TimedLabel>, Refusal> {
         let ty = self.plan.types.get(ty.0 as usize);
         let (
             Some(TypeDef::Reference {
@@ -1179,14 +1135,17 @@ impl Decoder<'_> {
             schema::Value::Ref(id),
         ) = (ty, value)
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        let (key, Found::Gone(label)) = self.target(*row_type, id, label)? else {
-            return Ok(false);
+        let (key, Found::Gone(bound)) = self.target(*row_type, id, label)? else {
+            return Ok(None);
         };
+        let image = self.image.as_mut().ok_or(Refusal::Refused)?;
+        // Whoever wrote the reference did not write that the row is gone.
+        let label = crate::cfc::join(image.labels, label, &bound)?;
         // The row has to be decoded again if its target comes back.
-        self.gone.push((key, Some(label)));
-        Ok(true)
+        self.gone.push((key, bound));
+        Ok(Some(label))
     }
 
     fn field(
@@ -1196,8 +1155,10 @@ impl Decoder<'_> {
         label: &TimedLabel,
         depth: usize,
     ) -> Result<Datum, Refusal> {
-        if ty.optional && self.absent(ty.ty, &value, label)? {
-            return Ok(Datum::new(Value::Undefined, label.clone()));
+        if ty.optional
+            && let Some(label) = self.absent(ty.ty, &value, label)?
+        {
+            return Ok(Datum::new(Value::Undefined, label));
         }
         self.value(ty.ty, value, label, depth)
     }
@@ -1277,9 +1238,15 @@ impl Decoder<'_> {
                 let mut record = Vec::with_capacity(values.len());
                 for (id, value) in values {
                     let field = fields.get(&id).ok_or(Refusal::InvalidInput)?;
-                    if !field.optional || !self.absent(field.ty, &value, label)? {
-                        record.push((id, self.value(field.ty, value, label, depth)?));
-                    }
+                    let absent = match field.optional {
+                        true => self.absent(field.ty, &value, label)?,
+                        false => None,
+                    };
+                    let value = match absent {
+                        Some(label) => Datum::new(Value::Undefined, label),
+                        None => self.value(field.ty, value, label, depth)?,
+                    };
+                    record.push((id, value));
                 }
                 let populated = record.len();
                 for (&id, field) in fields {
@@ -1294,12 +1261,10 @@ impl Decoder<'_> {
                 }
                 Value::Record(crate::table(record))
             }
-            (TypeDef::Optional { value: inner }, value)
-                if self.absent(*inner, &value, label)? =>
-            {
-                Value::Undefined
-            }
             (TypeDef::Optional { value: inner }, value) => {
+                if let Some(label) = self.absent(*inner, &value, label)? {
+                    return Ok(Datum::new(Value::Undefined, label));
+                }
                 Value::Some(self.value(*inner, value, label, depth)?)
             }
             (TypeDef::Union { cases }, S::Union(tag, value)) => {

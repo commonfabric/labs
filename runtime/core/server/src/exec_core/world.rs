@@ -1073,16 +1073,11 @@ impl Worlds {
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Rows that refer to a missing row have to be decoded again when it
             // comes back.
-            let missing = [
-                entry.world.tombstones.is_empty(),
-                entry.world.hidden.is_empty(),
-            ];
-            if current.is_some() && missing.contains(&false) {
+            if current.is_some() && !entry.world.tombstones.is_empty() {
                 let mut home = row_key.clone();
                 rebuild |= plan.relations.keys().any(|&relation| {
                     home.relation = relation;
                     entry.world.tombstones.contains_key(&home)
-                        || entry.world.hidden.contains_key(&home)
                 });
             }
             // Other rows can still refer to a disappearing target. A replaced
@@ -1388,9 +1383,7 @@ impl Projection {
         } else {
             let targets = client::Targets {
                 held: &self.references,
-                missing: client::MissingTarget::Gone(&|r| {
-                    client::Extent::whole_if(self.loaded.contains(&r))
-                }),
+                missing: client::MissingTarget::Gone(&|r| self.loaded.contains(&r)),
             };
             checked(client::update_image(
                 &mut self.world,

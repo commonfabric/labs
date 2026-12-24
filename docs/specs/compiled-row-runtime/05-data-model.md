@@ -188,15 +188,15 @@ A _reference_ is a value that names something. There are seven kinds:
   through the reference keeps its value, and the reference can be replaced
   and the row that holds it removed.
 
-  That the target is gone is told only to a reader who may know that it
-  existed. This is so if the label of the reference covers the label of the
-  target's collection, since whoever reads the reference may then know of
-  the row. If the collection's label is the same for everybody and the
-  reference's does not cover it, the field keeps its reference, and a read
-  through it observes the collection's label before it finds nothing. If the
-  collection's label differs from person to person, a missing row can also
-  be one that this reader may not see, and the read has the outcome that it
-  has for such a row.
+  Nothing in a reference says which collection held a row that is gone, so
+  a missing row can also be one that this reader may not know of. The field
+  reads as absent only if the label of the reference covers the label of
+  the collections of its type, since whoever reads the reference may then
+  know of the row. Otherwise a read through the reference finds nothing in
+  that one place, under the label of those collections. It has the same
+  outcome for a row that exists and that this reader may not know of. The
+  list, the view and an event that does not read through the reference are
+  not affected (VIEW-79).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

@@ -1724,15 +1724,15 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={show(s)}>Show</button>
   <button onClick={remove(s)}>Remove</button>
   <b>{s.stops.length}</b>
-  {s.photos.map((p) => <p><i>{p.caption}</i><em>{p.stop.name}</em><u>{p.also?.name ?? "none"}</u></p>)}
-  <q>{s.kept?.name ?? "none"}</q>
+  {s.photos.map((p) => <p><i>{p.caption}</i><em>{p.stop.name}</em><strong>{p.also?.name ?? "none"}</strong></p>)}
+  <small>{s.kept?.name ?? "none"}</small>
   <span>{s.open?.name ?? "none"}</span>
 </main> }));"#;
     let compiled = compile(source);
     let texts = |app: &Harness, viewer: usize| {
         let view = app.view(viewer);
         assert!(!view.refused, "{viewer}");
-        ["b", "i", "em", "u", "q"].map(|tag| view.one(tag).text.clone())
+        ["b", "i", "em", "strong", "small"].map(|tag| view.one(tag).text.clone())
     };
     // Two windows of one person, and a second person.
     let signers = [1, 1, 2];

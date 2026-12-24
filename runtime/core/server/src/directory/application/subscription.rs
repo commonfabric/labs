@@ -821,7 +821,8 @@ pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
 
 pub(super) struct PreviewRows {
     entries: Vec<client::ConfirmedRow>,
-    extents: super::Extents,
+    /// The relations of which `entries` has every row that the reader can have.
+    complete: BTreeSet<super::RelationId>,
     reservation: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -847,7 +848,7 @@ impl PreviewRows {
     // and absent array slots, which still occupy space in a decoded row.
     pub(super) fn capture(
         rows: &[client::ConfirmedRow],
-        extents: &super::Extents,
+        complete: &BTreeSet<super::RelationId>,
         policy: &client::BrowserPolicy,
         budget: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Option<Self> {
@@ -874,7 +875,7 @@ impl PreviewRows {
             .ok()?;
         Some(Self {
             entries: live.cloned().collect(),
-            extents: extents.clone(),
+            complete: complete.clone(),
             reservation,
         })
     }
@@ -932,7 +933,7 @@ impl Preview {
         for setter in setters {
             setter.apply(&mut rows)?;
         }
-        let missing = client::MissingTarget::Gone(&|r| self.rows.extents.of(r));
+        let missing = client::MissingTarget::Gone(&|r| self.rows.complete.contains(&r));
         let mut world =
             client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         world.issue_instance = Some(Id::from_bytes(read.instance));

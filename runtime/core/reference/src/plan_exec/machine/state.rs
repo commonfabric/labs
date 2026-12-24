@@ -92,14 +92,23 @@ impl Machine<'_, '_, '_> {
             .or_else(|| self.environment.world.tombstones.get(key));
         if let Some(actual) = last_existence {
             let label = self.labels.join_ids(&label, actual)?;
+            // A row that this reader may not know of reads as one that is gone.
+            if !self
+                .labels
+                .can_access_id(self.environment.clearance, &label)?
+            {
+                return Ok(None);
+            }
             self.use_read_label(&label)?;
         }
         Ok(row)
     }
 
-    /// Whether an earlier event or this one removed the row.
+    /// Whether an earlier event or this one removed the row that a read did not
+    /// find, or this reader may not know of it.
     pub(super) fn removed(&self, key: &RowKey) -> bool {
-        self.environment.world.tombstones.contains_key(key)
+        self.row(key).is_some()
+            || self.environment.world.tombstones.contains_key(key)
             || self
                 .changes
                 .iter()

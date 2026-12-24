@@ -536,29 +536,14 @@ struct HistoricalRender {
     state: commonfabric_core_store::log::RenderState,
 }
 
-/// The relations that were loaded, and whether with the rows that the reader may
-/// not see.
-#[derive(Clone, Default)]
-pub(crate) struct Extents(BTreeMap<RelationId, bool>);
-
-impl Extents {
-    pub(crate) fn of(&self, relation: RelationId) -> client::Extent {
-        match self.0.get(&relation) {
-            None => client::Extent::Part,
-            Some(false) => client::Extent::Visible,
-            Some(true) => client::Extent::Whole,
-        }
-    }
-}
-
 struct Projection {
     /// Collects the requests that views of this projection compute.
     requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
-    /// Which rows of each relation were loaded.
-    extents: Extents,
+    /// The relations of which every row that this reader can have was loaded.
+    complete: std::collections::BTreeSet<RelationId>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
@@ -1098,7 +1083,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
-        let mut extents = Extents::default();
+        let mut complete = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -1154,7 +1139,7 @@ impl Execution<'_> {
                 ))
             }));
             branch_keys = Some(keys.clone());
-            extents.0.extend(plan.relations.keys().map(|&r| (r, true)));
+            complete.extend(plan.relations.keys());
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
@@ -1370,7 +1355,7 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        extents.0.insert(relation, true);
+                        complete.insert(relation);
                         for mut row in relation_rows(snapshot, key)? {
                             if let Some(source) = collection {
                                 if row.owner != source {
@@ -1435,9 +1420,6 @@ impl Execution<'_> {
         // Keep exact queries and invocation inputs intact for their release check.
         let mut withheld = Vec::new();
         if skip {
-            for (relation, whole) in &mut extents.0 {
-                *whole &= !plan.relations[relation].allow_skip;
-            }
             let mut visible = Vec::new();
             for row in rows {
                 let class = store
@@ -1902,7 +1884,7 @@ impl Execution<'_> {
                     let directory = self.application.directory.upgrade()?;
                     preview_rows = Some(subscription::PreviewRows::capture(
                         &rows,
-                        &extents,
+                        &complete,
                         &policy,
                         &directory.preview_bytes,
                     )?);
@@ -1946,7 +1928,7 @@ impl Execution<'_> {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
-                    extents: extents.clone(),
+                    complete: complete.clone(),
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
@@ -1954,7 +1936,7 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let missing = client::MissingTarget::Gone(&|r| extents.of(r));
+            let missing = client::MissingTarget::Gone(&|r| complete.contains(&r));
             let mut world =
                 client::materialize_with(&policy, plan, rows, labels, &classes, missing).ok()?;
             inputs::apply_references(plan, &references, &mut world, labels)?;
@@ -2154,7 +2136,7 @@ impl Execution<'_> {
             page,
             mount_members,
             preview_rows,
-            extents,
+            complete,
             historical,
             member_branch,
             provider_rows,

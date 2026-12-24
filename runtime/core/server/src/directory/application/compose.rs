@@ -216,7 +216,8 @@ pub(in crate::directory) struct Foreign {
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
-    extents: super::Extents,
+    /// The relations of which `rows` has every row that the reader can have.
+    complete: std::collections::BTreeSet<RelationId>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
@@ -349,7 +350,7 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let missing = client::MissingTarget::Gone(&|r| self.extents.of(r));
+        let missing = client::MissingTarget::Gone(&|r| self.complete.contains(&r));
         let mut world =
             client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         let id = Id::from_bytes(policy.instance);
@@ -1484,7 +1485,7 @@ impl Live {
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
                 rows,
-                extents: nested.extents.clone(),
+                complete: nested.complete.clone(),
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,

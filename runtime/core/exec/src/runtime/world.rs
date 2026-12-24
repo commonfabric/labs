@@ -545,12 +545,10 @@ pub struct World {
     /// reads from any other row as unavailable.
     pub partial: bool,
     /// The rows that the host left out because the reader of this snapshot may
-    /// not see them. A listing omits such a row. A read of the row itself, or of
-    /// the whole collection, is refused.
+    /// not see them. A listing omits such a row. A read of the row through a
+    /// reference finds nothing, as if the row were gone. A lookup of the row,
+    /// and a read of the whole collection, is refused.
     pub omitted: Versioned<RowTable<()>>,
-    /// Rows that a stored reference names and that `rows` lacks, where the
-    /// reader may not learn whether they are gone. A read of the row is refused.
-    pub hidden: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that
@@ -822,11 +820,6 @@ impl RowKey {
 }
 
 impl World {
-    /// Whether every read of this row is refused.
-    pub(crate) fn withholds(&self, key: &RowKey) -> bool {
-        self.omitted.contains_key(key) || self.hidden.contains_key(key)
-    }
-
     /// Whether the host left out a row of this collection.
     pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
         self.omitted

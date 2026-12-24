@@ -784,7 +784,7 @@ impl Runner<'_> {
             &mut self.labels,
             &mut classes,
         )?;
-        let missing = client::MissingTarget::Gone(&|_| client::Extent::Whole);
+        let missing = client::MissingTarget::Gone(&|_| true);
         let labels = &mut self.labels;
         let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)
             .map_err(|e| format!("reading the stored rows: {e:?}"))?;

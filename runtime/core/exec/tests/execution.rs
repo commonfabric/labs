@@ -4201,10 +4201,12 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
             relation: RelationId(1),
             id: [3; 32],
         },
-        RowEdit::Put(Box::new(linked(2, 3))),
     ] {
         assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
     }
+    // The row that a reference names can be gone (DATA-15).
+    let dangling = delta(3, vec![RowEdit::Put(Box::new(linked(2, 3)))]);
+    assert!(CheckedFrame::check(&dangling, &[], &state, &releases).is_ok());
     let remove = delta(
         3,
         vec![RowEdit::Remove {

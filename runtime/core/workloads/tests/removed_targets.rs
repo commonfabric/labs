@@ -233,3 +233,97 @@ fn a_shared_link_cannot_refer_to_a_private_row() {
   ada.sees(control("note", "Link").all.textContent, []),"#,
     );
 }
+
+/// References in a list, in the fields of a person and of a tab, and in a rule.
+const ALBUMS: &str = r#"import {type Default, handler, isUnavailable, once, pattern, type PatternState, type PerSession, type PerUser, UI} from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Album { name: string; tasks: Task[] }
+interface Link { task?: Task; note: string }
+type State = {
+  tasks: Default<Task[], []>;
+  albums: Default<Album[], []>;
+  links: Default<Link[], []>;
+  log: Default<{ text: string }[], []>;
+  loose?: PerUser<Task>;
+  open?: PerSession<Task>;
+};
+const add = handler<{ title: string }, State>(({ title }, s) => { s.tasks.push({ title }); });
+const album = handler<{ tasks: Task[] }, State>(({ tasks }, s) => { s.albums.push({ name: "all", tasks }); });
+const link = handler<{ task: Task; note: string }, State>(({ task, note }, s) => { s.links.push({ task, note }); });
+const remove = handler<{ task: Task }, State>(({ task }, s) => { s.tasks.remove(task); });
+const keep = handler<{ task: Task }, State>(({ task }, s) => { s.loose = task; });
+const open = handler<{ task: Task }, State>(({ task }, s) => { s.open = task; });
+const noted = handler<{ text: string }, State>(({ text }, s) => { s.log.push({ text }); });
+export const Links = pattern((s: PatternState<State>) => {
+  const log = noted(s);
+  return {
+    tasks: s.tasks, log: s.log.map((l) => l.text),
+    add: add(s), album: album(s), link: link(s), remove: remove(s), keep: keep(s), open: open(s),
+    loose: s.loose?.title ?? "none", opened: s.open?.title ?? "none",
+    sent: s.links.map((l) => ({ error: once(log, { text: l.note + ":" + (l.task?.title ?? "none") }).error })),
+    sizes: s.albums.map((a) => a.tasks.length),
+    [UI]: <section>{s.albums.map((a) => <p role="note" aria-label="Album">{a.name}:{a.tasks.map((t) =>
+      <b>{isUnavailable(t.title) ? "gone" : t.title};</b>)}</p>)}</section>
+  };
+});"#;
+
+#[test]
+fn a_reference_in_a_list_in_an_own_field_and_in_a_rule() {
+    passes(
+        ALBUMS,
+        r#"
+  ada.sends(page.add, { title: "A" }),
+  ada.sends(page.add, { title: "B" }),
+  ada.sends(page.album, ({ read }) => ({ tasks: [read(page.tasks)[0], read(page.tasks)[1]] })),
+  ada.sends(page.keep, ({ read }) => ({ task: read(page.tasks)[0] })),
+  sam.sends(page.keep, ({ read }) => ({ task: read(page.tasks)[1] })),
+  ada.sends(page.open, ({ read }) => ({ task: read(page.tasks)[0] })),
+  ada.sees(page.opened, "A"),
+  ada.sends(page.link, ({ read }) => ({ task: read(page.tasks)[0], note: "one" })),
+  ada.sees(control("note", "Album").textContent, "all:A;B;"),
+  ada.sees(page.log, ["one:A"]),
+  ada.sends(page.remove, ({ read }) => ({ task: read(page.tasks)[0] })),
+  ada.sees(control("note", "Album").textContent, "all:gone;B;"),
+  lin.sees(control("note", "Album").textContent, "all:gone;B;"),
+  ada.sees(page.sizes, [2]),
+  ada.sees(page.loose, "none"),
+  ada.sees(page.opened, "none"),
+  sam.sees(page.loose, "B"),
+  ada.sends(page.link, ({ read }) => ({ task: read(page.tasks)[0], note: "two" })),
+  ada.sees(page.log, ["one:A", "one:none", "two:B"]),"#,
+    );
+}
+
+/// A shared list of links to tasks that belong to one person each.
+const OWN_TASKS: &str = r#"import {type Default, handler, isUnavailable, pattern, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Link { note: string; task: Task; also?: Task }
+type State = { tasks: PerUser<Default<Task[], []>>; links: Default<Link[], []> };
+const add = handler<{ title: string }, State>(({ title }, s) => { s.tasks.push({ title }); });
+const link = handler<{ task: Task; note: string }, State>(({ task, note }, s) => { s.links.push({ task, note, also: task }); });
+const remove = handler<{ task: Task }, State>(({ task }, s) => { s.tasks.remove(task); });
+export const Links = pattern((s: PatternState<State>) => ({
+  tasks: s.tasks, add: add(s), link: link(s), remove: remove(s),
+  notes: s.links.map((l) => l.note),
+  shown: s.links.map((l) => isUnavailable(l.task.title) ? "not here" : l.task.title),
+}));"#;
+
+#[test]
+fn a_shared_list_can_refer_to_a_row_that_only_one_person_has() {
+    passes(
+        OWN_TASKS,
+        r#"
+  ada.sends(page.add, { title: "A" }),
+  sam.sends(page.add, { title: "S" }),
+  ada.sends(page.link, ({ read }) => ({ task: read(page.tasks)[0], note: "one" })),
+  sam.sends(page.link, ({ read }) => ({ task: read(page.tasks)[0], note: "two" })),
+  ada.sees(page.notes, ["one", "two"]),
+  sam.sees(page.notes, ["one", "two"]),
+  ada.sees(page.shown, ["A", "not here"]),
+  sam.sees(page.shown, ["not here", "S"]),
+  ada.sends(page.remove, ({ read }) => ({ task: read(page.tasks)[0] })),
+  ada.sees(page.shown, ["not here", "not here"]),
+  sam.sees(page.shown, ["not here", "S"]),
+  ada.sees(page.notes, ["one", "two"]),"#,
+    );
+}

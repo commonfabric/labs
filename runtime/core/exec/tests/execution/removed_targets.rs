@@ -158,10 +158,12 @@ export const Links = pattern((s: PatternState<State>) => ({{
         let Value::Record(fields) = &*row.record.value else {
             panic!("{name}: {:?}", row.record);
         };
-        Ok(fields
-            .values()
-            .map(|field| (*field.value).clone())
-            .collect())
+        // A record of one field is itself the value of its row.
+        let values = fields.values().flat_map(|field| match &*field.value {
+            Value::Record(fields) => fields.values().map(|f| (*f.value).clone()).collect(),
+            value => vec![value.clone()],
+        });
+        Ok(values.collect())
     }
 }
 
@@ -169,30 +171,24 @@ fn text(text: &str) -> Value {
     Value::Text(text.into())
 }
 
-fn gone(_: RelationId) -> Extent {
-    Extent::Whole
+fn failed() -> Value {
+    Value::Reason(UnavailableReason::Error)
 }
 
-fn visible(_: RelationId) -> Extent {
-    Extent::Visible
-}
+/// The host loaded every list, and the row is in none of them.
+const GONE: MissingTarget = MissingTarget::Gone(&|_| true);
 
 #[test]
 fn whoever_may_read_a_reference_learns_that_its_row_is_gone() {
     for readers in [ALICE, OWN] {
-        for extent in [gone, visible] {
-            let mut links = Links::new(readers);
-            let missing = MissingTarget::Gone(&extent);
-            let world = links
-                .world("alice", false, Reference::Private, missing)
-                .unwrap();
-            let mut row = |name| links.row(name, "alice", &world).unwrap();
-            assert_eq!(row("notes"), [text("note")]);
-            assert_eq!(row("also"), [text("note"), text("none")]);
-            let failed = Value::Reason(UnavailableReason::Error);
-            assert_eq!(row("titles"), [text("note"), failed]);
-            assert_eq!(row("tested"), [text("note"), Value::Bool(true)]);
-        }
+        let mut links = Links::new(readers);
+        let world = links.world("alice", false, Reference::Private, GONE);
+        let world = world.unwrap();
+        let mut row = |name| links.row(name, "alice", &world).unwrap();
+        assert_eq!(row("notes"), [text("note")]);
+        assert_eq!(row("also"), [text("note"), text("none")]);
+        assert_eq!(row("titles"), [text("note"), failed()]);
+        assert_eq!(row("tested"), [text("note"), Value::Bool(true)]);
     }
 }
 
@@ -204,53 +200,88 @@ fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
         let mut links = Links::new(readers);
         for name in ["notes", "also", "titles", "tested"] {
             let [before, after] = [true, false].map(|present| {
-                let missing = MissingTarget::Gone(&gone);
-                let world = links
-                    .world("bob", present, Reference::Public, missing)
-                    .unwrap();
-                links.row(name, "bob", &world)
+                let world = links.world("bob", present, Reference::Public, GONE);
+                links.row(name, "bob", &world.unwrap())
             });
             assert_eq!(before, after, "{name}");
-            assert_eq!(before.is_ok(), name == "notes", "{name}");
+            let expected = match name {
+                "notes" => vec![text("note")],
+                "tested" => vec![text("note"), Value::Bool(true)],
+                _ => vec![text("note"), failed()],
+            };
+            // Bob may not know what is in a list that is only for Alice. That
+            // ends the whole row of the list, with and without the task.
+            let expected = (readers == OWN || name == "notes").then_some(expected);
+            assert_eq!(after.ok(), expected, "{name}");
         }
-        // This image has only the rows that Bob may see. The missing one can
-        // then be another person's.
-        let missing = MissingTarget::Gone(&visible);
-        let world = links.world("bob", false, Reference::Public, missing);
-        assert!(matches!(world, Err(Refusal::Refused)));
     }
 }
 
-/// Alice may read the tasks, so a read tells her that the row is gone, unless
-/// the policy says who may read a row for each person.
+/// Alice may read the tasks. The reference says less than that, so a value that
+/// she computes from it gets the label of the list of tasks.
 #[test]
 fn a_public_reference_to_a_private_row_stays() {
-    for (readers, found) in [(ALICE, true), (OWN, false)] {
+    for readers in [ALICE, OWN] {
         let mut links = Links::new(readers);
-        let missing = MissingTarget::Gone(&gone);
-        let world = links
-            .world("alice", false, Reference::Public, missing)
-            .unwrap();
-        assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
-        let tested = links.row("tested", "alice", &world);
-        assert_eq!(tested.is_ok(), found, "{tested:?}");
-        // The optional field still has its reference, and reading it fails.
-        let also = links.row("also", "alice", &world);
-        let failed = Value::Reason(UnavailableReason::Error);
-        assert_eq!(also.ok(), found.then(|| vec![text("note"), failed]));
+        let world = links.world("alice", false, Reference::Public, GONE);
+        let world = world.unwrap();
+        let mut row = |name| links.row(name, "alice", &world).unwrap();
+        assert_eq!(row("notes"), [text("note")]);
+        assert_eq!(row("also"), [text("note"), failed()]);
+        assert_eq!(row("tested"), [text("note"), Value::Bool(true)]);
+        let output = links.list("tested", "alice", &world).unwrap();
+        let Value::Record(fields) = &*output.rows[0].record.value else {
+            panic!("{:?}", output.rows[0].record);
+        };
+        let [note, gone] = &fields.values().collect::<Vec<_>>()[..] else {
+            panic!("{fields:?}");
+        };
+        let bob = session(&links.labels, "bob", 1);
+        let mut reads = |value: &Datum| {
+            let labels = &mut links.labels;
+            labels.can_access_id(bob.clearance(), &value.label).unwrap()
+        };
+        assert!(reads(note));
+        assert!(!reads(gone));
     }
 }
 
+/// Nobody wrote that the row is gone, so the absent value has no author.
 #[test]
-fn an_image_with_a_part_of_a_relation_has_to_be_loaded_again() {
+fn an_absent_value_does_not_claim_the_author_of_its_reference() {
     let mut links = Links::new(ALICE);
-    let part = |_: RelationId| Extent::Part;
-    for missing in [MissingTarget::Refused, MissingTarget::Gone(&part)] {
+    let authored = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        }],
+    };
+    links.private[0] = links.labels.intern(authored).unwrap();
+    let [present, absent] = [true, false].map(|present| {
+        let world = links.world("alice", present, Reference::Private, GONE);
+        let world = world.unwrap();
+        let relation = links.relation("links");
+        let also = FieldId(links.field(relation, "also"));
+        let mut rows = world.rows.iter();
+        let (_, row) = rows.find(|(key, _)| key.relation == relation).unwrap();
+        let label = &row.fields[&also].label;
+        let label = links.labels.resolve(label).unwrap();
+        (label.confidentiality().to_vec(), label.integrity().len())
+    });
+    assert_eq!(present.0, absent.0);
+    assert_eq!((present.1, absent.1), (1, 0));
+}
+
+#[test]
+fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
+    let mut links = Links::new(ALICE);
+    let unloaded = |_: RelationId| false;
+    for missing in [MissingTarget::Refused, MissingTarget::Gone(&unloaded)] {
         let world = links.world("alice", false, Reference::Private, missing);
         assert!(matches!(world, Err(Refusal::Refused)));
     }
-    let world = links
-        .world("alice", false, Reference::Private, MissingTarget::Unknown)
-        .unwrap();
+    let world = links.world("alice", false, Reference::Private, MissingTarget::Unknown);
+    let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
 }
