@@ -592,7 +592,7 @@ impl Release<'_> {
                 }
             }
         }
-        let identity = prediction_identity(self.session);
+        let identity = prediction_identity(&self.session.id);
         let sub = Subscription {
             space: request.space.clone(),
             instance: request.instance.clone(),

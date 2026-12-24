@@ -35,7 +35,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    InstalledPlan, PlanSchema, VerifiedPlan,
+    PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
         RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection, verify_upgrade,
@@ -83,6 +83,15 @@ impl From<history::Error> for AdminError {
 }
 
 type Result<T> = std::result::Result<T, AdminError>;
+
+/// Refuses a request that needs the declarations of a stored plan whose form
+/// this build no longer decodes.
+fn undecodable(error: Error) -> AdminError {
+    match error {
+        Error::Plan(_) => ReasonClass::Unavailable.into(),
+        error => AdminError::Store(error),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SaveCondition {
@@ -982,13 +991,7 @@ impl SpaceInstance {
         else {
             return Err(INVALID.into());
         };
-        Ok((
-            lock.clone(),
-            hashes
-                .chunks_exact(32)
-                .map(|v| v.try_into().unwrap())
-                .collect(),
-        ))
+        Ok((lock.clone(), hashes.as_chunks::<32>().0.to_vec()))
     }
 
     fn write_admin(
@@ -1217,6 +1220,11 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
+    /// Reads a stored plan for a request that needs its declarations.
+    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
+        self.plan(hash).map_err(undecodable)
+    }
+
     pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
@@ -1381,7 +1389,7 @@ impl SpaceInstance {
                 if let Some((index, event)) =
                     branch_save(branch.events(), actor, request.client_event_id)
                 {
-                    let (saved, ..) = rehearsal(event, index)?;
+                    let (saved, ..) = rehearsal(event, index).map_err(undecodable)?;
                     return Ok(SaveResult::Saved(saved, Default::default()));
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
@@ -1491,20 +1499,20 @@ impl SpaceInstance {
         }
         let current = match (private, previous) {
             (Some(plan), _) => Some(plan),
-            (_, Some(saved)) => Some(self.plan(saved.plan_hash)?),
+            (_, Some(saved)) => Some(self.known_plan(saved.plan_hash)?),
             _ => None,
         };
         let prior = current
             .as_ref()
             .zip(previous)
-            .map(|(plan, saved)| {
+            .map(|(plan, saved)| -> Result<_> {
                 // Read the closure at the chosen revision, including a branch's
                 // frozen base. A stored schema grants no execution authority.
                 let dependencies = match peers.get(&lineage) {
-                    None => self.schema_imports(saved, plan)?,
-                    Some((_, private)) if private.imports.is_empty() => {
-                        self.referenced_imports(plan, imports)?
-                    }
+                    None => self.schema_imports(saved, plan).map_err(undecodable)?,
+                    Some((_, private)) if private.imports.is_empty() => self
+                        .referenced_imports(plan, imports)
+                        .map_err(undecodable)?,
                     Some((_, private)) => private
                         .imports
                         .iter()
@@ -1514,9 +1522,16 @@ impl SpaceInstance {
                                 decode_executable(&arg.value)?,
                             ))
                         })
-                        .collect::<binding::Result<Vec<_>>>()?,
+                        .collect::<binding::Result<Vec<_>>>()
+                        .map_err(undecodable)?,
                 };
-                PlanSchema::stored_bundle(plan, saved.plan_hash, &dependencies).map_err(|_| INVALID)
+                PlanSchema::stored_bundle(plan, saved.plan_hash, &dependencies).map_err(|reason| {
+                    match reason {
+                        PlanRejection::HashMismatch => INVALID.into(),
+                        // This build refuses the declarations themselves.
+                        _ => ReasonClass::Unavailable.into(),
+                    }
+                })
             })
             .transpose()?;
         let verified = prior.as_ref().unwrap_or(&candidate);
@@ -1852,24 +1867,6 @@ pub struct PrivatePlan<'a> {
     pub imports: &'a [LoggedArgument],
 }
 
-impl PrivatePlan<'_> {
-    /// Rebuilds the dependency closure without installing it on main.
-    pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
-        let mut imports = Vec::with_capacity(self.imports.len());
-        for arg in self.imports {
-            let hash = PlanHash(content_hash(&arg.value));
-            let plan = InstalledPlan::install_with_imports(
-                &arg.value,
-                hash,
-                &imports.iter().collect::<Vec<_>>(),
-            )
-            .map_err(|_| INVALID)?;
-            imports.push(plan);
-        }
-        Ok(imports)
-    }
-}
-
 /// The executable and lock installed by a private source save or release.
 pub struct BranchInstallation<'a> {
     pub executable: PrivatePlan<'a>,
@@ -1881,6 +1878,15 @@ pub struct BranchInstallation<'a> {
 /// Decodes one installation in journal order. Release events advance the
 /// revision visible immediately before the event.
 pub fn decode_branch_installation(
+    instance: Id,
+    event: &BranchEvent,
+    index: usize,
+    revision: impl FnOnce(LineageId) -> u64,
+) -> Result<Option<BranchInstallation<'_>>> {
+    branch_installation(instance, event, index, revision).map_err(undecodable)
+}
+
+fn branch_installation(
     instance: Id,
     event: &BranchEvent,
     index: usize,
@@ -1909,8 +1915,8 @@ pub fn decode_branch_installation(
     let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
-    let (plan, hash) =
-        commonfabric_core_ir::plan::decode_hashed_executable(&code.value).map_err(|_| INVALID)?;
+    let (plan, hash) = commonfabric_core_ir::plan::decode_hashed_executable(&code.value)
+        .map_err(|error| Error::Plan(error.rule))?;
     if hash.0 != event.plan_hash {
         return Err(INVALID);
     }
@@ -2208,7 +2214,7 @@ impl SpaceInstance {
             .current(lineage)
             .ok_or(ReasonClass::NotFound)?
             .plan_hash;
-        Ok((hash, self.plan(hash)?))
+        Ok((hash, self.known_plan(hash)?))
     }
 
     /// Validates authority and inputs before preparing state for the minted ID.

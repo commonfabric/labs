@@ -262,7 +262,7 @@ async fn read_bytes(
     exchange(s, bytes).await
 }
 
-fn preview_parameters(id: [u8; 16], secret: Option<[u8; 32]>) -> Vec<u8> {
+fn preview_parameters(id: impl Into<Vec<u8>>, secret: Option<[u8; 32]>) -> Vec<u8> {
     let mut parameters = one(id);
     parameters.drain(4..8);
     if let Some(secret) = secret {
@@ -3106,6 +3106,7 @@ fn contains_value(rows: &[u8], value: Value) -> bool {
     rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+#[track_caller]
 fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
@@ -6135,6 +6136,8 @@ mod instance_bindings;
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/refused_plans.rs"]
+mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
@@ -6390,6 +6393,19 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     let s = Server::start(root, &cli);
     let space = s.address(space);
     let source = s.address(source);
+
+    // The page of the branch uses a plan that only the branch has.
+    let list_lock = PlanLock::parse(next["lock"].as_str().unwrap()).unwrap();
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let view = list_lock.views.active["entry#List.[UI]"];
+    let on = Some(save_branch.parse().unwrap());
+    let page = read(&mut socket, row(&app["instance"]), view, vec![], on).await;
+    let ServerMessage::First(page) = page else {
+        panic!("{page:?}")
+    };
+    assert_eq!(page.dictionaries.plans[..4], 2u32.to_le_bytes());
+    drop(socket);
+
     let reader = reader
         .replace("count:number", "count:number;total:number")
         .replace("size:s.list.count", "size:s.list.total");

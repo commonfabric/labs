@@ -1274,7 +1274,7 @@ pub fn accepts_arguments_with(
 
 impl ConsumerContract<'_> {
     /// Checks the recorded provider-side identifiers after binding (XSPACE-37).
-    pub fn accepts(&self, next: &VerifiedPlan<'_>) -> bool {
+    pub fn accepts(&self, next: &PlanSchema<'_>) -> bool {
         let old = self.bound;
         old.header.lineage == next.header.lineage
             && self.verbs.iter().all(|id| {

@@ -128,14 +128,11 @@ impl Instance<'_> {
                     && let Value::Reference(Reference::Handle(id)) = *value.value
                     && let Some(child) = self.children.committed.get(&id)
                 {
-                    let mark = labels
-                        .join_ids(&row.existence, &value.label)
-                        .map_err(debug)?;
-                    edges.push((interface, child, mark));
+                    edges.push((interface, child));
                 }
             }
         }
-        for (interface, child, label) in edges {
+        for (interface, child) in edges {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
@@ -149,7 +146,6 @@ impl Instance<'_> {
                 interface,
                 role,
                 audience: labels.public(),
-                label,
             };
             frame
                 .project_reference(
