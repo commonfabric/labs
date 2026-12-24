@@ -21,14 +21,24 @@ Restarts reuse the deployment and the installed root. Keep the deployment
 seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
-and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. It writes the matching
+and issues an acts-for delegation in `~/.cf/agent.link`, scoped to
+the home space with further delegation disabled. The delegation lasts as
+long as the deployment accepts, which is 30 days unless `acts_for_ms` in
+`.cf/dev/server.json` states another limit. The command writes the matching
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
+A renewal revokes the link it replaces. If that link is for another
+deployment, for example after a run with another `--dir`, it stays valid
+there, and the command prints its ID and server so that you can revoke it.
+If a renewal fails, `agent.link` keeps the earlier link, and the command
+revokes the new one or, if that fails too, prints the ID of the new one.
+If the server refuses the agent's key, for example because you revoked it,
+the command names the key file and stops. Remove that file to give the agent
+a new key. The command also stops if it cannot read `agent.link`.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -116,8 +126,18 @@ Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
 The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
 The origin must match exactly, including the port and excluding the path.
+The token cannot contain a quotation mark or a backslash.
 The connector adds the bearer authorization header. An unreadable file,
 empty token or mismatched origin stops startup.
+
+A pattern's `fetch` can read the response headers `Cache-Control`,
+`Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
+`Last-Modified`. To allow others, list every header that a request may ask for,
+as in `{"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}`.
+A request for a header that is not listed is not sent, and the server prints the
+name. Cookies and authentication headers such as `WWW-Authenticate` stop
+startup. Use a new sink ID for another list. For the old ID the server keeps
+the stored responses, and also the stored refusals of unlisted headers.
 
 For model requests give `url` the complete endpoint path and set
 `connector` to `{"model":{"default":"small","allowed":["small"]}}`.
@@ -180,9 +200,17 @@ cf read "$app/count"
   the signed `/.well-known/cf-server` description and the session welcome.
   `--deployment DID` or `CF_DEPLOYMENT` pins the expected server identity.
   Plain WebSocket traffic is unencrypted even with a pin.
+  The signed description may place the session socket on another host, such as
+  `wss://ws.example.com/ws` for `--server wss://example.com`. Without a pin,
+  that host must be the server's own or a subdomain of it. A `wss://` server
+  cannot move its socket to an unencrypted one.
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
-  Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+  `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
+  that other users can read or write. It also refuses one that they can replace,
+  because they own or can write to a directory on the way to it. The message says
+  what to change. A sticky directory such as `/tmp` is accepted when you or the
+  administrator own both it and the entry that the path uses in it.
   A file in any other form, such as the PEM key files of the earlier tools,
   is refused with exit status 2 and a message that names the file and says
   which form it is in, without showing its content.
@@ -275,6 +303,12 @@ cf read "$app/count"
   plain scalar columns with inline values when the update only adds
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
+- An update keeps the search index of a `searchText` call that searches the
+  same stored fields of the same collection in the same order. The server
+  builds the index again when someone next opens or writes to the pattern if
+  the update changes those fields, if a release rewrites the rows into another
+  schema, or if the server's index format changed. That takes longer for a
+  large collection. SEARCH-17 lists every condition.
 - A successful update can replace the handlers and paired controls
   authorized to modify existing fields or collections. Look for
   `ReauthorizedWriters` in the `check` report. It shows the target and
@@ -529,6 +563,11 @@ For `bytes`, use a hex string such as `"0080ff"` or `""` for empty bytes.
 On the main line, use a row address from a read or creation receipt in
 the same space for a row reference.
 
+A field of type `string | null` prints as `{"tag":0,"value":null}` when it holds
+`null`, and as `{"tag":1,"value":"milk"}` when it holds text. With `--named` it
+prints as `null` or `"milk"`. An argument of such a type takes either `null` or
+the plain value.
+
 Use JSON strings for text. If the text contains an unpaired UTF-16
 surrogate, use `{"utf16":[55296,97]}` for a lone high surrogate followed
 by `a`, for example. The array holds every code unit of the string as an
@@ -582,13 +621,74 @@ can be sent back unchanged. The Rust client returns such text as
     `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
     a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
     Ignore any replies already in flight for that ID.
+    With `"labeled":true`, each `update` edit also has its `row_label` and
+    `field_labels`, and `view_labels` lists the labels of whole views. Labels
+    and names cannot be combined. `"compact":true` leaves out the hex
+    `projection`, `identifiers` and `labels`.
+  - `resolve` and `describe` take an `address`. `read_row` reads the row at an
+    `address` that this connection has received. `lineage` and `initial_release`
+    take a `space` and a `lineage`: the first returns the installed plan and
+    revision, and the second checks the whole publication history and returns
+    the `publisher` with the `number` of the newest release that a new
+    installation can use. The `number` is `null` if there is none. `source`
+    takes a `space` and a `plan_hash`. `preview` takes an `address`, an
+    `invitation` and an optional hex `secret`.
   - `call` takes an `address`, an `args` record and an explicit hex event
     ID in `event`. A request requiring interactive consent is declined.
-    `outcome` takes the same `event` to look up a journaled result.
+  - `create` takes optional `home` and `root`, `save` takes a `space`, an
+    `entry`, `modules` by path, and optional `lock`, `revision` and
+    `update_lock`, `set_root` takes a `space` and an `instance`, and `redeem`
+    takes an `address`, an `invitation` and an optional `secret`. Each takes an
+    `event`. A save without a `revision` requires a new lineage. With
+    `"check":true` nothing is installed, and no `event` is needed.
+  - `outcome` takes the same `event` to look up a journaled result, and `replay`
+    sends the journaled request again. `probe` looks up a result without
+    recording it here. `pending` lists the events with no recorded result, and
+    `clear` deletes the entry of a settled `event`. With `"labeled":true`,
+    `call`, `call_reviewed`, `redeem`, `outcome`, `replay` and `probe` also return
+    `result_references`.
+  - `retire` gives up a `call`, `redeem` or `save` that the server never recorded,
+    given its `event`. If the server
+    has a result, or its history no longer reaches back that far, the reply says
+    so and the entry stays. Otherwise the session holds the entry and writes a
+    `question`, described below. Record what you need, then answer it. The
+    session deletes the entry. Do not send the event from another process
+    meanwhile. Within one session, a second request that would send it is refused.
+  - `bundle` takes an `entry` path and an optional `root`, and returns the
+    `entry` and `modules` for `save`. It does not contact the server.
+  - A line with `"failed":true` reports that the request produced no result. For
+    a write, `journaled` says whether the server may have received it. When it is
+    `true`, look up the `event` with `outcome` before you retry. When it is
+    `false`, nothing was sent. `journal` is `used`, `unknown` or `pending` when
+    the journal refused the event ID.
+  - A `question` has a `kind`, a `challenge` and `terms`. Answer it with
+    `{"id":ID,"op":"answer","challenge":"CHALLENGE","confirmed":true}`, using the
+    ID of the request. Any other answer declines, and so does closing stdin.
   - Closing stdin or sending a malformed line or invalid request ID ends
     subscriptions and drains outstanding requests before exit.
     If the connection fails, start a new session, reopen views and check
     outstanding event IDs with `outcome` before retrying a write.
+  - `cf session --recover` replaces a lost connection instead. It requires a
+    pinned deployment. It starts without a connection and writes a line with ID 0
+    and the status `ready`. `connect` opens a new connection and returns its
+    `principal` and `deployment`. Each connection reads the key and delegation
+    files again.
+    After a loss, the session makes one attempt to connect if there is a follow
+    to reopen or a request to run again. If that fails, or nothing needs the
+    connection, it waits for the next request or `connect`. It does not retry on
+    a timer.
+    A read that was cut off runs once more, and so does a write that was not
+    journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
+    `interrupted`, then a new first window when the connection is back. The same
+    happens when the host reads so slowly that a follow misses changes.
+  - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
+    person's decision, such as granting access to a space. It takes the fields of
+    `call` and a `surface`, `native` or `terminal`. The session writes a
+    `question` whose `terms` are the exact action. Show them to the person,
+    outside any pattern's web view, and answer with their decision. The server
+    cannot check that a person decided. The evidence it receives states that they
+    did, so use this flag only in a program that you trust with the key. One
+    review is open at a time, and `call` still declines.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
@@ -704,9 +804,10 @@ To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
 selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. An explicit template binding takes
-precedence in both modes. If its inputs differ from the mounted
-control's inputs, the directory refuses the action. Calling the
+addresses its handler directly. Its `action` is the text that the review
+shows as its title and that the gesture signs. An explicit template
+binding takes precedence in both modes. If its inputs differ from the
+mounted control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct
@@ -773,7 +874,7 @@ confirmation prevents submission.
 
 ## Delegation
 
-`delegation issue HOME DID --out FILE --expires MS [--acts-for]
+`delegation issue HOME DID --out FILE [--expires MS] [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
 private binary file before asking the home space to record it. The link
 names the server the command is connected to, and no other server accepts it
@@ -791,20 +892,28 @@ the chain. The session acts only as the profile. Verify that the person can
 open the profile, then discard the profile key. The command does not delete
 your key file.
 
-Use `--expires` for devices and agents. The server checks its lifetime
-limits on each finite link. To accommodate clock skew, the command sets
-`notBefore` one minute before issuance, rounded down to a whole second.
-This margin counts toward the lifetime limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`, `--acts-for`
-and `--grant-scope`.
+A device link requires `--expires`. An agent link, which `--acts-for`
+selects, asks for 30 days without it. The server checks its lifetime limits
+on each finite link, and each limit is 30 days by default. It refuses a link
+that lasts longer than its limit. To accommodate clock skew, the command sets
+`notBefore` one minute before issuance, rounded down to a whole second. This
+margin counts toward the lifetime limit. Expiry must follow issuance.
+`--no-expiry` excludes `--expires`, `--acts-for` and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate. Run it on the server that the
-link names. A profile control statement names none, so revoke it at the
-profile's home on every server that has one. Release statements that the
-delegate signed before the revocation stay valid.
+signs a revocation for a link or delegate. The server then closes the
+sessions that use the link and opens no new one with it. Run the command on
+the server that the link names. A profile control statement names none, so
+revoke it at the profile's home on every server that has one. Release
+statements that the delegate signed before the revocation stay valid.
 
-An issued file can still authorize
-a session even if recording failed. Treat it as an active delegation.
+The command signs no link if the home space does not exist. If the home
+space refuses to record the link, the command removes the file. The server
+does not say why it refuses for policy. For a link that expires, the message
+then states the link's lifetime and the server setting that limits it, as one
+possible reason. If the command ends without an answer, for example because
+the connection closed, the file stays. It can still authorize a session, so
+treat it as an active delegation.
 
 ## Retiring an identity
 

@@ -22,7 +22,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{PublicKey, SigningKey, verify_cose};
+use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -199,6 +199,20 @@ impl Sessions {
         }
     }
 
+    /// Ends the sessions that one of `revocations` revokes. This asks no
+    /// provider, so a session whose issuer's records are unavailable stays
+    /// open, and its next use is refused.
+    pub(crate) fn end_revoked(&self, revocations: &[Revocation]) {
+        let mut registry = self.0.lock().expect("sessions");
+        registry.sessions.retain(|_, s| {
+            let revoked = s.verified.revoked_by(revocations);
+            if revoked {
+                close(&s.end, Closing::Authority);
+            }
+            !revoked
+        });
+    }
+
     pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
         self.with_live(token, |s, _| PrincipalId(s.verified.principal().digest()))
             .ok()
@@ -339,7 +353,7 @@ impl Deployment {
             "identity":self.key.did().as_str(),"socket":"/ws",
             "offers":policy.offers,"requires":policy.requires,
             "plans":plans,
-            "compiler":{"version":env!("CARGO_PKG_VERSION"),"languages":[1]},
+            "compiler":{"version":commonfabric_core_compiler::VERSION.to_string(),"languages":[1]},
             "builds":self.config.builds,"serverBuild":self.config.server_build,
             "validFor":self.config.valid_for_ms,
         });

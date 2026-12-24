@@ -96,7 +96,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
   exports and the actor's read access for each instance, including those
   inside record and array literals.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
-  every row in order. Import `including` to require a subset in any order.
+  every row in order. State `undefined` for an absent field and `null` for a
+  field that holds `null`. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a
   condition. A query takes `ada.sees(query, expected).given(parameters)`.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name

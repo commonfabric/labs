@@ -42,25 +42,47 @@ export interface MarkdownCallbacks {
   checkboxToggled(index: number, checked: boolean): void;
 }
 
-/** Scratch element {@link decodeEntities} parses into; created on first use. */
+/**
+ * A character reference of Markdown, which always ends in `;`. HTML also reads
+ * some names without it, so that `?a=1&copy=2` would become `?a=1©=2`.
+ */
+const REFERENCE =
+  "&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]*);";
+const REFERENCES = new RegExp(REFERENCE, "g");
+const ESCAPES_AND_REFERENCES = new RegExp(
+  `\\\\([!-/:-@[-\`{-~])|${REFERENCE}`,
+  "g",
+);
+
+/** Scratch element {@link decodeReference} parses into; created on first use. */
 let scratch: HTMLElement | undefined;
+
+/** Gives the characters of one reference, or an unknown one as written. */
+function decodeReference(reference: string): string {
+  scratch ??= document.createElement("div");
+  scratch.innerHTML = reference;
+  const text = scratch.textContent ?? "";
+  // HTML reads the start of some unknown names, as in `&notit;`.
+  return text.length > 1 && text.endsWith(";") ? reference : text;
+}
 
 /**
  * Resolves the HTML character references in a run of markdown text.
  *
  * marked leaves them as written, because the renderer it ships hands its
  * output to an HTML parser that resolves them. This one does not, so `&amp;`
- * would otherwise reach the page as four characters rather than one.
- *
- * The `innerHTML` assignment cannot produce an element: `<` and `>` are
- * replaced by their own references first, and every markup construct needs a
- * `<`. What comes back is the single text node the parser built.
+ * would otherwise reach the page as five characters rather than one.
  */
 function decodeEntities(text: string): string {
-  if (!text.includes("&")) return text;
-  scratch ??= document.createElement("div");
-  scratch.innerHTML = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return scratch.textContent ?? "";
+  return text.replace(REFERENCES, decodeReference);
+}
+
+/** Resolves a label that marked gives with its backslash escapes as written. */
+function decodeLabel(label: string): string {
+  return label.replace(
+    ESCAPES_AND_REFERENCES,
+    (source, escaped) => escaped ?? decodeReference(source),
+  );
 }
 
 class MarkdownTemplate {
@@ -246,7 +268,7 @@ class MarkdownTemplate {
    * a space beside the element.
    */
   #link(token: Tokens.Link): unknown {
-    const label = decodeEntities(token.text);
+    const label = decodeLabel(token.text);
     const link = token.href;
     // A link whose target is a cell rather than a document renders as a pill
     // that resolves the cell. The runner decides what one looks like, in both
@@ -269,7 +291,7 @@ class MarkdownTemplate {
 
   #image(token: Tokens.Image): unknown {
     const src = safeImageUrl(token.href);
-    const alt = decodeEntities(token.text);
+    const alt = decodeLabel(token.text);
     if (this.#callbacks.webLinksOnly || src === null) return alt;
     const title = token.title ? decodeEntities(token.title) : nothing;
     return html`<img src=${src} alt=${alt} title=${title}>`;

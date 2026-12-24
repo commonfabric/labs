@@ -3,7 +3,6 @@
 //! around it, so the two empty values stay apart.
 
 use super::*;
-use commonfabric_core_ir::plan::FunctionType;
 use function::Projection;
 
 /// The union case that holds `null`.
@@ -13,18 +12,11 @@ const VALUE: u32 = 1;
 
 impl<'a> Lower<'a, '_> {
     pub(super) fn null_type(&mut self) -> TypeId {
-        self.ty(TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        })
+        self.ty(TypeDef::Null)
     }
 
     pub(super) fn is_null(&self, ty: TypeId) -> bool {
-        matches!(
-            self.plan.types[ty.0 as usize],
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null
-            }
-        )
+        matches!(self.plan.types[ty.0 as usize], TypeDef::Null)
     }
 
     pub(super) fn nullable(&mut self, value: TypeId) -> TypeId {
@@ -43,6 +35,24 @@ impl<'a> Lower<'a, '_> {
             .get(&NULL)
             .is_some_and(|&case| self.is_null(case))
             .then(|| cases[&VALUE])
+    }
+
+    /// Lowers a declared default, which can be `null` where the type permits it.
+    pub(super) fn default_value(&self, ty: TypeId, value: &Ty) -> Result<Literal> {
+        if self.is_null(ty) && matches!(value, Ty::Null) {
+            return Ok(Literal::Null);
+        }
+        let Some(other) = self.nullable_payload(ty) else {
+            return schema::default_literal(&self.plan.types[ty.0 as usize], value);
+        };
+        let (tag, payload) = match value {
+            Ty::Null => (NULL, Literal::Null),
+            _ => (VALUE, self.default_value(other, value)?),
+        };
+        Ok(Literal::Union {
+            tag,
+            payload: Box::new(payload),
+        })
     }
 
     /// Reports whether the type's only values are `null` and absence.
@@ -168,24 +178,39 @@ impl<'a> Lower<'a, '_> {
         self.match_null(f, v, payload, |_, _| Ok(None), |_, _, value| Ok(value))
     }
 
-    /// Reads the other type where a guard has excluded `null`. The checker
-    /// records the narrower type at each expression.
-    pub(super) fn narrow_null(
+    /// Reads what a guard left of a value that can be absent or `null`. The
+    /// checker records the narrower type at each expression. A row stays as it
+    /// is: its uses accept one that can be absent, and a new value would hide
+    /// from the check of removed rows that two names hold the same row.
+    pub(super) fn narrow(
         &mut self,
         f: &mut Frame,
         e: &'a Expression<'a>,
         v: Value,
     ) -> Result<Value> {
-        if !self.admits_null(v.ty) {
+        let optional = matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. })
+            && !self.is_row(&v);
+        if !optional && !self.admits_null(v.ty) {
             return Ok(v);
         }
         let span = e.get_inner_expression().span();
-        match self.graph.checked(&f.file, span) {
-            Ok(Ty::Null) if !self.is_null(v.ty) => {
+        let Ok(checked) = self.graph.checked(&f.file, span).cloned() else {
+            return Ok(v);
+        };
+        let v = if optional && checked.excludes_absence() {
+            self.present_or(f, v, None)?
+        } else {
+            v
+        };
+        if !self.admits_null(v.ty) {
+            return Ok(v);
+        }
+        match checked {
+            Ty::Null if !self.is_null(v.ty) => {
                 let null = self.null_type();
                 return Ok(f.push(null, Operation::Null, v.trace));
             }
-            Ok(ty) if !ty.admits_null() => {}
+            ty if !ty.admits_null() => {}
             _ => return Ok(v),
         }
         self.map_optional(f, v, |this, f, value| this.not_null(f, value))
