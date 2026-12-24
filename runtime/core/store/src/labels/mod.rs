@@ -519,6 +519,12 @@ impl LabelStore {
             .map(|entry| &entry.class.label)
     }
 
+    /// Whether a value of this class can be read by everyone. Its author does not
+    /// matter.
+    pub fn is_public(&self, id: LabelClassId) -> bool {
+        self.class_shape(id).is_some_and(FactoredLabel::is_public)
+    }
+
     /// Resolves a class with no unbound expiry slots to a kernel handle.
     pub fn label(&self, id: LabelClassId) -> Option<&TimedLabel> {
         let entry = self.classes.get(id as usize)?;

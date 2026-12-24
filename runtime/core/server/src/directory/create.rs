@@ -32,6 +32,7 @@ use crate::{
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
+    plans::verified::{SpacePlans, VerifiedPlans},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
@@ -51,6 +52,11 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Gives a turn no time, so that it sends one request, records one response
+    /// and runs the event of at most one.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) single_response: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -137,7 +143,8 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    pub application: super::application::Worker,
+    /// In a box, because each step of an evaluation moves this value.
+    pub application: Box<super::application::Worker>,
 
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
@@ -162,6 +169,16 @@ impl CreationPolicy {
         }
     }
 
+    /// The time that a turn has for the responses of its requests before a
+    /// waiting event of the space can run (EFFECT-83).
+    pub(super) fn response_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.single_response {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -182,7 +199,7 @@ impl Live {
     ) -> Self {
         Self {
             core,
-            application,
+            application: Box::new(application),
 
             reader: std::cell::RefCell::new(reader),
             instance,
@@ -200,7 +217,7 @@ impl Live {
     fn park(self) -> HostResult<bool> {
         // A deployment can reopen a space with its connectors disabled.
         // Keep the recovery mark until an enabled dispatcher has settled it.
-        let dirty = self.application.pending
+        let dirty = self.application.undelivered()
             || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
@@ -340,6 +357,7 @@ impl SpaceSlot {
             && self.last_activity.elapsed() >= idle_after
             && self.delivering.is_none()
             && !live.application.pending
+            && !live.application.awaited()
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
@@ -875,6 +893,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
@@ -919,6 +938,8 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// What follows the gate for each space in `watchers`. Locked after it.
+    pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -928,6 +949,8 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// The deliveries of calls between spaces that have not finished.
+    pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
     /// Limits the spaces that wait for `deliveries` at the end of a period.
     pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
@@ -1270,8 +1293,10 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            plans: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1279,6 +1304,7 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
@@ -1459,7 +1485,7 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
-                let pending = live.application.pending;
+                let pending = live.application.undelivered();
                 let dirty = live.park()?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
@@ -1751,6 +1777,7 @@ impl SpaceSlot {
             application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
+        application.restore_calls(&mut reader)?;
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         if core.space_id() != id {
@@ -1834,6 +1861,11 @@ impl SpaceSlot {
                 let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                // The deliveries wait for the turn that opened the space.
+                if let Some(shared) = directory.weak.upgrade() {
+                    shared.deliver_calls(id, &live.application.calls.routes);
+                    shared.resume_calls(Some(id));
+                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -2008,10 +2040,14 @@ impl Shared {
         if self.runtime.get().is_none()
             && let Ok(host) = tokio::runtime::Handle::try_current()
             && self.runtime.set(host).is_ok()
-            && let Some(signal) = &self.registry.lock().unwrap().signal
         {
-            // Spaces that wait to reopen now can.
-            let _ = signal.try_send(());
+            if let Some(shared) = self.weak.upgrade() {
+                shared.resume_calls(None);
+            }
+            if let Some(signal) = &self.registry.lock().unwrap().signal {
+                // Spaces that wait to reopen now can.
+                let _ = signal.try_send(());
+            }
         }
     }
 
@@ -2212,6 +2248,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
@@ -2221,6 +2258,11 @@ impl Shared {
             // A caller can acquire a reader lease after the candidate scan
             // and release the writer before the sweeper takes its turn.
             if self.registry.lock().unwrap().slots[&id].callers != 1 {
+                continue;
+            }
+            // A space can park with calls that have stalled. They continue at
+            // its next request, or when a failed space on their way reopens.
+            if self.delivers_calls(id) {
                 continue;
             }
             match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
@@ -2240,6 +2282,10 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.followed
+            .lock()
+            .unwrap()
+            .retain(|id, _| watchers.contains_key(id));
         self.published
             .lock()
             .unwrap()
@@ -2279,7 +2325,7 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let mut turn = match self.available(id) {
+            let turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
                     let exists_in_cluster =
@@ -2292,14 +2338,21 @@ impl Shared {
                     return Ok(());
                 }
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
-                Err(reason) => return Err(format!("Home writer: {reason}").into()),
+                Err(reason) => return Err(reason.into()),
             };
-            turn.slot.discover(self, id)?;
-            if turn.slot.home(id) {
-                turn.slot.wake(self, id)?;
-            } else if matches!(turn.slot.record, Registration::Unknown) {
-                self.homes.unregistered(id);
-            }
+            self.publish_loaded(turn)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the space that has the turn if it is a Home, which publishes it.
+    pub(super) fn publish_loaded(&self, mut turn: Turn) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.discover(self, id)?;
+        if turn.slot.home(id) {
+            turn.slot.wake(self, id)?;
+        } else if matches!(turn.slot.record, Registration::Unknown) {
+            self.homes.unregistered(id);
         }
         Ok(())
     }
@@ -2343,6 +2396,7 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
+        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -2620,7 +2674,7 @@ impl Shared {
         let Some(live) = &turn.slot.live else {
             return Ok(false);
         };
-        let pending = live.application.pending;
+        let pending = live.application.undelivered();
         // A failure between a commit and its publication left the space's
         // consumers on the earlier cut, which opening the space has replaced.
         if let Some(cut) = published {

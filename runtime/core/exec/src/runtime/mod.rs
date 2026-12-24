@@ -42,6 +42,8 @@ pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;
@@ -68,6 +70,14 @@ pub struct Observations {
     pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
     pub allocations: PlanTable<Id, (SiteId, u64)>,
+    /// The instances whose exports the run read. The value says whether none
+    /// of these exports had a confidentiality of its own where it is declared.
+    pub members: PlanTable<Id, bool>,
+    /// The instances that references in fields named.
+    pub instances: PlanTable<(RowKey, FieldId), Id>,
+    /// Whether the run read anything else that its own space stores. Every
+    /// read counts, except those that the machine knows to be something else.
+    pub stored: bool,
 }
 
 struct TextBinding {
@@ -104,7 +114,16 @@ impl Observations {
         self.fields.extend(other.fields);
         self.ranges.extend(other.ranges);
         self.scans.extend(other.scans);
+        for (instance, plain) in other.members {
+            self.read_member(instance, plain);
+        }
+        self.instances.extend(other.instances);
+        self.stored |= other.stored;
         other.allocations
+    }
+
+    fn read_member(&mut self, instance: Id, plain: bool) {
+        *self.members.entry(instance).or_insert(true) &= plain;
     }
 }
 

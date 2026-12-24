@@ -4223,6 +4223,31 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
     });
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
     assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+
+    // Without a policy, a frame brings only values of the session. The
+    // recipient keeps its rows.
+    let mut values = delta(3, vec![]);
+    values.deltas[0].policy = None;
+    let kept = CheckedFrame::check(&values, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    assert!(CheckedFrame::check(&commit, &[], &kept, &releases).is_ok());
+    assert!(CheckedFrame::check(&values, &[], &state, &foreign).is_err());
+    let mut later = first.policy.clone();
+    later.time += 1;
+    let release = Release {
+        plan: &verified,
+        policy: &later,
+        session: &first.session,
+    };
+    assert!(CheckedFrame::check(&values, &[], &state, &[(1, release)].into()).is_err());
+    // Such a frame does not answer a request for a window.
+    values.deltas[0].request_id = Some(2);
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+    values.deltas[0].request_id = None;
+    values.deltas[0].edits = vec![RowEdit::Put(Box::new(linked(3, 1)))];
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+
     commit.settlements[0].id = vec![2];
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
 }
@@ -4823,13 +4848,26 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         BytesSha256,
     ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
+        (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
+        (
+            ArrayToSpliced,
+            LibraryOp::Collection(Family::Array, "toSpliced"),
+        ),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6500,6 +6538,14 @@ mod bytes;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
@@ -6516,11 +6562,18 @@ mod foreign_files;
 mod lookups;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
 mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[path = "execution/elements.rs"]
+mod elements;
 
 #[test]
 fn dynamic_style_checks_the_whole_declaration_list() {

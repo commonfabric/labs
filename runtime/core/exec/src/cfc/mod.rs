@@ -295,7 +295,7 @@ pub(crate) fn join(
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.
-pub fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
+pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
     labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
 }
 

@@ -7,10 +7,12 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  DirectoryBusy,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
   registerHome,
+  resolveSettled,
   type RootPrompt,
   RowDisconnected,
   RowUnavailable,
@@ -302,7 +304,8 @@ export const promptRoot: RootPrompt = async () => {
  * (which advertises `"release-session"`), the enrollment handshake establishes
  * the personal space synchronously. On a distributed router, `Open` terminates
  * without creating storage, so a fresh sign-in probes the personal space and
- * falls back to `registerHome` before reconnecting.
+ * falls back to `registerHome` before reconnecting. The probe waits while the
+ * space is moving or waking, and throws `DirectoryBusy` if that takes too long.
  */
 export async function openEnrolledConnection(
   server: Deployment,
@@ -350,11 +353,12 @@ export async function openEnrolledConnection(
   if (!renewing && !opened.welcome.offers?.includes("release-session")) {
     let personalSpaceMissing = false;
     try {
-      const resolved = await opened.driver.resolve(
+      const resolved = await resolveSettled(
+        opened.driver,
         `cf://${server.base.host}/${candidate.principal}/~space`,
       );
-      personalSpaceMissing = resolved.kind === "notFound" ||
-        resolved.kind === "unavailable";
+      if (resolved.kind === "unavailable") throw new DirectoryBusy();
+      personalSpaceMissing = resolved.kind === "notFound";
     } catch (error) {
       if (
         error instanceof RowUnavailable ||
