@@ -17001,6 +17001,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
         /// The gate refuses it for a while.
         Sealed,
         /// The same, and the rule could not read it, because the writer had its turn.
+        /// An event that did not need the board itself caused the evaluation.
         Unread,
         /// The server also closes its files, and nothing may open them until the
         /// gate admits the space again.
@@ -17027,7 +17028,19 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
         let (directory, gate) = open_gated(dir.path())?;
-        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let code = WATCHER
+            .replace("board?:Board;", "board?:Board; on:Default<boolean,false>;")
+            .replace(
+                "const leave=",
+                "const start=handler<void,State>((_,s)=>{s.on=true;});\nconst leave=",
+            )
+            .replace("leave:leave(s),", "leave:leave(s),start:start(s),")
+            .replace("n=board===undefined", "n=!s.on||board===undefined");
+        let code = match then {
+            AfterChange::Unread => code.as_str(),
+            _ => WATCHER,
+        };
+        let watcher = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
         let board = BOARD
             .replace("type Default}", "type Default,type PerUser}")
             .replace(
@@ -17050,7 +17063,17 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let read = shared.heads.get(board.id).unwrap().root.positions().clone();
         assert!(read.batch > read.space_position + 1);
         let mut writing = None;
+        let mut act = ("connect", Some(&board));
         if then == AfterChange::Unread {
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            watcher.act(shared, &mut turn, (1, &peer), act.0, act.1)?;
+            // Loading the board for the rule can already have recorded it.
+            let recorded = shared.catalog.rule_sources(watcher.id)?.into_keys();
+            let none = recorded.map(|rule| (rule, BTreeSet::new())).collect();
+            shared.catalog.replace_rule_sources(watcher.id, &none)?;
+            turn.slot.live.as_mut().unwrap().application.rule_sources = None;
+            drop(turn);
+            act = ("start", None);
             writing = shared.turn(board.id).await.ok();
         }
         let mut turn = shared.turn(watcher.id).await.unwrap();
@@ -17085,7 +17108,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let change = move || std::thread::spawn(change).join().unwrap();
         let live = turn.slot.live.as_mut().unwrap();
         live.application.after_rule_read = Some(Box::new(change));
-        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        watcher.act(shared, &mut turn, (5, &peer), act.0, act.1)?;
         drop(turn);
         if then != AfterChange::Nothing {
             shared.rules_rest(watcher.id).await;
