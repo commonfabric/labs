@@ -316,6 +316,7 @@ pub(crate) fn observe(
 /// Stands in a view for a field that the reader may not read (VIEW-83). `place`
 /// is the label of what the reader does see, such as the row. Only the reader
 /// may read the answer, which is the same for every value of the field.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/161
 pub(crate) fn withheld(
     place: &TimedLabel,
     reader: &Session,

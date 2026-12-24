@@ -1122,7 +1122,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `isObsolete`, each a type guard over a value of any type, with `message`
   readable where `hasError` or `isObsolete` holds. An expression that uses
   no guard needs none: it waits or propagates, and the view shows nothing
-  at that position. A guard is how a view shows "Loading" or an error. The
+  at that position, except that text says that its value is not shown where
+  the value is refused. A guard is how a view shows "Loading" or an error. The
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal
