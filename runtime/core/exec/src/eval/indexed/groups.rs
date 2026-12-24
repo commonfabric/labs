@@ -12,7 +12,10 @@ use commonfabric_core_store::{
 use std::sync::{Arc, Mutex};
 
 type RowId = [u8; 32];
-type Order = (Vec<u8>, Occurrence);
+/// The rank of a group's first row, where the group first occurs, and the
+/// group. The second part is absent until a group of the same rank asks for
+/// it, because finding it reads the whole group.
+type Order = (Vec<u8>, Option<Occurrence>, Vec<u8>);
 const WALK_MULTIPLE: usize = 8;
 
 #[derive(Clone, Default)]
@@ -47,7 +50,10 @@ impl Derived {
         if self.by_group.len() > count.saturating_mul(4).min(MAX_GROUPS) {
             return false;
         }
-        let order_bytes = |(rank, (_, position, _)): &Order| rank.capacity() + position.capacity();
+        let order_bytes = |(rank, place, group): &Order| {
+            let place = place.as_ref().map_or(0, |(_, bytes, _)| bytes.capacity());
+            rank.capacity() + place + group.capacity()
+        };
         let bytes = self.classes.capacity() * size_of::<u32>()
             + self.order.keys().map(order_bytes).sum::<usize>()
             + self
@@ -57,6 +63,48 @@ impl Derived {
                 .sum::<usize>()
             + self.witnesses.values().map(Vec::capacity).sum::<usize>();
         bytes <= MAX_KEY_BYTES
+    }
+
+    fn insert(&mut self, order: Order, id: RowId) {
+        self.witnesses.insert(id, order.2.clone());
+        if let Some(place) = &order.1 {
+            self.witnesses.insert(place.2, order.2.clone());
+        }
+        self.by_group.insert(order.2.clone(), order.clone());
+        self.order.insert(order, id);
+    }
+
+    fn remove(&mut self, group: &[u8]) -> Option<(Order, RowId)> {
+        let order = self.by_group.remove(group)?;
+        let id = self.order.remove(&order)?;
+        self.witnesses.remove(&id);
+        if let Some(place) = &order.1 {
+            self.witnesses.remove(&place.2);
+        }
+        Some((order, id))
+    }
+
+    /// The groups that stand among the first `count` or share the last rank
+    /// of these, and whose place among groups of the same rank is unknown.
+    fn unplaced(&self, count: usize) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        let mut orders = self.order.keys().peekable();
+        let mut seen = 0;
+        while seen < count
+            && let Some((rank, place, group)) = orders.next()
+        {
+            seen += 1;
+            let start = found.len();
+            // Groups without a known place come first in their rank.
+            if place.is_none() && orders.peek().is_some_and(|next| next.0 == *rank) {
+                found.push(group.clone());
+                while let Some(next) = orders.next_if(|next| next.0 == *rank && next.1.is_none()) {
+                    found.push(next.2.clone());
+                }
+                seen += found.len() - start - 1;
+            }
+        }
+        found
     }
 }
 
@@ -167,26 +215,32 @@ impl Read<'_> {
     }
 
     fn refresh(&self, state: &mut Derived, group: Vec<u8>) -> Result<()> {
-        if let Some(order) = state.by_group.remove(&group) {
-            state.witnesses.remove(&order.1.2);
-            if let Some(id) = state.order.remove(&order) {
-                state.witnesses.remove(&id);
-            }
-        }
+        state.remove(&group);
         if let Some(first) = self.first(&group)? {
-            let mut unlimited = usize::MAX;
-            let position = self.occurrence(&first, &mut unlimited)?;
             let id = first.position.2;
-            state.witnesses.insert(position.2, group.clone());
-            state.witnesses.insert(id, group.clone());
+            // Without a rank, the first entry of a group is its first row.
+            let place = first.rank.is_empty().then_some(first.position);
             let rank = if self.indexes.grouped == self.indexes.ordered {
                 vec![]
             } else {
                 first.rank
             };
-            let order = (rank, position);
-            state.by_group.insert(group, order.clone());
-            state.order.insert(order, id);
+            state.insert((rank, place, group), id);
+        }
+        Ok(())
+    }
+
+    /// Finds where a group first occurs, for each group among the first
+    /// `count` that shares its rank with another one.
+    fn place(&self, state: &mut Derived, count: usize) -> Result<()> {
+        for group in state.unplaced(count) {
+            if let Some(first) = self.first(&group)?
+                && let Some(((rank, _, group), id)) = state.remove(&group)
+            {
+                let mut unlimited = usize::MAX;
+                let place = self.occurrence(&first, &mut unlimited)?;
+                state.insert((rank, Some(place), group), id);
+            }
         }
         Ok(())
     }
@@ -265,7 +319,7 @@ impl Read<'_> {
             self.indexes.ordered,
         ));
         let epoch = snapshot.stable_epoch();
-        let state = if let Some(mut state) = held.take()
+        let mut state = if let Some(mut state) = held.take()
             && state.source == source
             && now >= state.time
             && (state.position < head.space_position || (epoch.is_some() && state.epoch == epoch))
@@ -304,6 +358,7 @@ impl Read<'_> {
             self.build(&mut state)?;
             state
         };
+        self.place(&mut state, count)?;
         let ids = state.order.values().take(count).copied().collect();
         if state.fits(count) {
             *held = Some(state);

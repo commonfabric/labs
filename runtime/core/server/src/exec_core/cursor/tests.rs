@@ -5,7 +5,9 @@ use crate::exec_core::{empty, fixture::*};
 use commonfabric_core_kernel::{Atom, make_principal};
 use commonfabric_core_store::{
     binding::{Reader, Store},
+    log::EventOutcome,
     schema::Index,
+    sequencer::{EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 
 fn lock() -> String {
@@ -599,6 +601,33 @@ fn ordered_row(indexes: &[Index], n: u64, rank: f64) -> Row {
     row
 }
 
+/// Commits a change of one row, so that the change index names the row too.
+fn commit(store: &mut Store, key: RelationKey, id: [u8; 32], row: Option<Row>) {
+    let mut sequencer = Sequencer::open(store, Default::default()).unwrap();
+    let event = QueuedEvent {
+        ingress: sequencer.durable().batch + 1,
+        principal: [1; 32],
+        target: vec![1],
+        retry_key: None,
+        plan_hash: [0; 32],
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 0,
+        random_seed: [0; 32],
+    };
+    let mut write = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        match &row {
+            Some(row) => overlay.upserts.push((key, row.clone())),
+            None => overlay.deletes.push((key, id)),
+        }
+        Ok(overlay)
+    };
+    sequencer
+        .submit(vec![event], &mut write, Default::default())
+        .unwrap();
+}
+
 fn page(store: &Store, key: RelationKey, viewer: &Viewer<'_>, count: u32) -> Option<Vec<Row>> {
     reader_page(&mut store.reader().unwrap(), key, viewer, count)
 }
@@ -1077,11 +1106,10 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         let work = connection.take_work();
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(work.combined_builds, u64::from(turn == 0));
-        // The build seeks each next group in the index.
+        // The build seeks each next group in the index and reads none whole.
         assert_eq!(work.read_sorts, 0, "{work:?}");
-        if turn == 1 {
-            assert!(work.rows_read < 100, "{work:?}");
-        }
+        let limit = if turn == 0 { 1_500 } else { 100 };
+        assert!(work.rows_read < limit, "{work:?}");
     }
     let mut replacement = ordered_row(&indexes, 1, 20_000.);
     replacement.fields.insert(KEY.0, Value::number(1.));
@@ -1092,6 +1120,108 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         .unwrap();
     assert_eq!(rows[0].id, replacement.id);
     assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+
+    // A new first row of the large group reads only the head of the group.
+    let mut arrival = ordered_row(&indexes, 10_051, 30_000.);
+    arrival.fields.insert(KEY.0, Value::number(51.));
+    commit(&mut store, key, arrival.id, Some(arrival.clone()));
+    connection.take_work();
+    let rows = connection
+        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .unwrap()
+        .unwrap();
+    assert_eq!([rows[0].id, rows[1].id], [arrival.id, replacement.id]);
+    let work = connection.take_work();
+    assert!(
+        work.combined_builds == 0 && work.rows_read < 100,
+        "{work:?}"
+    );
+}
+
+#[test]
+fn t_view_26_first_rows_with_many_ties_equal_a_recomputation() {
+    const GROUPS: u64 = 10;
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let query = |rows, demand| SortedWindow {
+        rows: Some(rows),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand,
+        }),
+        ..window()
+    };
+    // These keep the order of the groups and update it.
+    let held = [3, 50].map(|count| (count, query(count, Default::default())));
+    let mut seed = 1_u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    // The rank, the occurrence and the group of each row.
+    let mut present = BTreeMap::<u64, (u64, u64, u64)>::new();
+    let mut connection = store.reader().unwrap();
+    let mut builds = [0; 2];
+    for step in 0..400 {
+        let n = random(150);
+        if random(4) == 0 {
+            if present.remove(&n).is_some() {
+                let id = ordered_row(&indexes, n, 0.).id;
+                commit(&mut store, key, id, None);
+            }
+        } else {
+            let (rank, occurrence, group) = (random(4), random(1 << 20), random(GROUPS));
+            let mut row = ordered_row(&indexes, n, rank as f64);
+            row.occurrence = Some(occurrence.to_be_bytes().to_vec());
+            row.fields.insert(KEY.0, Value::number(group as f64));
+            row.labels.existence = (n % 2) as u32;
+            for class in row.visibility.values_mut() {
+                *class = (n % 2) as u32;
+            }
+            commit(&mut store, key, row.id, Some(row));
+            present.insert(n, (rank, occurrence, group));
+        }
+        let mut groups = BTreeMap::<u64, Vec<(std::cmp::Reverse<u64>, u64, u64)>>::new();
+        for (&n, &(rank, occurrence, group)) in &present {
+            let rows = groups.entry(group).or_default();
+            rows.push((std::cmp::Reverse(rank), occurrence, n));
+        }
+        let mut expected: Vec<_> = groups
+            .into_values()
+            .map(|rows| {
+                let (rank, _, winner) = *rows.iter().min().unwrap();
+                let first = rows.iter().map(|&(_, place, n)| (place, n)).min();
+                (rank, first, winner)
+            })
+            .collect();
+        expected.sort();
+        for (count, held) in &held {
+            for (kind, query) in [held, &query(*count, Default::default())]
+                .into_iter()
+                .enumerate()
+            {
+                connection.take_work();
+                let found: Vec<_> = connection
+                    .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+                    .unwrap()
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| u64::from_be_bytes(row.id[..8].try_into().unwrap()))
+                    .collect();
+                let expected = expected.iter().take(*count as usize);
+                let expected: Vec<_> = expected.map(|&(_, _, winner)| winner).collect();
+                assert_eq!(found, expected, "step {step}, {count} rows");
+                builds[kind] += connection.take_work().combined_builds;
+            }
+        }
+    }
+    // A read without a kept order builds one when the walk finds too little.
+    let [held, fresh] = builds;
+    assert!(
+        0 < held && held < 10 && 100 < fresh && fresh < 800,
+        "{held}, {fresh}"
+    );
 }
 
 /// Walks the groups of 2,000 rows from key to key, where `group` names the
