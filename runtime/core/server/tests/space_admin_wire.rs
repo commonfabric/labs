@@ -2428,7 +2428,8 @@ export const Page = pattern((s: PatternState<State>) => ({
                 limited = socket;
             }
             for name in ["sign", "need"] {
-                let call = unit_event(&mut owner, app, name, nonce).await;
+                // A session can call a root only after it asked for it itself.
+                let call = unit_event(&mut limited, app, name, nonce).await;
                 nonce += 1;
                 let reply = invoke(&mut limited, call).await;
                 if name == "need" {
