@@ -35,6 +35,8 @@ impl BrowserBindings {
         self.event_demands(actor)?.get(&editor.sub_id)
     }
 
+    /// The input that an editor's address names, or nothing if it names no
+    /// editor of the subscription's plan, or more than one.
     pub(super) fn editor_input(
         &self,
         actor: ActingSession,
@@ -51,11 +53,15 @@ impl BrowserBindings {
             return None;
         }
         let plan = self.assets.root(hash)?.installed.verified();
-        plan.interface
-            .text_editors
-            .get(&view)?
-            .get(&HoleId(editor.hole))
-            .copied()
+        let hole = HoleId(editor.hole);
+        let input = *plan.interface.text_editors.get(&view)?.get(&hole)?;
+        // An address names a view and a hole, but no template. A conditional
+        // part counts its holes from zero under the view of the page around it,
+        // so an editor there can have the address of this one. Serve neither:
+        // what a person types in one would be stored in the field of the other.
+        let shared = (plan.interface.region_editors.iter())
+            .any(|(id, holes)| holes.contains_key(&hole) && plan.templates[id].view == view);
+        (!shared).then_some(input)
     }
 }
 
