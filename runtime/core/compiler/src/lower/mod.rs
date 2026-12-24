@@ -140,6 +140,9 @@ struct Lower<'a, 'b> {
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
     share_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 struct Slot {
@@ -516,6 +519,7 @@ pub(crate) fn build(
             tool_views: Map::new(),
             style_work,
             share_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers

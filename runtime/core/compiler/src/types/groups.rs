@@ -8,7 +8,8 @@ impl<'a> Checker<'a, '_> {
     /// where the callback of `groups.map(callback)` returns it and `groups` is
     /// `[...new Set(rows.map((r) => r.f))]`. Each group is the value of some
     /// row, so it has a first row, unless the rows changed after `groups` was
-    /// made.
+    /// made. No row passes the filter for a group of `NaN`. A group query takes
+    /// the first row with `NaN` there, and any other read stops as `throw` does.
     pub(super) fn first_of_each_group(
         &self,
         call: &'a CallExpression<'a>,
@@ -35,12 +36,6 @@ impl<'a> Checker<'a, '_> {
         };
         let (rows, read) = called(values.as_expression()?, "map")?;
         let (row, field) = one_expression(read)?;
-        // `NaN` is a group, and no row passes the filter for it.
-        let place = field.get_inner_expression().span();
-        let place = (self.file.clone(), place.start, place.end);
-        if self.facts.expressions.get(&place)?.has_number() {
-            return None;
-        }
         let field = self.field_of(field, row)?;
 
         let (group, first) = one_expression(callback)?;

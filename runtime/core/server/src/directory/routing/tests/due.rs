@@ -719,17 +719,22 @@ fn an_overdue_event_of_a_person_is_sent_once_they_have_access_again() {
         let r = Reminders::with(&personal().replace("4000000001000", "1000")).await?;
         r.call(&r.second, "add").await?;
         r.set_role(&r.second, None)?;
+        // This person has an event of their own, which their change sends.
         r.call(&r.first, "later").await?;
+        let first = (r.first.session.principal.0.to_vec(), false);
+        let second = (r.second.session.principal.0.to_vec(), false);
         r.move_time(|due| due.at = 1_000)?;
         r.open_space().await?;
         r.wake(crate::lifecycle::now()).await?;
-        assert!(r.told()?.is_empty());
+        assert_eq!(r.told()?, ["garden a"]);
+        assert_eq!(r.sent_by()?, std::slice::from_ref(&first));
         r.set_role(&r.second, Some(Role::Writer))?;
         r.open_space().await?;
         r.wake(crate::lifecycle::now()).await?;
-        assert_eq!(r.told()?, ["garden a"]);
-        let second = r.second.session.principal.0.to_vec();
-        assert_eq!(r.sent_by()?, [(second, false)]);
+        assert_eq!(r.told()?, ["garden a"; 2]);
+        let sent = r.sent_by()?;
+        assert_eq!(sent.len(), 2);
+        assert!(sent.contains(&first) && sent.contains(&second), "{sent:?}");
         Ok(())
     });
 }
