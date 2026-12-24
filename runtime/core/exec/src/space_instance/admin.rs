@@ -35,7 +35,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    InstalledPlan, PlanRejection, PlanSchema, VerifiedPlan,
+    PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
         RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
