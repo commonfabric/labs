@@ -793,7 +793,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         labels: &mut commonfabric_core_kernel::LabelDictionary,
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
-        mark: &mut commonfabric_core_kernel::TimedLabel,
+        audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
@@ -864,7 +864,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, mark);
+            let edge = (handle, interface, audience);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
                 .map(|()| (target, current))
@@ -893,7 +893,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             reader,
             world,
             session,
-            (handle, interface, mark),
+            (handle, interface, audience),
             target,
             labels,
         );
@@ -3040,6 +3040,161 @@ mod recovery {
     }
 
     #[tokio::test]
+    async fn a_waiting_event_gets_the_space_after_one_response() -> HostResult<()> {
+        assert_eq!(turns(3, 0, true).await?, [(2, 0), (1, 0), (0, 0)]);
+        Ok(())
+    }
+
+    /// EFFECT-83. A request has a deadline, and a response that has arrived has
+    /// none. Still, neither stands still for more than ten turns.
+    #[tokio::test]
+    async fn waiting_requests_leave_every_tenth_turn_to_a_response() -> HostResult<()> {
+        let mut expected = vec![];
+        for turn in 1..=23 {
+            let stored = [10, 20, 23].iter().filter(|&&at| at <= turn).count();
+            expected.push((3 - stored, turn));
+        }
+        assert_eq!(turns(3, 23, true).await?, expected);
+        Ok(())
+    }
+
+    /// One turn reads at most 16 responses. Nothing wakes the space for the
+    /// next turn except the delivery itself.
+    #[tokio::test]
+    async fn a_delivery_goes_on_until_all_responses_are_stored() -> HostResult<()> {
+        let left = turns(17, 0, false).await?;
+        assert!(left.len() > 1);
+        assert_eq!(left.last(), Some(&(0, 0)));
+        Ok(())
+    }
+
+    /// Delivers `responses` and sends `requests`, which get no answer. Returns how
+    /// many responses are left and how many requests were sent each time that a
+    /// waiting event gets the space, until the delivery has nothing left to do.
+    async fn turns(
+        responses: usize,
+        requests: usize,
+        single_response: bool,
+    ) -> HostResult<Vec<(usize, usize)>> {
+        use super::super::routing::tests::{connect, create_space};
+        use crate::connectors::{Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_store::{
+            events::pending_internal,
+            labels::{Grant, LabelStore},
+        };
+
+        /// Keeps the channel of each request open.
+        #[derive(Clone, Default)]
+        struct Silent(Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Frame>>>>);
+        impl Connector for Silent {
+            fn sink_id(&self) -> [u8; 32] {
+                [5; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                let (sender, frames) = tokio::sync::mpsc::channel(1);
+                self.0.lock().unwrap().push(sender);
+                Reply::Deferred(frames)
+            }
+        }
+        let sent = Silent::default();
+        let mut registry = Registry::default();
+        let spec = SinkSpec {
+            sink_id: sent.sink_id(),
+            ceiling: vec![],
+            integrity: vec![],
+            response_confidentiality: vec![],
+            repeatable: false,
+            idempotent: false,
+            max_retries: 0,
+            max_response_bytes: 1,
+        };
+        registry.register(spec, sent.clone(), vec![])?;
+
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = CreationPolicy {
+            default: Some(1),
+            single_response,
+            ..Default::default()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let principal = peer.session.principal;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let root = Instance {
+                id: commonfabric_core_ir::identity::Id::from_bytes(instance),
+                lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                plan: PlanHash([0; 32]),
+                owner: None,
+            };
+            for _ in 0..responses {
+                store = suspend_connector(store, principal, root, None)?.0;
+            }
+            // This one has no connector, so it records a response for each.
+            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+            let long = std::time::Duration::from_secs(60);
+            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let mut store = dispatcher.into_store();
+            assert_eq!(store.read(pending_internal)?.len(), responses);
+            let user = commonfabric_core_kernel::Atom::User(crate::auth::did(&principal.0));
+            LabelStore::open(&store)?.write(&mut store, |tx| {
+                tx.record_grant(Grant {
+                    id: [6; 32],
+                    kind: "send".into(),
+                    resource: [5; 32],
+                    grantee: user,
+                    deadline: None,
+                })
+            })?;
+            for _ in 0..requests {
+                store = suspend_connector(store, principal, root, None)?.0;
+            }
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.pending = true;
+            Ok(live)
+        })?;
+        shared.deliver(turn);
+        // Another event always waits while the space has a turn. Some of them
+        // run before the delivery asks for its next one.
+        let mut seen = vec![];
+        let delivery = async {
+            let mut waiting = Box::pin(shared.turn(id));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            let mut delivering = true;
+            while delivering && seen.last() != Some(&(0, requests)) {
+                let turn = waiting.await.unwrap();
+                delivering = turn.slot.delivering.is_some();
+                let live = turn.slot.live.as_ref().unwrap();
+                let left = live.core.store().read(pending_internal)?.len();
+                seen.push((left, sent.0.lock().unwrap().len()));
+                waiting = Box::pin(shared.turn(id));
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), delivery).await??;
+        seen.dedup();
+        Ok(seen)
+    }
+
+    #[tokio::test]
     async fn engine_event_follows_a_no_op_connector_response() -> HostResult<()> {
         exercise(Case::Connector)
     }
@@ -3389,10 +3544,12 @@ mod recovery {
             lineage: root.lineage,
             relation: REL,
         };
-        let indexes = store.indexes(relation)?;
+        let indexes = match publish {
+            Some(_) => store.indexes(relation)?,
+            None => Default::default(),
+        };
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        let key = [publish.unwrap_or(4); 32];
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
             grant: [6; 32],
@@ -3403,6 +3560,7 @@ mod recovery {
             owning_row: None,
         };
         let batch = sequencer.durable().batch + 1;
+        let key = [publish.unwrap_or(batch as u8); 32];
         sequencer.submit(
             vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
             &mut |_: &_, _: &mut OverlayView<'_>| {

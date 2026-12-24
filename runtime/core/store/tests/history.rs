@@ -1063,6 +1063,47 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     assert!(named(&queue, expires).is_empty());
 }
 
+/// A dispatcher chooses among the ready requests by their sinks.
+#[test]
+fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut effects = writes(vec![row(1, 10)], &[]);
+    effects.outbox.push(effect());
+    submit(&mut s, 2, effects);
+    let queue = outbox(s);
+    assert!(queue.ready_sinks().unwrap().is_empty());
+
+    let mut s = queue.into_store();
+    bind_effect(&mut s);
+    let mut queue = outbox(s);
+    let OutboxEntry {
+        idempotency_key: key,
+        sink,
+        ..
+    } = effect();
+    let ready = [(key, sink.try_into().unwrap())];
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    let answer = Egress {
+        response: OutboxResponse::Ok(vec![22]),
+        recorded_at_ms: 12,
+        retry: false,
+    };
+    queue
+        .reserve(&queue.request(key).unwrap().unwrap(), 11)
+        .unwrap();
+    queue
+        .record(&queue.request(key).unwrap().unwrap(), answer.clone())
+        .unwrap();
+    // The answer waits until the space stores it.
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    assert_eq!(queue.ready().unwrap(), [key]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue.settle(&request, answer.response).unwrap();
+    assert!(queue.ready().unwrap().is_empty());
+}
+
 #[test]
 fn authority_and_egress_survive_both_restores() {
     let dir = tempfile::tempdir().unwrap();
