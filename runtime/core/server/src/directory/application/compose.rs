@@ -2502,12 +2502,14 @@ impl Child {
     /// behind empty, and a later creation uses them. A label class that stays
     /// behind has no row, and the next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
-    /// so that the event's limits, history and indexes cover them.
+    /// so that the event's limits, history and indexes cover them, or why the
+    /// instance cannot have these inputs.
     pub fn prepare(
         &self,
         store: &mut Store,
         actor: PrincipalId,
-    ) -> binding::Result<Vec<(RelationKey, binding::Row)>> {
+    ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
+    {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
         if self
@@ -2517,11 +2519,14 @@ impl Child {
         {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
+        use commonfabric_core_exec::space_instance::AdminError;
         let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
-        let state = inputs
-            .prepare(store, self.instance, &self.plan, actor)
-            .map_err(|_| binding::Error::Format("Child labels"))?;
-        Ok(state.rows)
+        match inputs.prepare(store, self.instance, &self.plan, actor) {
+            Ok(state) => Ok(Ok(state.rows)),
+            Err(AdminError::Refused(class)) => Ok(Err(class)),
+            Err(AdminError::Store(error)) => Err(error),
+            Err(_) => Err(binding::Error::Format("Child labels")),
+        }
     }
 
     /// Whether the creation writes rows that the whole space can read.

@@ -30,6 +30,14 @@ fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
 }
 
+/// Tells a label that the inputs cannot have from a failure of the store.
+fn refusal(error: commonfabric_core_store::labels::Error) -> AdminError {
+    match error {
+        commonfabric_core_store::labels::Error::Binding(error) => error.into(),
+        _ => invalid(),
+    }
+}
+
 #[derive(Default)]
 pub(in crate::directory) struct Inputs {
     pub bindings: BTreeMap<InputId, Binding>,
@@ -490,7 +498,8 @@ impl Inputs {
         actor: PrincipalId,
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
-        let roles = roles(plan, &self.bindings).ok_or_else(invalid)?;
+        let mut classes = LabelStore::open(store).map_err(refusal)?;
+        let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -504,7 +513,7 @@ impl Inputs {
                 )
             {
                 let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
-                if self::roles(plan, &owner).as_ref() != Some(&roles) {
+                if self::roles(plan, &owner, Some(&classes)).as_ref() != Some(&roles) {
                     return Err(invalid());
                 }
             }
@@ -517,7 +526,6 @@ impl Inputs {
                 shapes.push(exec_core::audience(def, &name, &roles).map_err(|_| invalid())?);
             }
         }
-        let mut classes = LabelStore::open(store).map_err(|_| invalid())?;
         classes
             .write(store, |tx| {
                 for label in shapes {
@@ -525,7 +533,7 @@ impl Inputs {
                 }
                 Ok(())
             })
-            .map_err(|_| invalid())?;
+            .map_err(refusal)?;
         let mut policy = BrowserPolicy::default();
         bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
@@ -636,19 +644,25 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
+/// The people that each role names, or `None` where a role has nobody or not
+/// everyone may read who has it. A name can have an author, as one that a person
+/// chose in a page does. Without `labels`, the name must have no label at all.
 pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
-    roles_with_references(plan, bindings, &References::new())
+    roles_with_references(plan, bindings, &References::new(), labels)
 }
 
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
+    let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
@@ -657,10 +671,10 @@ pub(crate) fn roles_with_references(
             continue;
         };
         let value = match &bindings.get(input)?.source {
-            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Value(v) if public(v.label) => &v.value,
             Source::Reference(_) => {
                 let reference = references.get(input)?;
-                if reference.label != FactoredLabel::default() {
+                if !reference.label.is_public() {
                     return None;
                 }
                 &reference.value
@@ -800,7 +814,8 @@ pub(super) fn bind_roles(
     store: &LabelStore,
     actor: PrincipalId,
 ) -> Option<()> {
-    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+    let roles = roles(plan, bindings, Some(store))?;
+    bind_roster(plan, &roles, policy, store, actor)
 }
 
 pub(crate) fn bind_roster(
@@ -829,6 +844,7 @@ pub(crate) fn collection_owner(
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
     let def = &plan.relations[&relation];
@@ -850,8 +866,8 @@ pub(crate) fn collection_owner(
                 let owner = snapshot.bindings(source)?;
                 if snapshot.instance_label(source)?.unwrap_or(0) != 0
                     || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                    || inputs::roles(plan, &owner, labels)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
                 {
                     return Err(commonfabric_core_store::binding::Error::Format(
                         "Changed collection authority",

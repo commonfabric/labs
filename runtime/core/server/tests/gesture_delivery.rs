@@ -4027,6 +4027,95 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
     }
 }
 
+/// A page where a member writes a letter to a person that the page lists.
+const LETTERS: &str = r#"
+import {
+  handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState,
+  type Principal, type UserRole,
+} from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface LetterState {
+  readers: Principal[];
+  title: Default<string, "Letter">;
+  text: Confidential<string, readonly [UserRole<"readers">]>;
+}
+export const Letter = pattern<LetterState, Shown>((s: PatternState<LetterState>) => ({
+  title: s.title, [UI]: <em>{s.text}</em>
+}));
+interface State {
+  people: Default<{ person: Principal }[], []>;
+  letters: Default<{ letter: InstanceRef<Shown> }[], []>;
+}
+const join = handler<void, Pick<State, "people">>((_, s, { issuer }) => {
+  s.people.push({ person: issuer });
+});
+const write = handler<{ person: Principal }, Pick<State, "letters">>(({ person }, s) => {
+  const letter: InstanceRef<Shown> = Letter({ readers: [person], text: "Hello" });
+  s.letters.push({ letter });
+});
+export default pattern((s: PatternState<State>) => {
+  const send = write(s);
+  return { [UI]: <div>
+    <button type="button" onClick={join(s)}>Join</button>
+    {s.people.map((row) =>
+      <button type="button" onClick={() => send({ person: row.person })}>Write</button>)}
+    {s.letters.map((row) => <section><h2>{row.letter.title}</h2>{row.letter}</section>)}
+  </div> };
+});
+"#;
+
+/// Serves the pattern to two members. The first is listed on the page.
+async fn letters(source: &str) -> Harness {
+    let compiled = compile(source);
+    let lock = compiled.updated_lock.clone();
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+    // Creating an instance needs the saved source of the pattern it links.
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    let joined = app.fire(0, click("Join")).await;
+    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    app
+}
+
+// Everyone may read the name that a member chose, so it can say who reads the
+// new instance.
+#[tokio::test]
+async fn a_person_chosen_in_a_page_reads_the_instance_that_the_event_creates() {
+    let mut app = letters(LETTERS).await;
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
+    app.shows(0, "Letter").await;
+    app.reload(0).await;
+    app.reload(1).await;
+    assert_eq!(app.view(0).one("em").text, "Hello");
+    assert!(!app.receives(2, "Hello").await);
+    app.shutdown().await;
+}
+
+// An instance whose text nobody may read cannot be created. The event is
+// refused, and the space stays open.
+#[tokio::test]
+async fn a_creation_that_names_no_reader_is_refused() {
+    let source = LETTERS.replace("readers: [person]", "readers: []");
+    assert_ne!(source, LETTERS);
+    let mut app = letters(&source).await;
+    for _ in 0..2 {
+        let written = app.fire(1, click("Write")).await;
+        assert!(
+            matches!(&written.outcome, Some(Outcome::Refused { reason })
+                if reason.class() == ReasonClass::Invalid),
+            "{:?}",
+            written.outcome
+        );
+    }
+    let joined = app.fire(1, click("Join")).await;
+    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    app.shutdown().await;
+}
+
 const SELECTION: &str = r#"
 import { handler, pattern, UI, type Default, type PatternState, type PerSession, type PerSpace } from "@commonfabric/pattern-language";
 interface Row { name: string; why?: string }
