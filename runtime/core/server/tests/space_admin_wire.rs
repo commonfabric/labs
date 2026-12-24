@@ -1936,9 +1936,9 @@ const add = handler<void,State>((_, s) => { s.items.push({name: "Pear", price: "
 const raise = handler<void,State>((_, s) => { for (const item of s.items) item.price = "1200"; });
 export const Prices = pattern((s: PatternState<State>) => ({
     add: add(s), raise: raise(s),
-    asks: s.items.map((item) => ({ask: isRefused(item.price)})),
     [UI]: <ul>{s.items.map((item) => <li title={item.price}>
         {item.name}: {item.price} {item.price === "9" ? "cheap" : "dear"}
+        {isRefused(item.price) && <b>Ask Alice</b>}
     </li>)}</ul>
 }));
 "#

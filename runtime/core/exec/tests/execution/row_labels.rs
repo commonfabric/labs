@@ -592,7 +592,7 @@ fn read_by(user: &str) -> Label {
 
 /// What Alice's page receives for each row of `list`, with the labels. Only Bob
 /// may read the text of the second task, which is `text`, or empty.
-fn shown_without(list: &str, text: Option<&str>) -> Vec<(Id, Datum)> {
+fn shown_without(list: &str, text: Option<&str>) -> (Vec<(Id, Datum)>, LabelDictionary) {
     let mut tasks = Tasks::new(list);
     tasks.insert(1, PUBLIC, "b", None);
     tasks.insert(2, read_by("bob"), text.unwrap_or_default(), None);
@@ -608,17 +608,38 @@ fn shown_without(list: &str, text: Option<&str>) -> Vec<(Id, Datum)> {
     }
     let output = tasks.view().unwrap();
     let rows = output.rows.into_iter();
-    rows.map(|row| (row.id, row.record)).collect()
+    let rows = rows.map(|row| (row.id, row.record)).collect();
+    (rows, tasks.labels)
 }
 
-fn column(rows: &[(Id, Datum)], field: usize) -> Vec<Value> {
-    let value = |(_, record): &(Id, Datum)| {
+/// Writes out a value with the label of each of its parts.
+fn labeled(datum: &Datum, labels: &LabelDictionary) -> String {
+    let label = labels.resolve(&datum.label).unwrap();
+    match &*datum.value {
+        Value::Record(fields) => {
+            let field = |(id, value): (&u32, &Datum)| format!("{id}: {}", labeled(value, labels));
+            let fields: Vec<_> = fields.iter().map(field).collect();
+            format!("{fields:?} {label:?}")
+        }
+        value => format!("{value:?} {label:?}"),
+    }
+}
+
+/// The fields of the object that each row of the list shows.
+fn cells(rows: &[(Id, Datum)], field: usize) -> Vec<Datum> {
+    let part = |record: &Datum, field: usize| {
         let Value::Record(fields) = &*record.value else {
             panic!("{record:?}")
         };
-        (*fields.values().nth(field).unwrap().value).clone()
+        fields.values().nth(field).unwrap().clone()
     };
-    rows.iter().map(value).collect()
+    let cell = |(_, row): &(Id, Datum)| part(&part(row, 0), field);
+    rows.iter().map(cell).collect()
+}
+
+fn column(rows: &[(Id, Datum)], field: usize) -> Vec<Value> {
+    let cells = cells(rows, field).into_iter();
+    cells.map(|cell| (*cell.value).clone()).collect()
 }
 
 /// VIEW-79. Alice sees that the second task is there, and its rank.
@@ -627,7 +648,7 @@ fn a_view_withholds_only_the_field_that_its_reader_may_not_read() {
     let withheld = Value::Reason(UnavailableReason::Refused);
     let number = |n: f64| Value::Number(Number::new(n));
     let list = "{ list: s.tasks.map((t) => ({ a: t.rank, b: t.text, c: t.text + \"!\" })) }";
-    let rows = shown_without(list, Some("secret"));
+    let (rows, _) = shown_without(list, Some("secret"));
     assert_eq!(column(&rows, 0), [1.0, 2.0, 3.0].map(number));
     for (field, texts) in [(1, ["b", "c"]), (2, ["b!", "c!"])] {
         let [first, last] = texts.map(|text| Value::Text(text.into()));
@@ -645,9 +666,13 @@ fn a_withheld_field_looks_the_same_for_every_value() {
         "{ list: s.tasks.map((t) => ({ a: t.rank, b: \"x\".repeat(t.text === \"x\" ? -1 : 1) })) }",
         "{ list: s.tasks.map((t) => ({ a: isRefused(t.text), b: isUnavailable(t.text) })) }",
     ] {
-        let expected = shown_without(list, Some("secret"));
-        for text in [Some("x"), Some("")] {
-            assert_eq!(shown_without(list, text), expected, "{list}: {text:?}");
+        let page = |text| {
+            let (rows, labels) = shown_without(list, text);
+            let row = |(id, record): &(Id, Datum)| (*id, labeled(record, &labels));
+            rows.iter().map(row).collect::<Vec<_>>()
+        };
+        for text in [Some("x"), Some(""), None] {
+            assert_eq!(page(text), page(Some("secret")), "{list}: {text:?}");
         }
     }
 }
@@ -692,19 +717,12 @@ fn a_list_that_skips_keeps_a_row_with_a_withheld_field() {
 #[test]
 fn a_view_can_ask_whether_a_field_is_withheld() {
     let list = "{ list: s.tasks.map((t) => ({ a: isRefused(t.text) })) }";
-    let rows = shown_without(list, Some("secret"));
+    let (rows, _) = shown_without(list, Some("secret"));
     let answers = [false, true, false].map(Value::Bool);
     assert_eq!(column(&rows, 0), answers);
-    let mut labels = LabelDictionary::new();
-    let alice = labels.intern(read_by("alice")).unwrap();
-    let label = |row: usize| {
-        let Value::Record(fields) = &*rows[row].1.value else {
-            unreachable!()
-        };
-        fields.values().next().unwrap().label.clone()
-    };
-    assert_eq!(label(0), labels.public());
-    assert_eq!(label(1), alice);
+    let public = |cell: &Datum| cell.label == rows[0].1.label;
+    let cells: Vec<_> = cells(&rows, 0).iter().map(public).collect();
+    assert_eq!(cells, [true, false, true]);
 }
 
 #[test]
