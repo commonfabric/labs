@@ -1554,9 +1554,9 @@ impl BrowserCore {
                     time: session.event_time(),
                     handler,
                     confirmed_mixed,
-                    remote_reset: remote.filter(|_| !projected).and_then(|id| {
-                        session_reset(&verified, id, &world, &fields, &self.labels.public())
-                    }),
+                    remote_reset: remote
+                        .filter(|_| !projected)
+                        .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
                     args,
                     session_values,
                     template,
@@ -2406,7 +2406,7 @@ fn session_reset(
     id: HandlerId,
     world: &World,
     fields: &PlanTable<u32, Datum>,
-    public: &TimedLabel,
+    labels: &LabelDictionary,
 ) -> Option<(crate::RowKey, FieldId)> {
     let handler = &plan.handlers[&id];
     let body = &plan.functions[handler.function.0 as usize].body;
@@ -2443,7 +2443,7 @@ fn session_reset(
         body.parameters.len(),
         &body.instructions[..=last],
         fields,
-        public,
+        labels,
     )?;
     let input = handler.state.get(&reference)?;
     let (key, field) = world.inputs.get(input)?;
@@ -2459,7 +2459,7 @@ fn terminal_assignment(
     arity: usize,
     instructions: &[Instruction],
     fields: &PlanTable<u32, Datum>,
-    public: &TimedLabel,
+    labels: &LabelDictionary,
 ) -> Option<(ParameterId, ConstantId)> {
     #[derive(Clone, Copy)]
     enum Source {
@@ -2474,7 +2474,7 @@ fn terminal_assignment(
         instructions: &[Instruction],
         mut values: Vec<Source>,
         fields: &PlanTable<u32, Datum>,
-        public: &TimedLabel,
+        labels: &LabelDictionary,
     ) -> Result<Option<Assignment>, ()> {
         let mut last = None;
         for i in instructions {
@@ -2485,7 +2485,7 @@ fn terminal_assignment(
                     return Err(());
                 }
                 let args = arm.arguments.iter().copied().map(source).collect();
-                visit(&arm.body.instructions, args, fields, public)
+                visit(&arm.body.instructions, args, fields, labels)
             };
             let mut result = Source::Unknown;
             match &i.operation {
@@ -2494,7 +2494,7 @@ fn terminal_assignment(
                     if matches!(source(*row), Source::Parameter(ParameterId(0))) =>
                 {
                     if let Some(value) = fields.get(&field.0)
-                        && value.label == *public
+                        && labels.is_public(&value.label)
                         && let Value::Bool(flag) = *value.value
                     {
                         result = Source::Boolean(flag);
@@ -2547,7 +2547,7 @@ fn terminal_assignment(
     let parameters = (0..arity)
         .map(|i| Source::Parameter(ParameterId(i as u32)))
         .collect();
-    visit(instructions, parameters, fields, public)
+    visit(instructions, parameters, fields, labels)
         .ok()
         .flatten()
 }
@@ -3060,12 +3060,13 @@ mod tests {
                 integrity: vec![],
             })
             .unwrap();
+        let authored = labels.intern(supplied_label("Ada".into())).unwrap();
         let run = |erase, thread, label| {
             let event = PlanTable::from([
                 (0, Datum::new(Value::Bool(erase), label)),
                 (1, Datum::new(Value::Bool(thread), public.clone())),
             ]);
-            terminal_assignment(body.parameters.len(), &body.instructions, &event, &public)
+            terminal_assignment(body.parameters.len(), &body.instructions, &event, &labels)
         };
         assert_eq!(
             run(false, false, public.clone()),
@@ -3073,6 +3074,10 @@ mod tests {
         );
         assert_eq!(
             run(false, true, public.clone()),
+            Some((ParameterId(2), ConstantId(4)))
+        );
+        assert_eq!(
+            run(false, true, authored),
             Some((ParameterId(2), ConstantId(4)))
         );
         assert_eq!(run(true, true, public.clone()), None);

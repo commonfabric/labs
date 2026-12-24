@@ -4,7 +4,7 @@ use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
-    cfc::Session,
+    cfc::{self, Session},
     eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
@@ -732,13 +732,6 @@ pub fn first_rows(
     arguments: &PlanTable<InputId, Datum>,
     labels: &LabelDictionary,
 ) -> HostResult<(PlanTable<InputId, Datum>, FirstRows)> {
-    fn public(value: &Datum, labels: &LabelDictionary) -> HostResult<()> {
-        // A join with the public label keeps every confidentiality clause.
-        if labels.resolve(&value.label)?.join(&Default::default()) != Default::default() {
-            return Err("Protected creation requires a labeled instance".into());
-        }
-        value.children().try_for_each(|value| public(value, labels))
-    }
     let mut bound = PlanTable::new();
     let mut lists = FirstRows::new();
     for (&input, argument) in arguments {
@@ -746,7 +739,9 @@ pub fn first_rows(
             bound.insert(input, argument.clone());
             continue;
         };
-        public(argument, labels)?;
+        if !cfc::is_public(argument, labels) {
+            return Err("Protected creation requires a labeled instance".into());
+        }
         for (&relation, list) in relations {
             let Value::Array(items) = &*list.value else {
                 return Err("Invalid first rows".into());
