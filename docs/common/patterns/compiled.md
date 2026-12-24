@@ -252,6 +252,11 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
+A function that you declare in the handler can create the instance too, and can
+return the reference to it. There too, the new instance needs a constant with a
+declared type, such as `bakery` above. A function outside the handler cannot
+create an instance.
+
 A list that you write out for a collection holds the first rows of the new
 instance. They belong to it, and its own handlers change them. As with `push`,
 you can leave out a column that has a default. The list can also come from a
@@ -892,7 +897,7 @@ send `null` yet.
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
-| `PerSession<T>` | A draft or selection local to one tab. |
+| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
 A `PerUser` field that a person has not written yet reads as its default, and
