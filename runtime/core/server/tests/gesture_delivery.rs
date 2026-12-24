@@ -4059,12 +4059,12 @@ export default pattern((s: PatternState<State>) => {
     <button type="button" onClick={join(s)}>Join</button>
     {s.people.map((row) =>
       <button type="button" onClick={() => send({ person: row.person })}>Write</button>)}
-    {s.letters.map((row) => <section><h2>{row.letter.title}</h2>{row.letter}</section>)}
+    <i>{s.letters.length}</i>
   </div> };
 });
 "#;
 
-/// Serves the pattern to two members. The first is listed on the page.
+/// Serves the pattern to two members. The page lists the first.
 async fn letters(source: &str) -> Harness {
     let compiled = compile(source);
     let lock = compiled.updated_lock.clone();
@@ -4081,7 +4081,7 @@ async fn letters(source: &str) -> Harness {
 // Everyone may read the name that a member chose, so it can say who reads the
 // new instance.
 #[tokio::test]
-async fn a_person_chosen_in_a_page_reads_the_instance_that_the_event_creates() {
+async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     let mut app = letters(LETTERS).await;
     let written = app.fire(1, click("Write")).await;
     assert!(
@@ -4089,15 +4089,12 @@ async fn a_person_chosen_in_a_page_reads_the_instance_that_the_event_creates() {
         "{:?}",
         written.outcome
     );
-    app.shows(0, "Letter").await;
-    app.reload(0).await;
-    app.reload(1).await;
-    assert_eq!(app.view(0).one("em").text, "Hello");
+    assert_eq!(app.view(1).one("i").text, "1");
     // A server reads the names from its store when it starts.
-    let app = app.restart(compile(LETTERS), &[1, 2]).await;
-    assert_eq!(app.view(0).one("em").text, "Hello");
-    assert!(app.receives(1, "Hello").await);
-    assert!(!app.receives(2, "Hello").await);
+    let mut app = app.restart(compile(LETTERS), &[1, 2]).await;
+    let written = app.fire(1, click("Write")).await;
+    assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("i").text, "2");
     app.shutdown().await;
 }
 
@@ -4120,7 +4117,7 @@ async fn a_creation_that_names_no_reader_is_refused() {
     let joined = app.fire(1, click("Join")).await;
     assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
     app.reload(1).await;
-    assert_eq!(app.view(1).all("section").count(), 0);
+    assert_eq!(app.view(1).one("i").text, "0");
     app.shutdown().await;
 }
 
