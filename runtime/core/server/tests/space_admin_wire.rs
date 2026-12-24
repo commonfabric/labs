@@ -3872,6 +3872,43 @@ async fn branch_application_replays_in_order_against_the_current_owner() {
     server.stop().await;
 }
 
+/// The deployment lists a verb after a branch ran it. The merge has no evidence
+/// of a press for that event, and applies the others.
+#[tokio::test]
+async fn a_merge_refuses_a_verb_that_was_listed_for_review_after_the_branch_ran_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = serde_json::json!({"creators": {key(1).did().as_str(): 2}});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    let position = one(2u64.to_le_bytes());
+    let fork = event(target, 4, SpaceVerbId::Branch, position, None);
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let listed = inbox.call(5, "deliver");
+    for call in [listed.clone(), inbox.call(6, "record")] {
+        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, call.unwrap()).await;
+        let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&frame), &Value::Unit);
+    }
+    server.stop().await;
+    instance_bindings::list_reviewed(dir.path(), &[(listed.plan.unwrap(), listed.handler)]);
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let branch = one(branch.to_le_bytes());
+    let merge = event(target, 8, SpaceVerbId::Merge, branch, None);
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &[Some(ReasonClass::Evidence), None]);
+    inbox.assert_items(&mut owner, None, &["recorded"]).await;
+    server.stop().await;
+}
+
 #[test]
 fn a_template_query_requires_its_view_template_and_export_reservations() {
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
