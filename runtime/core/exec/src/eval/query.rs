@@ -189,7 +189,7 @@ pub(super) fn evaluate(
     let mut read = Read {
         evaluator,
         observation: branch.clone(),
-        shared: branch,
+        shared: branch.clone(),
         labels,
         counts,
         fuel: Fuel::new(budget),
@@ -235,6 +235,35 @@ pub(super) fn evaluate(
         read.out_of_fuel();
     }
     read.counts.fuel_used += budget - read.fuel.remaining();
+    // A query can need the result of a call to choose or order its rows. The
+    // reader would lose the whole list if they may not read it, so the query
+    // runs again, and such a call then reads as pending (LANG-136).
+    #[cfg(not(target_arch = "wasm32"))]
+    let grouped = read.grouped_counts.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let grouped = false;
+    if evaluator.isolated
+        && !evaluator.unread_as_pending
+        && !grouped
+        && !evaluator.plan.rules.is_empty()
+        && result.is_err()
+        && let Some(outcome) = &read.counts.unavailable
+        && matches!(outcome.reason, crate::availability::Reason::Error { .. })
+    {
+        return evaluate(
+            &Evaluator {
+                unread_as_pending: true,
+                ..*evaluator
+            },
+            (query, arguments, display),
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
+    }
     if let Some(outcome) = &mut read.counts.unavailable {
         read.observation = cfc::join(read.labels, &read.observation, &outcome.label)?;
         outcome.label = read.observation.clone();
@@ -1825,12 +1854,10 @@ impl Read<'_, '_> {
             Operator::Map {
                 function, sub_key, ..
             } => {
-                let args = vec![row.record.clone()];
-                let (record, _) = match sub_key {
-                    Some(_) => self.call_observed(*function, args, &[], inputs.clone())?,
-                    None => self.call_row(*function, args, &[], inputs.clone())?,
-                };
+                let (record, _) =
+                    self.call_row(*function, vec![row.record.clone()], &[], inputs.clone())?;
                 if let Some(key) = sub_key {
+                    self.known(&record)?;
                     let items = self.array_items(&record)?;
                     for (index, item) in items.iter().enumerate() {
                         let value = self.unary(key.key, item)?;
@@ -1884,11 +1911,9 @@ impl Read<'_, '_> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
-        let (result, _) = match filter {
-            true => self.call_observed(function, bound, guarded, inputs)?,
-            false => self.call_row(function, bound, guarded, inputs)?,
-        };
+        let (result, _) = self.call_row(function, bound, guarded, inputs)?;
         let record = if filter {
+            self.known(&result)?;
             self.observe(&result.label)?;
             match *result.value {
                 Value::Bool(false) => return Ok(None),
@@ -2544,9 +2569,6 @@ impl Read<'_, '_> {
             .map(|(value, _)| value)
     }
 
-    /// Calls a function without whose value the query cannot go on. If a result
-    /// that the reader may not read is what fails it, its call reads as pending
-    /// (LANG-136), since the reader would otherwise lose the whole list.
     fn call_observed(
         &mut self,
         id: FunctionId,
@@ -2554,13 +2576,7 @@ impl Read<'_, '_> {
         guarded: &[usize],
         inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
-        let calls = self.evaluator.isolated && !self.evaluator.plan().rules.is_empty();
-        let again = calls.then(|| (args.clone(), inputs.clone()));
-        let mut result = self.call_row(id, args, guarded, inputs)?;
-        if let Some((args, mut inputs)) = again.filter(|_| result.0.failed()) {
-            inputs.unread_as_pending = true;
-            result = self.call_row(id, args, guarded, inputs)?;
-        }
+        let result = self.call_row(id, args, guarded, inputs)?;
         self.known(&result.0)?;
         Ok(result)
     }

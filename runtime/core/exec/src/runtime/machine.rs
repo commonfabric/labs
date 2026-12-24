@@ -349,8 +349,6 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
-    /// A finished call whose result the reader may not read reads as pending.
-    unread_as_pending: bool,
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
@@ -372,7 +370,6 @@ pub(crate) struct QueryInputs {
     pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
-    pub unread_as_pending: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -461,7 +458,6 @@ pub(crate) fn execute(
         allocated: 0,
         collections: Vec::new(),
         trace_reads: query.trace_reads,
-        unread_as_pending: query.unread_as_pending,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]

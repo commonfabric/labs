@@ -4899,7 +4899,9 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
 /// Two calls with results, and a list that a third result filters and counts.
 fn page_with_results() -> CompiledPlan {
     let body = r#"<i>{told.result ?? "none"}</i><b>{kept.pending ? "waits" : "kept"}</b>
-    <ul>{listed.map((room) => <li>{room.name}</li>)}</ul><em>{listed.length}</em>"#;
+    <ul>{listed.map((room) => <li><strong>{room.name}</strong></li>)}</ul><em>{listed.length}</em>
+    <ol>{asked.filter((room) => room.answer === undefined).map((room) => <li><small>{room.name}</small></li>)}</ol>
+    {s.rooms.filter((room) => room.name !== told.result).map((room) => <h4>{room.name}</h4>)}"#;
     let source = page_with_call("rooms: Default<{ name: string }[], []>;", body, "")
         .replace(
             "const add =",
@@ -4915,6 +4917,10 @@ fn page_with_results() -> CompiledPlan {
   const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
   const kept = once<string>(telling, s.count > 0 ? { by: 2 } : undefined);
   const listed = s.rooms.filter(() => once<string>(telling, { by: 3 }).result === undefined);
+  const asked = s.rooms.map((room) => {
+    const answer = once<string>(telling, { by: 3 });
+    return { name: room.name, answer: answer.result };
+  });
   return { telling, marking,"#,
         );
     compile(&source)
@@ -4948,26 +4954,39 @@ async fn a_limited_session_keeps_the_page_and_its_lists() {
     let mut app = Harness::start(dir, page_with_results(), &[1, 2]).await;
     let shown = |view: &View| {
         let one = |tag| view.one(tag).text.clone();
-        (["p", "h1", "i", "b", "em"].map(one), texts(view, "li"))
+        let rows = |tag| texts(view, tag).len();
+        (
+            ["p", "h1", "i", "b", "em"].map(one),
+            ["strong", "small", "h4"].map(rows),
+        )
     };
-    let page =
-        |parts: [&str; 5], rooms: usize| (parts.map(String::from), vec!["hall".into(); rooms]);
-    let all = |count| page(["marked 1", count, "note 1", "kept", "0"], 0);
-    // The row that the second press adds has a call of its own, which is public.
-    let some = |count| page(["marked 1", count, "", "waits", ""], 1);
+    let page = |parts: [&str; 5], rows: [usize; 3]| (parts.map(String::from), rows);
+    let all = |count: usize| {
+        page(
+            ["marked 1", &count.to_string(), "note 1", "kept", "0"],
+            [0, 0, count],
+        )
+    };
+    // The row that the second press adds has calls of its own, which are public.
+    let some = |count: usize| {
+        page(
+            ["marked 1", &count.to_string(), "", "waits", "1"],
+            [1, 1, count],
+        )
+    };
     app.fire(0, click("Add")).await;
     for viewer in 0..2 {
-        app.wait(viewer, |view| shown(view) == all("1")).await;
+        app.wait(viewer, |view| shown(view) == all(1)).await;
     }
     let mut app = app
         .change_states(page_with_results(), &[1, 2], keep_for_the_first)
         .await;
     let limited = app.read_for_the_first(3).await;
-    for (viewer, page) in [(0, all("1")), (1, some("1")), (limited, some("1"))] {
+    for (viewer, page) in [(0, all(1)), (1, some(1)), (limited, some(1))] {
         assert_eq!(shown(app.view(viewer)), page, "{viewer}");
     }
     app.fire(0, click("Add")).await;
-    for (viewer, page) in [(0, all("2")), (1, some("2")), (limited, some("2"))] {
+    for (viewer, page) in [(0, all(2)), (1, some(2)), (limited, some(2))] {
         app.wait(viewer, |view| shown(view) == page).await;
         assert_eq!(app.received(viewer, "note 1"), viewer == 0);
     }
