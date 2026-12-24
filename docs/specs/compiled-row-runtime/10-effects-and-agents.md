@@ -613,6 +613,51 @@ and the server treats its events as it treats any session's.
   cancellation commits, `claim`, `renew`, `recordProgress` and `recordResult`
   are refused, so an expired lease cannot be taken over. A claim that commits
   first does not prevent the cancellation.
+- **EFFECT-84.** A request can have a _lease_, with which the harness of the
+  person who asked takes it from the space that asked. A lease is a row of the
+  space's store beside the outbox request. It records who holds the request and
+  until when, how often it was claimed, the holder's latest milestone, and the
+  result. The space instance shows the leases in the view `requests` and changes
+  them with these verbs:
+
+  | Verb | Arguments | Admitted |
+  | --- | --- | --- |
+  | `claim-request` | `requestId`, `leaseMs?` | If the request waits or its lease has ended |
+  | `renew-request` | `requestId`, `leaseMs?` | From the holder, before the lease ends |
+  | `report-request` | `requestId`, `message` | From the holder, before the lease ends |
+  | `settle-request` | `requestId`, `result` | From the holder, before the lease ends |
+  | `cancel-request` | `requestId` | If the request waits or is claimed |
+  | `remove-request` | `requestId` | Once the pattern that asked has applied the answer |
+
+  The holder is the session's signing key. `leaseMs` is 30,000 if absent and at
+  most 300,000. The first of `cancel-request` and `settle-request` to commit
+  stands. No verb changes a request whose time to answer has passed. A lease
+  that ends says nothing about the run, so the number of claims is no count of
+  failures. `remove-request` deletes the lease, the text of the request and the
+  answer from the outbox, and keeps the request's key, so the same request is
+  never sent again. The files that the space keeps for a restore and its
+  history hold them until their own retention ends.
+
+  The stock connector opens no lease. Its requests are rows of
+  `HarnessRequests` (EFFECT-55).
+- **EFFECT-85.** The view `requests` and the verbs of EFFECT-84 serve the person
+  who asked, with any role in the space, and a session that acts for them
+  ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) if its
+  delegation names the verb. An owner of the space has no part in them. A request
+  of somebody else, one that does not exist, and one whose state does not admit
+  the step are refused alike.
+
+  Labels decide what the view shows. The prompt, the inputs, the tools, the
+  profile and the schema have the label of the request. The state, the claims and
+  the times have the confidentiality that the pattern declared for the answer,
+  because the course of a run can depend on what the run read. A milestone and a
+  result have the label that they were written with. A value that the session may
+  not read is absent, and the rest of the row stays. A session that may not read
+  the request sees no row.
+
+  What a harness writes has the label that the request declared for its answer. A
+  session whose read limits exceed that label writes nothing, except for a run
+  without a declared ceiling, whose limits are added to the label (IDENT-26).
 
 ### Results that are large
 
