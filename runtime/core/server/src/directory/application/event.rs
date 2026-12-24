@@ -2391,7 +2391,9 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
+            // The stored index does not have the changes of this batch.
+            let indexed = |relation| projection.seeks.keys().any(|&(r, _)| r == relation);
+            if rows.keys().any(|(key, _)| indexed(key.relation))
                 || !projection.borrowed.is_empty()
                 || !projection.external_fields.is_empty()
             {
