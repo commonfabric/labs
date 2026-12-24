@@ -110,8 +110,9 @@ pub(crate) fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
     ))
 }
 
-/// Gives each scoped field of a shared row its declared default. A value in the
-/// row itself has no owner, so no reader can receive it.
+/// Gives each scoped field of a shared row its declared default, and removes a
+/// field that declares none. A value in the row itself has no owner, so no reader
+/// can receive it.
 pub(crate) fn defaults(
     plan: &ExecutablePlan,
     rows: &mut [ConfirmedRow],
@@ -126,20 +127,22 @@ pub(crate) fn defaults(
             continue;
         }
         let def = &relation.fields[&column.field];
-        // Without a declared default no event can store the field.
-        let Some(Constant::Value { value, .. }) =
-            def.default.map(|id| &plan.constants[id.0 as usize])
-        else {
-            continue;
+        let default = match def.default.map(|id| &plan.constants[id.0 as usize]) {
+            Some(Constant::Value { value, .. }) => {
+                let value = commonfabric_core_exec::eval::constant_datum(value, &public);
+                Some(client::encode_field(plan, def.ty.ty, &value)?)
+            }
+            _ => None,
         };
-        let default = commonfabric_core_exec::eval::constant_datum(value, &public);
-        let default = client::encode_field(plan, def.ty.ty, &default)?;
         for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
-            // The header of a row has no fields.
-            if let Some(field) = row.row.fields.get_mut(&column.field.0) {
-                *field = default.clone();
-                let existence = row.row.labels.existence;
-                row.row.field_labels.insert(column.field.0, existence);
+            let (row, field) = (&mut row.row, column.field.0);
+            // The header of a row has neither. An absent field can have a label.
+            if row.fields.remove(&field).is_some() || row.field_labels.contains_key(&field) {
+                row.field_labels.insert(field, row.labels.existence);
+                row.reference_labels.remove(&field);
+                if let Some(default) = &default {
+                    row.fields.insert(field, default.clone());
+                }
             }
         }
     }
