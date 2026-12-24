@@ -4,13 +4,13 @@
 #[path = "production/harness.rs"]
 mod harness;
 mod support;
-use commonfabric_core_exec::client::AllocationCause;
+use commonfabric_core_exec::client::{AllocationCause, Creation};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{FieldId, SiteId},
 };
 use commonfabric_core_server::protocol::*;
-use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_store::schema::{Value as Stored, outcome::Minted};
 use harness::*;
 
 #[tokio::test]
@@ -302,6 +302,30 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(module.rows("votes").len(), 2);
 }
 
+/// The rows that the stored outcome of an event lists.
+fn minted(m: &Module, event: u64) -> Vec<Minted> {
+    use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
+    let db = rusqlite::Connection::open(m.database()).unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT outcome FROM events WHERE retry_key=?",
+            [event.to_le_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let EventOutcome::Invocation {
+        receipt,
+        applied: true,
+    } = EventOutcome::decode(&bytes).unwrap()
+    else {
+        panic!("Missing creation receipt");
+    };
+    let Disposition::Committed { minted, .. } = receipt.disposition else {
+        panic!("Missing committed creation");
+    };
+    minted
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations() {
     let m = Module::compile("lunch-poll/main.tsx");
@@ -309,15 +333,19 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let mut actor = service.socket(1).await;
     actor.subscribe_view(1, 1, m.output("joined")).await;
     actor.commit(m.event(1, "join", [])).await;
-    let Outcome::Committed { allocations } = actor.commit(m.add(2, "First")).await else {
-        unreachable!()
+    actor.commit(m.add(2, "First")).await;
+    // A page predicts that the next option is created in the same place.
+    let [first] = minted(&m, 2).try_into().unwrap();
+    let creation = Creation {
+        site: SiteId(first.site),
+        ordinal: first.ordinal,
+        place: first.place,
     };
     let provisional = [44; 32];
     let follow = |mut event: commonfabric_core_exec::client::Event| {
         let cause = AllocationCause {
             event: 4u64.to_le_bytes().to_vec(),
-            site: SiteId(allocations[4..36].try_into().unwrap()),
-            ordinal: u64::from_le_bytes(allocations[36..44].try_into().unwrap()),
+            creation,
         };
         event.dependencies.push(cause.event.clone());
         event.causes.insert(Id::from_bytes(provisional), cause);
@@ -335,9 +363,18 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         ))
     };
     let remove = || follow(m.event(6, "removeOption", [m.reference("options", provisional)]));
+    // A page of an older build names the row by its ordinal alone.
+    let mut unplaced = edit();
+    unplaced.id = 12u64.to_le_bytes().to_vec();
+    let mut cause = unplaced.causes[&Id::from_bytes(provisional)].clone();
+    cause.creation.place = None;
+    unplaced.causes.insert(Id::from_bytes(provisional), cause);
     let create = || m.add(4, "Transient");
     actor.commit(m.event(3, "join", [])).await;
-    let outcomes = actor.pipeline(vec![create(), edit(), remove()]).await;
+    let presses = vec![create(), edit(), unplaced, remove()];
+    let mut outcomes = actor.pipeline(presses).await;
+    let reason = Reason::new(ReasonClass::Evidence);
+    assert_eq!(outcomes.remove(2).kind, Outcome::Refused { reason });
     let transient = created(&outcomes[0].kind);
     // The retry record keeps the allocation for dependency resolution.
     // Delivery checks live visibility again after deletion.
@@ -376,29 +413,8 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     drop(actor);
     service.stop().await;
     assert_eq!(m.rows("options").len(), 1);
-    {
-        use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
-        let db = rusqlite::Connection::open(m.database()).unwrap();
-        let bytes: Vec<u8> = db
-            .query_row(
-                "SELECT outcome FROM events WHERE retry_key=?",
-                [4u64.to_le_bytes()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let EventOutcome::Invocation {
-            receipt,
-            applied: true,
-        } = EventOutcome::decode(&bytes).unwrap()
-        else {
-            panic!("Missing creation receipt");
-        };
-        let Disposition::Committed { minted, .. } = receipt.disposition else {
-            panic!("Missing committed creation");
-        };
-        assert_eq!(minted.len(), 1);
-        assert_eq!(minted[0].id, transient);
-    }
+    let [stored] = minted(&m, 4).try_into().unwrap();
+    assert_eq!(stored.id, transient);
     let service = m.start().await;
     let mut actor = service.socket(1).await;
     actor.subscribe_view(1, 1, m.output("joined")).await;

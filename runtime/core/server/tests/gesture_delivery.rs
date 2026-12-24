@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/new_rows.rs"]
+mod new_rows;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;

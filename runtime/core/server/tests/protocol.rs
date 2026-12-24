@@ -456,6 +456,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
                 minted: vec![call::Minted {
                     site: [3; 32],
                     ordinal: 1,
+                    place: None,
                     id: [4; 32],
                 }],
                 result: Shown::Value(call::Value::Ref([5; 32])),
