@@ -2,7 +2,7 @@
 
 use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
@@ -110,7 +110,7 @@ impl QueryOutput {
         let Value::Array(items) = &*array.value else {
             return None;
         };
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         let rows = items
             .iter()
             .enumerate()
@@ -3580,6 +3580,8 @@ mod tests {
         }
     }
 
+    // A browser gives no row an identity of its own.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_row_that_a_list_holds_twice_keeps_its_identity_once() {
         let id = |n: u8| Id::from_bytes([n; 32]);
