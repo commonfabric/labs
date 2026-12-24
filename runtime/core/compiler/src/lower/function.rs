@@ -675,10 +675,13 @@ impl<'a> Lower<'a, '_> {
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
     /// another. An input or a member of an instance that requires integrity
-    /// (LABEL-93) keeps its argument, and so does a captured row. A member that
-    /// the handler asks `isUnavailable` or `isSyncing` about keeps it too: the
-    /// question reads the instance, and the argument has the member loaded.
-    fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
+    /// (LABEL-93) keeps its argument, and so does a captured row. So does a
+    /// member in `asked`, each with the input that selects its instance.
+    fn compact_state(
+        &self,
+        f: &mut Frame,
+        asked: &Set<(InputId, String)>,
+    ) -> Result<Option<Map<ValueId, ValueId>>> {
         let requires_integrity =
             |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
         let required = |name: &str| {
@@ -687,7 +690,7 @@ impl<'a> Lower<'a, '_> {
                 .is_some_and(|slot| requires_integrity(&slot.input))
                 || self.projections.iter().any(|((source, label), input)| {
                     let instance = self.state[source].input;
-                    (requires_integrity(input) || self.asked.contains(&(instance, label.clone())))
+                    (requires_integrity(input) || asked.contains(&(instance, label.clone())))
                         && name
                             .strip_prefix(source.as_str())
                             .and_then(|rest| rest.strip_prefix('.'))
@@ -966,7 +969,10 @@ impl<'a> Lower<'a, '_> {
             Ty::Void
         };
         self.tool_signatures.insert(id, (args[0].clone(), returned));
-        if let Some(ids) = self.compact_state(&mut f)? {
+        // `isUnavailable` and `isSyncing` read the instance. The argument of
+        // the handler has the member loaded, so no helper needs one for that.
+        let asked = std::mem::take(&mut self.asked);
+        if let Some(ids) = self.compact_state(&mut f, &asked)? {
             state = state
                 .into_iter()
                 .filter_map(|(param, input)| {
@@ -2883,7 +2889,7 @@ impl<'a> Lower<'a, '_> {
         if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         } else if !inner.pure
-            && let Some(ids) = self.compact_state(&mut inner)?
+            && let Some(ids) = self.compact_state(&mut inner, &Set::new())?
         {
             view::prune(&mut arguments, &ids);
         }

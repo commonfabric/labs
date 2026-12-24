@@ -170,10 +170,12 @@ a list of people given as an input. Passing a reference unchanged into a
 conditional arm or back to the start of a loop does not count as a use. Reading
 the field counts even when the handler discards the result.
 
-An input that requires integrity (LABEL-93) keeps its binding. So do a row that
-the handler captures and a member of an instance that it asks `isUnavailable` or
-`isSyncing` about. The compiler derives the handler's effects and binds its
-verbs after assigning the remaining slots.
+An input that requires integrity (LABEL-93) keeps its binding, and so does a
+member of an instance whose type in the handler's state requires integrity. A
+row that the handler captures keeps its binding too, and so does a member that
+the handler or one of its helpers asks `isUnavailable` or `isSyncing` about. The
+compiler derives the handler's effects and binds its verbs after assigning the
+remaining slots.
 
 ## Handler draws and display properties
 
