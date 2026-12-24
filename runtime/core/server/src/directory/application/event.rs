@@ -3062,10 +3062,6 @@ impl Execution<'_> {
                         peer.access(live).is_none_or(|role| role < required)
                             || !peer.active()
                             || peer.verified.live(now()).is_err()
-                            || ((peer.session.acts_for || peer.verified.restricts_verbs())
-                                && definition.exported_verb.is_none_or(|v| {
-                                    verb_access(peer, v.0, plan, self.core).is_none()
-                                }))
                     })
                 {
                     return Err(ReasonClass::Policy);
