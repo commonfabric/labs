@@ -33,6 +33,7 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
     "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
     "An editor can be bound to a private text.",
 ];
 
