@@ -54,12 +54,39 @@ export interface EditorHost {
   submit(edit: TextEdit): string;
 }
 
-const mounted = new WeakMap<DomElement, CollaborativeEditor>();
+/** Takes the values that the template gives to an editor's element. */
+type Properties = Pick<CollaborativeEditor, "property">;
+
+const mounted = new WeakMap<DomElement, Properties>();
 
 /** Routes component properties to a mounted editor, if any. */
 export function editorProperty(element: DomElement, property: string) {
   const editor = mounted.get(element);
   if (editor) return (value: unknown) => editor.property(property, value);
+}
+
+/**
+ * Shows the text of an instance inside the page, if the page has it, and does
+ * not let a person change it. An editor's address names a view and a hole of
+ * the page's subscription, but no instance. The server would look for them in
+ * the page's own plan, and could store the change in a field of the page.
+ */
+export function embeddedEditor(element: HTMLElement) {
+  const { input, note, dispose } = surface(element);
+  note.textContent =
+    "This text cannot be edited here. If it has a page of its own, open that page to edit it.";
+  mounted.set(element, {
+    property(key, value) {
+      const text = typeof value === "string" ? value : "";
+      if (key === "value") input.value = text;
+      if (key === "title") element.title = text;
+      if (key === "placeholder") input.placeholder = text;
+    },
+  });
+  return () => {
+    mounted.delete(element);
+    dispose();
+  };
 }
 
 /** A component-local editor with at most one unconfirmed invocation. */

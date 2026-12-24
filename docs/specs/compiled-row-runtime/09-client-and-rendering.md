@@ -629,7 +629,10 @@ tracking still follow CLIENT-42 through CLIENT-51.
   are sent together in the next event. An unconfirmed edit is a pending
   event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
   confirmed or refused by the server's outcome, and it is never dropped
-  without a report.
+  without a report. An editor of an instance that the page shows
+  (CLIENT-41) is read-only and says so: the editor's address names the
+  page's subscription, a view and a hole, but not the instance, so the
+  server could store the change in a field of the page.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text

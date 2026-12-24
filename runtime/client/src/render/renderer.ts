@@ -243,6 +243,15 @@ interface Destination {
   readonly list?: List;
 }
 
+/**
+ * Whether a template mounted here belongs to an instance that the page shows or
+ * to a pattern nested in it, and not to the page's own plan.
+ */
+function embedded({ owner, slot }: Destination): boolean {
+  while (slot?.kind !== "slot" && owner) ({ owner, slot } = owner);
+  return slot?.kind === "slot";
+}
+
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
   /** Receives a checked address and the person's new-tab preference. */
@@ -316,12 +325,17 @@ export interface RendererOptions {
   /** Uploads selections and reads files for the mounted session. */
   readonly files?: FileSession;
 
-  /** Binds a code editor to the coordinates of its value hole. */
+  /**
+   * Binds a code editor to the coordinates of its value hole. `embedded` says
+   * that the template belongs to an instance or a pattern inside the page, whose
+   * views and holes are counted separately from the page's own.
+   */
   readonly bindEditor?: (
     element: DomElement,
     planHash: string,
     view: number,
     hole: HoleId,
+    embedded: boolean,
   ) => (() => void) | undefined;
 }
 
@@ -575,7 +589,12 @@ export class Renderer {
     ) {
       return "invalid-change";
     }
-    const prepared = this.#prepare(change.instance, change.templateKey, report);
+    const prepared = this.#prepare(
+      change.instance,
+      change.templateKey,
+      destination,
+      report,
+    );
     if (typeof prepared === "string") return prepared;
     if (prepared) this.#attach(prepared, destination, report);
   }
@@ -584,6 +603,7 @@ export class Renderer {
   #prepare(
     instance: InstanceRef,
     templateKey: TemplateKey,
+    destination: Destination,
     report: Report,
   ): Prepared | Fault | undefined {
     const entry = this.#templates.get(templateKey.planHash)?.get(
@@ -616,6 +636,7 @@ export class Renderer {
         entry.constants,
         instance,
         templateKey,
+        destination,
         cleanups,
         report,
       );
@@ -636,6 +657,7 @@ export class Renderer {
     constants: ReadonlyMap<number, unknown>,
     instance: InstanceRef,
     templateKey: TemplateKey,
+    destination: Destination,
     cleanups: (() => void)[],
     report: Report,
   ): Prepared {
@@ -731,6 +753,7 @@ export class Renderer {
             templateKey.planHash,
             view,
             hole,
+            embedded(destination),
           );
           if (release) cleanups.push(release);
         }
@@ -1219,16 +1242,15 @@ export class Renderer {
     if (templateId === undefined) {
       if (region.child) this.#unmount(region.child);
     } else {
+      const destination = { owner: mounted, slot: region };
       const prepared = this.#prepare(
         { instance: mounted.instance, region: change.region },
         { planHash: mounted.templateKey.planHash, templateId },
+        destination,
         report,
       );
       if (typeof prepared === "string") return prepared;
-      if (
-        !prepared ||
-        !this.#attach(prepared, { owner: mounted, slot: region }, report)
-      ) {
+      if (!prepared || !this.#attach(prepared, destination, report)) {
         return;
       }
     }
