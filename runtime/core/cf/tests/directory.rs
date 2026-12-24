@@ -3185,6 +3185,32 @@ fn special_numbers_survive_a_call_and_read_after_restart() {
 }
 
 #[test]
+fn a_read_gives_the_rows_beside_a_value_that_failed() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {notes:Default<{text:string}[],[]>};
+const add = handler<{text:string},State>(({text},s)=>{ s.notes.push({text}); });
+const parsed = (text:string):string => JSON.parse(text);
+export const Notes = pattern((s:PatternState<State>)=>({
+  add:add(s),
+  parsed:s.notes.map((note)=>parsed(note.text)),
+}));"#;
+    let (_, app, _) = install_newest(&s, source);
+    for text in [r#""first""#, "not JSON", r#""third""#] {
+        let args = json!({ "text": text }).to_string();
+        s.ok(&["call", &format!("{app}/add"), &args]);
+    }
+    let reply = s.ok(&["read", &format!("{app}/parsed"), "--named"]);
+    assert_eq!(
+        column(&reply),
+        [json!("first"), json!(null), json!("third")]
+    );
+    let edits = reply["edits"].as_array().unwrap();
+    let reasons = edits.iter().filter_map(|edit| edit.get("unavailable"));
+    assert_eq!(reasons.collect::<Vec<_>>(), [&json!({"parsed":"error"})]);
+}
+
+#[test]
 fn unpaired_surrogates_stay_distinct_from_replacement_characters() {
     let s = Server::start();
     let (_, app, _) = install_newest(&s, NEWEST);
