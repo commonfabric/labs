@@ -2922,7 +2922,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
 
     fn check_link_copy(write: &str, destination: &str, by: LinkSource, outcome: LinkOutcome) {
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
-        use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
+        use commonfabric_core_kernel::{Atom, ExternalIngest, IntegrityAtom};
         let source = r#"
 import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
 type State = {
