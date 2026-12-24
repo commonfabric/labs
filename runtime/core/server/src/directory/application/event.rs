@@ -4575,6 +4575,23 @@ impl Live {
         Ok(self)
     }
 
+    /// Advances the image past administrative commits, which take a batch
+    /// outside the row queue. A cached plan set, link destination or append
+    /// position holds across a row batch alone, so an installed batch clears
+    /// all three.
+    pub(in crate::directory) fn advance_image(
+        mut self,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let before = self.application.changed.as_ref().map(|c| c.0);
+        self = self.sync_external(settings)?;
+        if self.application.changed.as_ref().map(|c| c.0) != before {
+            self.application.clear_page();
+            self.application.sequencing.positions.clear();
+        }
+        Ok(self)
+    }
+
     fn apply_responses(
         mut self,
         settings: &CreationPolicy,
