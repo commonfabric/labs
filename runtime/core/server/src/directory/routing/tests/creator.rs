@@ -115,9 +115,9 @@ impl Shelves {
         // A session can name an instance only after the server sent it.
         peer.ids.lock().unwrap().sent(space, instance);
         let shelf = Argument::ExternalInstance { space, instance };
-        let link = (n, "link", Some(shelf));
-        reader.call(&self.directory.shared, &mut turn, link, peer)?;
-        finish(&self.directory.shared, &mut turn)
+        let shared = &self.directory.shared;
+        reader.submit_with(shared, &mut turn, (n, peer), "link", Some(shelf))?;
+        finish(shared, &mut turn)
     }
 
     async fn set_role(&self, space: &RuleSpace, member: &Peer, role: Role) -> HostResult<()> {

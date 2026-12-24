@@ -94,8 +94,8 @@ impl Relays {
         let to = &self.instances[to];
         let mut turn = self.turn(to).await?;
         self.events.set(self.events.get() + 1);
-        let event = (self.events.get(), verb, argument);
-        to.call(&self.directory.shared, &mut turn, event, &self.peer)
+        let event = (self.events.get(), &self.peer);
+        to.submit_with(&self.directory.shared, &mut turn, event, verb, argument)
     }
 
     async fn link(&self, reader: usize, read: usize) -> HostResult<()> {
