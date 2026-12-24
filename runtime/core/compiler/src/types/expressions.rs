@@ -160,6 +160,12 @@ impl<'a> Checker<'a, '_> {
         changes.map(|(_, call)| *call).max()
     }
 
+    /// Whether the code in `span` changes a field or assigns a variable.
+    pub(super) fn changes_any(&self, span: Span) -> bool {
+        let mut assigned = self.source().assigned.range(span.start..span.end);
+        assigned.next().is_some() || self.changes_in(span).is_some()
+    }
+
     /// Ends the narrowing of what the code in `span` changes.
     pub(super) fn forget_changed(&mut self, span: Span) {
         self.forget_assigned(span);
@@ -199,13 +205,14 @@ impl<'a> Checker<'a, '_> {
     /// the end of every round. So the loop is checked again without what the
     /// end of a round does not keep, until it keeps everything. `rest` is what
     /// follows the body and each `continue`. The loop ends only at a `break`,
-    /// and `round` and `rest` add the other ways out as breaks.
+    /// and `round` and `rest` add the other exits as breaks. Reports whether
+    /// there is no exit.
     pub(super) fn repeat(
         &mut self,
         span: Span,
         mut round: impl FnMut(&mut Self) -> Result<bool>,
         mut rest: impl FnMut(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let place = (self.file.clone(), span.start);
         let around = (self.breaks.take(), self.continues.take());
         let comparisons = self.comparisons.len();
@@ -259,9 +266,10 @@ impl<'a> Checker<'a, '_> {
         if self.loops == 0 && !self.comparisons.is_empty() {
             return Err(self.comparisons.remove(0));
         }
+        let ends = self.breaks.is_none();
         self.flow.facts = self.breaks.take().unwrap_or(start);
         (self.breaks, self.continues) = around;
-        Ok(())
+        Ok(ends)
     }
 
     /// Explains an error at an expression that uses what the loop changes.
@@ -1153,7 +1161,51 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(false)
     }
+    /// Requires that two values can be equal. A loop checks its body several
+    /// times, so an error in one counts only once the loop is known.
+    pub(super) fn comparable(&mut self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        self.computable(l, r, op, s)?;
+        if [l, r].iter().any(|t| t.present() == T::Opaque)
+            && !matches!(
+                (l, r),
+                (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+            )
+        {
+            return Err(self.error(s, UNKNOWN));
+        }
+        // TypeScript accepts the test of a value that is always there.
+        if [l, r].contains(&&T::Undefined) || self.equality_overlap(l, r)? {
+            return Ok(());
+        }
+        let (a, b) = (l.upper_bound().wide(), r.upper_bound().wide());
+        let error = if a == b {
+            self.error(s, "compared literals have no overlap")
+        } else {
+            let operands = format!("{} and {}", a.plan(), b.plan());
+            self.error(s, &format!("invalid operands for {op}: {operands}"))
+        };
+        if self.loops == 0 {
+            return Err(error);
+        }
+        self.comparisons.push(error);
+        Ok(())
+    }
+    /// Refuses the operator between two dates, and for `time` before its call.
+    fn computable(&self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
+        let (l, r) = (l.upper_bound().present(), r.upper_bound().present());
+        if let (T::Temporal(kind), T::Temporal(_)) = (&l, &r) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
+        Ok(())
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
+        if matches!(op, "===" | "!==") {
+            self.comparable(&l, &r, op, s)?;
+            return Ok(T::Bool);
+        }
         let operand = |t: &Ty| {
             let t = t.upper_bound();
             if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
@@ -1162,45 +1214,13 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
-        if l.is_time() || r.is_time() {
-            return Err(self.error(s, TIME));
-        }
+        self.computable(&l, &r, op, s)?;
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
-        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
-            return Err(self.error(s, &kind.operator(op)));
-        }
         match op {
-            "===" | "!=="
-                if [&l, &r].iter().any(|t| t.present() == T::Opaque)
-                    && !matches!(
-                        (&l, &r),
-                        (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
-                    ) =>
-            {
-                Err(self.error(s, UNKNOWN))
-            }
-            // TypeScript accepts the test of a value that is always there.
-            "===" | "!=="
-                if [&l, &r].contains(&&T::Undefined) || self.equality_overlap(&l, &r)? =>
-            {
-                Ok(T::Bool)
-            }
-            "===" | "!==" => {
-                let error = if a == b {
-                    self.error(s, "compared literals have no overlap")
-                } else {
-                    invalid(self)
-                };
-                if self.loops == 0 {
-                    return Err(error);
-                }
-                self.comparisons.push(error);
-                Ok(T::Bool)
-            }
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -1594,12 +1614,14 @@ impl<'a> Checker<'a, '_> {
                 c.children(&x.children)?;
                 T::View
             }
+            SequenceExpression(_) => {
+                return Err(c.bad(s, "a comma separates statements and not values"));
+            }
             MetaProperty(_)
             | Super(_)
             | AwaitExpression(_)
             | ClassExpression(_)
             | ImportExpression(_)
-            | SequenceExpression(_)
             | TaggedTemplateExpression(_)
             | ThisExpression(_)
             | YieldExpression(_)
