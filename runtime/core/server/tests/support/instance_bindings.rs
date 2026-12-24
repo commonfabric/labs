@@ -1387,6 +1387,71 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// A rule runs for a person who has no session, and an event on a branch stores
+/// no value for a person or a session. A new row can have only the default
+/// there.
+#[tokio::test]
+async fn a_new_row_has_the_default_where_its_creator_can_have_no_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type PerSession,type PerUser,type Principal}
+    from "@commonfabric/pattern-language";
+type Item = {title:string;note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"empty">>};
+type State = {items:Default<Item[],[]>};
+type Entry = {role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const add = handler<{draft:string;note:string},State>(({draft,note},s)=>{s.items.push({title:"added",draft,note});});
+const welcome = handler<Entry,State>((_,s)=>{s.items.push({title:"joined",note:"given"});});
+export const Page = pattern((s:PatternState<State>)=>{
+    onInsert(members(),welcome(s));
+    return {add:add(s),items:s.items.map(({title,note,draft})=>({title,note,draft}))};
+});
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let items = page.views.active["entry#Page.items"];
+    let typed = source.replace(r#"note:"given""#, r#"draft:"typed""#);
+    let typed = pattern(&mut owner, target, &typed, 3).await;
+    let typed_app = instance(&mut owner, target, &typed, 4, &[]).await;
+
+    // The rule runs for the owner, who adds the member.
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let mut other = server.connect(2).await;
+    let mine = rows(&mut owner, app, items, None).await;
+    assert_eq!(ids(&mine).len(), 1);
+    assert!(holds(&mine, "given") && holds(&mine, "empty"));
+    let others = rows(&mut other, app, items, None).await;
+    assert!(holds(&others, "nothing") && holds(&others, "empty"));
+    let typed_items = typed.views.active["entry#Page.items"];
+    let refused_rows = rows(&mut owner, typed_app, typed_items, None).await;
+    assert!(ids(&refused_rows).is_empty());
+
+    let branch = fork_now(&mut owner, target, 11).await;
+    let policy = Some(ReasonClass::Policy);
+    for (nonce, draft, note, reason) in [
+        (12, "empty", "nothing", None),
+        (13, "typed", "nothing", policy),
+        (14, "empty", "given", policy),
+    ] {
+        let mut call = unit_event(&mut owner, app, "add", nonce).await;
+        call.arguments = arguments(&[(0, text(draft)), (1, text(note))].into()).unwrap();
+        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, call.unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(refused(&frame.replies[0].kind), reason, "{draft} {note}");
+    }
+    let merge = one(branch.to_le_bytes());
+    let merge = event(target, 15, SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &[None, policy, policy]);
+    let mine = rows(&mut owner, app, items, None).await;
+    assert_eq!(ids(&mine).len(), 2);
+    assert!(holds(&mine, "added"));
+    server.stop().await;
+}
+
 const SPACE_WISH: &str = r#"
 import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{name?:Wish<string,"space","title">}>)=>({
