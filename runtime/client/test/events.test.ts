@@ -295,6 +295,37 @@ describe("events", () => {
         expect(inner.value).toBe("b");
       });
 
+      for (const other of [false, true]) {
+        const source = other ? "another field" : "Enter";
+        it(`keeps a buffered edit when the reply to ${source} comes`, () => {
+          const { renderer, root, host, inner, events, submit } = textField(
+            tag,
+            "cf-change",
+          );
+          const edits = renderer.pendingEdits;
+          const change = (target: typeof host, value: string) => {
+            const detail = { value };
+            target.dispatch(new CustomEvent("cf-change", { detail }));
+          };
+          renderer.apply([mount(2, 1)]);
+          inner.value = "Milk";
+          if (other) change(root.elements(tag)[1], "2");
+          else submit(inner.value);
+          edits.start(events[0]);
+          inner.value = "Milk, eggs";
+          host.dispatch(new Event("input"));
+          edits.sent(events[0], "first");
+          renderer.apply([setHole(1, 0, "")], events[0]);
+          expect(inner.value).toBe("Milk, eggs");
+          change(host, inner.value);
+          edits.start(events[1]);
+          edits.sent(events[1], "second");
+          renderer.apply([setHole(1, 0, "Milk, eggs")], events[1]);
+          edits.settle(() => false);
+          expect(inner.value).toBe("Milk, eggs");
+        });
+      }
+
       it("shows later values after Enter cleared a buffered edit", () => {
         const { renderer, host, inner, events, submit } = textField(
           tag,

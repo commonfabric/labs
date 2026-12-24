@@ -152,7 +152,9 @@ export class PendingEdits {
     if (!control) return false;
     const gesture = event && this.#gestures.get(event);
     if (gesture && gesture.order >= control.edited) return false;
-    return control.open.size > 0 || (control.buffered && waiting);
+    // The core's result for an earlier gesture is older than a buffered edit.
+    return control.open.size > 0 ||
+      (control.buffered && (waiting || gesture !== undefined));
   }
 
   /** Records that a value replaced the text of a control. */
