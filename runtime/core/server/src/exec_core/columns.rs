@@ -64,7 +64,7 @@ impl SessionValues {
 
 /// A charge for the clauses and atoms of a label, whatever they hold.
 fn label_bytes(label: &commonfabric_core_kernel::Label) -> usize {
-    let atoms = label.confidentiality.iter().map(|c| 1 + c.iter().count());
+    let atoms = label.confidentiality.iter().map(|c| 1 + c.len());
     (1 + atoms.sum::<usize>() + label.integrity.len()) * size_of::<commonfabric_core_kernel::Atom>()
 }
 

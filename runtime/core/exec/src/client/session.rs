@@ -72,16 +72,17 @@ pub fn session_values(
     returned_fields(world, values, labels)
 }
 
-/// The session fields of `instance` that `run` wrote, for a server that keeps
-/// them for the session. It leaves out a value that cannot be kept.
+/// Adds the session fields of `instance` that `run` wrote to those that earlier
+/// runs of the same event left in `fields`, for a server that keeps them for the
+/// session. It leaves out a value that cannot be kept.
 pub fn called_writes(
     plan: &ExecutablePlan,
     run: &Run,
     instance: [u8; 32],
     partition: u32,
     labels: &LabelDictionary,
+    mut fields: PlanTable<FieldUse, views::Field>,
 ) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
-    let mut fields = PlanTable::new();
     for (slot, value) in written(plan, run, instance, partition) {
         match pack(plan, &slot, value, labels)? {
             Some(value) => fields.insert(slot, value),
@@ -136,7 +137,8 @@ fn pack(
     // A browser's own run creates the rows of a tab list, with other
     // identities than this run. The server keeps no such row.
     let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
-    Ok((!packed.references.values().any(of_tab)).then_some(packed))
+    let local = packed.references.values().any(of_tab);
+    Ok((!local).then_some(packed))
 }
 
 /// The form of `fields` that a browser may hold. Returns nothing if the browser
@@ -204,7 +206,7 @@ impl BrowserCore {
             return self.overlay(plans, ordinal, space, partition, &result);
         }
         let holder = (space, result.instance, result.plan);
-        let unshown = self.unshown.entry(holder).or_insert_with(|| Unshown {
+        let unshown = self.unshown.entry(holder).or_insert(Unshown {
             ordinal,
             partition,
             values: PlanTable::new(),
@@ -305,7 +307,11 @@ impl BrowserCore {
                 }
                 None => None,
             };
-            let world = page.as_ref().or(self.trees.drawn(hash, &instance));
+            let here = |id| {
+                let shown = self.snapshots.get(&id);
+                shown.is_some_and(|shown| shown.request.space == space)
+            };
+            let world = page.as_ref().or(self.trees.drawn(hash, &instance, here));
             // The latest edit of each field, which a painted page can lack.
             let settled = self
                 .session_local

@@ -4,6 +4,7 @@
 mod outbox;
 
 use super::*;
+use crate::directory::application::Controls;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
     across::transfer,
@@ -572,6 +573,7 @@ impl Transaction<'_, '_> {
         root: PlanHash,
         parent: Participant,
         run: Run,
+        own: Result<Controls, commonfabric_core_exec::Refusal>,
         mut supplied: columns::Supplied,
         carried: &columns::Carried,
         budget: u64,
@@ -585,7 +587,8 @@ impl Transaction<'_, '_> {
             .checked_sub(run.fuel_used)
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
-        let mut written = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut own = Some(own);
+        let mut written = BTreeMap::<_, Controls>::new();
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
@@ -732,16 +735,21 @@ impl Transaction<'_, '_> {
             {
                 return Ok(Err(disposition));
             }
-            written
-                .entry(destination)
-                .or_default()
-                .extend(checked(client::called_writes(
-                    definition,
-                    &next,
-                    destination.0,
-                    policy.partition,
-                    dictionary,
-                ))?);
+            // The values of an instance are those that all its runs left. For
+            // the caller they start with what its own handler wrote.
+            let earlier = match own.take_if(|_| destination == root) {
+                Some(own) => checked(own)?,
+                None => written.remove(&destination).unwrap_or_default(),
+            };
+            let fields = checked(client::called_writes(
+                definition,
+                &next,
+                destination.0,
+                policy.partition,
+                dictionary,
+                earlier,
+            ))?;
+            written.insert(destination, fields);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
@@ -777,7 +785,7 @@ impl Transaction<'_, '_> {
 pub(super) struct SessionFields {
     pub instance: [u8; 32],
     pub plan: PlanHash,
-    pub fields: crate::directory::application::Controls,
+    pub fields: Controls,
     /// What a browser that draws the instance may hold.
     pub returned: Option<Vec<(FieldUse, views::Field)>>,
 }

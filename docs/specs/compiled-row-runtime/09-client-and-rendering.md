@@ -815,7 +815,9 @@ server's durable store (DATA-24).
 
   A session-scope write by a called verb belongs to the tab in the same way.
   The server's run of the verb decides the value, since the browser can lack
-  the rows and the plan of the called instance. The browser core of a tab
+  the rows and the plan of the called instance. If a verb calls back into the
+  instance of the event, the values are those that both runs left, and the
+  later write of a field counts. The browser core of a tab
   holds the session-scope values of every instance, by space, instance and
   plan, also of an instance that no page of the tab shows. Every view of the
   instance in the tab shows the value, including a view that opens later, no

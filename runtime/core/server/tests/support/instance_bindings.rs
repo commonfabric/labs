@@ -5533,12 +5533,13 @@ type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSessio
 const keep=handler<{text:string},Pick<State,"secret">>(({text},s)=>{s.secret=text;});
 const stash=handler<void,Pick<State,"secret"|"kept">>((_,s)=>{s.kept=s.secret;});
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
+const pull=handler<void,State>((_,s)=>{s.secret=s.own;});
 const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
 const copy=handler<void,State>((_,s)=>{s.note=s.held;});
 const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>{const hold=keep(s);return {
     free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s), stash:stash(s),
-    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={pull(s)}>Pull</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
 };});
 "#;
     let view = |shown: &str| {
@@ -5684,6 +5685,18 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         assert!(invalid(&stashed), "shown: {shown}: {stashed:?}");
         app.turn(1, board, at(&lock)).await;
         assert_eq!(secret(&app), ("private".into(), "".into()));
+
+        // The server returns a value only if it can add the label again. So the
+        // tab may send one that the server's run of the board's own handler left.
+        app.fire(1, click("Pull")).await;
+        app.turn(1, page, at(&paper)).await;
+        let stashed = app.fire(1, click("Stash")).await.outcome;
+        assert!(
+            matches!(stashed, Some(Outcome::Committed { .. })),
+            "shown: {shown}: {stashed:?}"
+        );
+        app.turn(1, board, at(&lock)).await;
+        assert_eq!(secret(&app), ("private".into(), "private".into()));
         let before = stored(&app, 0);
 
         // The same holds for an event that lacks a value although the tab has

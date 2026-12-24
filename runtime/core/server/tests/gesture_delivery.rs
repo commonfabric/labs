@@ -21,7 +21,9 @@ mod gesture;
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
-use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
+use commonfabric_core_ir::plan::{
+    RuleTrigger, decode_executable, encode_executable, executable_hash,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
 use commonfabric_core_store::members::Role;
@@ -4372,6 +4374,61 @@ async fn a_button_at_any_place_uses_the_values_of_the_page() {
     let places = ["Page", "Part page", "Inner page"].map(|button| (button, "h1"));
     let wrong = wrong_places(&places).await;
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// CLIENT-54: a page calls a verb of its own instance. The tab gets what both
+/// runs left, and of a field that both wrote, the later value.
+#[tokio::test]
+async fn a_verb_that_calls_its_own_instance_adds_to_the_values_of_the_tab() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Reader {",
+            r#"interface Tab {
+  copied: Default<string, "">;
+  first: PerSession<Default<string, "none">>;
+  mark: PerSession<Default<string, "none">>;
+}
+const again = handler<void, Tab>((_, s) => { s.copied = s.mark; s.mark = "called"; });
+const keep = handler<void, Tab>((_, s) => { s.copied = s.mark; });
+interface Reader extends Tab {"#,
+        )
+        .replace(
+            "handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            r#"handler<{item: InstanceRef<Card>}, Tab>(({item}, s) => {
+  s.first = "caller"; s.mark = "caller"; item.toggle();
+});"#,
+        )
+        .replace(
+            "return { [UI]: <div>\n    {s.picking",
+            r#"return { title: "Self", toggle: again(s), [UI]: <div>
+    <h1>{s.copied}</h1><h2>{s.first}</h2><h3>{s.mark}</h3>
+    <button type="button" onClick={keep(s)}>Keep</button>
+    {s.picking"#,
+        )
+        .replace("<div>{item}<button", "<div><button");
+    // The page is a member of its own list.
+    let mut plan = compile(&source);
+    let mut page = decode_executable(&plan.plan_bytes).unwrap();
+    let interface = &mut page.interface;
+    let (&id, contract) = interface.requires.first_key_value().unwrap();
+    interface.provides.insert(id, contract.clone());
+    plan.plan_bytes = encode_executable(&page).unwrap();
+    plan.plan_hash = executable_hash(&page).unwrap().0;
+    let mut app = Harness::members(plan, &[1, 2, 1], None).await;
+    let show = |app: &Harness, tab: usize| {
+        ["h1", "h2", "h3"].map(|tag| app.view(tab).one(tag).text.clone())
+    };
+    let pressed = app.fire(0, click("Self")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    assert_eq!(show(&app, 0), ["caller", "caller", "called"]);
+    assert_eq!(show(&app, 2), ["caller", "none", "none"]);
+    app.fire(0, click("Keep")).await;
+    assert_eq!(show(&app, 2), ["called", "none", "none"]);
+    app.shutdown().await;
 }
 
 const SELECTION: &str = r#"

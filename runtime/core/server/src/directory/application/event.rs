@@ -1568,7 +1568,9 @@ impl Live {
                             if let Some(called) = called {
                                 let fields =
                                     session.fields.get(&(space, called.instance, called.plan));
-                                if let Some(engine) = &mut self.engine {
+                                if let Some(engine) = &mut self.engine
+                                    && fields.is_some()
+                                {
                                     engine.commit_controls(
                                         peer,
                                         called.instance,
@@ -3363,7 +3365,14 @@ impl Execution<'_> {
         let mut effects = Effects::default();
         if drawn_by_server {
             let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
-            let fields = client::called_writes(plan, &run, instance, policy.partition, &labels)?;
+            let fields = client::called_writes(
+                plan,
+                &run,
+                instance,
+                policy.partition,
+                &labels,
+                Default::default(),
+            )?;
             // The browser keeps the values of every instance of its tab.
             if let Some(ui) = &installed.ui
                 && matches!(disposition, Disposition::Committed { .. })
@@ -3554,7 +3563,8 @@ impl Execution<'_> {
             // An event from outside a tab has none.
             if from_tab {
                 let partition = recipient.policy.partition;
-                let written = client::called_writes(plan, &run, id, partition, &labels)?;
+                let written =
+                    client::called_writes(plan, &run, id, partition, &labels, Default::default())?;
                 let returned = matches!(disposition, Disposition::Committed { .. })
                     .then(|| client::returned_fields(&frame.world, written.clone(), &labels))
                     .flatten();

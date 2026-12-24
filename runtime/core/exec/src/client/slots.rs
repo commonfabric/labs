@@ -132,11 +132,18 @@ impl Trees {
             .map(|context| &context.world)
     }
 
-    /// Returns the painted world of an instance that this browser draws.
-    pub(super) fn drawn(&self, plan: PlanHash, instance: &[u8]) -> Option<&World> {
+    /// Returns the painted world of an instance that one of the subscriptions
+    /// which `within` admits draws.
+    pub(super) fn drawn(
+        &self,
+        plan: PlanHash,
+        instance: &[u8],
+        within: impl Fn(u32) -> bool,
+    ) -> Option<&World> {
         self.trees
-            .values()
-            .flat_map(|tree| &tree.active)
+            .iter()
+            .filter(|(id, _)| within(**id))
+            .flat_map(|(_, tree)| &tree.active)
             .find(|context| context.hash == plan && context.instance == instance)
             .map(|context| &context.world)
     }

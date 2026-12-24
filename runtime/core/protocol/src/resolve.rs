@@ -338,8 +338,9 @@ pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     crate::payload::identifier(&mut r)?;
     // The instance and the plan.
     r.take(64)?;
+    let mut last = None;
     for _ in 0..r.count(65536, 9)? {
-        r.take(8)?;
+        ascend(&mut last, (r.u32()?, r.u32()?))?;
         if r.byte()? == 2 {
             r.byte()?;
         } else {
@@ -348,13 +349,26 @@ pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
         for _ in 0..r.count(65536, 4)? {
             skip_blob(&mut r)?;
         }
+        let mut last = None;
         for _ in 0..r.count(65536, 36)? {
-            ids.0.push(r.fixed()?);
+            let id = r.fixed()?;
+            ascend(&mut last, id)?;
+            ids.0.push(id);
             r.u32()?;
         }
     }
     r.finish()?;
     Ok(ids.0)
+}
+
+/// Refuses a key that does not follow the one before it, as the decoder of the
+/// browser does.
+fn ascend<K: Ord>(last: &mut Option<K>, key: K) -> Result<()> {
+    if last.as_ref().is_some_and(|last| *last >= key) {
+        return Err(Error::Encoding);
+    }
+    *last = Some(key);
+    Ok(())
 }
 
 #[derive(Default)]

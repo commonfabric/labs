@@ -515,6 +515,7 @@ impl Harness {
         site[..4].copy_from_slice(&cards.to_le_bytes());
         let mut providers = BTreeMap::new();
         let mut signers_for_rows = signers.iter();
+        let mut members = vec![];
         for (i, link) in plan.links.iter().enumerate() {
             let mut provider = decode_executable(&link.plan_bytes).unwrap();
             if !provider.interface.provides.contains_key(&interface) {
@@ -525,6 +526,18 @@ impl Harness {
             let file = path.join(format!("{i}.plan"));
             fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
             paths.push(file);
+            let name = link.root.split_once('#').unwrap().1;
+            let owner = store.configured_instance(provider.header.lineage).unwrap();
+            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
+            providers.insert(name.to_string(), (*owner.as_bytes(), view));
+            members.push((name, owner, hash));
+        }
+        // The page itself is a member if it has the interface.
+        if reader.interface.provides.contains_key(&interface) {
+            let owner = store.configured_instance(reader.header.lineage).unwrap();
+            members.push(("Self", owner, executable_hash(&reader).unwrap()));
+        }
+        for (name, owner, hash) in members {
             let user = key(*signers_for_rows.next().unwrap())
                 .did()
                 .to_string()
@@ -538,10 +551,6 @@ impl Harness {
                     partition: Partition::User(&user),
                 },
             );
-            let name = link.root.split_once('#').unwrap().1;
-            let owner = store.configured_instance(provider.header.lineage).unwrap();
-            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
-            providers.insert(name.to_string(), (*owner.as_bytes(), view));
             // The occurrence has its own identity. The handle names the
             // installed provider, whose live membership the server checks.
             let row = InterfaceRow {

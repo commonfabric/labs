@@ -1309,10 +1309,6 @@ impl Inputs<'_> {
             14 => Value::Time(i64::from_le_bytes(read.fixed()?)),
             15 => Value::Date(i64::from_le_bytes(read.fixed()?)),
             16 => Value::Map(list(read, |read| Ok((child(read)?, child(read)?)))?),
-            18 if depth == 0 => match read.byte()? {
-                2 => Value::Reason(UnavailableReason::Refused),
-                _ => return Err(Error::Encoding),
-            },
             _ => (*commonfabric_core_exec::eval::constant_datum(
                 &literal_tag(read, depth, tag)?,
                 label,
@@ -1400,7 +1396,15 @@ impl Core {
             let row = inputs.row(&mut read, tag).ok()?;
             let field = FieldId(read.u32().ok()?);
             let tag = read.byte().ok()?;
-            let value = inputs.input_value(&mut read, 0, tag, label).ok()?;
+            // Only here can a message name a field without its value.
+            let value = if tag == 18 {
+                if read.byte().ok()? != 2 {
+                    return None;
+                }
+                Value::Reason(UnavailableReason::Refused)
+            } else {
+                inputs.input_value(&mut read, 0, tag, label).ok()?
+            };
             if fields
                 .insert((row, field), Datum::new(value, label.clone()))
                 .is_some()
@@ -1553,6 +1557,29 @@ mod tests {
             assert_eq!(call(&mut core, &[]), Error::Version.reply());
             assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
         }
+    }
+
+    #[test]
+    fn only_a_session_field_can_lack_its_value() {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let mut arguments = 1u32.to_le_bytes().to_vec();
+        arguments.extend(7u32.to_le_bytes());
+        arguments.extend([18, 2]);
+        assert!(event_arguments(&arguments, &label).is_none());
+
+        let mut fields = 1u32.to_le_bytes().to_vec();
+        fields.push(10);
+        fields.extend(3u32.to_le_bytes());
+        fields.extend([9; 32]);
+        fields.extend(1u32.to_le_bytes());
+        fields.extend([18, 2]);
+        let read = |bytes: &[u8]| Core::session_inputs(bytes, &label, &Default::default());
+        let values = read(&fields).unwrap();
+        let refused = Value::Reason(UnavailableReason::Refused);
+        assert_eq!(*values.values().next().unwrap().value, refused);
+        // The browser names no other reason.
+        *fields.last_mut().unwrap() = 3;
+        assert!(read(&fields).is_none());
     }
 
     #[test]

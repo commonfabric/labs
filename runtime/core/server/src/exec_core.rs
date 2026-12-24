@@ -1622,14 +1622,20 @@ impl BrowserBindings {
                 self.session_results.insert(request.ingress(), vec![result]);
             }
         }
+        let writes = client::called_writes(
+            plan,
+            &run,
+            policy.instance,
+            policy.partition,
+            dictionary,
+            Default::default(),
+        );
         let mut session_fields = vec![];
         if drawn_by_server {
-            let (owner, partition) = (policy.instance, policy.partition);
-            let fields = client::called_writes(plan, &run, owner, partition, dictionary);
             session_fields.push(dispatch::SessionFields {
-                instance: owner,
+                instance: policy.instance,
                 plan: verified.hash(),
-                fields: checked(fields)?,
+                fields: checked(writes.clone())?,
                 returned: None,
             });
         }
@@ -1727,6 +1733,7 @@ impl BrowserBindings {
                         edits,
                     },
                     run,
+                    writes,
                     supplied,
                     &carried,
                     fuel,
@@ -1740,7 +1747,24 @@ impl BrowserBindings {
             }
         };
         let refusal = match staged {
-            Ok(Ok(called)) => {
+            Ok(Ok(mut called)) => {
+                // The values that a call back into this instance left include
+                // what the first handler wrote, so they replace its result.
+                let own = (policy.instance, verified.hash());
+                let back = called.iter_mut().find(|m| (m.instance, m.plan) == own);
+                if let Some(mount) = back.filter(|_| from_tab) {
+                    session_fields.clear();
+                    self.session_results.remove(&request.ingress());
+                    if let Some(values) = mount.returned.take() {
+                        let result = client::SessionResult {
+                            event: message.client_event_id.clone(),
+                            instance: mount.instance,
+                            plan: mount.plan,
+                            values,
+                        };
+                        self.session_results.insert(request.ingress(), vec![result]);
+                    }
+                }
                 session_fields.extend(called);
                 None
             }

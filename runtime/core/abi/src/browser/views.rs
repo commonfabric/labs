@@ -376,5 +376,17 @@ fn a_session_result_keeps_its_values_and_labels() {
         delta.extend(&bytes);
         let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
         assert_eq!(named, [[9; 32]; 2]);
+
+        // The server reads only what the browser would accept.
+        let mut swapped = result.clone();
+        swapped.values.reverse();
+        let mut out = Writer::payload();
+        write_session(&mut out, &swapped, &Label::clone).unwrap();
+        let bytes = out.finish();
+        assert!(read_session(&mut Reader::payload(&bytes)).is_err());
+        delta.truncate(5);
+        delta.extend(&bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true);
+        assert_eq!(named, None);
     }
 }

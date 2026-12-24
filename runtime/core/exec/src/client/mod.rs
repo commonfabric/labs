@@ -944,6 +944,7 @@ impl BrowserCore {
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
+        let mut returned_own = PlanSet::new();
         let mut rekeys = PlanMap::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
@@ -1008,6 +1009,7 @@ impl BrowserCore {
                         let mut edits = replay.unwrap_or_else(|| event.edits.clone());
                         self.replace_session(index, result, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
+                        returned_own.insert(settlement.id.clone());
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), edits);
                     }
@@ -1121,7 +1123,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
-                        returned: false,
+                        returned: returned_own.contains(&entry.id),
                         uncertain: Default::default(),
                     });
                 }
