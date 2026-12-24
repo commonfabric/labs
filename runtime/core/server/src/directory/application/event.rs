@@ -336,20 +336,24 @@ impl Live {
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
         };
-        let (overlay, requests, effects) =
-            binding::Reader::with_snapshot(&self.reader, time / 1000, || {
-                self.execution().prepare(
-                    Input::Verb(peer, &message, role, Origin::Live(settings)),
-                    &installed,
-                    instance,
-                    handler,
-                    &queued,
-                    &self.application.effects,
-                    preview,
-                    Some(prefix),
-                )
-            })
-            .map_err(|_| ReasonClass::Unavailable)??;
+        let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
+            self.execution().prepare(
+                Input::Verb(peer, &message, role, Origin::Live(settings)),
+                &installed,
+                instance,
+                handler,
+                &queued,
+                &self.application.effects,
+                preview,
+                Some(prefix),
+            )
+        })
+        .map_err(|_| ReasonClass::Unavailable)?;
+        // A source in use can withhold a value, or make the handler fail.
+        if !self.application.busy_sources.borrow().is_empty() {
+            return Err(ReasonClass::Unavailable);
+        }
+        let (overlay, requests, effects) = prepared?;
         let field = setter_field(plan, handler).ok_or(ReasonClass::Invalid)?;
         let [(key, row)] = overlay.upserts.as_slice() else {
             return Err(ReasonClass::Invalid);
@@ -957,14 +961,6 @@ impl Live {
         let mut burst_entry = None;
         let mut resolved_pair = None;
         let signature = peer.verified.signature_len(message);
-        // Before admission a failed read leaves both retry keys available.
-        // Only an admitted invocation can record an unavailable refusal.
-        let before_admission = |reason| match reason {
-            ReasonClass::Unavailable => Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
-            },
-            _ => rejected(reason),
-        };
         if let Some(edit) = edit {
             if branch.is_some()
                 || edit.plan != Some(installed.hash.0)
@@ -978,13 +974,17 @@ impl Live {
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
                     Err(reason @ ReasonClass::Unavailable) => {
-                        return Ok((self, Some(before_admission(reason)), None));
+                        let outcome = self.before_admission(peer, reason);
+                        return Ok((self, Some(outcome), None));
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
             let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
                 Ok(m) => m,
-                Err(class) => return Ok((self, Some(before_admission(class)), None)),
+                Err(class) => {
+                    let outcome = self.before_admission(peer, class);
+                    return Ok((self, Some(outcome), None));
+                }
             };
             let mut arguments = vec![LoggedArgument {
                 value: resolved.arguments.clone(),
@@ -1110,13 +1110,7 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         release(&mut self.application)?;
-                        // A client that is told an image is unavailable has
-                        // already waited for it here.
-                        let outcome = if self.application.awaits_image() {
-                            rejected(*class)
-                        } else {
-                            before_admission(*class)
-                        };
+                        let outcome = self.before_admission(peer, *class);
                         return Ok((self, Some(outcome), None));
                     }
                 };
@@ -1143,7 +1137,8 @@ impl Live {
                         Ok(request) => execution.request = Some(request),
                         Err(class) => {
                             release(&mut self.application)?;
-                            return Ok((self, Some(before_admission(class)), None));
+                            let outcome = self.before_admission(peer, class);
+                            return Ok((self, Some(outcome), None));
                         }
                     }
                 }
@@ -1316,13 +1311,7 @@ impl Live {
                     .is_ok_and(|(_, _, effects)| effects.child.is_some());
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
-                        // A space on this server can be read again once its
-                        // turn ends. The sender cannot wait for one elsewhere.
-                        let outcome = if self.missed_local_sources() {
-                            before_admission(class)
-                        } else {
-                            rejected(class)
-                        };
+                        let outcome = self.before_admission(peer, class);
                         (self.core.into_store()?, outcome, false)
                     }
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
@@ -1386,32 +1375,21 @@ impl Live {
                                 self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         let person = (actor, Some(peer));
-                        if self.starts_issues(peer) {
-                            staged_issues = self.stage_issues(
-                                &queued,
-                                person,
-                                instance,
-                                &installed,
-                                &mut overlay.0,
-                            )?;
-                            if let Some((target, plan)) = &overlay.2.destination
-                                && *target != instance
-                            {
-                                staged_issues |= self.stage_issues(
-                                    &queued,
-                                    person,
-                                    *target,
-                                    plan,
-                                    &mut overlay.0,
-                                )?;
-                            }
-                            staged_issues |= self.stage_created_issues(
-                                &queued,
-                                person,
-                                &overlay.2,
-                                &mut overlay.0,
-                            )?;
+                        staged_issues = self.stage_issues(
+                            &queued,
+                            person,
+                            instance,
+                            &installed,
+                            &mut overlay.0,
+                        )?;
+                        if let Some((target, plan)) = &overlay.2.destination
+                            && *target != instance
+                        {
+                            staged_issues |=
+                                self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
                         }
+                        staged_issues |=
+                            self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -1765,6 +1743,35 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
+    }
+
+    /// Returns the outcome of an event that stopped before its admission.
+    /// Both retry keys are still available then, so the client can send the
+    /// event again, and `busy` asks it to. Only an admitted invocation can
+    /// record an unavailable refusal.
+    ///
+    /// Sending it again soon helps while a source is in use. It does not help
+    /// where this host cannot serve the source. The host has already waited
+    /// for an image that is missing (XSPACE-66).
+    pub(in crate::directory) fn before_admission(
+        &self,
+        peer: &Peer,
+        class: ReasonClass,
+    ) -> Outcome {
+        let worker = &self.application;
+        let return_soon = || {
+            worker.directory.upgrade().is_none_or(|directory| {
+                let sources = worker.busy_sources.borrow();
+                sources.iter().all(|&space| directory.returns(space))
+            })
+        };
+        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            Outcome::Busy {
+                retry_after_ms: peer.limits.retry_after_ms,
+            }
+        } else {
+            rejected(class)
+        }
     }
 
     /// Lets the session name each remote instance in the arguments that an
@@ -2335,7 +2342,7 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let assets;
         let checked;
-        let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let verified = if !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
@@ -2670,6 +2677,7 @@ impl Execution<'_> {
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
+            let mut wishes = std::collections::BTreeSet::new();
             super::inputs::instance_arguments(
                 plan,
                 definition.argument_row_type,
@@ -2678,10 +2686,6 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            let mut edge_marks = BTreeMap::new();
-            for edge in edges {
-                edge_marks.insert(edge, argument.label.clone());
-            }
             if installed.branch.is_none()
                 && !plan.interface.requires.is_empty()
                 && plan.inputs.iter().any(|(id, slot)| {
@@ -2702,7 +2706,7 @@ impl Execution<'_> {
                     &wish_bindings,
                     &wish_authority,
                 );
-                let mut wish_edges = Vec::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for (&input, slot) in &plan.inputs {
                     if slot.wish.is_none()
                         || world.inputs.contains_key(&input)
@@ -2715,31 +2719,17 @@ impl Execution<'_> {
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
-                    let public = labels.public();
                     commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
-                        &public,
-                        &mut labels,
-                        &mut |id, interface, mark| {
-                            wish_edges.push((id, interface, mark));
+                        &mut |id, interface| {
+                            wished.insert((id, interface));
                         },
                     )
                     .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, mark) in wish_edges {
-                    match edge_marks.entry((id, interface)) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(mark);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            let joined = labels
-                                .join_ids(slot.get(), &mark)
-                                .map_err(|_| ReasonClass::Policy)?;
-                            slot.insert(joined);
-                        }
-                    }
+                for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2748,8 +2738,9 @@ impl Execution<'_> {
                         external.entry(id).or_insert(target);
                     }
                 }
+                wishes = wished;
             }
-            if !edge_marks.is_empty() {
+            if !edges.is_empty() || !wishes.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2762,7 +2753,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for ((id, interface), mut mark) in edge_marks {
+                for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2782,17 +2773,25 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let mut audience = labels.public();
                     let projected = live
                         .project_handle(
                             peer,
                             &mut host,
                             &verified,
-                            (id, interface, &mut mark),
+                            (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
+                        // An argument does not say that its instance is protected.
+                        // A handler could store it where others can read it.
+                        .filter(|_| {
+                            target.is_some()
+                                || !edges.contains(&(id, interface))
+                                || labels.is_public(&audience)
+                        })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {

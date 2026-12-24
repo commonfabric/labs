@@ -493,7 +493,7 @@ fn returns(frame: &FrameMessage, event: &[u8]) -> bool {
 }
 
 /// The class of a refusal, or `None` for a call that committed.
-fn refused(outcome: &Outcome) -> Option<ReasonClass> {
+pub(super) fn refused(outcome: &Outcome) -> Option<ReasonClass> {
     match outcome {
         Outcome::Refused { reason } | Outcome::Rejected { reason } => Some(reason.class()),
         Outcome::Committed { .. } => None,
@@ -820,6 +820,34 @@ async fn sending_from(mut limits: serde_json::Value, view: &str) -> Spaces {
     spaces
 }
 
+/// A sender's call from another space makes an event of the board due. It runs
+/// as the creator of the board, with a verb that a sender may not call.
+#[tokio::test]
+async fn a_call_of_a_sender_starts_the_events_of_the_creator() {
+    let board = BOARD
+        .replace(
+            "type RequiresOwner,",
+            "type RequiresOwner,type AdmitsSender,once,",
+        )
+        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,")
+        .replace(
+            "const reset =",
+            "const note = handler<{by:number},State>(({by},s)=>{s.n=s.n+by;});\nconst reset =",
+        )
+        .replace(
+            "=>({\n",
+            "=>{const noting=note(s); return {\n    noting,done:once(noting,s.n===1?{by:10}:undefined).pending,\n",
+        )
+        .replace("</p>\n}));", "</p>\n}});");
+    let limits = serde_json::json!({ "sender_role": true });
+    let mut spaces = Spaces::configured(limits, &board, VIEW, &[]).await;
+    spaces.role(Some(Role::Sender)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(11.0).await;
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_call_counts_against_the_rate_of_a_sender() {
     let mut spaces = sending(serde_json::json!({"sender_rate": 0})).await;
@@ -848,32 +876,42 @@ async fn next(page: &mut Socket) -> ServerMessage {
     ServerMessage::decode(&receive(page).await).unwrap()
 }
 
-/// Sends messages of a page and gives the outcomes of its `events`. Gives
-/// nothing if the server asks to send one of them again.
-async fn outcomes(
-    page: &mut Socket,
-    messages: Vec<ClientMessage>,
-    events: usize,
-) -> Option<Vec<Outcome>> {
-    for message in messages {
-        let bytes = message.encode().unwrap();
-        page.send(Message::Binary(bytes.into())).await.unwrap();
-    }
-    let mut outcomes = vec![];
-    while outcomes.len() < events {
-        if let ServerMessage::Frame(frame) = next(page).await {
-            outcomes.extend(frame.outcomes.into_iter().map(|outcome| outcome.kind));
+/// Sends messages of a page and gives the outcomes of the events among them.
+/// An event that is answered `busy` is sent again, as a client does, until it
+/// has another outcome. Then this gives nothing.
+async fn outcomes(page: &mut Socket, mut messages: Vec<ClientMessage>) -> Option<Vec<Outcome>> {
+    let mut repeated = false;
+    loop {
+        for message in &messages {
+            let bytes = message.encode().unwrap();
+            page.send(Message::Binary(bytes.into())).await.unwrap();
         }
+        messages.retain(|message| matches!(message, ClientMessage::Event(_)));
+        let mut outcomes = vec![];
+        while outcomes.len() < messages.len() {
+            if let ServerMessage::Frame(frame) = next(page).await {
+                outcomes.extend(frame.outcomes);
+            }
+        }
+        let busy = |outcome: &EventOutcome| match outcome.kind {
+            Outcome::Busy { retry_after_ms } => Some(retry_after_ms),
+            _ => None,
+        };
+        let Some(wait) = outcomes.iter().filter_map(busy).max() else {
+            let kinds = outcomes.into_iter().map(|outcome| outcome.kind);
+            return (!repeated).then(|| kinds.collect());
+        };
+        repeated = true;
+        outcomes.retain(|outcome| busy(outcome).is_some());
+        messages.retain(|message| {
+            let ClientMessage::Event(event) = message else {
+                unreachable!()
+            };
+            let mut again = outcomes.iter();
+            again.any(|outcome| outcome.client_event_id == event.client_event_id)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
     }
-    let busy = |outcome: &Outcome| match outcome {
-        Outcome::Busy { retry_after_ms } => Some(*retry_after_ms),
-        _ => None,
-    };
-    let Some(wait) = outcomes.iter().find_map(busy) else {
-        return Some(outcomes);
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
-    None
 }
 
 /// Opens the view once more in the tab of a page. Gives the rows that it shows.
@@ -922,7 +960,7 @@ async fn a_change_made_while_a_call_waits_stays() {
         let made = loop {
             let events = ["send", "edit"].map(|name| spaces.submit(&page, name, 1.0));
             let events = events.map(ClientMessage::Event).into();
-            if let Some(made) = outcomes(&mut page, events, 2).await {
+            if let Some(made) = outcomes(&mut page, events).await {
                 break made;
             }
         };
@@ -953,7 +991,7 @@ async fn a_call_changes_no_page_that_was_opened_after_it() {
             let view = spaces.view_lock.views.active["entry#View.[UI]"];
             let open = subscribing(space, instance, sub_id, view);
             let messages = vec![ClientMessage::Event(press), close, open];
-            if let Some(made) = outcomes(&mut page, messages, 1).await {
+            if let Some(made) = outcomes(&mut page, messages).await {
                 break made;
             }
         };

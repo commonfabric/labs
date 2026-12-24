@@ -793,7 +793,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         labels: &mut commonfabric_core_kernel::LabelDictionary,
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
-        mark: &mut commonfabric_core_kernel::TimedLabel,
+        audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
@@ -864,7 +864,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, mark);
+            let edge = (handle, interface, audience);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
                 .map(|()| (target, current))
@@ -881,8 +881,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         // another space. Return their exact observations to the reader.
         let worker = &remote.application;
         let previous = worker.observed.take();
-        let busy = worker.busy_sources.take();
-        let dependencies = worker.remote_dependencies.take();
+        let mut attempt = super::application::Attempt::default();
+        attempt.swap(worker);
         let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
         let path = worker.held.replace(vec![self.space]);
         let cuts = worker.cuts.take();
@@ -893,7 +893,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             reader,
             world,
             session,
-            (handle, interface, mark),
+            (handle, interface, audience),
             target,
             labels,
         );
@@ -904,8 +904,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
-        let nested_busy = worker.busy_sources.replace(busy);
-        let dependencies = worker.remote_dependencies.replace(dependencies);
+        attempt.swap(worker);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -914,14 +913,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .entry((peer.id, *handle.as_bytes()))
             .or_default();
         sources.extend(observed.keys().copied());
-        sources.extend(dependencies);
-        sources.extend(nested_busy.iter().copied());
+        sources.extend(attempt.all());
+        sources.extend(&attempt.busy);
         sources.extend(images);
         sources.remove(&self.space);
-        let mut ready = nested_busy.is_empty();
+        let mut ready = attempt.busy.is_empty();
         reads
             .busy
-            .extend(nested_busy.into_iter().filter(|&s| s != self.space));
+            .extend(attempt.obstacles().filter(|&s| s != self.space));
         for (space, cut) in observed {
             if cut.cut.image().is_some() {
                 continue;
@@ -1776,7 +1775,7 @@ impl Live {
                 }
             }
             if let Some(directory) = self.application.directory.upgrade() {
-                for source in needed {
+                for &source in &needed {
                     if self.application.sources.get_mut().contains_key(&source) {
                         continue;
                     }
@@ -1792,10 +1791,13 @@ impl Live {
                 }
             }
             self.application.busy_sources.get_mut().extend(&waiting);
-            self.application
-                .remote_dependencies
-                .get_mut()
-                .extend(&waiting);
+            // A retry reserves the inputs that were free as well.
+            if !waiting.is_empty() {
+                self.application
+                    .remote_dependencies
+                    .get_mut()
+                    .extend(&needed);
+            }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
                     engine.queue.source_changed(session);
@@ -1920,7 +1922,7 @@ impl Engine {
             directory.homes.clone(),
         );
         let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
-        let (writer, paused) = running.pause()?;
+        let (writer, paused) = running.pause();
         directory.heads.insert(id, core.head_reader());
         if core
             .head_reader()
@@ -2302,7 +2304,7 @@ impl Engine {
                 break;
             }
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         self.paused = Some(paused);
         Ok(store)
     }
@@ -2451,12 +2453,12 @@ impl Live {
         let (store, resume) = self.core.pause_rows()?;
         let mut running = engine.paused.take().unwrap().resume(store);
         let editor = control.editor;
-        if running.editor(engine.core.get_mut(), &session, control)? {
+        if running.editor(engine.core.get_mut(), &session, control) {
             peer.rooms.lock().unwrap().insert(editor);
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
         }
-        let (store, paused) = running.pause()?;
+        let (store, paused) = running.pause();
         engine.paused = Some(paused);
         self.core = resume(Self::pump_with_permit(
             &mut self.engine,
@@ -2757,7 +2759,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
@@ -2856,7 +2858,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     let mut store = Store::open(&config.database)?;
     store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, paused) = running.pause()?;
+    let (mut store, paused) = running.pause();
     let lineage = plan.header.lineage;
     let instance_id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
